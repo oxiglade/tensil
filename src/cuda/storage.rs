@@ -36,15 +36,16 @@ impl Allocation {
         }
         let _current = self.context.push()?;
         let api = self.context.api;
-        check(
+        let upload = check(
             unsafe { (api.upload_bytes)(self.ptr, data.as_ptr().cast(), data.len()) },
             "cuMemcpyHtoD",
-        )?;
+        );
         // Pageable upload can return after staging, before device completion.
-        check(
+        require(
             unsafe { (api.synchronize)(null_mut()) },
             "cuStreamSynchronize upload",
-        )
+        );
+        upload
     }
 
     pub(crate) fn download(&self, dst: &mut [u8]) -> Result<()> {
@@ -262,11 +263,11 @@ impl CopyPlan {
             },
             "cuLaunchKernel copy",
         );
-        let fence = check(
+        require(
             unsafe { (api.synchronize)(ws.stream) },
             "cuStreamSynchronize copy",
         );
-        launch.and(fence)
+        launch
     }
 }
 
