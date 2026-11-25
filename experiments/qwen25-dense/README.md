@@ -22,7 +22,7 @@ The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at l
 
 The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
 
-The head has a one-row plan. The caller reads the active hidden state on the host, copies its last row into the head input, then runs final RMSNorm and the tied projection. Timing includes this read and row copy and one copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture.
+The head reads the last live row of the final hidden buffer on device, applies final RMSNorm and projects that row through the tied weights. Timing includes the copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture. `last_row_copy_bytes` counts host copies; the head still materializes one row in its workspace.
 
 The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements. This caller supports Scalar and Metal only.
 

@@ -1180,6 +1180,12 @@ impl PreparedRows {
                             };
                         let (source, axes) = match layouts {
                             Layouts::View(a) => a,
+                            Layouts::Narrow(a, axis, start) => {
+                                let offset = start
+                                    .unwrap_or(resolve(a.0[*axis])? - size.shape[*axis] as usize);
+                                size.width = (offset * count(&a.0[axis + 1..])?) as u32;
+                                a
+                            }
                             Layouts::Matmul(a, (source, axes)) => {
                                 strides(source, axes, &mut size.rhs_strides)?;
                                 a
@@ -1503,7 +1509,7 @@ impl Stage {
             Self::View(bytes) => {
                 for (i, y) in out.chunks_exact_mut(*bytes).enumerate() {
                     let mut linear = i;
-                    let mut src = 0;
+                    let mut src = run.width as usize;
                     for axis in (0..run.rank as usize).rev() {
                         let n = run.shape[axis] as usize;
                         src += linear % n * run.strides[axis] as usize;

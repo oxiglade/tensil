@@ -140,6 +140,7 @@ pub(super) struct Append {
 
 pub(super) enum Layouts {
     View(ViewAxes),
+    Narrow(ViewAxes, usize, Option<usize>),
     Matmul(ViewAxes, ViewAxes),
 }
 
@@ -304,6 +305,38 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         }
         let mut size = Geometry::flat(&dims);
         size.layouts = Some(Layouts::View((Arc::from(self.dims), Arc::from(axes))));
+        Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
+    }
+
+    /// Materialize a fixed, nonempty window that fits every declared extent of `axis`.
+    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
+        self.window(axis, Some(start), len)
+    }
+
+    /// Materialize the last `len` elements of the live axis, keeping its rank.
+    pub fn tail(&self, axis: usize, len: usize) -> Result<Self> {
+        self.window(axis, None, len)
+    }
+
+    fn window(&self, axis: usize, start: Option<usize>, len: usize) -> Result<Self> {
+        let extent = self
+            .dims
+            .get(axis)
+            .ok_or(Error::Invalid("invalid narrow axis"))?;
+        if len == 0 || len > extent.min() || start.unwrap_or(0) > extent.min() - len {
+            return Err(Error::Invalid("narrow range outside axis"));
+        }
+        if R > 16 {
+            return Err(Error::Unsupported("tensor views support at most 16 axes"));
+        }
+        let mut dims = self.dims;
+        dims[axis] = len.into();
+        let mut size = Geometry::flat(&dims);
+        size.layouts = Some(Layouts::Narrow(
+            (Arc::from(self.dims), (0..R).collect()),
+            axis,
+            start,
+        ));
         Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
     }
 

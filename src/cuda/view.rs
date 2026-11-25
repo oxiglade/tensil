@@ -34,7 +34,7 @@ impl ViewPlan {
             return Ok(());
         }
         let mut count = 1u32;
-        let mut last = 0u64;
+        let mut last = u64::from(size.width);
         for (&n, &stride) in shape.iter().zip(&size.strides) {
             count = count.checked_mul(n).filter(|&v| v != 0).ok_or(invalid)?;
             last += u64::from(n - 1) * u64::from(stride);
@@ -46,7 +46,10 @@ impl ViewPlan {
         if last >= (input.bytes / bytes) as u64 || count as usize > output.bytes / bytes {
             return Err(Error::Invalid("CUDA view exceeds allocation"));
         }
-        let mut pointers = [input.ptr, output.ptr];
+        let mut pointers = [
+            input.ptr + u64::from(size.width) * u64::from(self.element_bytes),
+            output.ptr,
+        ];
         let [x, y] = pointers.each_mut().map(|p| ptr::from_mut(p).cast());
         let mut params = [
             x,

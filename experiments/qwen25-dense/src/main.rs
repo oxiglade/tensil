@@ -129,11 +129,9 @@ struct Model {
     workspace: Workspace,
     hidden_slot: Input<2>,
     rotation_slot: Input<5>,
-    last_slot: Input<2>,
     hidden: IoBuffer<2>,
     next: IoBuffer<2>,
     rotation: IoBuffer<5>,
-    last: IoBuffer<2>,
     logits: IoBuffer<2>,
 }
 
@@ -161,15 +159,13 @@ impl Model {
         let rotation_slot = Input::new((tokens, 1, d / 2, 2, 2))?;
         let rotation = Tensor::input(&rotation_slot);
         let x = Tensor::input(&hidden_slot);
-        let last_slot = Input::new([1, h])?;
         let scaled_norm = |x: &Tensor<2>, name: &str| -> Result<Tensor<2>> {
             let weight = Tensor::constant([h], &w.vector(name, h)?)?;
             Ok((&x.rms_norm(1, cfg.rms_norm_eps)? * &weight)?)
         };
         let mut outputs = Outputs::new();
-        let head_out = outputs.request(
-            &scaled_norm(&Tensor::input(&last_slot), "model.norm.weight")?.project(&embedding)?,
-        );
+        let head_out = outputs
+            .request(&scaled_norm(&x.tail(0, 1)?, "model.norm.weight")?.project(&embedding)?);
         let head = outputs.prepare(&mut workspace)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -238,14 +234,12 @@ impl Model {
             hidden: hidden_slot.reserve(device)?,
             next: hidden_slot.reserve(device)?,
             rotation: rotation_slot.reserve(device)?,
-            last: last_slot.reserve(device)?,
             layers,
             head,
             head_out,
             workspace,
             hidden_slot,
             rotation_slot,
-            last_slot,
         })
     }
 
@@ -297,11 +291,9 @@ impl Model {
             }
             pos += n;
         }
-        let hidden = self.hidden.read()?;
-        self.last.fill([1, h], |i| hidden[hidden.len() - h + i])?;
         self.head.run(
             &mut self.workspace,
-            [self.last_slot.bind(&self.last)],
+            [self.hidden_slot.bind(&self.hidden)],
             [self.head_out.bind(&mut self.logits)],
         )?;
         let logits = self.logits.read()?;
@@ -484,7 +476,7 @@ fn main() -> Result<()> {
         "working_precision": precision,
         "baseline_footprint_bytes": before, "loaded_footprint_bytes": (args.len() == 5).then(footprint).flatten(),
         "embedding_bytes": model.embedding_bytes, "tied_duplicate_bytes": model.tied_duplicate_bytes,
-        "last_row_f32_bytes": model.cfg.hidden_size * size_of::<f32>(), "last_row_copy_bytes": model.cfg.hidden_size * size_of::<f32>(),
+        "last_row_f32_bytes": model.cfg.hidden_size * size_of::<f32>(), "last_row_copy_bytes": 0,
         "host_logit_copy_bytes": model.cfg.vocab_size * size_of::<f32>(),
         "joined_setup_qkv_bytes": 0,
         "kv_f32_bytes": 2 * context * model.cfg.kv_width() * model.cfg.num_hidden_layers * size_of::<f32>()})
