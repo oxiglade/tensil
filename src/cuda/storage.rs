@@ -85,7 +85,7 @@ pub(crate) struct Workspace {
     pub(super) index_status: Option<IndexStatus>,
 }
 
-pub(super) struct IndexStatus {
+pub(crate) struct IndexStatus {
     pub(super) device: Allocation,
     pub(super) host: Handle,
 }
@@ -121,6 +121,16 @@ impl Workspace {
             self.index_status = Some(IndexStatus { device, host });
         }
         Ok(())
+    }
+
+    pub(crate) fn index_status(&self, checked: bool) -> Result<Option<&IndexStatus>> {
+        checked
+            .then(|| {
+                self.index_status
+                    .as_ref()
+                    .ok_or(Error::Invalid("CUDA index status not reserved"))
+            })
+            .transpose()
     }
 
     pub(super) fn drain(&self) {
@@ -163,6 +173,8 @@ pub(crate) struct CopyPlan {
     numeric_cast: u32,
     count: u32,
     input_bytes: usize,
+    row_width: u32,
+    row_stride_bytes: usize,
 }
 
 // SAFETY: The plan owns immutable metadata and its module. Each run fences its workspace stream.
@@ -227,6 +239,12 @@ impl CopyPlan {
             },
             count,
             input_bytes,
+            row_width: count / shape.first().copied().unwrap_or(1),
+            row_stride_bytes: if shape.first().is_some_and(|&n| n > 1) {
+                strides[0].max(0) as usize * input_width as usize
+            } else {
+                0
+            },
         };
         let _current = plan.metadata.context.push()?;
         let api = plan.metadata.context.api;
@@ -265,11 +283,15 @@ impl CopyPlan {
         count: u32,
     ) -> Result<()> {
         let needed = count as usize * self.output_width as usize;
-        if count > self.count || input.bytes < self.input_bytes || output.bytes < needed {
+        if count > self.count || output.bytes < needed {
             return Err(Error::Invalid("CUDA copy exceeds layout or allocation"));
         }
         if count == 0 {
             return Ok(());
+        }
+        let unused_rows = (self.count - count) / self.row_width;
+        if input.bytes < self.input_bytes - unused_rows as usize * self.row_stride_bytes {
+            return Err(Error::Invalid("CUDA copy exceeds layout or allocation"));
         }
         let api = ws.context.api;
         let mut pointers = [input.ptr, output.ptr, self.metadata.ptr, self.offset];

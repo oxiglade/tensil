@@ -851,6 +851,123 @@ fn cuda_row_indexing() -> Result<(), Error> {
     row_indexing(tensil::Device::Cuda)
 }
 
+fn row_pair(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Binary, Input, Layout, Reduce, RowProgram};
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=3, 3)?;
+    let bias = Input::matrix(1..=1, 3)?;
+    let scores = RowProgram::new(&slot)?;
+    let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
+    let selected = scores.take_along(&ids)?;
+    let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
+    let plan = ids.prepare_pair(&weights, &mut ws, usize::MAX)?;
+    let mut x = device.reserve_io(9)?;
+    let mut b = device.reserve_io(3)?;
+    let mut routes = device.reserve_io(6)?;
+    let mut gates = device.reserve_io(6)?;
+    b.fill(3, |i| [-0.45, 0., 0.20][i])?;
+    let before = ALLOCS.get();
+    for rows in [2, 1, 3] {
+        x.fill(3 * rows, |i| {
+            [0.50, 0.30, 0.20, 0.90, 0.05, 0.05, 0.10, 0.70, 0.20][i]
+        })?;
+        plan.run_bound_into(
+            &mut ws,
+            [bias.bind_arg(&b), slot.bind_arg(&x)],
+            &mut routes,
+            &mut gates,
+        )?;
+        assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2][..2 * rows]);
+        let got = gates.read()?;
+        assert_eq!(got.len(), 2 * rows);
+        for (&g, expected) in got
+            .iter()
+            .zip([0.4, 0.6, 18. / 19., 1. / 19., 7. / 9., 2. / 9.])
+        {
+            assert!((g - expected).abs() < 2e-6);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    let mut short = device.reserve_io(1)?;
+    short.fill(1, |_| 73.)?;
+    assert_eq!(
+        plan.run_bound_into(
+            &mut ws,
+            [bias.bind_arg(&b), slot.bind_arg(&x)],
+            &mut routes,
+            &mut short
+        ),
+        Err(Error::Capacity {
+            needed: 6,
+            available: 1
+        })
+    );
+    assert_eq!(short.read()?, &[73.]);
+    assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2]);
+
+    let narrow = scores.copy(Layout::contiguous([3])?.narrow(0, 0, 2)?)?;
+    let gathered = narrow.take_along(&ids)?;
+    let checked = gathered.prepare_pair(&ids, &mut ws, usize::MAX)?;
+    for (values, ok) in [([0., 0., 1.], false), ([3., 2., 0.], true)] {
+        x.fill(3, |i| values[i])?;
+        let result = checked.run_bound_into(
+            &mut ws,
+            [slot.bind_arg(&x), bias.bind_arg(&b)],
+            &mut gates,
+            &mut routes,
+        );
+        if ok {
+            result?;
+            assert_eq!(gates.read()?, &[3., 2.]);
+            assert_eq!(routes.read()?, &[0, 1]);
+        } else {
+            assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
+            assert!(gates.read()?.is_empty() && routes.read()?.is_empty());
+        }
+    }
+
+    let sorted = scores.argsort(false);
+    let reverse = sorted.copy(Layout::contiguous([3])?.slice(0, 2, 3, -1)?)?;
+    let reversed = sorted.prepare_pair(&reverse, &mut ws, 0)?;
+    let mut first = device.reserve_io(3)?;
+    let mut second = device.reserve_io(3)?;
+    reversed.run_bound_into(&mut ws, [slot.bind_arg(&x)], &mut first, &mut second)?;
+    assert_eq!(first.read()?, &[2, 1, 0]);
+    assert_eq!(second.read()?, &[0, 1, 2]);
+
+    let external = Input::matrix(1..=1, 3)?;
+    let pair = sorted.prepare_pair(&scores.take_along(&external)?, &mut ws, 0)?;
+    let mut other = device.workspace()?;
+    let args = [slot.bind_arg(&x), external.bind_arg(&second)];
+    if device != tensil::Device::Scalar {
+        assert!(pair
+            .run_bound_into(&mut other, args, &mut first, &mut gates)
+            .is_err());
+        assert_eq!(first.read()?, &[2, 1, 0]);
+        assert_eq!(gates.read()?, &[3., 2.]);
+    }
+    pair.reserve_workspace(&mut other)?;
+    pair.run_bound_into(&mut other, args, &mut first, &mut gates)?;
+    assert_eq!(first.read()?, &[2, 1, 0]);
+    assert_eq!(gates.read()?, &[3., 2., 0.]);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_pair() -> Result<(), Error> {
+    row_pair(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_pair(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_pair() -> Result<(), Error> {
+    row_pair(tensil::Device::Cuda)
+}
+
 fn row_selection(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Input, RowProgram, Scatter};
     let mut ws = device.workspace()?;

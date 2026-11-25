@@ -32,6 +32,7 @@ pub(super) struct Value {
     pub node: Arc<Node>,
     pub inputs: Arc<Vec<(Input, u32)>>,
     pub width: usize,
+    pub index_bound: Option<usize>,
 }
 
 pub(super) type Step = (Stage, u32, u32);
@@ -42,6 +43,7 @@ impl Value {
             node: Arc::new(Node::Input(input.id)),
             inputs: Arc::new(vec![(input.clone(), dtype)]),
             width: input.width,
+            index_bound: None,
         }
     }
 
@@ -52,16 +54,28 @@ impl Value {
     ) -> Self {
         Self {
             width: stage.output_spec().0,
+            index_bound: match stage {
+                Stage::Argsort(width, _) => Some(width),
+                _ => None,
+            },
             node: Arc::new(Node::Apply(stage, deps)),
             inputs,
         }
     }
 
-    pub fn schedule(&self, limit: usize) -> Result<(Vec<Step>, Vec<usize>)> {
-        let n = self.inputs.len();
+    pub fn schedule<const O: usize>(
+        outputs: [&Self; O],
+        inputs: &[(Input, u32)],
+        limit: usize,
+    ) -> Result<(Vec<Step>, Vec<usize>)> {
+        let n = inputs.len();
         let mut stages = Vec::new();
         let mut ids = HashMap::new();
-        let mut pending = vec![(self.node.as_ref(), false)];
+        let mut pending: Vec<_> = outputs
+            .iter()
+            .rev()
+            .map(|v| (v.node.as_ref(), false))
+            .collect();
         let mut last = Vec::new();
         while let Some((node, visited)) = pending.pop() {
             let key = std::ptr::from_ref(node);
@@ -69,8 +83,7 @@ impl Value {
                 continue;
             }
             let id = match node {
-                Node::Input(id) => self
-                    .inputs
+                Node::Input(id) => inputs
                     .iter()
                     .position(|(input, _)| input.id == *id)
                     .unwrap(),
@@ -96,8 +109,16 @@ impl Value {
             };
             ids.insert(key, id);
         }
-        if stages.is_empty() {
+        let roots = outputs.map(|v| ids[&Arc::as_ptr(&v.node)]);
+        if roots.iter().any(|&id| id < n) {
             return Err(Error::Invalid("empty row program"));
+        }
+        if roots
+            .iter()
+            .enumerate()
+            .any(|(i, id)| roots[..i].contains(id))
+        {
+            return Err(Error::Invalid("duplicate row output"));
         }
         if n.checked_add(stages.len())
             .is_none_or(|count| count > u32::MAX as usize)
@@ -105,7 +126,7 @@ impl Value {
             return Err(Error::Invalid("too many row values"));
         }
 
-        let rows = *self.inputs[0].0.rows.end();
+        let rows = *inputs[0].0.rows.end();
         let mut locations: Vec<u32> = (0..n as u32).collect();
         let mut ends = Vec::new();
         let mut scratch: Vec<usize> = Vec::new();
@@ -118,8 +139,8 @@ impl Value {
                 .and_then(|count| count.checked_mul(size))
                 .filter(|&size| size <= isize::MAX as usize)
                 .ok_or(Error::Invalid("row program exceeds index range"))?;
-            let dst = if i + 1 == last.len() {
-                u32::MAX
+            let dst = if let Some(output) = roots.iter().position(|&root| root == n + i) {
+                (n + output) as u32
             } else {
                 let words = bytes.div_ceil(4);
                 // Reads and writes of one dispatch can overlap in time.
@@ -133,7 +154,7 @@ impl Value {
                 });
                 ends[slot] = last[i];
                 scratch[slot] = scratch[slot].max(words);
-                (n + slot) as u32
+                (n + O + slot) as u32
             };
             let [src, b, c] = reads.map(|r| r.map_or(u32::MAX, |id| locations[id]));
             let mut stage = stage.clone();

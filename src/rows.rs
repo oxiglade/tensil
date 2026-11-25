@@ -377,7 +377,9 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                 "row copy needs a nonempty view of the input width",
             ));
         }
-        Ok(self.map::<T>(row))
+        let mut copy = self.map::<T>(row);
+        copy.value.index_bound = self.value.index_bound;
+        Ok(copy)
     }
 
     pub fn cast<U: Element>(&self) -> RowProgram<U, I> {
@@ -398,9 +400,42 @@ impl<T: Element, I: Element> RowProgram<T, I> {
     /// Prepare all stages and reserve their intermediate storage before the first run.
     /// `limit` is the maximum scratch size in bytes for this program, excluding I/O and weights.
     pub fn prepare(&self, ws: &mut Workspace, limit: usize) -> Result<RowPlan<T, I>> {
-        let (steps, scratch) = self.value.schedule(limit)?;
+        Ok(RowPlan(
+            PreparedRows::new([&self.value], self.value.inputs.clone(), ws, limit)?,
+            PhantomData,
+        ))
+    }
+
+    /// Prepare two distinct computed outputs over the same row range. Shared producers run once.
+    pub fn prepare_pair<U: Element, J: Element>(
+        &self,
+        other: &RowProgram<U, J>,
+        ws: &mut Workspace,
+        limit: usize,
+    ) -> Result<RowPairPlan<T, U>> {
+        let mut inputs = self.value.inputs.clone();
+        RowOperand::from(other).bind(&mut inputs)?;
+        Ok(RowPairPlan(
+            PreparedRows::new([&self.value, &other.value], inputs, ws, limit)?,
+            PhantomData,
+        ))
+    }
+}
+
+impl<const O: usize> PreparedRows<O> {
+    fn new(
+        outputs: [&Value; O],
+        inputs: Arc<Vec<(Input, u32)>>,
+        ws: &mut Workspace,
+        limit: usize,
+    ) -> Result<Self> {
+        let (steps, scratch) = Value::schedule(outputs, &inputs, limit)?;
         #[cfg(any(tensil_cuda, tensil_metal))]
-        let max_rows = *self.value.inputs[0].0.rows.end();
+        let checked_index = steps
+            .iter()
+            .any(|(s, _, _)| matches!(s, Stage::Index(p) if p.op <= 5));
+        #[cfg(any(tensil_cuda, tensil_metal))]
+        let max_rows = *inputs[0].0.rows.end();
         let backend = match &ws.0 {
             Queue::Scalar => Batch::Scalar(steps.into()),
             #[cfg(tensil_metal)]
@@ -416,7 +451,7 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                                 }
                                 Stage::Project(w) => metal::Stage::Projection(metal::Plan::new(
                                     w,
-                                    &self.value.inputs[0].0.rows,
+                                    &inputs[0].0.rows,
                                     false,
                                 )?),
                                 Stage::Point(p) => {
@@ -540,12 +575,13 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                 Batch::Cuda(stages?)
             }
         };
-        let plan = RowPlan {
+        let plan = Self {
             backend,
-            inputs: self.value.inputs.clone(),
-            width: self.value.width,
+            inputs,
+            widths: outputs.map(|v| v.width),
             scratch,
-            output: PhantomData,
+            #[cfg(any(tensil_cuda, tensil_metal))]
+            checked_index,
         };
         plan.reserve_workspace(ws)?;
         Ok(plan)
@@ -635,32 +671,33 @@ impl Input {
     }
 }
 
-pub struct RowPlan<T: Element, I: Element = f32> {
+pub struct RowPlan<T: Element, I: Element = f32>(PreparedRows<1>, PhantomData<fn(I) -> T>);
+
+pub struct RowPairPlan<T: Element, U: Element>(PreparedRows<2>, PhantomData<(T, U)>);
+
+struct PreparedRows<const O: usize> {
     backend: Batch,
     inputs: Arc<Vec<(Input, u32)>>,
-    width: usize,
+    widths: [usize; O],
     scratch: Vec<usize>,
-    output: PhantomData<fn(I) -> T>,
+    #[cfg(any(tensil_cuda, tensil_metal))]
+    checked_index: bool,
 }
 
-impl<T: Element, I: Element> RowPlan<T, I> {
-    /// Reserve this plan's scratch in another workspace on the same backend.
-    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+impl<const O: usize> PreparedRows<O> {
+    fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         match (&self.backend, &mut ws.0) {
             (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
-            (Batch::Metal(batch), Queue::Metal(queue)) => {
-                if batch.checked_index {
+            (Batch::Metal(_), Queue::Metal(queue)) => {
+                if self.checked_index {
                     queue.reserve_index_error()?;
                 }
                 ws.1.reserve_metal(&self.scratch)
             }
             #[cfg(tensil_cuda)]
-            (Batch::Cuda(steps), Queue::Cuda(queue)) => {
-                if steps
-                    .iter()
-                    .any(|(s, _, _)| matches!(s, crate::cuda::BatchStep::Index(p) if p.checked()))
-                {
+            (Batch::Cuda(_), Queue::Cuda(queue)) => {
+                if self.checked_index {
                     queue.reserve_index_status()?;
                 }
                 ws.1.reserve_cuda(&self.scratch)
@@ -668,6 +705,13 @@ impl<T: Element, I: Element> RowPlan<T, I> {
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => Err(Error::Invalid("row plan and workspace backends differ")),
         }
+    }
+}
+
+impl<T: Element, I: Element> RowPlan<T, I> {
+    /// Reserve this plan's scratch in another workspace on the same backend.
+    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+        self.0.reserve_workspace(ws)
     }
 
     /// Reserve the input at the declared maximum batch and fill only active rows.
@@ -679,7 +723,7 @@ impl<T: Element, I: Element> RowPlan<T, I> {
         input: &IoBuffer<I>,
         out: &mut IoBuffer<T>,
     ) -> Result<()> {
-        self.run_bound_into(ws, [self.inputs[0].0.bind_arg(input)], out)
+        self.run_bound_into(ws, [self.0.inputs[0].0.bind_arg(input)], out)
     }
 
     /// Bind each distinct input once, in any order, with capacity for its declared maximum.
@@ -687,8 +731,74 @@ impl<T: Element, I: Element> RowPlan<T, I> {
     pub fn run_bound_into<const N: usize>(
         &self,
         ws: &mut Workspace,
-        mut args: [RowBinding<'_>; N],
+        args: [RowBinding<'_>; N],
         out: &mut IoBuffer<T>,
+    ) -> Result<()> {
+        self.0.run(ws, args, [out.into()])
+    }
+}
+
+impl<T: Element, U: Element> RowPairPlan<T, U> {
+    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+        self.0.reserve_workspace(ws)
+    }
+
+    /// Fill both outputs in prepare order. Validation preserves both, and a failed dispatch empties both.
+    pub fn run_bound_into<const N: usize>(
+        &self,
+        ws: &mut Workspace,
+        args: [RowBinding<'_>; N],
+        first: &mut IoBuffer<T>,
+        second: &mut IoBuffer<U>,
+    ) -> Result<()> {
+        self.0.run(ws, args, [first.into(), second.into()])
+    }
+}
+
+struct Output<'a> {
+    memory: OutputMemory<'a>,
+    capacity: usize,
+    active: &'a mut usize,
+}
+
+enum OutputMemory<'a> {
+    Scalar(&'a mut [u8]),
+    #[cfg(tensil_metal)]
+    Metal(std::ptr::NonNull<std::ffi::c_void>),
+    #[cfg(tensil_cuda)]
+    Cuda(
+        &'a mut crate::cuda::Allocation,
+        &'a std::cell::Cell<crate::storage::Current>,
+    ),
+}
+
+impl<'a, T: Element> From<&'a mut IoBuffer<T>> for Output<'a> {
+    fn from(out: &'a mut IoBuffer<T>) -> Self {
+        let memory = match &mut out.memory {
+            Memory::Scalar(y) => OutputMemory::Scalar(bytes_mut(y)),
+            #[cfg(tensil_metal)]
+            Memory::Metal(y) => OutputMemory::Metal(y.handle()),
+            #[cfg(tensil_cuda)]
+            Memory::Cuda {
+                allocation,
+                current,
+                ..
+            } => OutputMemory::Cuda(allocation, current),
+        };
+        Self {
+            memory,
+            capacity: out.capacity,
+            active: &mut out.active,
+        }
+    }
+}
+
+impl<const O: usize> PreparedRows<O> {
+    fn run<const N: usize>(
+        &self,
+        ws: &mut Workspace,
+        mut args: [RowBinding<'_>; N],
+        mut outputs: [Output<'_>; O],
     ) -> Result<()> {
         if N != self.inputs.len() {
             return Err(Error::Invalid("wrong row input count"));
@@ -737,47 +847,68 @@ impl<T: Element, I: Element> RowPlan<T, I> {
                 _ => return Err(Error::Invalid("row input and workspace backends differ")),
             }
         }
-        let len = rows * self.width;
-        if len > out.capacity {
-            return Err(Error::Capacity {
-                needed: len,
-                available: out.capacity,
-            });
+        let lengths = self.widths.map(|width| rows * width);
+        for (out, len) in outputs.iter().zip(lengths) {
+            if len > out.capacity {
+                return Err(Error::Capacity {
+                    needed: len,
+                    available: out.capacity,
+                });
+            }
+            match (&ws.0, &out.memory) {
+                (Queue::Scalar, OutputMemory::Scalar(_)) => (),
+                #[cfg(tensil_metal)]
+                (Queue::Metal(_), OutputMemory::Metal(_)) => (),
+                #[cfg(tensil_cuda)]
+                (Queue::Cuda(_), OutputMemory::Cuda(..)) => (),
+                #[cfg(any(tensil_cuda, tensil_metal))]
+                _ => {
+                    return Err(Error::Invalid(
+                        "row plan, workspace and I/O backends differ",
+                    ))
+                }
+            }
         }
-        match (&self.backend, &mut ws.0, &mut out.memory) {
-            (Batch::Scalar(stages), Queue::Scalar, Memory::Scalar(y)) => {
+        match (&self.backend, &mut ws.0) {
+            (Batch::Scalar(stages), Queue::Scalar) => {
                 let scratch = ws.1.scalar_slots(&self.scratch)?;
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Scalar(x) => x,
                     #[cfg(any(tensil_cuda, tensil_metal))]
                     _ => unreachable!(),
                 });
-                let y = bytes_mut(&mut y[..len]);
-                out.active = 0;
-                run_scalar(stages, rows, &args, y, scratch)?;
+                let mut dests = outputs.each_mut().map(|out| {
+                    *out.active = 0;
+                    match &mut out.memory {
+                        OutputMemory::Scalar(y) => &mut **y,
+                        #[cfg(any(tensil_cuda, tensil_metal))]
+                        _ => unreachable!(),
+                    }
+                });
+                run_scalar(stages, rows, &args, &mut dests, scratch)?;
             }
             #[cfg(tensil_metal)]
-            (Batch::Metal(batch), Queue::Metal(queue), Memory::Metal(y)) => {
+            (Batch::Metal(batch), Queue::Metal(queue)) => {
                 let scratch = ws.1.metal_handles(&self.scratch)?;
+                let parts = queue.batch_parts(self.checked_index)?;
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Metal(x) => x,
                     _ => unreachable!(),
                 });
-                out.active = 0;
+                let dests = outputs.each_mut().map(|out| {
+                    *out.active = 0;
+                    let OutputMemory::Metal(y) = out.memory else {
+                        unreachable!()
+                    };
+                    y
+                });
                 // Preparation checked every stage at max_rows; scratch and I/O stay borrowed through completion.
-                unsafe { batch.run(queue, y, scratch, rows as u32, &args) }?;
+                unsafe { batch.run(parts, &dests, scratch, rows as u32, &args) }?;
             }
             #[cfg(tensil_cuda)]
-            (
-                Batch::Cuda(batch),
-                Queue::Cuda(queue),
-                Memory::Cuda {
-                    allocation,
-                    current,
-                    ..
-                },
-            ) => {
+            (Batch::Cuda(batch), Queue::Cuda(queue)) => {
                 let scratch = ws.1.cuda_scratch(&self.scratch)?;
+                let status = queue.index_status(self.checked_index)?;
                 let buffers = args.map(|a| match a.memory {
                     BoundMemory::Cuda(x) => x,
                     _ => unreachable!(),
@@ -786,9 +917,23 @@ impl<T: Element, I: Element> RowPlan<T, I> {
                 for i in 1..N {
                     args[i] = buffers[i].allocation()?;
                 }
-                out.active = 0;
-                crate::cuda::run_batch(queue, batch, scratch, allocation, rows as u32, &args)?;
-                current.set(crate::storage::Current::Device);
+                let mut dests = outputs.each_mut().map(|out| {
+                    *out.active = 0;
+                    let OutputMemory::Cuda(y, current) = &mut out.memory else {
+                        unreachable!()
+                    };
+                    current.set(crate::storage::Current::Device);
+                    &mut **y
+                });
+                crate::cuda::run_batch(
+                    queue,
+                    batch,
+                    scratch,
+                    &mut dests,
+                    rows as u32,
+                    &args,
+                    status,
+                )?;
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => {
@@ -797,7 +942,9 @@ impl<T: Element, I: Element> RowPlan<T, I> {
                 ))
             }
         }
-        out.active = len;
+        for (out, len) in outputs.into_iter().zip(lengths) {
+            *out.active = len;
+        }
         Ok(())
     }
 }
@@ -811,23 +958,35 @@ fn run_scalar(
     stages: &[Step],
     rows: usize,
     args: &[&[u8]],
-    y: &mut [u8],
+    outputs: &mut [&mut [u8]],
     scratch: &mut [Vec<f32>],
 ) -> Result<()> {
+    let scratch_start = args.len() + outputs.len();
     for (stage, src, dst) in stages {
-        let (lo, dest, hi) = if *dst == u32::MAX {
-            (&scratch[..], &mut *y, &[][..])
+        let d = *dst as usize;
+        let (a, b, lo, hi, dest) = if d < scratch_start {
+            let (a, rest) = outputs.split_at_mut(d - args.len());
+            let (y, b) = rest.split_first_mut().unwrap();
+            (&a[..], &b[..], &scratch[..], &[][..], &mut **y)
         } else {
-            let (lo, rest) = scratch.split_at_mut(*dst as usize - args.len());
-            let (d, hi) = rest.split_first_mut().unwrap();
-            (&lo[..], bytes_mut(d), &hi[..])
+            let (lo, rest) = scratch.split_at_mut(d - scratch_start);
+            let (y, hi) = rest.split_first_mut().unwrap();
+            (&outputs[..], &[][..], &lo[..], &hi[..], bytes_mut(y))
         };
         let read = |slot: u32| {
             let s = slot as usize;
             if s < args.len() {
                 return args[s];
             }
-            let i = s - args.len();
+            if s < scratch_start {
+                let i = s - args.len();
+                return if i < a.len() {
+                    &*a[i]
+                } else {
+                    &*b[i - a.len() - 1]
+                };
+            }
+            let i = s - scratch_start;
             let data = if i < lo.len() {
                 &lo[i]
             } else {

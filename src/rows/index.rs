@@ -139,7 +139,9 @@ impl<T: Element, I: Element> RowProgram<T, I> {
     /// Gather source columns in index order, preserving bits and repeated indices.
     /// An invalid active index fails the run and leaves the output empty.
     pub fn take_along(&self, indices: impl Into<RowOperand<u32>>) -> Result<Self> {
-        self.index(0, Some(indices.into()), None, (0, 0))
+        let indices = indices.into();
+        let proven = indices.0.index_bound.is_some_and(|n| n <= self.value.width);
+        self.index(if proven { 14 } else { 0 }, Some(indices), None, (0, 0))
     }
 
     fn index<B: Element, U: Element>(
@@ -207,8 +209,8 @@ pub(super) fn argsort(width: usize, desc: bool, input: &[u8], out: &mut [u8]) {
 }
 
 impl IndexSpec {
-    pub(super) fn output_width(self) -> usize {
-        if matches!(self.op, 0 | 6 | 7) {
+    pub(crate) fn output_width(self) -> usize {
+        if matches!(self.op, 0 | 6 | 7 | 14) {
             self.count as usize
         } else {
             self.width as usize
@@ -222,7 +224,7 @@ impl IndexSpec {
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
         let (width, count, size) = (self.width as usize, self.count as usize, self.size as usize);
-        if self.op == 0 {
+        if matches!(self.op, 0 | 14) {
             let ids = elements::<u32>(read(self.b));
             for (r, (x, y)) in src
                 .chunks_exact(width * size)

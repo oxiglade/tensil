@@ -48,7 +48,8 @@ unsafe extern "C" {
         workspace: *mut c_void,
         stages: *const StageDesc,
         len: usize,
-        output: *mut c_void,
+        outputs: *const NonNull<c_void>,
+        outputs_len: usize,
         scratch: *const NonNull<c_void>,
         rows: u32,
         args: *const NonNull<c_void>,
@@ -146,6 +147,20 @@ impl Workspace {
             self.1 = Some(Buffer::new(1)?);
         }
         Ok(())
+    }
+
+    pub(super) fn batch_parts(
+        &mut self,
+        checked: bool,
+    ) -> Result<(NonNull<c_void>, Option<&mut Buffer<u32>>)> {
+        let error = checked
+            .then(|| {
+                self.1
+                    .as_mut()
+                    .ok_or(Error::Invalid("Metal index error word not reserved"))
+            })
+            .transpose()?;
+        Ok((self.0, error))
     }
 }
 impl Drop for Workspace {
@@ -455,12 +470,12 @@ impl Drop for ScanPlan {
     }
 }
 
-pub(super) struct IndexPlan(NonNull<c_void>, bool);
+pub(super) struct IndexPlan(NonNull<c_void>);
 
 impl IndexPlan {
     pub(super) fn new(spec: crate::rows::IndexSpec) -> Result<Self> {
         NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
-            .map(|plan| Self(plan, spec.op <= 5))
+            .map(Self)
             .ok_or(Error::Device("could not prepare Metal row indexing"))
     }
 }
@@ -474,7 +489,6 @@ impl Drop for IndexPlan {
 pub(super) struct Batch {
     descriptors: Vec<StageDesc>,
     _stages: Vec<(Stage, u32, u32)>,
-    pub(super) checked_index: bool,
 }
 
 // SAFETY: Descriptors point into the owned native plans. Batch exposes only
@@ -505,20 +519,18 @@ impl Batch {
             .collect();
         Self {
             descriptors,
-            checked_index: stages
-                .iter()
-                .any(|(stage, _, _)| matches!(stage, Stage::Index(plan) if plan.1)),
             _stages: stages,
         }
     }
 
     // SAFETY: Every index must name a live buffer of the required format and size.
-    // Args are read-only, scratch is exclusive, and no stage may alias a read with its destination.
+    // Args are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
+    // Op 14 requires proven in-range indices.
     // Copy counts must be nonzero and fit u32.
-    pub(super) unsafe fn run<U>(
+    pub(super) unsafe fn run(
         &self,
-        ws: &mut Workspace,
-        output: &mut Buffer<U>,
+        (queue, mut error_word): (NonNull<c_void>, Option<&mut Buffer<u32>>),
+        outputs: &[NonNull<c_void>],
         scratch: &[NonNull<c_void>],
         rows: u32,
         args: &[NonNull<c_void>],
@@ -526,24 +538,19 @@ impl Batch {
         if rows == 0 || self.descriptors.is_empty() {
             return Ok(());
         }
-        let error_word = if self.checked_index {
-            let word =
-                ws.1.as_mut()
-                    .ok_or(Error::Invalid("Metal index error word not reserved"))?;
+        if let Some(word) = &mut error_word {
             word.as_mut_slice()[0] = 0;
-            Some(word)
-        } else {
-            None
-        };
+        }
         let index_error = error_word
             .as_ref()
             .map_or(std::ptr::null_mut(), |word| word.handle().as_ptr());
         if unsafe {
             tensil_metal_run_stages(
-                ws.0.as_ptr(),
+                queue.as_ptr(),
                 self.descriptors.as_ptr(),
                 self.descriptors.len(),
-                output.handle.as_ptr(),
+                outputs.as_ptr(),
+                outputs.len(),
                 scratch.as_ptr(),
                 rows,
                 args.as_ptr(),

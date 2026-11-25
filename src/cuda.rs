@@ -142,29 +142,18 @@ pub(super) enum BatchStep {
 }
 
 pub(super) fn run_batch(
-    ws: &mut Workspace,
+    ws: &Workspace,
     steps: &[(BatchStep, u32, u32)],
     scratch: &mut [Allocation],
-    output: &mut Allocation,
+    outputs: &mut [&mut Allocation],
     rows: u32,
     args: &[&Allocation],
+    status: Option<&storage::IndexStatus>,
 ) -> Result<()> {
     if steps.is_empty() {
         return Err(Error::Invalid("empty CUDA batch"));
     }
     let _current = ws.context.push()?;
-    let status = if steps
-        .iter()
-        .any(|(step, _, _)| matches!(step, BatchStep::Index(plan) if plan.checked()))
-    {
-        Some(
-            ws.index_status
-                .as_ref()
-                .ok_or(Error::Invalid("CUDA index status not reserved"))?,
-        )
-    } else {
-        None
-    };
     let result = (|| {
         if let Some(status) = status {
             check(
@@ -173,30 +162,47 @@ pub(super) fn run_batch(
             )?;
         }
         for (step, src, dst) in steps {
-            let (before, after, dst) = if *dst == u32::MAX {
-                (&scratch[..], &scratch[0..0], &mut *output)
+            let id = (*dst as usize)
+                .checked_sub(args.len())
+                .ok_or(Error::Invalid("invalid CUDA batch destination"))?;
+            let output_count = outputs.len();
+            let (out_before, out_after, tmp_before, tmp_after, dst) = if id < output_count {
+                let (before, rest) = outputs.split_at_mut(id);
+                let (dst, after) = rest.split_first_mut().unwrap();
+                (&*before, &*after, &scratch[..], &scratch[0..0], &mut **dst)
             } else {
-                let index = (*dst as usize)
-                    .checked_sub(args.len())
-                    .filter(|&i| i < scratch.len())
-                    .ok_or(Error::Invalid("invalid CUDA batch destination"))?;
+                let index = id - output_count;
+                if index >= scratch.len() {
+                    return Err(Error::Invalid("invalid CUDA batch destination"));
+                }
                 let (before, rest) = scratch.split_at_mut(index);
                 let (dst, after) = rest.split_first_mut().unwrap();
-                (&*before, &*after, dst)
+                (&outputs[..], &outputs[0..0], &*before, &*after, dst)
             };
-            let resolve = |id: u32| {
-                if id == u32::MAX {
+            let resolve = |source: u32| {
+                if source == u32::MAX {
                     return None;
                 }
-                let id = id as usize;
-                if id < args.len() {
-                    args.get(id).copied()
+                let source = source as usize;
+                if source < args.len() {
+                    return args.get(source).copied();
+                }
+                let index = source - args.len();
+                if index == id {
+                    return None;
+                }
+                let index = index - usize::from(index > id);
+                let live_outputs = out_before.len() + out_after.len();
+                if index < out_before.len() {
+                    out_before.get(index).map(|a| &**a)
+                } else if index < live_outputs {
+                    out_after.get(index - out_before.len()).map(|a| &**a)
                 } else {
-                    let index = id - args.len();
-                    if index < before.len() {
-                        before.get(index)
+                    let index = index - live_outputs;
+                    if index < tmp_before.len() {
+                        tmp_before.get(index)
                     } else {
-                        after.get(index.checked_sub(before.len() + 1)?)
+                        tmp_after.get(index - tmp_before.len())
                     }
                 }
             };
