@@ -214,7 +214,7 @@ impl Value {
                 continue;
             };
             let Op::Scale(scale) = scale.op else { continue };
-            if !scale.is_finite()
+            if !scale.is_normal()
                 || scale <= 0.
                 || !matches!(mask.op, Op::MaskCausal)
                 || !matches!(sub.op, Op::Binary(Binary::Sub))

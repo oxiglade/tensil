@@ -79,16 +79,16 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
     let value = Input::new((rows, 128))?;
     let device = Device::Metal;
     let mut ws = device.workspace()?;
-    let mut run = |observe: bool| -> Result<Vec<f32>, tensil::Error> {
+    let mut run = |scale: f32, observe: bool| -> Result<Vec<f32>, tensil::Error> {
         let mut outputs = Outputs::new();
         let (k, ko) = Tensor::input(&key).append_rows(keys, &mut outputs)?;
         let (v, vo) = Tensor::input(&value).append_rows(keys, &mut outputs)?;
-        let q = (&Tensor::input(&x) * 0.75)
+        let q = (&Tensor::input(&x) * 1.)
             .reshape((rows, 1, 2, 128))?
             .permute([1, 2, 0, 3])?;
         let k = k.reshape((keys, 1, 1, 128))?.permute([1, 2, 3, 0])?;
         let v = v.reshape((keys, 1, 1, 128))?.permute([1, 2, 0, 3])?;
-        let p = (&q.matmul(&k)? * 0.125).mask_causal()?.softmax(3)?;
+        let p = (&q.matmul(&k)? * scale).mask_causal()?.softmax(3)?;
         let y = p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((rows, 256))?;
         let yo = outputs.request(&y);
         let po = observe.then(|| outputs.request(&p));
@@ -110,7 +110,24 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
             let sample = |i: usize, salt| ((i * 37 + salt) % 251) as f32 / 257. - 0.48;
             qb.fill([n, 256], |i| sample(cursor * 256 + i, 21))?;
             kb.fill([n, 128], |i| sample(cursor * 128 + i, 17))?;
-            vb.fill([n, 128], |i| sample(cursor * 128 + i, 93))?;
+            vb.fill([n, 128], |i| {
+                if cursor * 128 + i == 7 * 128 + 127 {
+                    f32::INFINITY
+                } else {
+                    sample(cursor * 128 + i, 93)
+                }
+            })?;
+            if scale.is_subnormal() {
+                qb.fill([n, 256], |i| f32::from(i % 128 == 0))?;
+                kb.fill([n, 128], |i| {
+                    if cursor == 0 && i == 0 {
+                        f32::from_bits(0x7f000000)
+                    } else {
+                        0.
+                    }
+                })?;
+                vb.fill([n, 128], |i| f32::from(cursor == 0 && i < 128))?;
+            }
             let args = [x.bind(&qb), key.bind(&kb), value.bind(&vb)];
             let [k, v, y] = [ko.bind(&mut kc), vo.bind(&mut vc), yo.bind(&mut yb)];
             if let (Some(po), Some(pb)) = (&po, &mut pb) {
@@ -132,15 +149,28 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
         }
         Ok(result)
     };
-    let actual = run(false)?;
-    let reference = run(true)?;
-    let max = actual
-        .iter()
-        .zip(&reference)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
-    assert_eq!(actual.len(), 17 * 256);
-    assert!(actual.iter().chain(&reference).all(|a| a.is_finite()));
-    assert!(max < 1e-4, "{max}");
+    for scale in [0.125, f32::from_bits(0x00400000)] {
+        let actual = run(scale, false)?;
+        let reference = run(scale, true)?;
+        assert_eq!(actual.len(), 17 * 256);
+        for (i, (&a, &b)) in actual.iter().zip(&reference).enumerate() {
+            let r = i / 256;
+            if scale.is_subnormal() {
+                let expected = 1f32.exp() / (1f32.exp() + r as f32);
+                assert!(
+                    (a - expected).abs() < 1e-5 && (b - expected).abs() < 1e-5,
+                    "row {r}: {a}/{b} vs {expected}"
+                );
+            } else if i % 128 == 127 {
+                if r < 7 {
+                    assert!(a.is_nan() && b.is_nan());
+                } else {
+                    assert_eq!((a, b), (f32::INFINITY, f32::INFINITY));
+                }
+            } else {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+    }
     Ok(())
 }
