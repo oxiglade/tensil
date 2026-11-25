@@ -2004,7 +2004,7 @@ fn row_norms(device: tensil::Device) -> Result<(), Error> {
     let mut y = device.reserve_io(2 * width)?;
     for (pass, rows) in [1, 2, 1, 1, 1, 1].into_iter().enumerate() {
         let value = |i: usize| {
-            let sign = if i / 32 % 2 == 0 { 1. } else { -1. };
+            let sign = if (i / 32).is_multiple_of(2) { 1. } else { -1. };
             let magnitude = match i % 32 {
                 24..=31 => 1.,
                 0..=7 => 0.5,
