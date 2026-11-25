@@ -370,20 +370,23 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
     }
 }
 
+static void encodeCopy(id<MTLComputeCommandEncoder> enc, const CopyPlan *plan, id<MTLBuffer> input, id<MTLBuffer> output, uint32_t n) {
+    [enc setComputePipelineState:plan->pipeline];
+    [enc setBuffer:input offset:0 atIndex:0];
+    [enc setBuffer:output offset:0 atIndex:1];
+    [enc setBuffer:plan->layout offset:0 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(MIN(n,plan->pipeline.threadExecutionWidth),1,1)];
+}
+
 extern "C" bool tensil_metal_copy_run(void *plan, void *workspace, void *input, void *output, uint32_t n) {
     @autoreleasepool {
-        auto p = static_cast<const CopyPlan *>(plan);
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
-        [enc setComputePipelineState:p->pipeline];
-        [enc setBuffer:(__bridge id<MTLBuffer>)input offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)output offset:0 atIndex:1];
-        [enc setBuffer:p->layout offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(MIN(n,p->pipeline.threadExecutionWidth),1,1)];
+        encodeCopy(enc, static_cast<const CopyPlan *>(plan), (__bridge id<MTLBuffer>)input, (__bridge id<MTLBuffer>)output, n);
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
         return true;
@@ -485,7 +488,7 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
     }
 }
 
-static void encodeProjection(id<MTLComputeCommandEncoder> enc, ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil) {
+static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil) {
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     [enc setComputePipelineState:tiled ? plan->tile : vector ? plan->vec : plan->project];
@@ -511,6 +514,38 @@ extern "C" void *tensil_metal_scratch(size_t elements) {
         auto buffer = [sharedDevice() newBufferWithLength:elements*sizeof(float) options:MTLResourceStorageModePrivate];
         if (buffer) count(0);
         return (__bridge_retained void *)buffer;
+    }
+}
+
+struct Stage {
+    const void *plan;
+    uint32_t kind, width;
+};
+
+extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
+                                       void *input, void *output, void *const *scratch, uint32_t rows) {
+    @autoreleasepool {
+        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
+        if (!cb) return false;
+        count(2);
+        auto enc = [cb computeCommandEncoder];
+        if (!enc) return false;
+        count(3);
+        auto src = (__bridge id<MTLBuffer>)input;
+        for (size_t i = 0; i < len; ++i) {
+            auto dst = (__bridge id<MTLBuffer>)(i == len-1 ? output : scratch[i%2]);
+            const auto &stage = stages[i];
+            if (stage.kind == 0) {
+                encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.width);
+            } else {
+                encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
+            }
+            if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            src = dst;
+        }
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
+        return true;
     }
 }
 

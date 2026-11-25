@@ -3,7 +3,7 @@ use super::*;
 pub(crate) struct Allocation {
     context: Context,
     pub(super) ptr: DevPtr,
-    pub(super) bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 // SAFETY: The primary context is retained and pushed on each calling thread.
@@ -220,6 +220,20 @@ impl CopyPlan {
         output: &mut Allocation,
         count: u32,
     ) -> Result<()> {
+        let _current = ws.context.push()?;
+        let result = unsafe { self.enqueue(ws, input, output, count) };
+        ws.drain();
+        result
+    }
+
+    // Requires the current workspace context and a fence before releasing device borrows.
+    pub(super) unsafe fn enqueue(
+        &self,
+        ws: &Workspace,
+        input: &Allocation,
+        output: &mut Allocation,
+        count: u32,
+    ) -> Result<()> {
         let needed = count as usize * self.output_width as usize;
         if count > self.count || input.bytes < self.input_bytes || output.bytes < needed {
             return Err(Error::Invalid("CUDA copy exceeds layout or allocation"));
@@ -227,7 +241,6 @@ impl CopyPlan {
         if count == 0 {
             return Ok(());
         }
-        let _current = ws.context.push()?;
         let api = ws.context.api;
         let mut pointers = [input.ptr, output.ptr, self.metadata.ptr, self.offset];
         let mut dims = [
@@ -256,7 +269,7 @@ impl CopyPlan {
             output_dtype,
             numeric_cast,
         ];
-        let launch = check(
+        check(
             unsafe {
                 (api.launch)(
                     self.kernel,
@@ -273,9 +286,7 @@ impl CopyPlan {
                 )
             },
             "cuLaunchKernel copy",
-        );
-        ws.drain();
-        launch
+        )
     }
 }
 

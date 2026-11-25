@@ -308,6 +308,100 @@ fn cuda_resident_projections_and_casts() -> Result<(), Error> {
     projection_chain(tensil::Device::Cuda)
 }
 
+fn row_program(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Layout, Linear, RowProgram};
+    let w = Linear::from_rows(vec![[0., 1., 0.], [1., 0., -1.]])?;
+    let input = w.input(1..=5);
+    let reverse = Layout::contiguous([3])?.slice(0, 2, 3, -1)?;
+    let program = || RowProgram::new(&input)?.copy(reverse)?.project(&w);
+    let mut ws = device.workspace()?;
+    assert!(matches!(
+        program()?.cast::<u16>().prepare(&mut ws, 99),
+        Err(Error::Capacity {
+            needed: 100,
+            available: 99
+        })
+    ));
+    let integer = program()?.cast::<u16>().prepare(&mut ws, 100)?;
+    let wide = program()?
+        .cast::<u16>()
+        .cast::<f32>()
+        .prepare(&mut ws, 100)?;
+    let mut x = device.reserve_io(18)?;
+    let mut y = device.reserve_io(10)?;
+    let mut z = device.reserve_io(10)?;
+    let before = ALLOCS.get();
+    for n in [3, 1, 5, 2] {
+        x.fill_with(3 * n, |data| {
+            for (i, row) in data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                row.copy_from_slice(&[i as f32 + 0.5, 1.75, 2.25 - i as f32]);
+            }
+            Ok(())
+        })?;
+        integer.run_into(&mut ws, &x, &mut y)?;
+        wide.run_into(&mut ws, &x, &mut z)?;
+        assert_eq!(y.read()?, &[1, 1, 1, 0, 1, 0, 1, 0, 1, 0][..2 * n]);
+        assert_eq!(
+            z.read()?,
+            &[1., 1., 1., 0., 1., 0., 1., 0., 1., 0.][..2 * n]
+        );
+    }
+    x.fill(18, |_| 1.)?;
+    assert_eq!(
+        wide.run_into(&mut ws, &x, &mut z),
+        Err(Error::Rows {
+            rows: 6,
+            min: 1,
+            max: 5
+        })
+    );
+    assert_eq!(z.read()?, &[1., 1., 1., 0.]);
+    x.fill(3, |i| [2.5, 4.75, 12.25][i])?;
+    wide.run_into(&mut ws, &x, &mut z)?;
+    assert_eq!(z.read()?, &[4., 9.]);
+    assert_eq!(ALLOCS.get(), before);
+
+    let column = tensil::Input::matrix(1..=1, 1)?;
+    let narrow = RowProgram::new(&column)?
+        .cast::<u8>()
+        .cast::<f32>()
+        .prepare(&mut ws, 4)?;
+    std::thread::scope(|scope| {
+        let run = |value| -> Result<(), Error> {
+            let mut worker = device.workspace()?;
+            let mut x = device.reserve_io(1)?;
+            let mut y = device.reserve_io(1)?;
+            x.fill(1, |_| value)?;
+            assert!(narrow.run_into(&mut worker, &x, &mut y).is_err());
+            narrow.reserve_workspace(&mut worker)?;
+            let before = ALLOCS.get();
+            narrow.run_into(&mut worker, &x, &mut y)?;
+            assert_eq!(y.read()?, &[f32::from(value as u8)]);
+            assert_eq!(ALLOCS.get(), before);
+            Ok(())
+        };
+        let a = scope.spawn(move || run(257.));
+        run(13.75)?;
+        a.join().unwrap()
+    })?;
+    Ok(())
+}
+
+#[test]
+fn prepared_row_program() -> Result<(), Error> {
+    row_program(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_program(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_program() -> Result<(), Error> {
+    row_program(tensil::Device::Cuda)
+}
+
 #[test]
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;

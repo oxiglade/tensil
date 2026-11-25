@@ -63,6 +63,72 @@ pub(super) struct Plan {
 
 // SAFETY: The plan retains its primary context, and run drains its borrowed workspace.
 unsafe impl Send for Plan {}
+// SAFETY: Weights are immutable, and concurrent cuLaunchKernel calls use distinct borrowed
+// workspaces and outputs. The terminal fence completes before those borrows end.
+unsafe impl Sync for Plan {}
+
+pub(super) enum BatchStep {
+    Copy(CopyPlan, u32),
+    Projection(Plan),
+}
+
+pub(super) fn run_batch(
+    ws: &mut Workspace,
+    steps: &[BatchStep],
+    input: &Allocation,
+    scratch: &mut [Allocation],
+    output: &mut Allocation,
+    rows: u32,
+) -> Result<()> {
+    let last = steps
+        .len()
+        .checked_sub(1)
+        .ok_or(Error::Invalid("empty CUDA batch"))?;
+    if scratch.len() < last.min(2) {
+        return Err(Error::Invalid("insufficient CUDA batch scratch"));
+    }
+    let _current = ws.context.push()?;
+    let result = (|| {
+        for (i, step) in steps.iter().enumerate() {
+            let (src, dst) = if i == 0 {
+                (
+                    input,
+                    if i == last {
+                        &mut *output
+                    } else {
+                        &mut scratch[0]
+                    },
+                )
+            } else if i == last {
+                (&scratch[(i - 1) % 2], &mut *output)
+            } else {
+                let (a, b) = scratch.split_at_mut(1);
+                if i % 2 == 0 {
+                    (&b[0], &mut a[0])
+                } else {
+                    (&a[0], &mut b[0])
+                }
+            };
+            // All buffers stay borrowed through the fence; reuses are ordered on this stream.
+            unsafe {
+                match step {
+                    BatchStep::Copy(plan, width) => {
+                        let count = rows
+                            .checked_mul(*width)
+                            .ok_or(Error::Invalid("CUDA batch copy count overflow"))?;
+                        plan.enqueue(ws, src, dst, count)?;
+                    }
+                    BatchStep::Projection(plan) => {
+                        plan.enqueue(ws, src, None, dst, rows as usize)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    ws.drain();
+    result
+}
 
 impl Plan {
     pub(super) fn new(layer: &Linear) -> Result<Self> {
@@ -170,6 +236,21 @@ impl Plan {
         out: &mut Allocation,
         rows: usize,
     ) -> Result<()> {
+        let _current = ws.context.push()?;
+        let result = unsafe { self.enqueue(ws, x, r, out, rows) };
+        ws.drain();
+        result
+    }
+
+    // Requires the current workspace context and a fence before releasing device borrows.
+    unsafe fn enqueue(
+        &self,
+        ws: &Workspace,
+        x: &Allocation,
+        r: Option<&Allocation>,
+        out: &mut Allocation,
+        rows: usize,
+    ) -> Result<()> {
         let shape = Error::Invalid("unsupported CUDA projection shape");
         let x_len = rows.checked_mul(self.inputs).ok_or(shape)?;
         let y_len = rows.checked_mul(self.outputs).ok_or(shape)?;
@@ -185,9 +266,8 @@ impl Plan {
         if active == 0 {
             return Ok(());
         }
-        let _current = ws.context.push()?;
         let api = ws.context.api;
-        let result = check(
+        check(
             unsafe {
                 api.launch_projection(
                     ws.stream,
@@ -203,9 +283,7 @@ impl Plan {
                 )
             },
             "cuLaunchKernel",
-        );
-        ws.drain();
-        result
+        )
     }
 }
 

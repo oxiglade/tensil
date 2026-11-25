@@ -12,6 +12,7 @@ mod indexed;
 mod metal;
 mod packed_int;
 mod row_ops;
+mod rows;
 mod storage;
 mod tensor;
 mod unary;
@@ -23,6 +24,7 @@ pub use packed_int::PackedInt;
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
+pub use rows::{RowPlan, RowProgram};
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
 pub use tensor::{dot, Comparison, Layout, Tensor};
@@ -82,6 +84,12 @@ impl Input {
             width,
         }
     }
+    /// Declare a matrix input without an existing projection.
+    pub fn matrix(rows: RangeInclusive<usize>, width: usize) -> Result<Self> {
+        let input = Self::new(rows, width);
+        input.elements()?;
+        Ok(input)
+    }
     pub fn like(p: &Projection) -> Self {
         Self::new(p.1.rows.clone(), p.0.widths().1)
     }
@@ -91,7 +99,8 @@ impl Input {
             .end()
             .checked_mul(self.width)
             .ok_or(Error::Invalid("buffer too large"))?;
-        if self.rows.is_empty()
+        if self.width == 0
+            || self.rows.is_empty()
             || *self.rows.start() == 0
             || len > u32::MAX as usize
             || len > isize::MAX as usize / 4
