@@ -282,60 +282,99 @@ extern "C" void tensil_metal_drop_buffer(void *buffer) {
 static NSString *const copyShader = @R"msl(
 #include <metal_stdlib>
 using namespace metal;
+inline uint cast_bits(uint value, uint from, uint to) {
+    if (from == to) return value;
+    if (from == 0) {
+        float f = as_type<float>(value);
+        if (isnan(f)) return 0;
+        if (to == 2) {
+            if (f <= -0x1p31f) return 0x80000000u;
+            if (f >= 0x1p31f) return 0x7fffffffu;
+            return as_type<uint>(int(f));
+        }
+        if (f <= 0.f) return 0;
+        if (to == 1 && f >= 0x1p32f) return 0xffffffffu;
+        if (to == 3 && f >= 65536.f) return 65535;
+        if (to == 4 && f >= 256.f) return 255;
+        return uint(f);
+    }
+    if (to == 0) return as_type<uint>(from == 2 ? float(as_type<int>(value)) : float(value));
+    return value;
+}
+
 kernel void strided_copy(device const uchar *input [[buffer(0)]], device uchar *output [[buffer(1)]],
                          device const ulong *layout [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     ulong src = layout[0];
     uint row = i;
     for (uint axis = uint(layout[1]); axis > 0; --axis) {
-        ulong base = 3 + 2*ulong(axis-1);
+        ulong base = 5 + 2*ulong(axis-1);
         uint extent = uint(layout[base]);
         // Unsigned arithmetic preserves signed strides modulo 2^64; Rust bounds the final index.
         src += ulong(row%extent)*layout[base+1];
         row /= extent;
     }
-    if (layout[2] == 1) output[i] = input[src];
-    else reinterpret_cast<device uint *>(output)[i] = reinterpret_cast<device const uint *>(input)[src];
+    uint from = uint(layout[2]), to = uint(layout[3]);
+    uint value = from == 4 ? input[src] : from == 3 ? reinterpret_cast<device const ushort *>(input)[src]
+                                                   : reinterpret_cast<device const uint *>(input)[src];
+    if (layout[4]) value = cast_bits(value, from, to);
+    if (to == 4) output[i] = uchar(value);
+    else if (to == 3) reinterpret_cast<device ushort *>(output)[i] = ushort(value);
+    else reinterpret_cast<device uint *>(output)[i] = value;
 }
 )msl";
 
 struct CopyPlan {
-    id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> layout;
 };
 
+extern "C" void *tensil_metal_workspace_new() {
+    @autoreleasepool { return (__bridge_retained void *)[sharedDevice() newCommandQueue]; }
+}
+
+extern "C" void tensil_metal_workspace_drop(void *workspace) {
+    @autoreleasepool { CFRelease(workspace); }
+}
+
 extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape, const int64_t *strides,
-                                           uint64_t offset, uint32_t element_bytes) {
+                                           uint64_t offset, uint32_t input_dtype, uint32_t output_dtype,
+                                           uint32_t numeric_cast) {
     @autoreleasepool {
         auto device = sharedDevice();
-        size_t bytes = (3+2*size_t(rank))*sizeof(uint64_t);
-        if (!device || bytes > device.maxBufferLength || (element_bytes != 1 && element_bytes != 4)) return nullptr;
+        size_t bytes = (5+2*size_t(rank))*sizeof(uint64_t);
+        constexpr unsigned widths[] = {4,4,4,2,1};
+        if (!device || bytes > device.maxBufferLength || input_dtype > 4 || output_dtype > 4 ||
+            numeric_cast > 1 || (!numeric_cast && widths[input_dtype] != widths[output_dtype])) return nullptr;
+        auto options = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+        else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:copyShader options:nil error:&err];
+        auto lib = [device newLibraryWithSource:copyShader options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
         auto pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"strided_copy"] error:&err];
         if (!pipeline) { NSLog(@"%@", err); return nullptr; }
         count(1);
-        auto queue = [device newCommandQueue];
         auto layout = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (layout) count(0);
-        if (!queue || !layout) return nullptr;
+        if (!layout) return nullptr;
+        count(0);
         auto data = static_cast<uint64_t *>(layout.contents);
         *data++ = offset;
         *data++ = rank;
-        *data++ = element_bytes;
+        *data++ = input_dtype;
+        *data++ = output_dtype;
+        *data++ = numeric_cast;
         for (uint32_t axis = 0; axis < rank; ++axis) {
             *data++ = shape[axis];
             *data++ = static_cast<uint64_t>(strides[axis]);
         }
-        return new CopyPlan{queue, pipeline, layout};
+        return new CopyPlan{pipeline, layout};
     }
 }
 
-extern "C" bool tensil_metal_copy_run(void *plan, void *input, void *output, uint32_t n) {
+extern "C" bool tensil_metal_copy_run(void *plan, void *workspace, void *input, void *output, uint32_t n) {
     @autoreleasepool {
         auto p = static_cast<CopyPlan *>(plan);
-        auto cb = [p->queue commandBuffer];
+        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
