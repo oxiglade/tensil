@@ -402,6 +402,106 @@ fn cuda_row_program() -> Result<(), Error> {
     row_program(tensil::Device::Cuda)
 }
 
+fn row_bindings(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Comparison, Input, Layout, RowProgram};
+    let primary = Input::matrix(1..=3, 1)?;
+    let yes = Input::matrix(1..=3, 3)?;
+    let no = Input::matrix(1..=1, 1)?;
+    let repeat = Layout::contiguous([1])?.broadcast_to([3])?;
+    let program = || {
+        RowProgram::<u8>::typed(&primary)?
+            .copy(repeat)?
+            .select::<f32>(&yes, &no)
+    };
+    let mut ws = device.workspace()?;
+    assert!(matches!(
+        program()?.prepare(&mut ws, 11),
+        Err(Error::Capacity {
+            needed: 12,
+            available: 11
+        })
+    ));
+    let plan = program()?.prepare(&mut ws, 12)?;
+    assert!(RowProgram::new(&primary)?
+        .compare(Comparison::Equal, &yes)
+        .is_err());
+    assert!(RowProgram::<u8>::typed(&primary)?
+        .select::<f32>(&primary, &no)
+        .is_err());
+    let foreign = Input::matrix(1..=3, 3)?;
+    let mut a = device.reserve_io(3)?;
+    let mut b = device.reserve_io(9)?;
+    let mut c = device.reserve_io(1)?;
+    let mut out = device.reserve_io(6)?;
+    a.fill(2, |i| [128u8, 0][i])?;
+    b.fill(6, |i| [-0., 1., 2., 3., 4., 5.][i])?;
+    c.fill(1, |_| f32::from_bits(0x7fc0_abcd))?;
+    let before = ALLOCS.get();
+    plan.run_bound_into(
+        &mut ws,
+        [no.bind_arg(&c), yes.bind_arg(&b), primary.bind_arg(&a)],
+        &mut out,
+    )?;
+    for (i, &value) in out.read()?.iter().enumerate() {
+        assert_eq!(
+            value.to_bits(),
+            [
+                0x80000000,
+                1f32.to_bits(),
+                2f32.to_bits(),
+                0x7fc0_abcd,
+                0x7fc0_abcd,
+                0x7fc0_abcd
+            ][i]
+        );
+    }
+    let prev = out.read()?[0].to_bits();
+    for bad in [yes.bind_arg(&a), primary.bind_arg(&a), foreign.bind_arg(&b)] {
+        assert!(plan
+            .run_bound_into(
+                &mut ws,
+                [primary.bind_arg(&a), bad, no.bind_arg(&c)],
+                &mut out
+            )
+            .is_err());
+    }
+    assert!(plan.run_into(&mut ws, &a, &mut out).is_err());
+    b.fill(3, |_| 9.)?;
+    assert!(plan
+        .run_bound_into(
+            &mut ws,
+            [primary.bind_arg(&a), yes.bind_arg(&b), no.bind_arg(&c)],
+            &mut out
+        )
+        .is_err());
+    assert_eq!(out.read()?.len(), 6);
+    assert_eq!(out.read()?[0].to_bits(), prev);
+    a.fill(1, |_| 1)?;
+    plan.run_bound_into(
+        &mut ws,
+        [yes.bind_arg(&b), no.bind_arg(&c), primary.bind_arg(&a)],
+        &mut out,
+    )?;
+    assert_eq!(out.read()?, &[9.; 3]);
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_bindings() -> Result<(), Error> {
+    row_bindings(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_bindings(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_bindings() -> Result<(), Error> {
+    row_bindings(tensil::Device::Cuda)
+}
+
 #[test]
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;

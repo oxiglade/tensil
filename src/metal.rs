@@ -52,7 +52,10 @@ unsafe extern "C" {
         output: *mut c_void,
         scratch: *const NonNull<c_void>,
         rows: u32,
+        args: *const NonNull<c_void>,
     ) -> bool;
+    fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
+    fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
         b2: *const f32,
@@ -102,6 +105,12 @@ impl<T: Element> Buffer<T> {
     }
     pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
         unsafe { slice::from_raw_parts_mut(self.rows, self.cap) }
+    }
+}
+
+impl<T> Buffer<T> {
+    pub(super) fn handle(&self) -> NonNull<c_void> {
+        self.handle
     }
 }
 
@@ -350,6 +359,23 @@ struct StageDesc {
 pub(super) enum Stage {
     Copy(CopyPlan, u32),
     Projection(Plan),
+    Point(PointPlan),
+}
+
+pub(super) struct PointPlan(NonNull<c_void>);
+
+impl PointPlan {
+    pub(super) fn new(spec: crate::pointwise::PointSpec) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_point_prepare(&spec) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal pointwise operation"))
+    }
+}
+
+impl Drop for PointPlan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_point_drop(self.0.as_ptr()) }
+    }
 }
 
 pub(super) struct Batch {
@@ -377,6 +403,11 @@ impl Batch {
                     kind: 1,
                     width: 0,
                 },
+                Stage::Point(plan) => StageDesc {
+                    plan: plan.0,
+                    kind: 2,
+                    width: 0,
+                },
             })
             .collect();
         Self {
@@ -388,13 +419,15 @@ impl Batch {
     // SAFETY: Stage formats and counts must fit their buffers; copy counts must
     // be nonzero and fit u32. Pass the required (0/1/2) live, exclusive scratch
     // handles in workspace order, distinct from each other and input/output.
-    pub(super) unsafe fn run<T, U>(
+    // Input and aux handles must stay live, read-only, and disjoint from writes until return.
+    pub(super) unsafe fn run<U>(
         &self,
         ws: &mut Workspace,
-        input: &Buffer<T>,
+        input: NonNull<c_void>,
         output: &mut Buffer<U>,
         scratch: &[NonNull<c_void>],
         rows: u32,
+        args: &[NonNull<c_void>],
     ) -> Result<()> {
         if rows == 0 || self.descriptors.is_empty() {
             return Ok(());
@@ -404,10 +437,11 @@ impl Batch {
                 ws.0.as_ptr(),
                 self.descriptors.as_ptr(),
                 self.descriptors.len(),
-                input.handle.as_ptr(),
+                input.as_ptr(),
                 output.handle.as_ptr(),
                 scratch.as_ptr(),
                 rows,
+                args.as_ptr(),
             )
         } {
             Ok(())

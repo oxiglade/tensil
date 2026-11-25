@@ -30,7 +30,7 @@ A completed output can be another plan’s input without a `read()`. On Metal th
 
 Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
 
-`RowProgram` runs a sequence of row copies, projections and numeric casts with one device completion. Its input is FP32. A copy layout describes one row, so the same view applies to every active row. Here the projection consumes reversed rows and the caller requests only the integer result:
+`RowProgram` runs row copies, projections, numeric casts and elementwise operations with one device completion. `RowProgram::new` starts with FP32; `RowProgram::<T>::typed` starts with another I/O element type. A copy layout describes one row, so the same view applies to every active row. Here the projection consumes reversed rows and the caller requests only the integer result:
 
 ```rust
 let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
@@ -47,13 +47,29 @@ assert_eq!(y.read()?, &[0, 7]);
 
 At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows need 40. A 99-byte limit fails at preparation. Serial plans reuse the workspace's two scratch slots; each slot retains its largest reservation. The limit covers this plan's scratch, not I/O, weights, earlier reservations or driver memory. A second worker can share the plan after calling `plan.reserve_workspace(&mut other_workspace)?` during setup.
 
+Elementwise nodes read the previous stage and, for binary or ternary operations, named input slots. For example, a SwiGLU uses the same multiply as an ordinary tensor product:
+
+```rust
+let gate = Input::matrix(1..=5, 128)?;
+let up = Input::matrix(1..=5, 128)?;
+let plan = RowProgram::new(&gate)?.unary(Unary::Silu)
+    .binary(Binary::Mul, &up)?.prepare(&mut workspace, 5 * 128 * 4)?;
+plan.run_bound_into(&mut workspace, [up.bind_arg(&u), gate.bind_arg(&g)], &mut y)?;
+```
+
+Bind each slot once, in any order, even if several stages read it. A side input with one column repeats across the row; one declared as `1..=1` repeats across rows. Other axes must match. To broadcast or slice the primary within a row, use a `copy` node with the corresponding layout. ReGLU and GEGLU use `Relu`, `Gelu`, `GeluTanh` or `GeluQuick` followed by multiplication. `clamped_swiglu` also supports clipping the gate and shifting the up branch. Use separate gate and up slots or materialize the two views of packed rows first.
+
+Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. The plan does not reduce masks for `allclose` or `array_equal`. Bitwise operations use `u32`.
+
+Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
+
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
 | Grouped Conv2d (NCHW/OIHW), affine GroupNorm | FP32 views | No public device operation | No public device operation |
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
-| Elementwise subtract, exp, sin, cos, SiLU, erf-form GELU | FP32 views | No public device operation | No public device operation |
+| Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
 | RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
 | Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |

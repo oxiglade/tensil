@@ -11,6 +11,7 @@ mod indexed;
 #[cfg(tensil_metal)]
 mod metal;
 mod packed_int;
+mod pointwise;
 mod row_ops;
 mod rows;
 mod storage;
@@ -21,10 +22,11 @@ pub use conv::{conv2d_into, Conv2d};
 pub use fp4::{MxFp4, NvFp4};
 pub use indexed::IndexedLinear;
 pub use packed_int::PackedInt;
+pub use pointwise::{Binary, Bitwise, Classify, Logical};
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
-pub use rows::{RowPlan, RowProgram};
+pub use rows::{RowBinding, RowPlan, RowProgram};
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
 pub use tensor::{dot, Comparison, Layout, Tensor};

@@ -7,7 +7,9 @@ cuda_api! {
     download_bytes = "cuMemcpyDtoH_v2"(Handle, DevPtr, usize);
 }
 
+mod pointwise;
 mod storage;
+pub(super) use pointwise::PointPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
 
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
@@ -70,6 +72,7 @@ unsafe impl Sync for Plan {}
 pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
     Projection(Plan),
+    Point(PointPlan),
 }
 
 pub(super) fn run_batch(
@@ -79,6 +82,7 @@ pub(super) fn run_batch(
     scratch: &mut [Allocation],
     output: &mut Allocation,
     rows: u32,
+    args: &[&Allocation],
 ) -> Result<()> {
     let last = steps
         .len()
@@ -121,6 +125,7 @@ pub(super) fn run_batch(
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
+                    BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, args)?,
                 }
             }
         }

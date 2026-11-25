@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 static NSString *const shader = @R"(
 #include <metal_stdlib>
@@ -517,13 +518,360 @@ extern "C" void *tensil_metal_scratch(size_t elements) {
     }
 }
 
+struct PointSpec {
+    uint32_t op, width, b, c, br, bc, cr, cc;
+    float p, q, r, t;
+};
+
+static NSString *const pointShader = @R"msl(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+using namespace metal;
+struct PointSpec { uint op, width, b, c, br, bc, cr, cc; float p, q, r, t; };
+
+float exp_tail(float x, float scale) {
+    // Metal exp flushes subnormal results. Scale by 2^128, then pack the tail.
+    float scaled = exp(x+88.722839111673f)*abs(scale);
+    if (scaled >= 4.f) return copysign((scaled*0x1p-64f)*0x1p-64f,scale);
+    return as_type<float>((as_type<uint>(scale)&0x80000000u) | uint(rint(scaled*0x1p21f)));
+}
+
+float sigmoid(float x) {
+    if (x < -80.f) return exp_tail(x,1.f);
+    float e = exp(-abs(x));
+    return (x < 0.f ? e : 1.f)/(1.f+e);
+}
+
+float gated(float x, float t) {
+    if (t < -80.f && isfinite(x)) return exp_tail(t,x);
+    return x*sigmoid(t);
+}
+
+float log_one_plus(float x) {
+    float u = 1.f+x;
+    if (u == 1.f) return x;
+    if (u <= 0.f || !isfinite(u)) return log(u);
+    return log(u)*(x/(u-1.f));
+}
+
+float exp_minus_one(float x) {
+    if (abs(x) >= .125f || isnan(x)) return exp(x)-1.f;
+    return x*(1.f+x*(.5f+x*(1.f/6.f+x*(1.f/24.f+x*(1.f/120.f+x/720.f)))));
+}
+
+// Evaluate the small-argument series directly, and the complementary tail
+// separately so GELU does not cancel to zero for large negative inputs.
+float erf_small(float x) {
+    float z = x*x;
+    return 1.1283791671f*x*(1.f+z*(-1.f/3.f+z*(.1f+z*(-1.f/42.f+z*(1.f/216.f-z/1320.f)))));
+}
+
+float erfc_positive(float x) {
+    if (x <= .5f) return 1.f-erf_small(x);
+    float t = 1.f/(1.f+.5f*x);
+    return t*exp(-x*x-1.26551223f+t*(1.00002368f+t*(.37409196f+t*(.09678418f+t*(-.18628806f+t*(.27886807f+t*(-1.13520398f+t*(1.48851587f+t*(-.82215223f+t*.17087277f)))))))));
+}
+
+float erf_value(float x) {
+    return abs(x) <= .5f ? erf_small(x) : copysign(1.f-erfc_positive(abs(x)),x);
+}
+
+float erf_inverse(float x) {
+    float a = abs(x);
+    if (a == 1.f) return copysign(INFINITY,x);
+    if (!(a < 1.f)) return NAN;
+    // Giles' two-region polynomial, with log1p near zero.
+    float w = -log_one_plus(-a*a), y;
+    if (w < 5.f) {
+        w -= 2.5f;
+        y = 2.81022636e-08f;
+        y = 3.43273939e-07f+y*w;
+        y = -3.5233877e-06f+y*w;
+        y = -4.39150654e-06f+y*w;
+        y = .00021858087f+y*w;
+        y = -.00125372503f+y*w;
+        y = -.00417768164f+y*w;
+        y = .246640727f+y*w;
+        y = 1.50140941f+y*w;
+    } else {
+        w = sqrt(-log((1.f-a)*(1.f+a)))-3.f;
+        y = -.000200214257f;
+        y = .000100950558f+y*w;
+        y = .00134934322f+y*w;
+        y = -.00367342844f+y*w;
+        y = .00573950773f+y*w;
+        y = -.0076224613f+y*w;
+        y = .00943887047f+y*w;
+        y = 1.00167406f+y*w;
+        y = 2.83297682f+y*w;
+    }
+    return x*y;
+}
+
+int order_key(float x) {
+    // FP32 compares on Metal can treat a subnormal as zero.
+    uint bits = as_type<uint>(x);
+    int magnitude = int(bits&0x7fffffffu);
+    return bits>>31 ? -magnitude : magnitude;
+}
+
+float maximum(float a, float b) { return isnan(a) || (!isnan(b) && order_key(a)>order_key(b)) ? a : b; }
+float minimum(float a, float b) { return isnan(a) || (!isnan(b) && order_key(a)<order_key(b)) ? a : b; }
+
+float multiply(float a, float b) {
+    uint aa = as_type<uint>(a)&0x7fffffffu, bb = as_type<uint>(b)&0x7fffffffu;
+    if (!aa || !bb || (aa >= 0x00800000u && bb >= 0x00800000u && (aa>>23)+(bb>>23) >= 128)) return a*b;
+    uint sign = (as_type<uint>(a)^as_type<uint>(b))&0x80000000u;
+    if (isnan(a) || isnan(b)) return NAN;
+    if (isinf(a) || isinf(b)) return as_type<float>(sign|0x7f800000u);
+    int ea, eb;
+    float ma = frexp(aa < 0x00800000u ? float(aa) : abs(a),ea);
+    float mb = frexp(bb < 0x00800000u ? float(bb) : abs(b),eb);
+    int exponent = ea+eb-(aa < 0x00800000u ? 149 : 0)-(bb < 0x00800000u ? 149 : 0);
+    float product = ma*mb;
+    if (exponent > -125) return as_type<float>(sign|as_type<uint>(ldexp(product,exponent)));
+    float units = ldexp(product,exponent+149);
+    float rounded = rint(units);
+    if (abs(units-rounded) == .5f) {
+        // Resolve a halfway case using the bits lost by the mantissa multiply.
+        float error = fma(ma,mb,-product);
+        if (error != 0.f) rounded = floor(units)+float(error > 0.f);
+    }
+    uint magnitude = uint(rounded);
+    return as_type<float>(sign|magnitude);
+}
+
+float power(float a, float b) {
+    if (b == 0.f || a == 1.f || (a == -1.f && isinf(b))) return 1.f;
+    if (isnan(a) || isnan(b)) return NAN;
+    if (!signbit(a)) return pow(a,b);
+    bool integral = trunc(b) == b;
+    if (isfinite(a) && a != 0.f && isfinite(b) && !integral) return NAN;
+    float value = pow(abs(a),b);
+    return integral && fmod(abs(b),2.f) == 1.f ? -value : value;
+}
+
+float scale_small(float x) {
+    uint magnitude = as_type<uint>(x)&0x7fffffffu;
+    return magnitude < 0x00800000u ? copysign(float(magnitude)*0x1p-125f,x) : x*0x1p24f;
+}
+
+float add(float a, float b) {
+    // Subnormal operands and cancellation can affect the rounded FP32 sum here.
+    if (max(abs(order_key(a)),abs(order_key(b))) >= order_key(0x1p-100f)) return a+b;
+    float sum = scale_small(a)+scale_small(b);
+    if (abs(sum) >= 0x1p-102f) return sum*0x1p-24f;
+    uint sign = as_type<uint>(sum)&0x80000000u;
+    return as_type<float>(sign|uint(abs(sum)*0x1p125f));
+}
+
+bool close(float a, float b, int ak, int bk, bool ordered, constant PointSpec &s) {
+    if (!ordered) return s.r != 0.f && isnan(a) && isnan(b);
+    if (ak == bk) return true;
+    if (!isfinite(a) || !isfinite(b)) return false;
+    if (order_key(s.p) == 0 && order_key(s.q) == 0) return false;
+    return abs(order_key(add(a,-b))) <= order_key(add(s.q,multiply(s.p,abs(b))));
+}
+
+float unary(uint op, float x, constant PointSpec &s) {
+    switch (op) {
+        case 0: return x < -80.f ? exp_tail(x,1.f) : exp(x);
+        case 1: return sin(x);
+        case 2: return cos(x);
+        case 3: return gated(x,x);
+        case 4: {
+            float tail = erfc_positive(abs(x)*.7071067811865475f);
+            return .5f*x*(x < 0.f ? tail : 2.f-tail);
+        }
+        case 5: return abs(x);
+        case 6: {
+            int key = order_key(x);
+            return key > 0 && key < 0x00800000 ? 1.f : ceil(x);
+        }
+        case 7: {
+            int key = order_key(x);
+            return key < 0 && key > -0x00800000 ? -1.f : floor(x);
+        }
+        case 8: return rint(x);
+        case 9: return trunc(x);
+        case 10: {
+            int key = order_key(x);
+            return isnan(x) ? 0.f : float(int(key>0)-int(key<0));
+        }
+        case 11: return -x;
+        case 12: return 1.f/x;
+        case 13: return sqrt(x);
+        case 14: return 1.f/sqrt(x);
+        case 15: return x*x;
+        case 16: return exp_minus_one(x);
+        case 17: return log(x);
+        case 18: return log_one_plus(x);
+        case 19: return tan(x);
+        case 20: return sinh(x);
+        case 21: return cosh(x);
+        case 22: return tanh(x);
+        case 23: return asin(x);
+        case 24: return acos(x);
+        case 25: return x == 0.f ? x : atan(x);
+        case 26: return x == 0.f ? x : asinh(x);
+        case 27: return acosh(x);
+        case 28: return x == 0.f ? x : atanh(x);
+        case 29: return erf_value(x);
+        case 30: return erf_inverse(x);
+        case 31: return sigmoid(x);
+        case 32: return isnan(x) ? s.p : isinf(x) ? (x > 0.f ? s.q : s.r) : x;
+        case 33: return !isnan(x) && order_key(x) < 0 ? 0.f : x;
+        case 34: return .5f*x*(1.f+tanh(.7978845608028654f*(x+.044715f*x*x*x)));
+        case 35: return gated(x,1.702f*x);
+        case 36: return float(!isnan(x) && order_key(x) > 0);
+        case 37: return !isnan(x) && order_key(x) > 0 ? x : exp_minus_one(x);
+        case 38: return minimum(maximum((x+3.f)/6.f,0.f),1.f);
+        case 39: return x*minimum(maximum((x+3.f)/6.f,0.f),1.f);
+        case 40: return maximum(x,0.f)+log_one_plus(exp(-abs(x)));
+        case 41: return !isnan(x) && order_key(x) < 0 ? multiply(s.p,x) : x;
+        case 42: return !isnan(x) && order_key(x) > 0 ? s.q*x*x+s.r*x : (exp_minus_one(minimum(x,s.t))-x)*s.p+s.r*x;
+        default: return NAN;
+    }
+}
+
+kernel void pointwise(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                      device const uchar *b [[buffer(2)]], device const uchar *c [[buffer(3)]],
+                      constant PointSpec &s [[buffer(4)]], uint2 pos [[thread_position_in_grid]]) {
+    ulong i = ulong(pos.y)*s.width+pos.x;
+    ulong bi = ulong(pos.y)*s.br+ulong(pos.x)*s.bc;
+    ulong ci = ulong(pos.y)*s.cr+ulong(pos.x)*s.cc;
+    uint op = s.op;
+    if (op >= 112) {
+        bool yes = src[i] != 0;
+        device const uchar *chosen = yes ? b : c;
+        ulong j = yes ? bi : ci;
+        if (op == 116) dst[i] = chosen[j];
+        else if (op == 115) reinterpret_cast<device ushort *>(dst)[i] = reinterpret_cast<device const ushort *>(chosen)[j];
+        else reinterpret_cast<device uint *>(dst)[i] = reinterpret_cast<device const uint *>(chosen)[j];
+        return;
+    }
+    if (op >= 100) {
+        uint a = reinterpret_cast<device const uint *>(src)[i];
+        uint rhs = s.b == ~0u ? 0u : reinterpret_cast<device const uint *>(b)[bi];
+        uint value = op == 100 ? a&rhs : op == 101 ? a|rhs : op == 102 ? a^rhs : op == 103 ? ~a :
+                     rhs >= 32 ? 0u : op == 104 ? a<<rhs : a>>rhs;
+        reinterpret_cast<device uint *>(dst)[i] = value;
+        return;
+    }
+    if (op >= 96) {
+        bool a = src[i] != 0;
+        bool rhs = s.b != ~0u && b[bi] != 0;
+        dst[i] = uchar(op == 96 ? a&&rhs : op == 97 ? a||rhs : op == 98 ? a!=rhs : !a);
+        return;
+    }
+    float a = reinterpret_cast<device const float *>(src)[i];
+    float rhs = s.b == ~0u ? 0.f : reinterpret_cast<device const float *>(b)[bi];
+    if (op >= 80) {
+        int ak = order_key(a), bk = order_key(rhs);
+        bool ordered = !isnan(a) && !isnan(rhs);
+        bool value;
+        switch (op) {
+            case 80: value = ordered && ak == bk; break;
+            case 81: value = !ordered || ak != bk; break;
+            case 82: value = ordered && ak < bk; break;
+            case 83: value = ordered && ak <= bk; break;
+            case 84: value = ordered && ak > bk; break;
+            case 85: value = ordered && ak >= bk; break;
+            case 86: value = close(a,rhs,ak,bk,ordered,s); break;
+            case 87: value = isnan(a); break;
+            case 88: value = isinf(a); break;
+            case 89: value = isfinite(a); break;
+            case 90: value = a == -INFINITY; break;
+            default: value = a == INFINITY; break;
+        }
+        dst[i] = uchar(value);
+        return;
+    }
+    float value;
+    switch (op) {
+        case 64: value = a+rhs; break;
+        case 65: value = a-rhs; break;
+        case 66: value = multiply(a,rhs); break;
+        case 67: value = a/rhs; break;
+        case 68: value = floor(a/rhs); break;
+        case 69: {
+            value = fmod(a,rhs);
+            if (value != 0.f && signbit(value) != signbit(rhs)) value += rhs;
+            break;
+        }
+        case 70: value = power(a,rhs); break;
+        case 71: value = maximum(a,rhs); break;
+        case 72: value = minimum(a,rhs); break;
+        case 73: value = atan2(a,rhs); break;
+        case 74: {
+            float m = maximum(a,rhs);
+            value = isnan(m) || isinf(m) ? m : m+log_one_plus(exp(-abs(a-rhs)));
+            break;
+        }
+        case 75: value = minimum(maximum(a,rhs),reinterpret_cast<device const float *>(c)[ci]); break;
+        case 76: {
+            float gate = minimum(a,s.p), up = minimum(maximum(rhs,-s.p),s.p);
+            value = multiply(gated(gate,s.q*gate),up+s.r);
+            break;
+        }
+        default: value = unary(op,a,s); break;
+    }
+    reinterpret_cast<device float *>(dst)[i] = value;
+}
+)msl";
+
+struct PointPlan {
+    id<MTLComputePipelineState> pipeline;
+    PointSpec spec;
+};
+
+extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
+    @autoreleasepool {
+        static std::mutex mutex;
+        static id<MTLComputePipelineState> pipeline;
+        std::lock_guard lock(mutex);
+        if (!pipeline) {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) {
+                options.mathMode = MTLMathModeSafe;
+                options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            } else options.fastMathEnabled = NO;
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
+            if (!lib) { NSLog(@"%@", error); return nullptr; }
+            pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pointwise"] error:&error];
+            if (!pipeline) { NSLog(@"%@", error); return nullptr; }
+            count(1);
+        }
+        return new PointPlan{pipeline, *spec};
+    }
+}
+
+extern "C" void tensil_metal_point_drop(PointPlan *plan) {
+    @autoreleasepool { delete plan; }
+}
+
+static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan, id<MTLBuffer> src,
+                        id<MTLBuffer> dst, uint32_t rows, void *const *args) {
+    const auto &s = plan->spec;
+    [enc setComputePipelineState:plan->pipeline];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBuffer:s.b == UINT32_MAX ? src : (__bridge id<MTLBuffer>)args[s.b] offset:0 atIndex:2];
+    [enc setBuffer:s.c == UINT32_MAX ? src : (__bridge id<MTLBuffer>)args[s.c] offset:0 atIndex:3];
+    [enc setBytes:&s length:sizeof(s) atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(s.width,rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];
+}
+
 struct Stage {
     const void *plan;
     uint32_t kind, width;
 };
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
-                                       void *input, void *output, void *const *scratch, uint32_t rows) {
+                                       void *input, void *output, void *const *scratch, uint32_t rows,
+                                       void *const *args) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -537,8 +885,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             const auto &stage = stages[i];
             if (stage.kind == 0) {
                 encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.width);
-            } else {
+            } else if (stage.kind == 1) {
                 encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
+            } else {
+                encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, args);
             }
             if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             src = dst;
