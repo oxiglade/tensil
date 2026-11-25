@@ -322,8 +322,9 @@ impl<const R: usize> Tensor<R> {
             "broadcast the left operand to the result rank",
         ))?;
         let mut dims = self.dims;
-        for (i, &d) in rhs.dims.iter().enumerate() {
-            let axis = leading + i;
+        let mut right = [1.into(); R];
+        right[leading..].copy_from_slice(&rhs.dims);
+        for (axis, &d) in right.iter().enumerate() {
             if dims[axis] == 1.into() {
                 dims[axis] = d;
             } else if d != 1.into() && d != dims[axis] {
@@ -342,13 +343,28 @@ impl<const R: usize> Tensor<R> {
             }
         }
         let lhs = self.broadcast_to(dims)?;
-        let first = rhs.dims.iter().position(|&d| d != 1.into()).unwrap_or(S);
-        let split = leading + first;
+        let first = right.iter().position(|&d| d != 1.into()).unwrap_or(R);
+        let end = right
+            .iter()
+            .rposition(|&d| d != 1.into())
+            .map_or(0, |i| i + 1);
+        let repeat = if first != 0 && right[first..] == dims[first..] {
+            Some((first, 0, 1))
+        } else if end < R && right[..end] == dims[..end] {
+            Some((end, 1, 0))
+        } else {
+            None
+        };
         let mut geometry = Geometry::flat(&dims);
-        let (rhs_node, width, row, col) = if split != 0 && rhs.dims[first..] == dims[split..] {
+        let (rhs_node, width, row, col) = if let Some((split, row, col)) = repeat {
             geometry.rows = dims[..split].into();
             geometry.width = dims[split..].into();
-            (rhs.value.node.clone(), max_elements(&dims[split..])?, 0, 1)
+            (
+                rhs.value.node.clone(),
+                max_elements(&dims[split..])?,
+                row,
+                col,
+            )
         } else {
             (rhs.broadcast_to(dims)?.value.node, 1, 1, 0)
         };

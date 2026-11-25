@@ -1050,6 +1050,9 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let t = outputs.request(&sums);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
+    let mut outputs = Outputs::new();
+    let shifted = outputs.request(&Tensor::input(&bias).add(&Tensor::input(&a))?);
+    let shift = outputs.prepare_with_limit(&mut ws, 0)?;
     let (mut x, mut y, mut z) = (
         a.reserve(device)?,
         b.reserve(device)?,
@@ -1062,6 +1065,14 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         x.fill([m, 1], |i| (i + 1) as f32)?;
         y.fill([1, n], |j| (j + 1) as f32)?;
         z.fill([m, n], |_| 0.)?;
+        shift.run(
+            &mut ws,
+            [bias.bind(&z), a.bind(&x)],
+            [shifted.bind(&mut raw)],
+        )?;
+        for (i, &v) in raw.read()?.iter().enumerate() {
+            assert_eq!(v, (i / n + 1) as f32);
+        }
         plan.run(
             &mut ws,
             [bias.bind(&z), b.bind(&y), a.bind(&x)],
