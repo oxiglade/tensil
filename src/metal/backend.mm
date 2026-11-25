@@ -246,7 +246,45 @@ struct ResidualPlan {
     id<MTLBuffer> scales;
     id<MTLBuffer> nvTable;
     unsigned groups, width, minTileRows, tileCols, vecCols;
+    id<MTLComputePipelineState> expansion;
 };
+
+static id<MTLComputePipelineState> expansionPipeline(id<MTLDevice> device) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        if (![device supportsFamily:MTLGPUFamilyApple10]) return nil;
+        auto opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion4_0;
+        opts.mathMode = MTLMathModeSafe;
+        NSError *err = nil;
+        auto lib = [device newLibraryWithSource:@R"(
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+kernel void expand(device float *x [[buffer(0)]], device bfloat *w [[buffer(2)]],
+                   device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]],
+                   uint2 g [[threadgroup_position_in_grid]]) {
+    int m = d.x, k = d.y, n = d.z;
+    auto a = tensor(x, dextents<int,2>{k,m}, array<int,2>{1,k});
+    auto b = tensor(w, dextents<int,2>{k,n}, array<int,2>{1,k});
+    auto c = tensor(y, dextents<int,2>{n,m}, array<int,2>{1,n});
+    auto at = a.slice(0,32*g.y);
+    auto bt = b.slice(0,32*g.x);
+    auto ct = c.slice(32*g.x,32*g.y);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    op.run(at,bt,ct);
+}
+)" options:opts error:&err];
+        auto fn = [lib newFunctionWithName:@"expand"];
+        auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (!p) NSLog(@"Expansion MPP: %@",err);
+        return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128 ? p : nil;
+    }
+#endif
+    return nil;
+}
 
 #ifdef TENSIL_METAL_COUNTERS
 static std::atomic_uint resources[4]; // buffers, pipelines, command buffers, encoders
@@ -481,7 +519,13 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         if (s) count(0);
         if (table) count(0);
         if (!w || (scales && !s) || (nvTable && !table)) return nullptr;
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols};
+        id<MTLComputePipelineState> expansion = nil;
+        if (bf16 && !fused && tiled && maxRows>=32 && width/4 >= inputs &&
+            uint64_t(width)*inputs <= INT32_MAX) {
+            expansion = expansionPipeline(device);
+            if (expansion) count(1);
+        }
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion};
     }
 }
 
@@ -494,7 +538,9 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
 static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil) {
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
-    [enc setComputePipelineState:tiled ? plan->tile : vector ? plan->vec : plan->project];
+    bool expansion = plan->expansion && n>=32 && n%32==0 && !partial && !r &&
+        uint64_t(n)*plan->width <= INT32_MAX;
+    [enc setComputePipelineState:expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:0 atIndex:2];
@@ -503,7 +549,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     [enc setBytes:dims length:sizeof(dims) atIndex:4];
     if (plan->scales) [enc setBuffer:plan->scales offset:0 atIndex:5];
     if (plan->nvTable) [enc setBuffer:plan->nvTable offset:0 atIndex:6];
-    if (tiled) {
+    if (expansion) {
+        [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    } else if (tiled) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->vecCols,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
