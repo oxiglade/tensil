@@ -9,7 +9,7 @@ cuda_api! {
 }
 
 mod storage;
-pub(super) use storage::{Allocation, CopyPlan};
+pub(super) use storage::{Allocation, CopyPlan, Workspace};
 
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
 const PACKED_INT_PTX: &CStr = ptx(concat!(include_str!("cuda/packed_int.ptx"), "\0"));
