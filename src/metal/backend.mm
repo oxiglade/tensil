@@ -1529,10 +1529,18 @@ struct Stage {
     uint32_t kind, param, src, dst;
 };
 
+struct Prefill {
+    uint32_t first, end, q, k, v, heads, groups;
+    float scale;
+};
+
+#include "prefill.inc"
+
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
-                                       void *indexError) {
+                                       void *indexError, const Prefill *prefill, size_t prefillLen,
+                                       void *prefillPipeline) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1541,7 +1549,19 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         if (!enc) return false;
         count(3);
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
+        size_t nextPrefill = 0;
         for (size_t i = 0; i < len; ++i) {
+            if (nextPrefill < prefillLen && i == prefill[nextPrefill].first) {
+                const auto &p = prefill[nextPrefill++];
+                const auto &mask = sizes[i+2];
+                const bool fused = encodePrefill(enc, (__bridge id<MTLComputePipelineState>)prefillPipeline,
+                                                 p, mask.shape[0], mask.width, slots, stages[p.end].dst);
+                if (fused) {
+                    i = p.end;
+                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    continue;
+                }
+            }
             const auto &stage = stages[i];
             const auto &size = sizes[i];
             auto rows = size.rows;
