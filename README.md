@@ -23,9 +23,9 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `Tensor::constant([hidden], &scale)?` copies a fixed-shape value. The plan places it on the device at prepare time, outside the scratch limit. Use constants for scales, biases and small tables; use an `Input` for values that change between runs. Use `Linear` for weight matrices that need packed storage or tuned projection kernels.
 
-Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. `RowProgram` retains operations such as top-k and scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
+Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. For elementwise add and multiply, put a bias or scale matching the trailing axes on the right to avoid copying its broadcast. Write an FP32 scalar multiplier on the right too: `&scores * 0.5`. `RowProgram` retains operations such as top-k and scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
 
-`Tensor::matmul` contracts the last left axis with the penultimate right axis. It broadcasts singleton batch axes and reads a directly permuted operand through its strides. Reshape vectors to matrices first. For a shorter left operand, reshape it with leading ones. The same prepared plan and device give repeatable FP32 results; accumulation order may differ between implementations.
+`Tensor::matmul` contracts the last left axis with the penultimate right axis. It broadcasts singleton batch axes and reads a directly permuted operand through its strides. Reshape vectors to matrices first. For a shorter left operand, reshape it with leading ones. If an operand needs both a reshape and a permutation, reshape first when the layout allows it: reshaping a permuted cache can force a full cache copy on every run. The same prepared plan and device give repeatable FP32 results; accumulation order may differ between implementations.
 
 Host arithmetic on `TensorView` and free functions on slices is frozen. Use `Tensor` for new model arithmetic. Existing eager CPU callers can still borrow host slices directly:
 

@@ -20,11 +20,11 @@ The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at l
 
 The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
 
-The head has a one-row plan. The caller copies the last hidden row into the head input, then runs final RMSNorm and the tied projection. Timing includes this copy and one copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture.
+The head has a one-row plan. The caller reads the active hidden state on the host, copies its last row into the head input, then runs final RMSNorm and the tied projection. Timing includes this read and row copy and one copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture.
 
 The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements. This caller supports Scalar and Metal only.
 
-Each full score tensor reserves `4 × query_heads × row_cap × context` bytes of shared workspace. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.
+Attention needs three score-sized scratch buffers at peak. Each takes `4 × query_heads × row_cap × context` bytes: at 12 heads, cap 512 and context 513, that is 12.6 MB each, or 37.8 MB shared across layers. This excludes scratch for the other layer operations. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.
 
 ## Tiny fixture
 
