@@ -147,21 +147,48 @@ pub(super) enum BatchStep {
     Indexed(BankPlan),
 }
 
+struct Constant(Allocation);
+
+// SAFETY: Only preparation writes this allocation, and upload fences before returning.
+unsafe impl Sync for Constant {}
+
+pub(super) struct Batch {
+    steps: Box<[(BatchStep, u32, u32)]>,
+    constants: Box<[Constant]>,
+}
+
+impl Batch {
+    pub(super) fn new<'a>(
+        steps: Box<[(BatchStep, u32, u32)]>,
+        data: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        let constants = data
+            .map(|bytes| {
+                let allocation = Allocation::new(bytes.len())?;
+                allocation.upload(bytes)?;
+                Ok(Constant(allocation))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { steps, constants })
+    }
+}
+
 pub(super) fn run_batch(
     ws: &Workspace,
-    steps: &[(BatchStep, u32, u32)],
+    batch: &Batch,
     scratch: &mut [Allocation],
     outputs: &mut [&mut Allocation],
     sizes: &[crate::rows::RunSize],
     args: &[&Allocation],
     status: Option<&storage::IndexStatus>,
 ) -> Result<()> {
-    if steps.is_empty() {
+    if batch.steps.is_empty() {
         return Err(Error::Invalid("empty CUDA batch"));
     }
-    if sizes.len() != steps.len() {
+    if sizes.len() != batch.steps.len() {
         return Err(Error::Invalid("CUDA batch needs one size per step"));
     }
+    let output_start = args.len() + batch.constants.len();
     let status_ptr = status.map_or(0, |s| s.device.ptr);
     let _current = ws.context.push()?;
     let result = (|| {
@@ -171,10 +198,10 @@ pub(super) fn run_batch(
                 "cuMemsetD32Async index status",
             )?;
         }
-        for ((step, src, dst), size) in steps.iter().zip(sizes) {
+        for ((step, src, dst), size) in batch.steps.iter().zip(sizes) {
             let rows = size.rows;
             let id = (*dst as usize)
-                .checked_sub(args.len())
+                .checked_sub(output_start)
                 .ok_or(Error::Invalid("invalid CUDA batch destination"))?;
             let output_count = outputs.len();
             let (out_before, out_after, tmp_before, tmp_after, dst) = if id < output_count {
@@ -198,7 +225,10 @@ pub(super) fn run_batch(
                 if source < args.len() {
                     return args.get(source).copied();
                 }
-                let index = source - args.len();
+                if source < output_start {
+                    return Some(&batch.constants[source - args.len()].0);
+                }
+                let index = source - output_start;
                 if index == id {
                     return None;
                 }

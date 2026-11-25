@@ -11,7 +11,7 @@ mod index;
 pub(crate) mod shape;
 use crate::reduce::Reduction;
 pub(crate) use bank::BankSpec;
-use graph::{Step, Value};
+use graph::{ConstantData, Extent, Step, Value};
 pub(crate) use index::IndexSpec;
 pub use index::Scatter;
 use shape::{Dim, Geometry};
@@ -448,7 +448,7 @@ impl RowOutputs {
 
     /// Request a result and keep its typed handle for binding destination buffers.
     #[must_use = "keep the handle to bind this output"]
-    pub fn add<T: Element, const R: usize>(
+    pub fn request<T: Element, const R: usize>(
         &mut self,
         value: &impl Requested<T, R>,
     ) -> RowOutput<R, T> {
@@ -475,7 +475,10 @@ impl RowOutputs {
     pub fn prepare_with_limit(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
         let mut outputs = Vec::with_capacity(self.values.len());
         for (i, (value, bytes)) in self.values.iter().enumerate() {
-            let mut copy = matches!(*value.node, graph::Node::Input(_));
+            let mut copy = matches!(
+                *value.node,
+                graph::Node::Input(_) | graph::Node::Constant(_)
+            );
             for (other, _) in &self.values[..i] {
                 let same = match (&*value.node, &*other.node) {
                     (graph::Node::Input(a), graph::Node::Input(b)) => a == b,
@@ -510,8 +513,8 @@ impl PreparedRows {
         for row in rest {
             row.merge_inputs(&mut inputs)?;
         }
-        let output_dims = outputs.iter().map(|v| v.dims.clone()).collect();
         let graph::Schedule {
+            constants,
             geometry,
             steps,
             scratch,
@@ -524,8 +527,8 @@ impl PreparedRows {
                     .iter()
                     .any(|(slot, _)| slot.dims.as_ref().is_some_and(|dims| dims.contains(d)))
         };
-        for g in geometry.iter().filter_map(|(_, g)| g.as_ref()) {
-            if !g.out.iter().all(bound) {
+        for extent in &geometry {
+            if matches!(extent, Extent::Shaped(g) if !g.out.iter().all(bound)) {
                 return Err(Error::Invalid("dynamic dimension has no input binding"));
             }
         }
@@ -535,19 +538,18 @@ impl PreparedRows {
             Stage::Indexed(_, p) => p.checked != 0,
             _ => false,
         });
+        #[cfg(any(tensil_cuda, tensil_metal))]
+        let payloads = constants.iter().map(|c| c.bytes());
         let backend = match &ws.0 {
-            Queue::Scalar => Batch::Scalar(steps.into()),
+            Queue::Scalar => Batch::Scalar(steps.into(), constants.into()),
             #[cfg(tensil_metal)]
             Queue::Metal(_) => {
                 use crate::metal;
                 let stages: Result<Vec<_>> = steps
                     .iter()
                     .zip(&geometry)
-                    .map(|((s, src, dst), (source, geom))| {
-                        let range = geom
-                            .as_ref()
-                            .map(|g| 1..=g.rows.iter().map(|d| d.max()).product())
-                            .unwrap_or_else(|| inputs[*source as usize].0.rows.clone());
+                    .map(|((s, src, dst), extent)| {
+                        let range = extent.rows(&inputs);
                         Ok((
                             match s {
                                 Stage::View(bytes) => {
@@ -614,7 +616,7 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Metal(metal::Batch::new(stages?))
+                Batch::Metal(metal::Batch::new(stages?, payloads)?)
             }
             #[cfg(tensil_cuda)]
             Queue::Cuda(_) => {
@@ -622,11 +624,11 @@ impl PreparedRows {
                 let stages: Result<Box<[_]>> = steps
                     .iter()
                     .zip(&geometry)
-                    .map(|((s, src, dst), (source, _))| {
+                    .map(|((s, src, dst), extent)| {
                         Ok((
                             match s {
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
-                                    c.native(*inputs[*source as usize].0.rows.end())?,
+                                    c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
                                 ),
                                 Stage::View(bytes) => {
@@ -689,14 +691,13 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Cuda(stages?)
+                Batch::Cuda(cuda::Batch::new(stages?, payloads)?)
             }
         };
         let plan = Self {
             backend,
             inputs,
             geometry,
-            output_dims,
             id,
             outputs,
             equal_rows,
@@ -729,11 +730,11 @@ impl CopyRow {
 }
 
 enum Batch {
-    Scalar(Box<[Step]>),
+    Scalar(Box<[Step]>, Box<[Arc<dyn ConstantData>]>),
     #[cfg(tensil_metal)]
     Metal(crate::metal::Batch),
     #[cfg(tensil_cuda)]
-    Cuda(Box<[(crate::cuda::BatchStep, u32, u32)]>),
+    Cuda(crate::cuda::Batch),
 }
 
 #[derive(Clone, Copy)]
@@ -774,13 +775,7 @@ impl Input {
         data: &'a IoBuffer<R, T>,
     ) -> RowBinding<'a> {
         let memory = match &data.memory {
-            Memory::Scalar(x) => {
-                let slice = &x[..data.active];
-                // Element has no padding; the borrow covers only initialized input bytes.
-                BoundMemory::Scalar(unsafe {
-                    std::slice::from_raw_parts(slice.as_ptr().cast(), size_of_val(slice))
-                })
-            }
+            Memory::Scalar(x) => BoundMemory::Scalar(bytes(&x[..data.active])),
             #[cfg(tensil_metal)]
             Memory::Metal(x) => BoundMemory::Metal(x.handle()),
             #[cfg(tensil_cuda)]
@@ -833,9 +828,8 @@ pub struct PreparedRows {
     backend: Batch,
     inputs: Arc<Vec<(Input, u32)>>,
     id: Arc<()>,
-    outputs: Vec<(usize, u32)>,
-    output_dims: Vec<Option<Arc<[Dim]>>>,
-    geometry: Vec<(u32, Option<Arc<Geometry>>)>,
+    outputs: Vec<(usize, Extent<Arc<[Dim]>>)>,
+    geometry: Vec<Extent<Arc<Geometry>>>,
     equal_rows: Vec<(u32, u32)>,
     scratch: Vec<usize>,
     #[cfg(any(tensil_cuda, tensil_metal))]
@@ -848,7 +842,7 @@ impl PreparedRows {
             ws.2.resize(self.geometry.len(), RunSize::default());
         }
         match (&self.backend, &mut ws.0) {
-            (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
+            (Batch::Scalar(..), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
             (Batch::Metal(_), Queue::Metal(queue)) => {
                 if self.checked_index {
@@ -1083,37 +1077,37 @@ impl PreparedRows {
         let sizes =
             ws.2.get_mut(..self.geometry.len())
                 .ok_or(Error::Invalid("workspace has no stage sizes for plan"))?;
-        for ((source, geometry), size) in self.geometry.iter().zip(&mut *sizes) {
+        for (extent, size) in self.geometry.iter().zip(&mut *sizes) {
             size.width = 0;
-            if let Some(g) = geometry {
-                size.rows = count(&g.rows)? as u32;
-                if let Some(d) = g.width {
-                    size.width = resolve(d)? as u32;
-                }
-                size.rank = 1;
-                size.shape[0] = size.rows;
-                size.strides[0] = 1;
-                if let Some((source, axes)) = &g.view {
-                    size.rank = g.out.len() as u32;
-                    for (i, (&d, &axis)) in g.out.iter().zip(axes.iter()).enumerate() {
-                        size.shape[i] = resolve(d)? as u32;
-                        size.strides[i] = if axis == usize::MAX {
-                            0
-                        } else {
-                            count(&source[axis + 1..])? as u32
-                        };
+            match extent {
+                Extent::Shaped(g) => {
+                    size.rows = count(&g.rows)? as u32;
+                    if let Some(d) = g.width {
+                        size.width = resolve(d)? as u32;
+                    }
+                    size.rank = 1;
+                    size.shape[0] = size.rows;
+                    size.strides[0] = 1;
+                    if let Some((source, axes)) = &g.view {
+                        size.rank = g.out.len() as u32;
+                        for (i, (&d, &axis)) in g.out.iter().zip(axes.iter()).enumerate() {
+                            size.shape[i] = resolve(d)? as u32;
+                            size.strides[i] = if axis == usize::MAX {
+                                0
+                            } else {
+                                count(&source[axis + 1..])? as u32
+                            };
+                        }
                     }
                 }
-            } else {
-                size.rows = rows[*source as usize];
+                Extent::InputRows(source) => size.rows = rows[*source as usize],
             }
         }
         let mut lengths = [0; O];
-        for (i, len) in lengths.iter_mut().enumerate() {
-            let (width, source) = self.outputs[i];
-            *len = match &self.output_dims[i] {
-                Some(s) => count(s)?,
-                None => rows[source as usize] as usize * width,
+        for ((width, extent), len) in self.outputs.iter().zip(&mut lengths) {
+            *len = match extent {
+                Extent::Shaped(s) => count(s)?,
+                Extent::InputRows(source) => rows[*source as usize] as usize * width,
             };
         }
         for (out, len) in outputs.iter().zip(lengths) {
@@ -1138,7 +1132,7 @@ impl PreparedRows {
             }
         }
         match (&self.backend, &mut ws.0) {
-            (Batch::Scalar(stages), Queue::Scalar) => {
+            (Batch::Scalar(stages, constants), Queue::Scalar) => {
                 let scratch = ws.1.scalar_slots(&self.scratch)?;
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Scalar(x) => x,
@@ -1153,7 +1147,7 @@ impl PreparedRows {
                         _ => unreachable!(),
                     }
                 });
-                run_scalar(stages, sizes, &args, &mut dests, scratch)?;
+                run_scalar(stages, sizes, &args, constants, &mut dests, scratch)?;
             }
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue)) => {
@@ -1177,13 +1171,12 @@ impl PreparedRows {
             (Batch::Cuda(batch), Queue::Cuda(queue)) => {
                 let scratch = ws.1.cuda_scratch(&self.scratch)?;
                 let status = queue.index_status(self.checked_index)?;
-                let buffers = args.map(|a| match a.memory {
-                    BoundMemory::Cuda(x) => x,
-                    _ => unreachable!(),
-                });
-                let mut args = [buffers[0].allocation()?; N];
-                for i in 1..N {
-                    args[i] = buffers[i].allocation()?;
+                let mut buffers = [None; N];
+                for (buffer, a) in buffers.iter_mut().zip(&args) {
+                    let BoundMemory::Cuda(x) = a.memory else {
+                        unreachable!()
+                    };
+                    *buffer = Some(x.allocation()?);
                 }
                 let mut dests = outputs.each_mut().map(|out| {
                     *out.active = 0;
@@ -1193,7 +1186,15 @@ impl PreparedRows {
                     current.set(crate::storage::Current::Device);
                     &mut **y
                 });
-                crate::cuda::run_batch(queue, batch, scratch, &mut dests, sizes, &args, status)?;
+                crate::cuda::run_batch(
+                    queue,
+                    batch,
+                    scratch,
+                    &mut dests,
+                    sizes,
+                    &buffers.map(Option::unwrap),
+                    status,
+                )?;
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => {
@@ -1203,7 +1204,7 @@ impl PreparedRows {
             }
         }
         for (i, (out, len)) in outputs.into_iter().zip(lengths).enumerate() {
-            if let Some(dims) = &self.output_dims[i] {
+            if let Extent::Shaped(dims) = &self.outputs[i].1 {
                 for (n, &d) in out.axes.iter_mut().zip(dims.iter()) {
                     *n = resolve(d)?;
                 }
@@ -1212,6 +1213,11 @@ impl PreparedRows {
         }
         Ok(())
     }
+}
+
+fn bytes<T: Element>(values: &[T]) -> &[u8] {
+    // Element is sealed to padding-free primitives.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
 fn bytes_mut<T: Element>(values: &mut [T]) -> &mut [u8] {
@@ -1223,14 +1229,16 @@ fn run_scalar(
     stages: &[Step],
     sizes: &[RunSize],
     args: &[&[u8]],
+    constants: &[Arc<dyn ConstantData>],
     outputs: &mut [&mut [u8]],
     scratch: &mut [Vec<f32>],
 ) -> Result<()> {
-    let scratch_start = args.len() + outputs.len();
+    let output_start = args.len() + constants.len();
+    let scratch_start = output_start + outputs.len();
     for ((stage, src, dst), run) in stages.iter().zip(sizes) {
         let d = *dst as usize;
         let (a, b, lo, hi, dest) = if d < scratch_start {
-            let (a, rest) = outputs.split_at_mut(d - args.len());
+            let (a, rest) = outputs.split_at_mut(d - output_start);
             let (y, b) = rest.split_first_mut().unwrap();
             (&a[..], &b[..], &scratch[..], &[][..], &mut **y)
         } else {
@@ -1243,8 +1251,11 @@ fn run_scalar(
             if s < args.len() {
                 return args[s];
             }
+            if s < output_start {
+                return constants[s - args.len()].bytes();
+            }
             if s < scratch_start {
-                let i = s - args.len();
+                let i = s - output_start;
                 return if i < a.len() {
                     &*a[i]
                 } else {
@@ -1257,8 +1268,7 @@ fn run_scalar(
             } else {
                 &hi[i - lo.len() - 1]
             };
-            // All scratch consists of initialized FP32 words, including byte-mask padding.
-            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) }
+            bytes(data)
         };
         let (width, size) = stage.output_spec();
         let width = if run.width != 0 && matches!(stage, Stage::Normalize { .. }) {

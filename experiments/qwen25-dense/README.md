@@ -14,9 +14,9 @@ The request is a JSON object such as `{"prompt":[2,11,5,2,8],"decode_steps":3,"c
 
 The loader concatenates Q/K/V weights by row into a single BF16 `Linear` per layer. The caller splits the projected rows while adding bias and applies RoPE to Q and K at the cache position. `CausalAttention` appends K and V to the layer's cache and writes the attended rows into the input of the output projection. The residual additions use host tensor views.
 
-On both Scalar and Metal the caller prepares one MLP expression per layer. It RMS-normalizes each active hidden row over its features, multiplies by that layer's `[1, hidden]` scale, and projects the result with separate gate and up weights. Down projects `silu(gate) * up` back to the hidden width. Only down has a bound output; the caller does not read the two branches or their product.
+On both Scalar and Metal the caller prepares one MLP expression per layer. It RMS-normalizes each active hidden row over its features, multiplies by that layer's `[hidden]` scale, and projects the result with separate gate and up weights. Down projects `silu(gate) * up` back to the hidden width. Only down has a bound output; the caller does not read the two branches or their product.
 
-The MLPs, Q/K/V projections, attention output projections and head share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. The affine scale is filled once per layer and broadcasts across the active rows. Prefill and decode use the same layer loop.
+The MLPs, Q/K/V projections, attention output projections and head share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Each MLP plan owns its affine scale as a constant; only the active hidden rows need an input binding. Prefill and decode use the same layer loop.
 
 The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
 

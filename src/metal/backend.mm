@@ -1286,12 +1286,14 @@ extern "C" void tensil_metal_point_drop(PointPlan *plan) {
 }
 
 struct Slots {
-    void *const *args, *const *outputs, *const *scratch;
-    size_t argsLen, outputsLen;
+    void *const *args, *const *constants, *const *outputs, *const *scratch;
+    size_t argsLen, constantsLen, outputsLen;
 
     id<MTLBuffer> operator[](size_t index) const {
         if (index < argsLen) return (__bridge id<MTLBuffer>)args[index];
         index -= argsLen;
+        if (index < constantsLen) return (__bridge id<MTLBuffer>)constants[index];
+        index -= constantsLen;
         if (index < outputsLen) return (__bridge id<MTLBuffer>)outputs[index];
         return (__bridge id<MTLBuffer>)scratch[index-outputsLen];
     }
@@ -1434,7 +1436,8 @@ struct Stage {
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
-                                       void *const *args, size_t argsLen, void *indexError) {
+                                       void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
+                                       void *indexError) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1442,7 +1445,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         auto enc = [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
-        const Slots slots{args, outputs, scratch, argsLen, outputsLen};
+        const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         for (size_t i = 0; i < len; ++i) {
             const auto &stage = stages[i];
             const auto &size = sizes[i];

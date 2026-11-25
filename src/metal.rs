@@ -54,6 +54,8 @@ unsafe extern "C" {
         sizes: *const crate::rows::RunSize,
         args: *const NonNull<c_void>,
         args_len: usize,
+        constants: *const NonNull<c_void>,
+        constants_len: usize,
         index_error: *mut c_void,
     ) -> bool;
     fn tensil_metal_view_pipeline() -> *mut c_void;
@@ -591,6 +593,8 @@ impl Drop for BankPlan {
 pub(super) struct Batch {
     descriptors: Vec<StageDesc>,
     _stages: Vec<(Stage, u32, u32)>,
+    constant_handles: Vec<NonNull<c_void>>,
+    _constants: Vec<Buffer<u8>>,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -599,7 +603,17 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
-    pub(super) fn new(stages: Vec<(Stage, u32, u32)>) -> Self {
+    pub(super) fn new<'a>(
+        stages: Vec<(Stage, u32, u32)>,
+        data: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        let constants = data
+            .map(|bytes| {
+                let mut buffer = Buffer::new(bytes.len())?;
+                buffer.as_mut_slice().copy_from_slice(bytes);
+                Ok(buffer)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let descriptors = stages
             .iter()
             .map(|(stage, src, dst)| {
@@ -621,14 +635,16 @@ impl Batch {
                 }
             })
             .collect();
-        Self {
+        Ok(Self {
             descriptors,
             _stages: stages,
-        }
+            constant_handles: constants.iter().map(Buffer::handle).collect(),
+            _constants: constants,
+        })
     }
 
     // SAFETY: Every index must name a live buffer of the required format and size.
-    // Args are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
+    // Args and constants are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
     // Op 14 requires proven in-range indices.
     // Indexed projections require an error word when checked and proven in-range IDs otherwise.
     // Copy counts must fit u32. A view's rank is at most 16; its shape and strides must
@@ -664,6 +680,8 @@ impl Batch {
                 sizes.as_ptr(),
                 args.as_ptr(),
                 args.len(),
+                self.constant_handles.as_ptr(),
+                self.constant_handles.len(),
                 index_error,
             )
         } {

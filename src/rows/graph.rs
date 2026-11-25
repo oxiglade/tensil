@@ -4,8 +4,19 @@ use super::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+pub(super) trait ConstantData: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+impl<T: crate::Element> ConstantData for Vec<T> {
+    fn bytes(&self) -> &[u8] {
+        super::bytes(self)
+    }
+}
+
 pub(super) enum Node {
     Input(u64),
+    Constant(Arc<dyn ConstantData>),
     Apply(Stage, [Option<Arc<Node>>; 3], Option<Arc<Geometry>>),
 }
 
@@ -41,11 +52,32 @@ pub(super) struct Value {
 
 pub(super) type Step = (Stage, u32, u32);
 
+pub(super) enum Extent<S> {
+    InputRows(u32),
+    Shaped(S),
+}
+
+impl Extent<Arc<Geometry>> {
+    pub(super) fn rows(&self, inputs: &[(Input, u32)]) -> std::ops::RangeInclusive<usize> {
+        match self {
+            Self::InputRows(i) => inputs[*i as usize].0.rows.clone(),
+            Self::Shaped(g) => 1..=g.rows.iter().map(|d| d.max()).product(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Leaf(usize), // Inputs, then constants.
+    Stage(usize),
+}
+
 pub(super) struct Schedule {
     pub steps: Vec<Step>,
-    pub geometry: Vec<(u32, Option<Arc<Geometry>>)>,
+    pub constants: Vec<Arc<dyn ConstantData>>,
+    pub geometry: Vec<Extent<Arc<Geometry>>>,
     pub scratch: Vec<usize>,
-    pub outputs: Vec<(usize, u32)>,
+    pub outputs: Vec<(usize, Extent<Arc<[Dim]>>)>,
     pub equal_rows: Vec<(u32, u32)>,
 }
 
@@ -94,6 +126,7 @@ impl Value {
 
     pub fn schedule(outputs: &[Self], inputs: &[(Input, u32)], limit: usize) -> Result<Schedule> {
         let n = inputs.len();
+        let mut constants = Vec::new();
         let mut stages = Vec::new();
         let mut ids = HashMap::new();
         let mut pending: Vec<_> = outputs
@@ -108,10 +141,17 @@ impl Value {
                 continue;
             }
             let id = match node {
-                Node::Input(id) => inputs
-                    .iter()
-                    .position(|(input, _)| input.id == *id)
-                    .unwrap(),
+                Node::Input(id) => Source::Leaf(
+                    inputs
+                        .iter()
+                        .position(|(input, _)| input.id == *id)
+                        .unwrap(),
+                ),
+                Node::Constant(data) => {
+                    let slot = n + constants.len();
+                    constants.push(data.clone());
+                    Source::Leaf(slot)
+                }
                 Node::Apply(_, deps, _) if !visited => {
                     pending.push((node, true));
                     pending.extend(deps.iter().rev().flatten().map(|d| (d.as_ref(), false)));
@@ -123,47 +163,59 @@ impl Value {
                         .each_ref()
                         .map(|d| d.as_ref().map(|d| ids[&Arc::as_ptr(d)]));
                     for &src in reads.iter().flatten() {
-                        if src >= n {
-                            last[src - n] = i;
+                        if let Source::Stage(j) = src {
+                            last[j] = i;
                         }
                     }
                     stages.push((stage, reads, geometry));
                     last.push(i);
-                    n + i
+                    Source::Stage(i)
                 }
             };
             ids.insert(key, id);
         }
-        let roots: Vec<_> = outputs.iter().map(|v| ids[&Arc::as_ptr(&v.node)]).collect();
-        if roots.iter().any(|&id| id < n) {
-            return Err(Error::Invalid("empty row program"));
-        }
-        if n.checked_add(stages.len())
+        let roots = outputs
+            .iter()
+            .map(|v| match ids[&Arc::as_ptr(&v.node)] {
+                Source::Stage(i) => Ok(i),
+                Source::Leaf(_) => Err(Error::Invalid("empty row program")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let leaves = n + constants.len();
+        if leaves
+            .checked_add(stages.len())
             .is_none_or(|count| count > u32::MAX as usize)
         {
             return Err(Error::Invalid("too many row values"));
         }
 
-        let mut locations: Vec<u32> = (0..n as u32).collect();
-        let mut row_sources = locations.clone();
+        let mut locations = Vec::with_capacity(stages.len());
         let mut equal_rows = Vec::new();
         let mut ends = Vec::new();
         let mut scratch: Vec<usize> = Vec::new();
         let mut steps = Vec::with_capacity(stages.len());
         let mut geometry = Vec::with_capacity(stages.len());
         for (i, (stage, reads, shape)) in stages.into_iter().enumerate() {
-            let source = row_sources[reads[0].unwrap()];
-            for &dep in reads[1..].iter().flatten() {
-                let side = row_sources[dep];
-                if side != source && inputs[side as usize].0.rows != (1..=1) {
-                    equal_rows.push((source, side));
+            let extent = if let Some(g) = shape {
+                Extent::Shaped(g.clone())
+            } else {
+                let row_input = |dep| match dep {
+                    Source::Leaf(i) => i as u32,
+                    Source::Stage(i) => match geometry[i] {
+                        Extent::InputRows(input) => input,
+                        Extent::Shaped(_) => unreachable!("row program cannot read a shaped stage"),
+                    },
+                };
+                let source = row_input(reads[0].unwrap());
+                for &dep in reads[1..].iter().flatten() {
+                    let side = row_input(dep);
+                    if side != source && inputs[side as usize].0.rows != (1..=1) {
+                        equal_rows.push((source, side));
+                    }
                 }
-            }
-            let rows = shape
-                .as_ref()
-                .map_or(*inputs[source as usize].0.rows.end(), |g| {
-                    g.rows.iter().map(|d| d.max()).product()
-                });
+                Extent::InputRows(source)
+            };
+            let rows = *extent.rows(inputs).end();
             let (width, size) = stage.output_spec();
             let bytes = rows
                 .checked_mul(width)
@@ -171,8 +223,8 @@ impl Value {
                 .and_then(|count| count.checked_mul(size))
                 .filter(|&size| size <= isize::MAX as usize)
                 .ok_or(Error::Invalid("row program exceeds index range"))?;
-            let dst = if let Some(output) = roots.iter().position(|&root| root == n + i) {
-                (n + output) as u32
+            let dst = if let Some(output) = roots.iter().position(|&root| root == i) {
+                (leaves + output) as u32
             } else {
                 let words = bytes.div_ceil(4);
                 // Reads and writes of one dispatch can overlap in time.
@@ -186,9 +238,14 @@ impl Value {
                 });
                 ends[slot] = last[i];
                 scratch[slot] = scratch[slot].max(words);
-                (n + roots.len() + slot) as u32
+                (leaves + roots.len() + slot) as u32
             };
-            let [src, b, c] = reads.map(|r| r.map_or(u32::MAX, |id| locations[id]));
+            let [src, b, c] = reads.map(|r| {
+                r.map_or(u32::MAX, |id| match id {
+                    Source::Leaf(i) => i as u32,
+                    Source::Stage(i) => locations[i],
+                })
+            });
             let mut stage = stage.clone();
             if let Stage::Point(p) = &mut stage {
                 p.b.slot = b;
@@ -200,9 +257,8 @@ impl Value {
                 spec.ids = b;
             }
             steps.push((stage, src, dst));
-            geometry.push((source, shape.clone()));
+            geometry.push(extent);
             locations.push(dst);
-            row_sources.push(source);
         }
         let bytes = scratch
             .iter()
@@ -217,15 +273,23 @@ impl Value {
         }
         equal_rows.sort_unstable();
         equal_rows.dedup();
+        let output_extents = outputs
+            .iter()
+            .zip(roots)
+            .map(|(v, root)| {
+                let extent = match &geometry[root] {
+                    Extent::InputRows(source) => Extent::InputRows(*source),
+                    Extent::Shaped(_) => Extent::Shaped(v.dims.clone().unwrap()),
+                };
+                (v.width, extent)
+            })
+            .collect();
         Ok(Schedule {
             steps,
+            constants,
             geometry,
             scratch,
-            outputs: outputs
-                .iter()
-                .zip(roots)
-                .map(|(v, r)| (v.width, row_sources[r]))
-                .collect(),
+            outputs: output_extents,
             equal_rows,
         })
     }

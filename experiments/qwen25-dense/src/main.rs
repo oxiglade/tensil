@@ -79,7 +79,6 @@ impl Config {
 
 struct Layer {
     norm_attn: Vec<f32>,
-    norm_mlp: IoBuffer<2>,
     q_bias: Vec<f32>,
     k_bias: Vec<f32>,
     v_bias: Vec<f32>,
@@ -122,7 +121,6 @@ struct Model {
     hidden_slot: RowInput,
     last_slot: RowInput,
     mlp_slot: Input<2>,
-    norm_slot: Input<2>,
     hidden: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
@@ -151,9 +149,7 @@ impl Model {
             Device::Metal => embedding_bytes,
         };
         let mlp_slot = Input::<2>::new((Dim::dynamic(1..=cap)?, h))?;
-        let norm_slot = Input::<2>::new((1, h))?;
-        let rms = Tensor::new(&mlp_slot).rms_norm(1, cfg.rms_norm_eps)?;
-        let normalized_mlp = (&rms * &Tensor::new(&norm_slot))?;
+        let rms = Tensor::input(&mlp_slot).rms_norm(1, cfg.rms_norm_eps)?;
         let hidden_slot = embedding.input(1..=cap);
         let last_slot = embedding.input(1..=1);
         let head = device.prepare_projection(&embedding.forward(&last_slot))?;
@@ -164,17 +160,16 @@ impl Model {
             let vector = |name, width| w.vector(&key(name), width);
             let linear = |name, shape| w.linear(&key(name), shape);
             let (mlp, down) = {
+                let scale = Tensor::constant([h], &vector("post_attention_layernorm.weight", h)?)?;
+                let normalized_mlp = (&rms * &scale)?;
                 let gate = normalized_mlp.project(&linear("mlp.gate_proj.weight", [m, h])?)?;
                 let up = normalized_mlp.project(&linear("mlp.up_proj.weight", [m, h])?)?;
                 let product = (&gate.silu() * &up)?;
                 let down = product.project(&linear("mlp.down_proj.weight", [h, m])?)?;
                 let mut outputs = Outputs::new();
-                let down = outputs.add(&down);
+                let down = outputs.request(&down);
                 (outputs.prepare(&mut workspace)?, down)
             };
-            let scale = vector("post_attention_layernorm.weight", h)?;
-            let mut norm_mlp = norm_slot.reserve(device)?;
-            norm_mlp.fill([1, h], |j| scale[j])?;
             let qkv = w.joined_bf16(
                 &[
                     (key("self_attn.q_proj.weight"), h),
@@ -185,7 +180,6 @@ impl Model {
             )?;
             layers.push(Layer {
                 norm_attn: vector("input_layernorm.weight", h)?,
-                norm_mlp,
                 q_bias: vector("self_attn.q_proj.bias", h)?,
                 k_bias: vector("self_attn.k_proj.bias", kv)?,
                 v_bias: vector("self_attn.v_proj.bias", kv)?,
@@ -238,7 +232,6 @@ impl Model {
             workspace,
             hidden_slot,
             mlp_slot,
-            norm_slot,
             last_slot,
         })
     }
@@ -303,10 +296,7 @@ impl Model {
                 })?;
                 b.mlp.run(
                     &mut self.workspace,
-                    [
-                        self.mlp_slot.bind(&self.mlp_in),
-                        self.norm_slot.bind(&b.norm_mlp),
-                    ],
+                    [self.mlp_slot.bind(&self.mlp_in)],
                     [b.down.bind(&mut self.mlp_out)],
                 )?;
                 TensorView::view(self.mlp_out.read()?, [n, h])?
