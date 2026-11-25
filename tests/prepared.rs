@@ -27,6 +27,138 @@ const DEVICES: &[Device] = &[
     Device::Metal,
 ];
 
+#[cfg(tensil_metal)]
+#[test]
+fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+
+    const H: usize = 1536;
+    const M: usize = 8960;
+    const CAP: usize = 12;
+    const MATERIALIZED: usize = 2 * CAP * M * size_of::<f32>();
+    const JOINED: usize = 2 * M * size_of::<f32>();
+    let slot = Input::new((Dim::dynamic(1..=CAP)?, H))?;
+    let x = Tensor::input(&slot);
+    let weights = |lane, even, odd| {
+        let mut data = vec![0; M * H];
+        for (i, row) in data.chunks_exact_mut(H).enumerate() {
+            row[lane] = if i % 2 == 0 { even } else { odd };
+            if lane == 1 {
+                row[0] = 0x3f00;
+            }
+        }
+        Linear::dense_bf16([M, H], data)
+    };
+    let gw = weights(0, 0xbf80, 0x3f00)?;
+    let uw = weights(1, 0x4000, 0xbf00)?;
+    let gate = x.project(&gw)?;
+    let up = x.project(&uw)?;
+    let product = (&gate.silu() * &up)?;
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let request = || {
+        let mut outputs = Outputs::new();
+        let value = outputs.request(&product);
+        (outputs, value)
+    };
+    assert_eq!(
+        request()
+            .0
+            .prepare_with_limit(&mut ws, MATERIALIZED - 1)
+            .err(),
+        Some(Error::Capacity {
+            needed: MATERIALIZED,
+            available: MATERIALIZED - 1
+        }),
+    );
+    let (outputs, value) = request();
+    let split = outputs.prepare_with_limit(&mut ws, MATERIALIZED)?;
+    let (outputs, joined_value) = request();
+    let joined = outputs.prepare_with_limit(&mut ws, MATERIALIZED + JOINED)?;
+    let mut observable = Outputs::new();
+    let [p, g, u] = [
+        observable.request(&product),
+        observable.request(&gate),
+        observable.request(&up),
+    ];
+    let observable = observable.prepare(&mut ws)?;
+
+    let mut xb = slot.reserve(device)?;
+    let mut a = value.reserve(device)?;
+    let mut b = joined_value.reserve(device)?;
+    let (mut pb, mut gb, mut ub) = (p.reserve(device)?, g.reserve(device)?, u.reserve(device)?);
+    for rows in [1, 2, 1] {
+        xb.fill([rows, H], |i| match i % H {
+            0 => 0.5 + (i / H) as f32 * 0.125,
+            1 => 1.5 - (i / H) as f32 * 0.0625,
+            _ => 0.,
+        })?;
+        split.run(&mut ws, [slot.bind(&xb)], [value.bind(&mut a)])?;
+        joined.run(&mut ws, [slot.bind(&xb)], [joined_value.bind(&mut b)])?;
+        observable.run(
+            &mut ws,
+            [slot.bind(&xb)],
+            [p.bind(&mut pb), g.bind(&mut gb), u.bind(&mut ub)],
+        )?;
+        let (a, b, products, gates, ups) =
+            (a.read()?, b.read()?, pb.read()?, gb.read()?, ub.read()?);
+        assert_eq!(a, b);
+        assert_eq!(a, products);
+        for i in 0..rows * M {
+            let row = (i / M) as f64;
+            let (g, u) = if i % 2 == 0 { (-1., 2.) } else { (0.5, -0.5) };
+            let g = g * (0.5 + row * 0.125);
+            let u = u * (1.5 - row * 0.0625) + 0.5 * (0.5 + row * 0.125);
+            assert_eq!((gates[i], ups[i]), (g as f32, u as f32));
+            let expected = g / (1. + (-g).exp()) * u;
+            assert!((a[i] as f64 - expected).abs() < 2e-6);
+        }
+    }
+
+    let fixed = Input::new((1, H))?;
+    let x = Tensor::input(&fixed);
+    let gate = x.project(&gw)?;
+    let up = x.project(&uw)?;
+    let product = (&gate.silu() * &up)?;
+    let mut joined = Outputs::new();
+    let j = joined.request(&product);
+    let joined = joined.prepare(&mut ws)?;
+    let mut split = Outputs::new();
+    let [p, g] = [split.request(&product), split.request(&gate)];
+    let split = split.prepare(&mut ws)?;
+    let (mut xb, mut jb, mut pb, mut gb) = (
+        fixed.reserve(device)?,
+        j.reserve(device)?,
+        p.reserve(device)?,
+        g.reserve(device)?,
+    );
+    for edge in [100., 0., -0., f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        xb.fill([1, H], |i| match i {
+            0 => edge,
+            1 => 2.5,
+            _ => 0.,
+        })?;
+        split.run(
+            &mut ws,
+            [fixed.bind(&xb)],
+            [p.bind(&mut pb), g.bind(&mut gb)],
+        )?;
+        joined.run(&mut ws, [fixed.bind(&xb)], [j.bind(&mut jb)])?;
+        for (&a, &b) in pb.read()?.iter().zip(jb.read()?) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        if edge == 100. {
+            assert_eq!(gb.read()?[0], -100.);
+            assert!(jb.read()?[0].is_subnormal());
+        }
+    }
+    Ok(())
+}
+
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[global_allocator]
