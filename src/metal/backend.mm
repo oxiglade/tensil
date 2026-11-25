@@ -569,7 +569,7 @@ extern "C" void *tensil_metal_scratch(size_t elements) {
 }
 
 struct PointSpec {
-    uint32_t op, width, b, c, br, bc, cr, cc;
+    uint32_t op, width, queries, b, c, br, bc, cr, cc;
     float p, q, r, t;
 };
 
@@ -579,7 +579,7 @@ static NSString *const pointShader = @R"msl(
 #include <metal_stdlib>
 #pragma clang fp contract(off)
 using namespace metal;
-struct PointSpec { uint op, width, b, c, br, bc, cr, cc; float p, q, r, t; };
+struct PointSpec { uint op, width, queries, b, c, br, bc, cr, cc; float p, q, r, t; };
 
 struct RunSize { uint rows, width, rank, shape[16], strides[16], rhs_strides[16]; };
 
@@ -888,6 +888,7 @@ kernel void pointwise(device const uchar *src [[buffer(0)]], device uchar *dst [
     }
     float value;
     switch (op) {
+        case 44: value = pos.x <= s.width - s.queries + pos.y % s.queries ? a : -INFINITY; break;
         case 64: value = a+rhs; break;
         case 65: value = a-rhs; break;
         case 66: value = multiply(a,rhs); break;
@@ -1328,6 +1329,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
                         id<MTLBuffer> dst, const RunSize &size, const Slots &slots) {
     auto s = plan->spec;
     if (size.width) s.width = size.width;
+    s.queries = size.shape[0];
     [enc setComputePipelineState:plan->pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];

@@ -28,6 +28,7 @@ impl PointPlan {
         let PointSpec {
             op,
             width,
+            queries: _,
             b,
             c,
             br,
@@ -48,7 +49,7 @@ impl PointPlan {
             return Ok(());
         }
         let (in_bytes, out_bytes, uses_b, uses_c) = match op {
-            0..=43 => (4, 4, false, false),
+            0..=44 => (4, 4, false, false),
             64..=76 => (4, 4, true, op == 75),
             80..=91 => (4, 1, op <= 86, false),
             96..=99 => (1, 1, op != 99, false),
@@ -84,6 +85,7 @@ impl PointPlan {
         let mut scalars = [
             count,
             width,
+            size.shape[0],
             op,
             br,
             bc,
@@ -95,9 +97,9 @@ impl PointPlan {
             t.to_bits(),
         ];
         let [x, y, b, c] = pointers.each_mut().map(|v| ptr::from_mut(v).cast());
-        let [n, w, op, br, bc, cr, cc, p, q, r, t] =
+        let [n, w, queries, op, br, bc, cr, cc, p, q, r, t] =
             scalars.each_mut().map(|v| ptr::from_mut(v).cast());
-        let mut params = [x, y, b, c, n, w, op, br, bc, cr, cc, p, q, r, t];
+        let mut params = [x, y, b, c, n, w, queries, op, br, bc, cr, cc, p, q, r, t];
         check(
             unsafe {
                 (ws.context.api.launch)(

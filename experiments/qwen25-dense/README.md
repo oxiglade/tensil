@@ -14,9 +14,9 @@ The request is a JSON object such as `{"prompt":[2,11,5,2,8],"decode_steps":3,"c
 
 Each layer runs two prepared tensor expressions. The first applies RMSNorm, then projects Q, K and V with separate weights and biases. Q and K use half-split RoPE: a batch of 2×2 rotation matrices multiplies the pairs for the active positions. The second expression reads Q directly from the first. Between the two the caller copies the new K and V rows to the layer's preallocated token-major cache. This host write requires completion of the first plan even on unified memory.
 
-The second expression computes Q × Kᵀ, scales the dots, adds the causal mask, normalizes over keys and multiplies by V. Consecutive query heads share a KV head. Two matrix multiplies read the token-major cache through permutations without transposing or repeating it. The output projection, both residual additions, MLP norm and `down(silu(gate) * up)` all stay in this plan; the only requested output is the next hidden state.
+The second expression computes Q × Kᵀ, scales the dots, replaces future scores with −∞, normalizes over keys and multiplies by V. Consecutive query heads share a KV head. Two matrix multiplies read the token-major cache through permutations without transposing or repeating it. The output projection, both residual additions, MLP norm and `down(silu(gate) * up)` all stay in this plan; the only requested output is the next hidden state.
 
-The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Norm scales and biases are fixed tensor constants; the caller binds the rotation and mask for the active positions. Prefill and decode use the same layer loop.
+The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Norm scales and biases are fixed tensor constants; the caller binds the rotation for the active positions. Prefill and decode use the same layer loop.
 
 The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
 

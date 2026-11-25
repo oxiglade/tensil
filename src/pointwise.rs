@@ -102,6 +102,7 @@ pub enum Bitwise {
 pub(crate) enum Op {
     Unary(Unary),
     Scale(f32),
+    MaskCausal,
     NanToNum([f32; 3]),
     LeakyRelu(f32),
     Xielu([f32; 4]),
@@ -151,6 +152,7 @@ pub(crate) struct Point {
 pub(crate) struct PointSpec {
     pub op: u32,
     pub width: u32,
+    pub queries: u32,
     pub b: u32,
     pub c: u32,
     pub br: u32,
@@ -221,6 +223,7 @@ impl Point {
             Op::LeakyRelu(_) => 41,
             Op::Xielu(_) => 42,
             Op::Scale(_) => 43,
+            Op::MaskCausal => 44,
             Op::Binary(Binary::Add) => 64,
             Op::Binary(Binary::Sub) => 65,
             Op::Binary(Binary::Mul) => 66,
@@ -270,6 +273,7 @@ impl Point {
         PointSpec {
             op,
             width: self.width as u32,
+            queries: 0,
             b: self.b.slot,
             c: self.c.slot,
             br: self.b.row,
@@ -283,7 +287,13 @@ impl Point {
         }
     }
 
-    pub(crate) fn scalar<'a>(&self, input: &[u8], out: &mut [u8], arg: impl Fn(Arg) -> &'a [u8]) {
+    pub(crate) fn scalar<'a>(
+        &self,
+        input: &[u8],
+        out: &mut [u8],
+        queries: usize,
+        arg: impl Fn(Arg) -> &'a [u8],
+    ) {
         fn map<A: Element, B: Element>(x: &[u8], y: &mut [u8], f: impl Fn(usize, A) -> B) {
             for (i, (&a, dst)) in elements::<A>(x)
                 .iter()
@@ -299,6 +309,13 @@ impl Point {
         match self.op {
             Op::Unary(op) => map(input, out, |_, a| op.apply(a)),
             Op::Scale(scale) => map(input, out, |_, x: f32| x * scale),
+            Op::MaskCausal => map(input, out, |i, x: f32| {
+                if i % self.width <= self.width - queries + (i / self.width) % queries {
+                    x
+                } else {
+                    f32::NEG_INFINITY
+                }
+            }),
             Op::LeakyRelu(slope) => map(input, out, |_, x: f32| if x < 0. { slope * x } else { x }),
             Op::Xielu([an, ap, beta, eps]) => map(input, out, |_, x: f32| {
                 if x > 0. {

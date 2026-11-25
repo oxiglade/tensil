@@ -141,6 +141,7 @@ pub(super) struct Geometry {
     pub rows: Arc<[Dim]>,
     pub width: Box<[Dim]>,
     pub layouts: Option<Layouts>,
+    pub causal_queries: Option<Dim>,
 }
 
 impl Geometry {
@@ -151,6 +152,7 @@ impl Geometry {
             out,
             width: Box::default(),
             layouts: None,
+            causal_queries: None,
         }
     }
 
@@ -160,6 +162,7 @@ impl Geometry {
             rows: dims[..dims.len() - 1].into(),
             width: Box::new([width]),
             layouts: None,
+            causal_queries: None,
         }
     }
 }
@@ -315,6 +318,31 @@ impl<const R: usize> Tensor<R> {
     }
     pub fn silu(&self) -> Self {
         self.unary(Op::Unary(Unary::Silu))
+    }
+
+    /// On the trailing [Q, K] axes, replace score (i, j) with −∞ when j > K − Q + i.
+    /// Requires K ≥ Q. Masking a score does not exclude its value from a later matmul.
+    pub fn mask_causal(&self) -> Result<Self> {
+        let [.., queries, keys] = self.dims.as_slice() else {
+            return Err(Error::Invalid("causal mask needs query and key axes"));
+        };
+        if keys.max() < queries.min() {
+            return Err(Error::Invalid(
+                "causal mask needs at least as many keys as queries",
+            ));
+        }
+        let mut geometry = Geometry::lanes(&self.dims, *keys);
+        geometry.causal_queries = Some(*queries);
+        Ok(self.stage(
+            Stage::Point(Point {
+                op: Op::MaskCausal,
+                width: keys.max(),
+                b: Arg::NONE,
+                c: Arg::NONE,
+            }),
+            self.dims,
+            geometry,
+        ))
     }
 
     fn zip<const S: usize>(&self, op: Binary, rhs: &Tensor<S>) -> Result<Self> {
