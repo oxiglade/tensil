@@ -255,6 +255,8 @@ impl Value {
                 spec.c = c;
             } else if let Stage::Indexed(_, spec) = &mut stage {
                 spec.ids = b;
+            } else if let Stage::Matmul(rhs) = &mut stage {
+                *rhs = b;
             }
             steps.push((stage, src, dst));
             geometry.push(extent);

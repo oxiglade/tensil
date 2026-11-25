@@ -132,19 +132,6 @@ impl Checkpoint {
         })
     }
 
-    pub fn joined_bf16(&self, parts: &[(String, usize)], inputs: usize) -> Result<Linear> {
-        let outputs = parts.iter().map(|(_, rows)| rows).sum::<usize>();
-        let mut weights = Vec::with_capacity(outputs * inputs);
-        for (key, rows) in parts {
-            let (file, dtype, count) = self.tensor(key, &[*rows, inputs])?;
-            if !matches!(dtype, Dtype::Bf16) {
-                return Err(format!("{key}: joined projection requires BF16").into());
-            }
-            read_into(file, count, u16::from_le_bytes, &mut weights)?;
-        }
-        Ok(Linear::dense_bf16([outputs, inputs], weights)?)
-    }
-
     pub fn vector(&self, key: &str, width: usize) -> Result<Vec<f32>> {
         let (file, dtype, count) = self.tensor(key, &[width])?;
         Ok(match dtype {
@@ -162,27 +149,16 @@ impl Checkpoint {
 }
 
 fn read<T, const N: usize>(
-    file: File,
+    mut file: File,
     count: usize,
     decode: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>> {
     let mut result = Vec::with_capacity(count);
-    read_into(file, count, decode, &mut result)?;
-    Ok(result)
-}
-
-fn read_into<T, const N: usize>(
-    mut file: File,
-    count: usize,
-    decode: impl Fn([u8; N]) -> T,
-    result: &mut Vec<T>,
-) -> Result<()> {
-    let end = result.len() + count;
     let mut bytes = [0; 64 * 1024];
-    while result.len() < end {
-        let n = (end - result.len()).min(bytes.len() / N) * N;
+    while result.len() < count {
+        let n = (count - result.len()).min(bytes.len() / N) * N;
         file.read_exact(&mut bytes[..n])?;
         result.extend(bytes[..n].as_chunks::<N>().0.iter().copied().map(&decode));
     }
-    Ok(())
+    Ok(result)
 }

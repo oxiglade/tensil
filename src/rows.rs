@@ -14,7 +14,7 @@ pub(crate) use bank::BankSpec;
 use graph::{ConstantData, Extent, Step, Value};
 pub(crate) use index::IndexSpec;
 pub use index::Scatter;
-use shape::{Dim, Geometry};
+use shape::{Dim, Geometry, Layouts};
 
 pub struct RowProgram<T: Element = f32, I: Element = f32> {
     value: Value,
@@ -74,6 +74,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 #[derive(Clone)]
 enum Stage {
     View(usize),
+    Matmul(u32),
     Copy(CopyRow),
     Project(Linear),
     Indexed(Arc<[Linear]>, BankSpec),
@@ -528,7 +529,7 @@ impl PreparedRows {
                     .any(|(slot, _)| slot.dims.as_ref().is_some_and(|dims| dims.contains(d)))
         };
         for extent in &geometry {
-            if matches!(extent, Extent::Shaped(g) if !g.out.iter().all(bound)) {
+            if matches!(extent, Extent::Shaped(g) if !g.out.iter().chain(&g.width).all(bound)) {
                 return Err(Error::Invalid("dynamic dimension has no input binding"));
             }
         }
@@ -552,6 +553,9 @@ impl PreparedRows {
                         let range = extent.rows(&inputs);
                         Ok((
                             match s {
+                                Stage::Matmul(rhs) => {
+                                    metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
+                                }
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
@@ -627,6 +631,9 @@ impl PreparedRows {
                     .map(|((s, src, dst), extent)| {
                         Ok((
                             match s {
+                                Stage::Matmul(rhs) => {
+                                    cuda::BatchStep::Matmul(cuda::MatmulPlan::new()?, *rhs)
+                                }
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
                                     c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
@@ -821,6 +828,7 @@ pub(crate) struct RunSize {
     pub rank: u32,
     pub shape: [u32; 16],
     pub strides: [u32; 16],
+    pub rhs_strides: [u32; 16],
 }
 
 /// Bind one destination per requested result in a stack array at the run call site.
@@ -1082,22 +1090,36 @@ impl PreparedRows {
             match extent {
                 Extent::Shaped(g) => {
                     size.rows = count(&g.rows)? as u32;
-                    if let Some(d) = g.width {
-                        size.width = resolve(d)? as u32;
+                    if !g.width.is_empty() {
+                        size.width = count(&g.width)? as u32;
                     }
                     size.rank = 1;
                     size.shape[0] = size.rows;
                     size.strides[0] = 1;
-                    if let Some((source, axes)) = &g.view {
+                    if let Some(layouts) = &g.layouts {
                         size.rank = g.out.len() as u32;
-                        for (i, (&d, &axis)) in g.out.iter().zip(axes.iter()).enumerate() {
-                            size.shape[i] = resolve(d)? as u32;
-                            size.strides[i] = if axis == usize::MAX {
-                                0
-                            } else {
-                                count(&source[axis + 1..])? as u32
-                            };
+                        for (s, &d) in size.shape.iter_mut().zip(g.out.iter()) {
+                            *s = resolve(d)? as u32;
                         }
+                        let strides =
+                            |source: &[Dim], axes: &[usize], dst: &mut [u32]| -> Result<()> {
+                                for (s, &i) in dst.iter_mut().zip(axes) {
+                                    *s = if i == usize::MAX {
+                                        0
+                                    } else {
+                                        count(&source[i + 1..])? as u32
+                                    };
+                                }
+                                Ok(())
+                            };
+                        let (source, axes) = match layouts {
+                            Layouts::View(a) => a,
+                            Layouts::Matmul(a, (source, axes)) => {
+                                strides(source, axes, &mut size.rhs_strides)?;
+                                a
+                            }
+                        };
+                        strides(source, axes, &mut size.strides)?;
                     }
                 }
                 Extent::InputRows(source) => size.rows = rows[*source as usize],
@@ -1271,7 +1293,8 @@ fn run_scalar(
             bytes(data)
         };
         let (width, size) = stage.output_spec();
-        let width = if run.width != 0 && matches!(stage, Stage::Normalize { .. }) {
+        let width = if run.width != 0 && matches!(stage, Stage::Normalize { .. } | Stage::Point(_))
+        {
             run.width as usize
         } else {
             width
@@ -1319,6 +1342,7 @@ impl Stage {
     fn output_spec(&self) -> (usize, usize) {
         match self {
             Self::View(bytes) => (1, *bytes),
+            Self::Matmul(_) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Indexed(_, s) => ((s.routes * s.outputs) as usize, size_of::<f32>()),
@@ -1348,6 +1372,34 @@ impl Stage {
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
         match self {
+            Self::Matmul(rhs) => {
+                let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));
+                let r = run.rank as usize;
+                let (m, n) = (run.shape[r - 2] as usize, run.shape[r - 1] as usize);
+                let (a, b) = (&run.strides, &run.rhs_strides);
+                for (mut batch, matrix) in
+                    elements_mut::<f32>(out).chunks_exact_mut(m * n).enumerate()
+                {
+                    let (mut l, mut h) = (0, 0);
+                    for i in (0..r - 2).rev() {
+                        let extent = run.shape[i] as usize;
+                        let coord = batch % extent;
+                        l += coord * a[i] as usize;
+                        h += coord * b[i] as usize;
+                        batch /= extent;
+                    }
+                    for (i, dst) in matrix.iter_mut().enumerate() {
+                        let la = l + (i / n) * a[r - 2] as usize;
+                        let rb = h + (i % n) * b[r - 1] as usize;
+                        let mut sums = [0.; 2];
+                        for k in 0..run.width as usize {
+                            sums[k % 2] +=
+                                lhs[la + k * a[r - 1] as usize] * rhs[rb + k * b[r - 2] as usize];
+                        }
+                        *dst = sums[0] + sums[1];
+                    }
+                }
+            }
             Self::View(bytes) => {
                 for (i, y) in out.chunks_exact_mut(*bytes).enumerate() {
                     let mut linear = i;
@@ -1361,7 +1413,13 @@ impl Stage {
                 }
             }
             Self::Copy(c) => (c.scalar)(c.row, input, out),
-            Self::Point(p) => p.scalar(input, out, |a| read(a.slot)),
+            Self::Point(p) => {
+                let mut point = *p;
+                if run.width != 0 {
+                    point.width = run.width as usize;
+                }
+                point.scalar(input, out, |a| read(a.slot));
+            }
             Self::Indexed(w, s) => {
                 s.scalar(w, elements(input), elements(read(s.ids)), elements_mut(out))?
             }

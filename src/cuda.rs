@@ -12,12 +12,14 @@ cuda_api! {
 
 mod bank;
 mod index;
+mod matmul;
 mod pointwise;
 mod scan;
 mod storage;
 mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
+pub(super) use matmul::MatmulPlan;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
@@ -141,6 +143,7 @@ pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
     View(ViewPlan),
     Projection(Plan),
+    Matmul(MatmulPlan, u32),
     Point(PointPlan),
     Scan(ScanPlan),
     Index(IndexPlan),
@@ -261,7 +264,11 @@ pub(super) fn run_batch(
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
-                    BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
+                    BatchStep::Matmul(plan, rhs) => {
+                        let rhs = resolve(*rhs).ok_or(Error::Invalid("missing CUDA matmul rhs"))?;
+                        plan.enqueue(ws, src, rhs, dst, size)?;
+                    }
+                    BatchStep::Point(plan) => plan.enqueue(ws, src, dst, size, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows, size.width)?,
                     BatchStep::Index(plan) => {
                         plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?

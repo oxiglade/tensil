@@ -28,16 +28,27 @@ impl Allocation {
     }
 
     pub(crate) fn upload(&self, data: &[u8]) -> Result<()> {
-        if data.len() > self.bytes {
+        self.upload_at(0, data)
+    }
+
+    pub(crate) fn upload_at(&self, offset: usize, data: &[u8]) -> Result<()> {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.bytes)
+        {
             return Err(Error::Invalid("CUDA upload exceeds allocation"));
         }
         if data.is_empty() {
             return Ok(());
         }
+        let dst = self
+            .ptr
+            .checked_add(offset as u64)
+            .ok_or(Error::Invalid("CUDA upload address overflow"))?;
         let _current = self.context.push()?;
         let api = self.context.api;
         let upload = check(
-            unsafe { (api.upload_bytes)(self.ptr, data.as_ptr().cast(), data.len()) },
+            unsafe { (api.upload_bytes)(dst, data.as_ptr().cast(), data.len()) },
             "cuMemcpyHtoD",
         );
         // Pageable upload can return after staging, before device completion.

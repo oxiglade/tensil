@@ -12,19 +12,19 @@ The request is a JSON object such as `{"prompt":[2,11,5,2,8],"decode_steps":3,"c
 
 ## Storage and terminal row
 
-The loader concatenates Q/K/V weights by row into a single BF16 `Linear` per layer. The caller splits the projected rows while adding bias and applies RoPE to Q and K at the cache position. `CausalAttention` appends K and V to the layer's cache and writes the attended rows into the input of the output projection. The residual additions use host tensor views.
+Each layer runs two prepared tensor expressions. The first applies RMSNorm, then projects Q, K and V with separate weights and biases. Q and K use half-split RoPE: a batch of 2×2 rotation matrices multiplies the pairs for the active positions. The second expression reads Q directly from the first. Between the two the caller copies the new K and V rows to the layer's preallocated token-major cache. This host write requires completion of the first plan even on unified memory.
 
-On both Scalar and Metal the caller prepares one MLP expression per layer. It RMS-normalizes each active hidden row over its features, multiplies by that layer's `[hidden]` scale, and projects the result with separate gate and up weights. Down projects `silu(gate) * up` back to the hidden width. Only down has a bound output; the caller does not read the two branches or their product.
+The second expression computes Q × Kᵀ, scales the dots, adds the causal mask, normalizes over keys and multiplies by V. Consecutive query heads share a KV head. Two matrix multiplies read the token-major cache through permutations without transposing or repeating it. The output projection, both residual additions, MLP norm and `down(silu(gate) * up)` all stay in this plan; the only requested output is the next hidden state.
 
-The MLPs, Q/K/V projections, attention output projections and head share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Each MLP plan owns its affine scale as a constant; only the active hidden rows need an input binding. Prefill and decode use the same layer loop.
+The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Norm scales and biases are fixed tensor constants; the caller binds the rotation and mask for the active positions. Prefill and decode use the same layer loop.
 
 The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
 
-The head has a one-row plan. Final RMSNorm reads the last active hidden row and writes directly into the head input. There is no separate hidden-row copy or all-token logits buffer. Timing includes one copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture.
+The head has a one-row plan. The caller copies the last hidden row into the head input, then runs final RMSNorm and the tied projection. Timing includes this copy and one copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture.
 
 The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements. This caller supports Scalar and Metal only.
 
-At context 513, cap 32 processes a 512-token prompt in 16 chunks. Cap 512 processes it in one chunk, so the two caps are not interchangeable for timing.
+Each full score tensor reserves `4 × query_heads × row_cap × context` bytes of shared workspace. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.
 
 ## Tiny fixture
 

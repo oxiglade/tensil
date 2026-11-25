@@ -25,7 +25,9 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. `RowProgram` retains operations such as top-k and scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
 
-For eager CPU arithmetic, borrow host slices directly:
+`Tensor::matmul` contracts the last left axis with the penultimate right axis. It broadcasts singleton batch axes and reads a directly permuted operand through its strides. Reshape vectors to matrices first. For a shorter left operand, reshape it with leading ones. The same prepared plan and device give repeatable FP32 results; accumulation order may differ between implementations.
+
+Host arithmetic on `TensorView` and free functions on slices is frozen. Use `Tensor` for new model arithmetic. Existing eager CPU callers can still borrow host slices directly:
 
 ```rust
 let x = TensorView::view_rows(&[[1., 2., 3.]]);
@@ -134,7 +136,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Sort, top-k indices, partition, searchsorted, unique, gather, scatter, masked scatter and slice update | Prepared rows | Prepared rows | Prepared rows |
 | RMS, centered and L2 normalization | Prepared FP32 groups; eager affine RMSNorm and LayerNorm | Prepared FP32 groups | Prepared FP32 groups |
 | Split-half RoPE | FP32 slices | No public device operation | No public device operation |
-| Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
+| Batched FP32 matmul with broadcast batch axes | Prepared tensors; equal-rank eager views | Prepared tensors | Prepared tensors |
 | Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |
 | Causal grouped-query attention, with optional sink logits | Prepared | Prepared | Unsupported |
 | Biased, interleaved gpt-oss expert | Prepared | Prepared | Unsupported |

@@ -1,4 +1,4 @@
-use crate::{Device, Error, Layout, Result};
+use crate::{Device, Error, Layout, Result, TensorView};
 #[cfg(tensil_cuda)]
 use std::slice;
 use std::{cell::Cell, marker::PhantomData};
@@ -42,7 +42,7 @@ primitive!(i32, 2, |x| x as u32, |x| x as i32);
 primitive!(u16, 3, u32::from, |x| x as u16);
 primitive!(u8, 4, u32::from, |x| x as u8);
 
-/// A plan input or requested output. Only the last completed fill or run is readable.
+/// A plan input or requested output. Reads borrow only the active prefix.
 ///
 /// ```compile_fail,E0277
 /// let _ = tensil::Device::Scalar.reserve_io::<bool>(8);
@@ -94,6 +94,85 @@ impl BufferShape<1> for usize {
 impl<T: Element, const R: usize> IoBuffer<R, T> {
     pub fn shape(&self) -> Option<[usize; R]> {
         (self.active != 0).then(|| self.logical_axes().try_into().unwrap())
+    }
+
+    /// Borrow the active prefix in its recorded shape. An empty buffer has no view.
+    pub fn view(&mut self) -> Result<TensorView<'_, R, T>> {
+        let shape = self.shape().ok_or(Error::Invalid("empty I/O buffer"))?;
+        TensorView::from_slice(self.read()?, shape)
+    }
+
+    /// Copy rows into axis zero, overwriting existing rows or extending without a gap.
+    /// Trailing extents must match while rows are present. Validation leaves the
+    /// buffer unchanged; a failed device transfer leaves it empty.
+    pub fn write_rows(&mut self, at: usize, rows: &TensorView<'_, R, T>) -> Result<()> {
+        let mut shape = rows.shape();
+        let (&n, trailing) = shape
+            .split_first()
+            .ok_or(Error::Invalid("rows need an axis"))?;
+        let old = self.logical_axes();
+        let old_rows = if self.active != 0 { old[0] } else { 0 };
+        if at > old_rows {
+            return Err(Error::Invalid("row write leaves a gap"));
+        }
+        if old_rows != 0 && trailing != &old[1..] {
+            return Err(Error::Invalid("row write changes trailing extents"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let overflow = Error::Invalid("row write range overflow");
+        let end_row = at.checked_add(n).ok_or(overflow)?;
+        let count = rows.numel();
+        let end = end_row.checked_mul(count / n).ok_or(overflow)?;
+        if end > self.capacity {
+            return Err(Error::Capacity {
+                needed: end,
+                available: self.capacity,
+            });
+        }
+        let start = end - count;
+        let copy = |storage: &mut [T]| -> Result<()> {
+            let dst = &mut storage[start..end];
+            if let Some(src) = rows.as_slice() {
+                dst.copy_from_slice(src);
+            } else {
+                rows.copy_into(dst)?;
+            }
+            Ok(())
+        };
+        match &mut self.memory {
+            Memory::Scalar(storage) => copy(storage)?,
+            #[cfg(tensil_metal)]
+            Memory::Metal(buffer) => copy(buffer.as_mut_slice())?,
+            #[cfg(tensil_cuda)]
+            Memory::Cuda {
+                allocation,
+                staging,
+                current,
+            } => {
+                copy(staging)?;
+                // A host-only fill still needs its full prefix uploaded on first use.
+                if current.get() != Current::Host {
+                    let dirty = &staging[start..end];
+                    let offset = size_of_val(&staging[..start]);
+                    // Element is sealed to primitives with initialized bytes.
+                    let bytes =
+                        unsafe { slice::from_raw_parts(dirty.as_ptr().cast(), size_of_val(dirty)) };
+                    if let Err(error) = allocation.upload_at(offset, bytes) {
+                        self.active = 0;
+                        return Err(error);
+                    }
+                    if start == 0 && end >= self.active {
+                        current.set(Current::Both);
+                    }
+                }
+            }
+        }
+        shape[0] = end_row.max(old_rows);
+        self.axes = shape;
+        self.active = end.max(self.active);
+        Ok(())
     }
 
     pub(super) fn logical_axes(&self) -> &[usize] {
