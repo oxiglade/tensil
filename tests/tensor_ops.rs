@@ -881,7 +881,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
         x.fill(3 * rows, |i| {
             [0.50, 0.30, 0.20, 0.90, 0.05, 0.05, 0.10, 0.70, 0.20][i]
         })?;
-        plan.run_into(
+        plan.run_bound_into(
             &mut ws,
             [bias.bind_arg(&b), slot.bind_arg(&x)],
             [
@@ -908,7 +908,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let mut short = device.reserve_io(1)?;
     short.fill(1, |_| 73.)?;
     assert_eq!(
-        plan.run_into(
+        plan.run_bound_into(
             &mut ws,
             [bias.bind_arg(&b), slot.bind_arg(&x)],
             [
@@ -934,7 +934,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let checked = outputs.prepare(&mut ws, usize::MAX)?;
     let args = [slot.bind_arg(&x), bias.bind_arg(&b)];
     assert_eq!(
-        checked.run_into(
+        checked.run_bound_into(
             &mut ws,
             args,
             [gathered.bind(&mut unscaled), ids.bind(&mut routes)]
@@ -945,7 +945,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2]);
     for wrong in [&normalized, &gathered] {
         assert_eq!(
-            checked.run_into(
+            checked.run_bound_into(
                 &mut ws,
                 args,
                 [
@@ -962,7 +962,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     }
     for (values, ok) in [([0., 0., 1.], false), ([3., 2., 0.], true)] {
         x.fill(3, |i| values[i])?;
-        let result = checked.run_into(
+        let result = checked.run_bound_into(
             &mut ws,
             [slot.bind_arg(&x), bias.bind_arg(&b)],
             [
@@ -994,7 +994,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let reversed = outputs.prepare(&mut ws, 0)?;
     let mut first = device.reserve_io(3)?;
     let mut second = device.reserve_io(3)?;
-    reversed.run_into(
+    reversed.run_bound_into(
         &mut ws,
         [slot.bind_arg(&x)],
         [backward.bind(&mut second), forward.bind(&mut first)],
@@ -1011,7 +1011,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let args = [slot.bind_arg(&x), external.bind_arg(&second)];
     if device != tensil::Device::Scalar {
         assert!(pair
-            .run_into(
+            .run_bound_into(
                 &mut other,
                 args,
                 [ids.bind(&mut first), values.bind(&mut gates)]
@@ -1021,7 +1021,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
         assert_eq!(gates.read()?, &[3., 2.]);
     }
     pair.reserve_workspace(&mut other)?;
-    pair.run_into(
+    pair.run_bound_into(
         &mut other,
         args,
         [ids.bind(&mut first), values.bind(&mut gates)],
@@ -1070,7 +1070,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let before = ALLOCS.get();
     for bad in [false, true, false] {
         j.fill(3, |i| [1u32, 0, if bad { 2 } else { 1 }][i])?;
-        let result = plan.run_into(
+        let result = plan.run_bound_into(
             &mut ws,
             [ids.bind_arg(&j), xslot.bind_arg(&x)],
             [up.bind(&mut a), down.bind(&mut b)],
@@ -1115,7 +1115,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         _ => 0.,
     })?;
     let before = ALLOCS.get();
-    pair.run_into(
+    pair.run_bound_into(
         &mut ws,
         [hslot.bind_arg(&hidden), xslot.bind_arg(&x)],
         [routes.bind(&mut order), h.bind(&mut b)],
@@ -1134,7 +1134,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let before = ALLOCS.get();
     for first in [2, 1] {
         j.fill(2, |i| [first, 0][i])?;
-        let result = pair.run_into(
+        let result = pair.run_bound_into(
             &mut ws,
             [
                 columns.bind_arg(&j),

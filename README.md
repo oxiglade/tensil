@@ -76,8 +76,8 @@ let mut outputs = RowOutputs::new();
 let ids = outputs.add(&ids);
 let weights = outputs.add(&weights);
 let plan = outputs.prepare(&mut workspace, scratch_limit)?;
-plan.run_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
-              [ids.bind(&mut routes), weights.bind(&mut gates)])?;
+plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
+                    [ids.bind(&mut routes), weights.bind(&mut gates)])?;
 ```
 
 The plan sorts once. Add one or more distinct computed rows with the same row range. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output. If a dispatch fails, all outputs are empty.

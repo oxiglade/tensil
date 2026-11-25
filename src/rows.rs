@@ -784,7 +784,7 @@ impl<T: Element, I: Element> RowPlan<T, I> {
 impl PreparedRows {
     /// Bind every input and output once, in any order. Validation preserves every output;
     /// a failed dispatch leaves all outputs empty.
-    pub fn run_into<const N: usize, const O: usize>(
+    pub fn run_bound_into<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
         args: [RowBinding<'_>; N],
