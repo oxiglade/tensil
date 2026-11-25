@@ -4,7 +4,7 @@ use std::slice;
 use std::{cell::Cell, marker::PhantomData};
 
 mod sealed {
-    pub trait Primitive: Copy + Default + Send {
+    pub trait Primitive: Copy + Default + Send + Sync + 'static {
         const CODE: u32;
         fn bits(self) -> u32;
         fn raw(bits: u32) -> Self;

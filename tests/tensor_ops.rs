@@ -866,9 +866,9 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let selected = scores.take_along(&ids)?;
     let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
     let mut outputs = RowOutputs::new();
-    let indices = outputs.add(&ids);
-    let raw = outputs.add(&selected);
-    let normalized = outputs.add(&weights);
+    let indices = outputs.request(&ids);
+    let raw = outputs.request(&selected);
+    let normalized = outputs.request(&weights);
     let plan = outputs.prepare(&mut ws)?;
     let mut x = device.reserve_io(9)?;
     let mut b = device.reserve_io(3)?;
@@ -928,9 +928,9 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let narrow = scores.copy(Layout::contiguous([3])?.narrow(0, 0, 2)?)?;
     let gathered = narrow.take_along(&ids)?;
     let mut outputs = RowOutputs::new();
-    let gathered = outputs.add(&gathered);
-    let ids = outputs.add(&ids);
-    let scores_out = outputs.add(&selected);
+    let gathered = outputs.request(&gathered);
+    let ids = outputs.request(&ids);
+    let scores_out = outputs.request(&selected);
     let checked = outputs.prepare(&mut ws)?;
     let args = [slot.bind_arg(&x), bias.bind_arg(&b)];
     assert_eq!(
@@ -989,8 +989,8 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let sorted = scores.argsort(false);
     let reverse = sorted.copy(Layout::contiguous([3])?.slice(0, 2, 3, -1)?)?;
     let mut outputs = RowOutputs::new();
-    let forward = outputs.add(&sorted);
-    let backward = outputs.add(&reverse);
+    let forward = outputs.request(&sorted);
+    let backward = outputs.request(&reverse);
     let reversed = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut first = device.reserve_io(3)?;
     let mut second = device.reserve_io(3)?;
@@ -1004,8 +1004,8 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
 
     let external = RowInput::matrix(1..=1, 3)?;
     let mut outputs = RowOutputs::new();
-    let ids = outputs.add(&sorted);
-    let values = outputs.add(&scores.take_along(&external)?);
+    let ids = outputs.request(&sorted);
+    let values = outputs.request(&scores.take_along(&external)?);
     let pair = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut other = device.workspace()?;
     let args = [slot.bind_arg(&x), external.bind_arg(&second)];
@@ -1038,16 +1038,16 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let a = Input::<2>::new((q, 1))?;
     let b = Input::<2>::new((1, k))?;
     let bias = Input::<2>::new((q, k))?;
-    let scores = (&Tensor::new(&a) * &Tensor::new(&b))?;
-    let scores = (&scores + &Tensor::new(&bias))?;
+    let scores = (&Tensor::input(&a) * &Tensor::input(&b))?;
+    let scores = (&scores + &Tensor::input(&bias))?;
     assert!(scores.reshape([36]).is_err());
     let permuted = scores.reshape((q, 1, k))?.permute([2, 0, 1])?;
     let sums = permuted.sum(1)?;
     let probabilities = permuted.softmax(1)?;
     let mut outputs = Outputs::new();
-    let p = outputs.add(&probabilities);
-    let s = outputs.add(&scores);
-    let t = outputs.add(&sums);
+    let p = outputs.request(&probabilities);
+    let s = outputs.request(&scores);
+    let t = outputs.request(&sums);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let (mut x, mut y, mut z) = (
@@ -1102,19 +1102,19 @@ fn requested_reshapes_are_distinct_by_producer_and_shape() -> Result<(), Error> 
     use tensil::{Device, Input, Outputs, Tensor};
     let x = Input::<2>::new([2, 3])?;
     let mut ws = Device::Scalar.workspace()?;
-    for original in [Tensor::new(&x), Tensor::new(&x).silu()] {
+    for original in [Tensor::input(&x), Tensor::input(&x).silu()] {
         let reshaped = original.reshape([3, 2])?;
         for (a, b) in [(&original, &reshaped), (&reshaped, &original)] {
             for order in [[a, b, b], [b, b, a]] {
                 let mut outputs = Outputs::new();
-                let _ = order.map(|v| outputs.add(v));
+                let _ = order.map(|v| outputs.request(v));
                 assert!(matches!(
                     outputs.prepare(&mut ws),
                     Err(Error::Invalid("duplicate row output"))
                 ));
             }
             let mut outputs = Outputs::new();
-            let _ = [a, b].map(|v| outputs.add(v));
+            let _ = [a, b].map(|v| outputs.request(v));
             outputs.prepare(&mut ws)?;
         }
     }
@@ -1136,6 +1136,89 @@ fn cuda_shaped_values() -> Result<(), Error> {
     shaped_values(tensil::Device::Cuda)
 }
 
+#[test]
+fn tensor_constant_checks_shape_and_exact_length() {
+    use tensil::Tensor;
+    assert!(Tensor::constant([2, 3], &[1u8; 5]).is_err());
+    assert!(Tensor::constant([2, 3], &[1u8; 7]).is_err());
+    assert!(Tensor::<0>::constant([], &[]).is_err());
+    assert!(Tensor::<1>::constant([0], &[]).is_err());
+    assert!(Tensor::<2>::constant([usize::MAX, 2], &[]).is_err());
+}
+
+fn tensor_constants(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    fn shareable<T: Send + Sync>(_: &T) {}
+    let (scale, bias) = {
+        let mut source = vec![2., -3., 4.];
+        let scale = Tensor::constant([3], &source)?;
+        source.copy_from_slice(&[1., 5., -2.]);
+        let bias = Tensor::constant([3], &source)?;
+        source.fill(f32::NAN);
+        (scale, bias)
+    };
+    shareable(&scale);
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let product = scale.mul(&bias)?;
+    let p = outputs.request(&product);
+    let y = outputs.request(&scale.add(&product)?);
+    let tag = outputs.request(&Tensor::constant([], &[0xfedcu16])?);
+    let fixed = outputs.prepare_with_limit(&mut ws, 0)?;
+    shareable(&fixed);
+    drop(product);
+
+    let x = Input::new((Dim::dynamic(1..=3)?, 3))?;
+    let mut outputs = Outputs::new();
+    let affine = outputs.request(&Tensor::input(&x).mul(&scale)?.add(&bias)?);
+    drop((scale, bias));
+    let mixed = outputs.prepare(&mut ws)?;
+    let (mut a, mut b, mut t) = (p.reserve(device)?, y.reserve(device)?, tag.reserve(device)?);
+    let (mut input, mut out) = (x.reserve(device)?, affine.reserve(device)?);
+
+    let before = ALLOCS.get();
+    for n in [3, 1, 2] {
+        fixed.run(
+            &mut ws,
+            [],
+            [tag.bind(&mut t), y.bind(&mut b), p.bind(&mut a)],
+        )?;
+        assert_eq!(a.read()?, &[2., -15., -8.]);
+        assert_eq!(b.read()?, &[4., -18., -4.]);
+        assert_eq!(t.shape(), Some([]));
+        assert_eq!(t.read()?, &[0xfedc]);
+        input.fill([n, 3], |i| (i + n) as f32)?;
+        mixed.run(&mut ws, [x.bind(&input)], [affine.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([n, 3]));
+        for (i, &v) in out.read()?.iter().enumerate() {
+            assert_eq!(
+                v,
+                (i + n) as f32 * [2., -3., 4.][i % 3] + [1., 5., -2.][i % 3]
+            );
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn scalar_tensor_constants() -> Result<(), Error> {
+    tensor_constants(tensil::Device::Scalar)
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn metal_tensor_constants() -> Result<(), Error> {
+    tensor_constants(tensil::Device::Metal)
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_tensor_constants() -> Result<(), Error> {
+    tensor_constants(tensil::Device::Cuda)
+}
+
 fn independent_row_extents(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Reduce, RowInput, RowOutputs, RowProgram, Unary};
     let mut ws = device.workspace()?;
@@ -1144,8 +1227,8 @@ fn independent_row_extents(device: tensil::Device) -> Result<(), Error> {
     let qs = RowProgram::new(&q)?.reduce(Reduce::Sum);
     let ks = RowProgram::new(&k)?.unary(Unary::Abs).reduce(Reduce::Sum);
     let mut requests = RowOutputs::new();
-    let q_sum = requests.add(&qs);
-    let k_sum = requests.add(&ks);
+    let q_sum = requests.request(&qs);
+    let k_sum = requests.request(&ks);
     let plan = requests.prepare_with_limit(&mut ws, 60)?;
     let mut query = device.reserve_io(4)?;
     let mut key = device.reserve_io(15)?;
@@ -1200,8 +1283,8 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let up = xrow.indexed_project(&dense, &ids)?;
     let down = up.indexed_project(&dense, &ids)?;
     let mut outputs = RowOutputs::new();
-    let up = outputs.add(&up);
-    let down = outputs.add(&down);
+    let up = outputs.request(&up);
+    let down = outputs.request(&down);
     let plan = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut x = device.reserve_io(4)?;
     let mut j = device.reserve_io(3)?;
@@ -1244,8 +1327,8 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let routes = xrow.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
     let mut outputs = RowOutputs::new();
-    let routes = outputs.add(&routes);
-    let h = outputs.add(&h);
+    let routes = outputs.request(&routes);
+    let h = outputs.request(&h);
     let pair = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut hidden = device.reserve_io(256)?;
     let mut order = device.reserve_io(4)?;
@@ -1269,8 +1352,8 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let routes = xrow.take_along(&columns)?.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
     let mut outputs = RowOutputs::new();
-    let routes = outputs.add(&routes);
-    let h = outputs.add(&h);
+    let routes = outputs.request(&routes);
+    let h = outputs.request(&h);
     let pair = outputs.prepare(&mut ws)?;
     let before = ALLOCS.get();
     for first in [2, 1] {

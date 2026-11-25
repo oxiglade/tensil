@@ -168,8 +168,28 @@ pub struct Tensor<const R: usize, T: Element = f32> {
 }
 
 impl<const R: usize, T: Element> Tensor<R, T> {
-    pub fn new(input: &Input<R, T>) -> Self {
+    pub fn input(input: &Input<R, T>) -> Self {
         Self::from_value(Value::input(&input.slot, T::CODE), input.dims)
+    }
+
+    /// Copy fixed-shape row-major data into the graph. Each prepared plan reads
+    /// the constant on its own backend without a run-time binding.
+    pub fn constant(shape: [usize; R], data: &[T]) -> Result<Self> {
+        let dims = shape.map(Dim::from);
+        let width = max_elements(&dims)?;
+        if data.len() != width {
+            return Err(Error::Invalid("constant length differs from shape"));
+        }
+        Ok(Self::from_value(
+            Value {
+                node: Arc::new(graph::Node::Constant(Arc::new(data.to_vec()))),
+                inputs: Arc::default(),
+                width,
+                dims: Some(Arc::from(dims)),
+                index_bound: None,
+            },
+            dims,
+        ))
     }
 
     pub fn dims(&self) -> [Dim; R] {

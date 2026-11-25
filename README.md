@@ -6,7 +6,7 @@ Tensil is an experimental Rust tensor library with no crate dependencies. A `Ten
 let tokens = Dim::dynamic(1..=512)?;
 let x = Input::<2>::new((tokens, 4))?;
 let mut outputs = Outputs::new();
-let sum = outputs.add(&Tensor::new(&x).sum(0)?);
+let sum = outputs.request(&Tensor::input(&x).sum(0)?);
 let mut ws = device.workspace()?;
 let plan = outputs.prepare(&mut ws)?;
 let mut a = x.reserve(device)?;
@@ -20,6 +20,8 @@ assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum` keeps the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen MLP](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
 
 `IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or failed dispatch has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
+
+`Tensor::constant([hidden], &scale)?` copies a fixed-shape value. The plan places it on the device at prepare time, outside the scratch limit. Use constants for scales, biases and small tables; use an `Input` for values that change between runs. Use `Linear` for weight matrices that need packed storage or tuned projection kernels.
 
 Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. `RowProgram` retains operations such as top-k and scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
 
@@ -96,8 +98,8 @@ let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
 let selected = scores.take_along(&ids)?;
 let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
 let mut outputs = RowOutputs::new();
-let ids = outputs.add(&ids);
-let weights = outputs.add(&weights);
+let ids = outputs.request(&ids);
+let weights = outputs.request(&weights);
 let plan = outputs.prepare_with_limit(&mut workspace, scratch_limit)?;
 plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
                     [ids.bind(&mut routes), weights.bind(&mut gates)])?;
