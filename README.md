@@ -12,13 +12,28 @@ assert_eq!(y[[0, 0]], -2.);
 
 `Tensor::view(slice, shape)` checks the slice length. `reshape`, `permute`, `narrow` and `broadcast_to` borrow the original storage; a reshape that would need a copy returns an error. `take_into` gathers indices along one axis. `add_into`, `mul_into`, `swiglu_into` (`silu(gate) * up`) and `sum_axis_into` write row-major results into the caller’s output prefix. Matrix `transpose` swaps strides. `dot(a, b)` takes equal-length slices and returns a scalar. None of these CPU operations allocates.
 
-`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared GPU buffers remain FP32.
+`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared projection buffers use FP32.
+
+`Layout` holds shape, strides and offset without borrowing storage. Compose `slice`, `diagonal`, `reshape`, `permute` and `broadcast_to` before preparing a copy. `prepare_copy` preserves the element type, `prepare_bitcopy` preserves equal-width bits and `prepare_cast` uses Rust numeric `as` semantics. All three materialize into a dense row-major prefix. I/O elements are `f32`, `u32`, `i32`, `u16` or `u8`.
+
+```rust
+let mut input = device.reserve_io::<f32>(12)?;
+let mut output = device.reserve_io::<u16>(12)?;
+let mut workspace = device.workspace()?;
+let cast = device.prepare_cast(Layout::contiguous([3, 4])?.transpose())?;
+input.fill(12, |i| i as f32 + 0.5)?;
+cast.run_into(&mut workspace, &input, &mut output)?;
+assert_eq!(output.read()?, &[0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
+```
+
+A completed output can be another plan’s input without a `read()`. On Metal the host borrows the same shared bytes. On discrete CUDA the first host read of a device-written output uses staging reserved with that I/O buffer. Calling `fill` replaces the active prefix and does not fetch the previous contents.
 
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
 | Grouped Conv2d (NCHW/OIHW), affine GroupNorm | FP32 views | No public device operation | No public device operation |
-| Strided copy, axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
+| Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
+| Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise subtract, exp, sin, cos, SiLU, erf-form GELU | FP32 views | No public device operation | No public device operation |
 | RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
