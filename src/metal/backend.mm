@@ -263,7 +263,9 @@ static id<MTLDevice> sharedDevice() {
 
 extern "C" void *tensil_metal_buffer(size_t bytes, void **contents) {
     @autoreleasepool {
-        auto buffer = [sharedDevice() newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        auto device = sharedDevice();
+        id<MTLBuffer> buffer = bytes <= device.maxBufferLength
+            ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
         if (buffer) {
             std::memset(buffer.contents, 0, bytes);
             count(0);
@@ -1132,6 +1134,42 @@ kernel void normalize_rows(device const float *src [[buffer(0)]], device float *
         dst[i] = den == 0.f ? x : x/den;
     }
 }
+
+struct BankSpec { uint inputs, outputs, experts, routes, route_stride, ids, id_stride, checked; };
+
+kernel void project_indexed(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                            device const uint *ids [[buffer(2)]], device const uchar *weights [[buffer(3)]],
+                            device const uchar *scales [[buffer(4)]], device atomic_uint *error [[buffer(5)]],
+                            constant BankSpec &s [[buffer(6)]], constant uint &mx [[buffer(7)]],
+                            uint3 p [[thread_position_in_grid]]) {
+    ulong route = ulong(p.z)*s.routes+p.y;
+    ulong out = route*s.outputs+p.x;
+    uint expert = ids[ulong(p.z)*s.id_stride+p.y];
+    if (s.checked && expert >= s.experts) {
+        atomic_store_explicit(error,1u,memory_order_relaxed);
+        dst[out] = 0.f;
+        return;
+    }
+    auto x = src+(s.route_stride ? route : ulong(p.z))*s.inputs;
+    ulong weight = (ulong(expert)*s.outputs+p.x)*s.inputs;
+    float sum = 0.f;
+    if (mx) {
+        constexpr float e2m1[] = {0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f};
+        for (uint k=0; k<s.inputs; k+=32) {
+            ulong block = (weight+k)/32;
+            float scale = as_type<float>(uint(scales[block]) << 23);
+            for (uint j=0; j<16; ++j) {
+                uchar pair = weights[block*16+j];
+                sum += (e2m1[pair & 15]*scale)*x[k+2*j];
+                sum += (e2m1[pair >> 4]*scale)*x[k+2*j+1];
+            }
+        }
+    } else {
+        auto w = reinterpret_cast<device const float *>(weights)+weight;
+        for (uint k=0; k<s.inputs; ++k) sum += w[k]*x[k];
+    }
+    dst[out] = sum;
+}
 )msl";
 
 struct PointPlan {
@@ -1142,7 +1180,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[7];
+    static id<MTLComputePipelineState> pipelines[8];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1157,7 +1195,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1276,6 +1314,41 @@ extern "C" void tensil_metal_index_drop(IndexPlan *plan) {
     @autoreleasepool { delete plan; }
 }
 
+struct BankSpec { uint32_t inputs, outputs, experts, routes, routeStride, ids, idStride, checked; };
+
+struct BankPlan {
+    id<MTLComputePipelineState> pipeline;
+    id<MTLBuffer> weights, scales;
+    BankSpec spec;
+};
+
+extern "C" BankPlan *tensil_metal_bank_prepare(const BankSpec *spec, void *weights, void *scales) {
+    @autoreleasepool {
+        auto pipeline = rowPipeline(7);
+        return pipeline ? new BankPlan{pipeline, (__bridge id<MTLBuffer>)weights, (__bridge id<MTLBuffer>)scales, *spec} : nullptr;
+    }
+}
+
+extern "C" void tensil_metal_bank_drop(BankPlan *plan) {
+    @autoreleasepool { delete plan; }
+}
+
+static void encodeBank(id<MTLComputeCommandEncoder> enc, const BankPlan *plan, id<MTLBuffer> src,
+                       id<MTLBuffer> dst, uint32_t rows, const Slots &slots, id<MTLBuffer> error) {
+    const auto &s = plan->spec;
+    const uint32_t mx = plan->scales != nil;
+    [enc setComputePipelineState:plan->pipeline];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBuffer:slots[s.ids] offset:0 atIndex:2];
+    [enc setBuffer:plan->weights offset:0 atIndex:3];
+    [enc setBuffer:mx ? plan->scales : plan->weights offset:0 atIndex:4];
+    [enc setBuffer:s.checked ? error : dst offset:0 atIndex:5];
+    [enc setBytes:&s length:sizeof(s) atIndex:6];
+    [enc setBytes:&mx length:sizeof(mx) atIndex:7];
+    [enc dispatchThreads:MTLSizeMake(s.outputs,s.routes,rows) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
+}
+
 struct Stage {
     const void *plan;
     uint32_t kind, width, src, dst;
@@ -1304,6 +1377,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, slots);
             } else if (stage.kind == 3) {
                 encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, rows);
+            } else if (stage.kind == 5) {
+                encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
+                           (__bridge id<MTLBuffer>)indexError);
             } else {
                 auto plan = static_cast<const IndexPlan *>(stage.plan);
                 const auto &s = plan->spec;

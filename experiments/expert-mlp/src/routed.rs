@@ -170,7 +170,63 @@ impl Layer {
     }
 }
 
+fn indexed_check(device: Device, dir: &Path) -> Result<()> {
+    use tensil::{IndexedLinear, RowProgram};
+    const CAP: usize = 32;
+    let mut ws = device.workspace()?;
+    let ids = Input::matrix(1..=CAP, TOP)?;
+    let x = Input::matrix(1..=CAP, K)?;
+    let h = Input::matrix(1..=CAP, TOP * K)?;
+    let mut prepare = |slot: &Input, name, bias, width| -> Result<_> {
+        let mut weights = Vec::new();
+        let mut biases = Vec::new();
+        for e in 0..EXPERTS {
+            let path = dir.join(format!("expert-{e}"));
+            weights.push(layer(&path, name, width)?);
+            biases.push(floats(&path, bias, width)?);
+        }
+        let plan = RowProgram::new(slot)?
+            .indexed_project(&IndexedLinear::prepare(weights)?, &ids)?
+            .prepare(&mut ws, 0)?;
+        Ok((plan, biases))
+    };
+    let (up, b1) = prepare(&x, "mlp1.bin", "b1.bin", 2 * K)?;
+    let (down, b2) = prepare(&h, "mlp2.bin", "b2.bin", K)?;
+    let mut j = device.reserve_io(CAP * TOP)?;
+    let mut input = device.reserve_io(CAP * K)?;
+    let mut z = device.reserve_io(CAP * TOP * 2 * K)?;
+    let mut hidden = device.reserve_io(CAP * TOP * K)?;
+    let mut y = device.reserve_io(CAP * TOP * K)?;
+    let mut parts = vec![0.; CAP * TOP * K];
+    let mut dst = vec![GUARD; (CAP + 1) * K];
+    for n in [1, CAP] {
+        let batch = Batch::read(dir, n)?;
+        let before = ALLOCS.get();
+        j.fill(n * TOP, |i| batch.ids[i])?;
+        input.fill(n * K, |i| batch.x[i])?;
+        up.run_bound_into(&mut ws, [x.bind_arg(&input), ids.bind_arg(&j)], &mut z)?;
+        let pairs = z.read()?.as_chunks::<2>().0;
+        hidden.fill(n * TOP * K, |i| {
+            let bias = b1[batch.ids[i / K] as usize].as_chunks::<2>().0;
+            super::swiglu(&pairs[i], &bias[i % K])
+        })?;
+        down.run_bound_into(&mut ws, [h.bind_arg(&hidden), ids.bind_arg(&j)], &mut y)?;
+        for (i, &v) in y.read()?.iter().enumerate() {
+            parts[i] = v + b2[batch.ids[i / K] as usize][i % K];
+        }
+        combine(&mut dst[..n * K], &parts[..n * TOP * K], &batch.gates);
+        assert_eq!(ALLOCS.get(), before);
+        let err = check(&dst[..n * K], &batch.reference);
+        assert!(dst[n * K..].iter().all(|&v| v == GUARD));
+        println!("indexed tokens={n} max_abs={err:e} rust_allocations=0");
+    }
+    Ok(())
+}
+
 pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
+    if order == "indexed-check" {
+        return indexed_check(device, dir);
+    }
     if matches!(order, "workers" | "workers-reverse" | "workers-check") {
         return workers::bench(device, dir, order);
     }
