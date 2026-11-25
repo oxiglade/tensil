@@ -10,6 +10,8 @@ pub(crate) struct ScanPlan {
     op: u32,
     reverse: bool,
     mode: u32,
+    group_width: u32,
+    eps: f32,
 }
 
 impl ScanPlan {
@@ -20,11 +22,13 @@ impl ScanPlan {
             op: op.opcode(),
             reverse,
             mode: inclusive.into(),
+            group_width: 0,
+            eps: 0.,
         })
     }
 
     pub(crate) fn reduce(width: u32, op: u32) -> Result<Self> {
-        if width == 0 || op > 9 {
+        if width == 0 || op > 13 {
             return Err(Error::Invalid("invalid CUDA row reduction"));
         }
         Ok(Self {
@@ -33,6 +37,8 @@ impl ScanPlan {
             op,
             reverse: false,
             mode: 2,
+            group_width: 0,
+            eps: 0.,
         })
     }
 
@@ -43,6 +49,41 @@ impl ScanPlan {
             op: 0,
             reverse: descending,
             mode: 3,
+            group_width: 0,
+            eps: 0.,
+        })
+    }
+
+    pub(crate) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+        if width == 0
+            || group_width == 0
+            || !width.is_multiple_of(group_width)
+            || kind > 2
+            || !eps.is_finite()
+            || eps <= 0.
+        {
+            return Err(Error::Invalid("invalid CUDA row normalization"));
+        }
+        Ok(Self {
+            kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            width,
+            op: kind,
+            reverse: false,
+            mode: 4,
+            group_width,
+            eps,
+        })
+    }
+
+    pub(crate) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
+        Ok(Self {
+            kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            width,
+            op: 0,
+            reverse: false,
+            mode: if count { 6 } else { 5 },
+            group_width: capacity,
+            eps: fill,
         })
     }
 
@@ -54,28 +95,43 @@ impl ScanPlan {
         output: &mut Allocation,
         rows: u32,
     ) -> Result<()> {
-        let element_bytes = if self.mode == 2 && self.op >= 8 { 1 } else { 4 };
+        let element_bytes = if self.mode == 2 && matches!(self.op, 8 | 9) {
+            1
+        } else {
+            4
+        };
         let input_bytes = (rows as usize)
             .checked_mul(self.width as usize)
             .and_then(|n| n.checked_mul(element_bytes))
             .ok_or(Error::Invalid("CUDA scan size overflow"))?;
-        let output_bytes = if self.mode == 2 {
-            rows as usize * element_bytes
-        } else {
-            input_bytes
+        let output_bytes = match self.mode {
+            2 | 6 => rows as usize * element_bytes,
+            5 => (rows as usize)
+                .checked_mul(self.group_width as usize)
+                .and_then(|n| n.checked_mul(element_bytes))
+                .ok_or(Error::Invalid("CUDA scan size overflow"))?,
+            _ => input_bytes,
         };
         if input.bytes < input_bytes || output.bytes < output_bytes {
             return Err(Error::Invalid("CUDA scan exceeds allocation"));
         }
-        if input_bytes == 0 {
+        if rows == 0 || (input_bytes == 0 && self.mode < 5) {
             return Ok(());
         }
         let mut pointers = [input.ptr, output.ptr];
-        let mut scalars = [rows, self.width, self.op, self.reverse.into(), self.mode];
+        let mut scalars = [
+            rows,
+            self.width,
+            self.op,
+            self.reverse.into(),
+            self.mode,
+            self.group_width,
+            self.eps.to_bits(),
+        ];
         let [x, y] = pointers.each_mut().map(|v| ptr::from_mut(v).cast());
-        let [rows_arg, width, op, reverse, mode] =
+        let [rows_arg, width, op, reverse, mode, group_width, eps] =
             scalars.each_mut().map(|v| ptr::from_mut(v).cast());
-        let mut params = [x, y, rows_arg, width, op, reverse, mode];
+        let mut params = [x, y, rows_arg, width, op, reverse, mode, group_width, eps];
         check(
             unsafe {
                 (ws.context.api.launch)(

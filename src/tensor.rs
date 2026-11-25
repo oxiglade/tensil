@@ -504,6 +504,21 @@ impl<'a, const R: usize> Tensor<'a, R> {
         self.zip_into(rhs, out, |x, y| x - y)
     }
 
+    /// First differences along `axis`. An empty or singleton axis gives an empty result.
+    pub fn diff_axis_into<'out>(
+        &self,
+        axis: usize,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
+        let width = *self
+            .shape
+            .get(axis)
+            .ok_or(Error::Invalid("invalid difference axis"))?;
+        let n = width.saturating_sub(1);
+        self.narrow(axis, width.min(1), n)?
+            .sub_into(&self.narrow(axis, 0, n)?, out)
+    }
+
     /// Like [`Self::add_into`], but multiply each pair of elements.
     pub fn mul_into<'out>(
         &self,
@@ -580,10 +595,10 @@ impl<'a, const R: usize> Tensor<'a, R> {
         let mut index = [0; R];
         for y in active.iter_mut() {
             *y = op.fold((0..self.shape[axis]).map(|i| {
-                index[axis] = i;
-                self[index]
+                let mut src = index;
+                src[axis] = i;
+                self[src]
             }));
-            index[axis] = 0;
             advance(&mut index, shape);
         }
         Ok(Tensor::row_major(active, shape))

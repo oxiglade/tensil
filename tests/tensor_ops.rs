@@ -622,6 +622,105 @@ fn cuda_row_reductions() -> Result<(), Error> {
     row_reductions(tensil::Device::Cuda)
 }
 
+fn row_statistics(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Layout, Reduce, RowProgram};
+    let mut ws = device.workspace()?;
+    let row = RowProgram::new(&Input::matrix(1..=5, 4)?)?;
+    let mut x = device.reserve_io(20)?;
+    let mut y = device.reserve_io(20)?;
+    let mut counts = device.reserve_io(5)?;
+    let a = 16777216.;
+    let m = f32::MAX;
+    let tiny = f32::from_bits(1);
+    let data = [
+        a,
+        a + 2.,
+        a + 6.,
+        a,
+        m,
+        -m,
+        -m,
+        m,
+        -0.,
+        tiny,
+        -tiny,
+        0.,
+        f32::NAN,
+        1.,
+        2.,
+        3.,
+        1.,
+        m,
+        f32::INFINITY,
+        m,
+    ];
+    x.fill(20, |i| data[i])?;
+    for (p, want) in [
+        (
+            row.reduce(Reduce::Variance),
+            [6., f32::INFINITY, 0., f32::NAN, f32::NAN],
+        ),
+        (
+            row.reduce(Reduce::StdDev),
+            [6f32.sqrt(), m, tiny, f32::NAN, f32::NAN],
+        ),
+        (row.median()?, [a, 0., 0., f32::NAN, m]),
+    ] {
+        let plan = p.prepare(&mut ws, usize::MAX)?;
+        let before = ALLOCS.get();
+        plan.run_into(&mut ws, &x, &mut y)?;
+        assert_eq!(y.read()?.len(), want.len());
+        for (&got, expected) in y.read()?.iter().zip(want) {
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else if expected.is_infinite() || expected == 0. || expected == m {
+                assert_eq!(got, expected);
+            } else {
+                assert!(
+                    (got - expected).abs() <= tiny.max(2e-6 * expected),
+                    "{got} vs {expected}"
+                );
+            }
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    row.count_nonzero()
+        .prepare(&mut ws, 0)?
+        .run_into(&mut ws, &x, &mut counts)?;
+    assert_eq!(counts.read()?, &[4, 4, 2, 4, 4]);
+    x.fill(8, |i| [1., 5., 2., -6., 10., -3., 9., 6.][i])?;
+    let matrix = Layout::contiguous([2, 2])?;
+    row.copy(matrix.diagonal::<1>(0, 1, 0)?)?
+        .reduce(Reduce::Sum)
+        .prepare(&mut ws, 16 * 5)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[-5., 16.]);
+    let diff = row.diff()?;
+    diff.prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[4., -3., -8., -13., 12., -3.]);
+    diff.median()?
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[-3., -3.]);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_statistics() -> Result<(), Error> {
+    row_statistics(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_statistics(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_statistics() -> Result<(), Error> {
+    row_statistics(tensil::Device::Cuda)
+}
+
 fn row_indexing(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Input, RowProgram, Scatter};
     let mut ws = device.workspace()?;
@@ -667,6 +766,15 @@ fn row_indexing(device: tensil::Device) -> Result<(), Error> {
     top.run_into(&mut ws, &x, &mut ids)?;
     assert_eq!(ids.read()?, &[5, 7, 4, 4, 6, 3]);
     assert!(prog.topk_indices(0).is_err() && prog.topk_indices(9).is_err());
+    let bias = Input::matrix(1..=1, 8)?;
+    let mut b = device.reserve_io(8)?;
+    b.fill(8, |i| if i == 4 { 10. } else { 0. })?;
+    let routes = prog.binary(tensil::Binary::Add, &bias)?.topk_indices(2)?;
+    let weights = prog.take_along(&routes)?.prepare(&mut ws, 128)?;
+    let before = ALLOCS.get();
+    weights.run_bound_into(&mut ws, [bias.bind_arg(&b), xslot.bind_arg(&x)], &mut y)?;
+    assert_eq!(y.read()?, &[tiny, 4., 4., 4.]);
+    assert_eq!(ALLOCS.get(), before);
     let j = Input::matrix(1..=1, 3)?;
     let v = Input::matrix(1..=2, 3)?;
     let mut jbuf = device.reserve_io(3)?;
@@ -741,6 +849,198 @@ fn prepared_row_indexing() -> Result<(), Error> {
 #[ignore = "requires a physical CUDA device"]
 fn cuda_row_indexing() -> Result<(), Error> {
     row_indexing(tensil::Device::Cuda)
+}
+
+fn row_selection(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, RowProgram, Scatter};
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=3, 6)?;
+    let row = RowProgram::new(&slot)?;
+    let mut x = device.reserve_io(18)?;
+    let mut y = device.reserve_io(18)?;
+    let mut ids = device.reserve_io(18)?;
+    let tiny = f32::from_bits(1);
+    let nan = f32::from_bits(0xffc01234);
+    let data = [nan, -0., 2., tiny, 0., f32::NAN, 0., -0., 4., 4., -0., 4.];
+    x.fill(12, |i| data[i])?;
+    let (values, counts) = row.unique(4, -9.)?;
+    let values = values.prepare(&mut ws, usize::MAX)?;
+    let counts = counts.prepare(&mut ws, usize::MAX)?;
+    let before = ALLOCS.get();
+    values.run_into(&mut ws, &x, &mut y)?;
+    counts.run_into(&mut ws, &x, &mut ids)?;
+    assert_eq!(ids.read()?, &[5, 2]);
+    assert!(y
+        .read()?
+        .iter()
+        .map(|v| v.to_bits())
+        .eq([-0., tiny, 2., nan, 0., 4., -9., -9.].map(f32::to_bits)));
+    assert_eq!(ALLOCS.get(), before);
+    let queries = Input::matrix(1..=1, 5)?;
+    let mut q = device.reserve_io(5)?;
+    q.fill(5, |i| [-tiny, 0., tiny, 1., nan][i])?;
+    for (right, expect) in [
+        (false, [0, 0, 2, 3, 4, 0, 0, 3, 3, 6]),
+        (true, [0, 2, 3, 3, 6, 0, 3, 3, 3, 6]),
+    ] {
+        row.sort(false)?
+            .searchsorted(&queries, right)?
+            .prepare(&mut ws, usize::MAX)?
+            .run_bound_into(&mut ws, [slot.bind_arg(&x), queries.bind_arg(&q)], &mut ids)?;
+        assert_eq!(ids.read()?, &expect);
+    }
+    row.partition(3)?
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!((y.read()?[3], y.read()?[9]), (2., 4.));
+    assert!(row.argpartition(6).is_err());
+    x.fill(12, |i| i as f32)?;
+    let mask = Input::matrix(1..=3, 6)?;
+    let updates = Input::matrix(1..=3, 2)?;
+    let mut m = device.reserve_io(18)?;
+    let mut u = device.reserve_io(6)?;
+    m.fill(12, |i| [0u8, 255, 3, 0, 1, 0, 0, 0, 0, 128, 0, 0][i])?;
+    u.fill(4, |i| [10., 20., 30., 40.][i])?;
+    let p = row.masked_scatter(&mask, &updates)?.prepare(&mut ws, 0)?;
+    let before = ALLOCS.get();
+    p.run_bound_into(
+        &mut ws,
+        [mask.bind_arg(&m), updates.bind_arg(&u), slot.bind_arg(&x)],
+        &mut y,
+    )?;
+    assert_eq!(
+        y.read()?,
+        &[0., 10., 20., 3., 4., 5., 6., 7., 8., 30., 10., 11.]
+    );
+    assert_eq!(ALLOCS.get(), before);
+    for (op, expected) in [
+        (Scatter::Replace, [20., 10., 40., 30.]),
+        (Scatter::Add, [23., 15., 49., 41.]),
+        (Scatter::Product, [60., 50., 360., 330.]),
+        (Scatter::Minimum, [3., 5., 9., 11.]),
+        (Scatter::Maximum, [20., 10., 40., 30.]),
+    ] {
+        row.slice_update(op, 5, -2, &updates)?
+            .prepare(&mut ws, 0)?
+            .run_bound_into(&mut ws, [updates.bind_arg(&u), slot.bind_arg(&x)], &mut y)?;
+        let result = y.read()?;
+        assert_eq!([result[3], result[5], result[9], result[11]], expected);
+        for i in [0, 1, 2, 4, 6, 7, 8, 10] {
+            assert_eq!(result[i], i as f32);
+        }
+    }
+    assert!(row.slice_update(Scatter::Add, 0, -1, &updates).is_err());
+    assert!(row.masked_scatter(&updates, &updates).is_err());
+    Ok(())
+}
+
+#[test]
+fn prepared_row_selection() -> Result<(), Error> {
+    row_selection(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_selection(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_selection() -> Result<(), Error> {
+    row_selection(tensil::Device::Cuda)
+}
+
+fn row_norms(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Norm, RowProgram};
+    let mut ws = device.workspace()?;
+    let row = RowProgram::new(&Input::matrix(1..=2, 6)?)?;
+    let mut x = device.reserve_io(12)?;
+    let mut y = device.reserve_io(12)?;
+    let big = 2f32.powi(100);
+    let ulp = 2f32.powi(77);
+    let vals = [
+        0.,
+        -0.,
+        0.,
+        big,
+        big + ulp,
+        big + 4. * ulp,
+        f32::MAX,
+        -f32::MAX,
+        f32::MAX,
+        0.125,
+        -0.25,
+        0.375,
+    ];
+    x.fill(12, |i| vals[i])?;
+    for group in [3, 6] {
+        for op in [Norm::Centered, Norm::Rms, Norm::L2] {
+            let p = row.normalize(op, group, 0.5)?.prepare(&mut ws, 0)?;
+            let before = ALLOCS.get();
+            p.run_into(&mut ws, &x, &mut y)?;
+            for (v, got) in vals.chunks_exact(group).zip(y.read()?.chunks_exact(group)) {
+                let mean = if op == Norm::Centered {
+                    v.iter().map(|&z| f64::from(z)).sum::<f64>() / group as f64
+                } else {
+                    0.
+                };
+                let ss = v
+                    .iter()
+                    .map(|&z| (f64::from(z) - mean).powi(2))
+                    .sum::<f64>();
+                let denom = if op == Norm::L2 {
+                    ss.sqrt().max(0.5)
+                } else {
+                    (ss / group as f64 + 0.5).sqrt()
+                };
+                for (&value, &g) in v.iter().zip(got) {
+                    let want = ((f64::from(value) - mean) / denom) as f32;
+                    if want == 0. {
+                        assert_eq!(g.to_bits(), want.to_bits(), "{op:?} group {group}");
+                    } else {
+                        assert!(
+                            (g - want).abs() <= 3e-6 * want.abs().max(1e-30),
+                            "{op:?} group {group}: {g} vs {want}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(ALLOCS.get(), before);
+        }
+    }
+    let a = 2f32.powi(28);
+    let b = 2f32.powi(60);
+    x.fill(6, |i| [a, -a, 1., b, 1., -b][i])?;
+    row.normalize(Norm::Centered, 3, 0.5)?
+        .prepare(&mut ws, 0)?
+        .run_into(&mut ws, &x, &mut y)?;
+    for (at, scale) in [(2, a), (4, b)] {
+        // Each group sums to one, even when the unit is between cancelling large terms.
+        let want = (2. / 3.) / ((2. * f64::from(scale).powi(2) + 2. / 3.) / 3. + 0.5).sqrt();
+        let got = f64::from(y.read()?[at]);
+        assert!(
+            (got / want - 1.).abs() < 3e-6,
+            "centered coordinate: {got} vs {want}"
+        );
+    }
+    for (group, eps) in [(0, 1.), (4, 1.), (3, 0.), (3, -1.), (3, f32::NAN)] {
+        assert!(row.normalize(Norm::Rms, group, eps).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_row_norms() -> Result<(), Error> {
+    row_norms(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_norms(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_norms() -> Result<(), Error> {
+    row_norms(tensil::Device::Cuda)
 }
 
 fn row_scans(device: tensil::Device) -> Result<(), Error> {
@@ -1121,6 +1421,12 @@ fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
         .slice(1, 1, 2, -1)?;
     let mut out = [88.; 7];
     let before = ALLOCS.get();
+    let differences = x.diff_axis_into(0, &mut out)?;
+    assert_eq!(differences.as_slice(), Some(&[-7., 2., 4., 3.][..]));
+    assert_eq!(
+        x.narrow(1, 0, 0)?.diff_axis_into(1, &mut [])?.shape(),
+        [3, 0]
+    );
     for (reverse, inclusive, expected) in [
         (false, true, [4., -0., 1., 2., 2., 7.]),
         (false, false, [0., 0., 4., 0., 1., 2.]),

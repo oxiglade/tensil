@@ -1,5 +1,36 @@
 use crate::{Error, Result, Tensor};
 
+/// Normalization of each contiguous group of columns. Centered uses population variance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u32)]
+pub enum Norm {
+    Rms = 0,
+    Centered = 1,
+    L2 = 2,
+}
+
+impl Norm {
+    pub(crate) fn apply(self, x: &[f32], eps: f32, out: &mut [f32]) {
+        let (mean, scale) = if self == Self::Centered {
+            center_scale(x, eps)
+        } else {
+            let sum = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+            let denom = if self == Self::Rms {
+                (sum / x.len() as f64 + f64::from(eps)).sqrt()
+            } else if sum.is_nan() {
+                sum
+            } else {
+                sum.sqrt().max(f64::from(eps))
+            };
+            (0., denom.recip())
+        };
+        for (&v, y) in x.iter().zip(out) {
+            *y = ((f64::from(v) - mean) * scale) as f32;
+        }
+    }
+}
+
 /// Normalize one FP32 row by its root mean square, then apply per-feature weights.
 pub fn rms_norm_into(input: &[f32], weights: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
     if input.is_empty() || weights.len() != input.len() || !eps.is_finite() || eps <= 0. {
@@ -46,13 +77,7 @@ pub fn layer_norm_into(
 }
 
 fn center_scale(input: &[f32], eps: f32) -> (f64, f64) {
-    let n = input.len() as f64;
-    let mean = input.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-    let var = input
-        .iter()
-        .map(|&v| (f64::from(v) - mean).powi(2))
-        .sum::<f64>()
-        / n;
+    let (mean, var) = crate::reduce::moments(input.iter().copied());
     (mean, (var + f64::from(eps)).sqrt().recip())
 }
 

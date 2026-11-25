@@ -60,6 +60,9 @@ unsafe extern "C" {
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
     fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
+    fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
+    fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
+        -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
     fn tensil_metal_index_drop(plan: *mut c_void);
@@ -432,6 +435,18 @@ impl ScanPlan {
             .map(Self)
             .ok_or(Error::Device("could not prepare Metal row ordering"))
     }
+
+    pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal row normalization"))
+    }
+
+    pub(super) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_unique_prepare(width, capacity, fill, count.into()) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal row unique"))
+    }
 }
 
 impl Drop for ScanPlan {
@@ -440,12 +455,12 @@ impl Drop for ScanPlan {
     }
 }
 
-pub(super) struct IndexPlan(NonNull<c_void>);
+pub(super) struct IndexPlan(NonNull<c_void>, bool);
 
 impl IndexPlan {
     pub(super) fn new(spec: crate::rows::IndexSpec) -> Result<Self> {
         NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
-            .map(Self)
+            .map(|plan| Self(plan, spec.op <= 5))
             .ok_or(Error::Device("could not prepare Metal row indexing"))
     }
 }
@@ -492,7 +507,7 @@ impl Batch {
             descriptors,
             checked_index: stages
                 .iter()
-                .any(|(stage, _, _)| matches!(stage, Stage::Index(_))),
+                .any(|(stage, _, _)| matches!(stage, Stage::Index(plan) if plan.1)),
             _stages: stages,
         }
     }

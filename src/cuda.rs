@@ -155,7 +155,7 @@ pub(super) fn run_batch(
     let _current = ws.context.push()?;
     let status = if steps
         .iter()
-        .any(|(step, _, _)| matches!(step, BatchStep::Index(_)))
+        .any(|(step, _, _)| matches!(step, BatchStep::Index(plan) if plan.checked()))
     {
         Some(
             ws.index_status
@@ -215,9 +215,14 @@ pub(super) fn run_batch(
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
-                    BatchStep::Index(plan) => {
-                        plan.enqueue(ws, src, dst, rows, resolve, status.unwrap().device.ptr)?
-                    }
+                    BatchStep::Index(plan) => plan.enqueue(
+                        ws,
+                        src,
+                        dst,
+                        rows,
+                        resolve,
+                        status.map_or(0, |s| s.device.ptr),
+                    )?,
                 }
             }
         }

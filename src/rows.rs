@@ -75,6 +75,18 @@ enum Stage {
     Reduce(usize, Reduction),
     Argsort(usize, bool),
     Index(IndexSpec),
+    Unique {
+        width: usize,
+        capacity: u32,
+        fill: f32,
+        count: bool,
+    },
+    Normalize {
+        width: usize,
+        group: usize,
+        kind: crate::Norm,
+        eps: f32,
+    },
 }
 
 #[derive(Clone)]
@@ -128,6 +140,27 @@ impl<I: Element> RowProgram<f32, I> {
         self.stage(Stage::Reduce(self.value.width, Reduction::Float(op)))
     }
 
+    /// Count nonzero columns, including NaNs and excluding either signed zero.
+    pub fn count_nonzero(&self) -> RowProgram<u32, I> {
+        self.stage(Stage::Reduce(self.value.width, Reduction::CountNonzero))
+    }
+
+    /// Median of each row, averaging the middle pair for even widths. NaNs propagate.
+    pub fn median(&self) -> Result<Self> {
+        Ok(self
+            .sort(false)?
+            .stage(Stage::Reduce(self.value.width, Reduction::SortedMedian)))
+    }
+
+    /// First differences between adjacent columns. Prepared rows must remain nonempty.
+    pub fn diff(&self) -> Result<Self> {
+        let width = self.value.width;
+        let row = Layout::contiguous([width])?;
+        let left = self.copy(row.narrow(0, 0, width - 1)?)?;
+        self.copy(row.narrow(0, 1, width - 1)?)?
+            .binary(Binary::Sub, &left)
+    }
+
     /// Column of the first minimum, or of the first NaN if present.
     pub fn argmin(&self) -> RowProgram<u32, I> {
         self.stage(Stage::Reduce(self.value.width, Reduction::ArgMin))
@@ -143,6 +176,26 @@ impl<I: Element> RowProgram<f32, I> {
             .binary(Binary::Sub, &self.reduce(crate::Reduce::Maximum))?
             .unary(Unary::Exp);
         e.binary(Binary::Div, &e.reduce(crate::Reduce::Sum))
+    }
+
+    /// Normalize contiguous, non-overlapping groups of `group_width` columns.
+    /// RMS and centered normalization add `eps` before taking the square root;
+    /// L2 divides by `max(length, eps)`. Multiply and add afterwards for affine weights.
+    pub fn normalize(&self, kind: crate::Norm, group_width: usize, eps: f32) -> Result<Self> {
+        if group_width == 0
+            || !self.value.width.is_multiple_of(group_width)
+            || !(eps.is_finite() && eps > 0.)
+        {
+            return Err(Error::Invalid(
+                "invalid normalization group width or epsilon",
+            ));
+        }
+        Ok(self.stage(Stage::Normalize {
+            width: self.value.width,
+            group: group_width,
+            kind,
+            eps,
+        }))
     }
 
     pub fn nan_to_num(&self, nan: f32, posinf: f32, neginf: f32) -> Self {
@@ -389,6 +442,28 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                                 Stage::Index(spec) => {
                                     metal::Stage::Index(metal::IndexPlan::new(*spec)?)
                                 }
+                                Stage::Unique {
+                                    width,
+                                    capacity,
+                                    fill,
+                                    count,
+                                } => metal::Stage::Scan(metal::ScanPlan::unique(
+                                    *width as u32,
+                                    *capacity,
+                                    *fill,
+                                    *count,
+                                )?),
+                                Stage::Normalize {
+                                    width,
+                                    group,
+                                    kind,
+                                    eps,
+                                } => metal::Stage::Scan(metal::ScanPlan::normalize(
+                                    *width as u32,
+                                    *group as u32,
+                                    *kind as u32,
+                                    *eps,
+                                )?),
                             },
                             *src,
                             *dst,
@@ -434,6 +509,28 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                                 Stage::Index(spec) => {
                                     cuda::BatchStep::Index(cuda::IndexPlan::new(*spec)?)
                                 }
+                                Stage::Unique {
+                                    width,
+                                    capacity,
+                                    fill,
+                                    count,
+                                } => cuda::BatchStep::Scan(cuda::ScanPlan::unique(
+                                    *width as u32,
+                                    *capacity,
+                                    *fill,
+                                    *count,
+                                )?),
+                                Stage::Normalize {
+                                    width,
+                                    group,
+                                    kind,
+                                    eps,
+                                } => cuda::BatchStep::Scan(cuda::ScanPlan::normalize(
+                                    *width as u32,
+                                    *group as u32,
+                                    *kind as u32,
+                                    *eps,
+                                )?),
                             },
                             *src,
                             *dst,
@@ -562,7 +659,7 @@ impl<T: Element, I: Element> RowPlan<T, I> {
             (Batch::Cuda(steps), Queue::Cuda(queue)) => {
                 if steps
                     .iter()
-                    .any(|(s, _, _)| matches!(s, crate::cuda::BatchStep::Index(_)))
+                    .any(|(s, _, _)| matches!(s, crate::cuda::BatchStep::Index(p) if p.checked()))
                 {
                     queue.reserve_index_status()?;
                 }
@@ -786,8 +883,11 @@ impl Stage {
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Point(p) => (p.width, p.element_size()),
             Self::Scan { width, .. } => (*width, size_of::<f32>()),
-            Self::Argsort(width, _) => (*width, 4),
+            Self::Argsort(width, _) | Self::Normalize { width, .. } => (*width, 4),
             Self::Index(spec) => (spec.output_width(), spec.size as usize),
+            Self::Unique {
+                capacity, count, ..
+            } => (if *count { 1 } else { *capacity as usize }, 4),
             Self::Reduce(_, op) => (
                 1,
                 if matches!(op, Reduction::All | Reduction::Any) {
@@ -811,6 +911,22 @@ impl Stage {
             Self::Reduce(width, op) => op.rows(*width, input, out),
             Self::Argsort(width, desc) => index::argsort(*width, *desc, input, out),
             Self::Index(spec) => spec.scalar(input, out, read)?,
+            Self::Unique {
+                width,
+                capacity,
+                fill,
+                count,
+            } => index::unique(*width, *capacity, *fill, *count, input, out),
+            Self::Normalize {
+                group, kind, eps, ..
+            } => {
+                for (x, y) in elements::<f32>(input)
+                    .chunks_exact(*group)
+                    .zip(elements_mut::<f32>(out).chunks_exact_mut(*group))
+                {
+                    kind.apply(x, *eps, y);
+                }
+            }
             Self::Scan {
                 width,
                 op,

@@ -38,13 +38,59 @@ __device__ void order_sift(const float *x, uint32_t *indices, uint64_t root,
     indices[root] = value;
 }
 
+__device__ double centered_mean(const float *x, uint32_t n) {
+    double sum = 0.0, low = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        double v = x[i], next = sum + v;
+        low += fabs(sum) >= fabs(v) ? (sum - next) + v : (v - next) + sum;
+        sum = next;
+    }
+    return (sum + low) / n;
+}
+
 extern "C" __global__ void row_scan(const void *input, void *output, uint32_t rows, uint32_t width,
-                                    uint32_t op, uint32_t reverse, uint32_t mode) {
+                                    uint32_t op, uint32_t reverse, uint32_t mode,
+                                    uint32_t group_width, float eps) {
     uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (row >= rows || width == 0) return;
+    if (row >= rows) return;
     uint64_t base = row * width;
     const float *x = static_cast<const float *>(input);
     float *y = static_cast<float *>(output);
+    if (mode == 5 || mode == 6) {
+        uint32_t count = 0;
+        uint32_t limit = mode == 6 ? width : group_width;
+        uint64_t out = row * group_width;
+        float prev = 0.0f;
+        for (uint32_t i = 0; i < width && count < limit; ++i) {
+            float value = x[base + i];
+            if (i == 0 || value != prev) {
+                if (mode == 5) y[out + count] = value;
+                ++count;
+            }
+            prev = value;
+        }
+        if (mode == 6) static_cast<uint32_t *>(output)[row] = count;
+        else for (; count < limit; ++count) y[out + count] = eps;
+        return;
+    }
+    if (width == 0) return;
+    if (mode == 4) {
+        for (uint64_t start = base; start < base + width; start += group_width) {
+            double mean = op == 1 ? centered_mean(x + start, group_width) : 0.0;
+            double squares = 0.0;
+            for (uint32_t i = 0; i < group_width; ++i) {
+                double v = double(x[start + i]) - mean;
+                squares += v * v;
+            }
+            double denom = op == 2 ? sqrt(squares) : sqrt(squares / group_width + double(eps));
+            if (op == 2 && denom < eps) denom = eps;
+            for (uint32_t i = 0; i < group_width; ++i) {
+                double v = double(x[start + i]) - mean;
+                y[start + i] = float(v / denom);
+            }
+        }
+        return;
+    }
     if (mode == 3) {
         const float *values = x + base;
         uint32_t *indices = static_cast<uint32_t *>(output) + base;
@@ -59,7 +105,27 @@ extern "C" __global__ void row_scan(const void *input, void *output, uint32_t ro
         return;
     }
     if (mode == 2) {
-        if (op >= 8) {
+        if (op == 13) {
+            float last = x[base + width - 1];
+            float mid = x[base + width / 2];
+            y[row] = isnan(last) ? last : width % 2 ? mid
+                : float((double(x[base + width / 2 - 1]) + double(mid)) * 0.5);
+        } else if (op == 12) {
+            uint32_t count = 0;
+            for (uint32_t i = 0; i < width; ++i) {
+                count += (__float_as_uint(x[base + i]) & 0x7fffffffu) != 0;
+            }
+            static_cast<uint32_t *>(output)[row] = count;
+        } else if (op == 10 || op == 11) {
+            double mean = centered_mean(x + base, width);
+            double squares = 0.0;
+            for (uint32_t i = 0; i < width; ++i) {
+                double v = double(x[base + i]) - mean;
+                squares += v * v;
+            }
+            double variance = squares / width;
+            y[row] = float(op == 11 ? sqrt(variance) : variance);
+        } else if (op == 8 || op == 9) {
             const uint8_t *bits = static_cast<const uint8_t *>(input) + base;
             bool all = op == 8;
             bool acc = all;

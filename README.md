@@ -68,7 +68,15 @@ let probabilities = e.binary(Binary::Div, &e.reduce(Reduce::Sum))?;
 
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
-`argsort` produces stable `u32` indices, with NaNs last in both directions. `topk_indices(k)` returns the first `k` descending indices even for a full-width selection. `take_along` gathers the selected bits. FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its output empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion.
+Prepared reductions, scans and ordering operate across the columns of each nonempty row. They do not cross rows or accept an axis argument. Sum, product, extrema and log-sum-exp fold in column order in FP32; a reverse scan visits columns in reverse order. Mean divides the ordered sum by the width: `[1e8, 1, -1e8, 1]` gives a sum of `1` and a mean of `0.25`. Variance and standard deviation use a centered second pass. Scalar and CUDA use FP64 intermediates for these statistics, normalization and even-width median. Metal uses scaled, compensated FP32 for variance and normalization, and avoids overflow when averaging the two middle values. The statistics and norm fixtures compare finite results at relative tolerances of 2e-6 to 3e-6 with absolute floors near zero; this is not a worst-case error bound.
+
+`argsort` orders FP32 values and produces stable `u32` indices, with NaNs last in both directions. `partition` and `topk_indices` currently sort the whole row. `take_along` takes `u32` indices and gathers any supported element type without changing its bits. To sort or deduplicate integer values via an FP32 cast, every integer from −16,777,216 through 16,777,216 is exact; larger adjacent IDs can collapse to the same value.
+
+FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its output empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion. Gather checks indices even if an `argsort` in the same plan produced them.
+
+`unique(capacity, fill)` returns sorted FP32 values and a `u32` count for each row. It pads short results with `fill` and keeps the smallest `capacity` values on overflow; the count is never truncated. Signed zeros form one group, retaining the first sign, and each NaN counts separately. Preparing the two outputs separately sorts twice. `masked_scatter` consumes one update per nonzero mask byte within each row. Unused updates are ignored; when updates run out, the remaining destination values stay unchanged. A width-one update is consumed once, not broadcast.
+
+`normalize(kind, group_width, eps)` divides each row into equal, contiguous groups. For layer normalization, use `Norm::Centered` with the full row width; for grouped centering, use the number of columns in each group. Both centered and RMS normalization add `eps` before taking the square root. L2 normalization divides by the larger of the group's Euclidean norm and `eps`. Apply affine weights and bias with `binary` after normalization.
 
 Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
 
@@ -80,9 +88,11 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
 | FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
-| Sum, product, extrema, log-sum-exp and mean | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
-| Argmin/argmax, mask all/any, softmax | Prepared rows | Prepared rows | Prepared rows |
-| RMSNorm, affine LayerNorm, split-half RoPE, top-k | FP32 slices | No public device operation | No public device operation |
+| Sum, product, extrema, log-sum-exp, mean, population variance and standard deviation | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
+| Argmin/argmax, mask all/any, softmax, median, count nonzero and first differences | Prepared rows | Prepared rows | Prepared rows |
+| Sort, top-k indices, partition, searchsorted, unique, gather, scatter, masked scatter and slice update | Prepared rows | Prepared rows | Prepared rows |
+| RMS, centered and L2 normalization | Prepared FP32 groups; eager affine RMSNorm and LayerNorm | Prepared FP32 groups | Prepared FP32 groups |
+| Split-half RoPE | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
 | Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |
 | Causal grouped-query attention, with optional sink logits | Prepared | Prepared | Unsupported |

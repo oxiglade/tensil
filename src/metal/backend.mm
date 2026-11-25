@@ -856,11 +856,22 @@ kernel void scan_rows(device const float *src [[buffer(0)]], device float *dst [
     }
 }
 
+float row_dispersion(device const float *src, uint width, bool stddev);
+
+float sorted_median(device const float *src, uint width) {
+    if (isnan(src[width-1])) return src[width-1];
+    float b = src[width/2];
+    if (width&1) return b;
+    float a = src[width/2-1];
+    float sum = add(a,b);
+    return isinf(sum) && isfinite(a) && isfinite(b) ? a*.5f+b*.5f : multiply(sum,.5f);
+}
+
 kernel void reduce_rows(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                         constant uint4 &d [[buffer(2)]], uint row [[thread_position_in_grid]]) {
     uint width = d.x, op = d.y;
     ulong base = ulong(row)*width;
-    if (op >= 8) {
+    if (op == 8 || op == 9) {
         bool all = op == 8;
         bool result = all;
         for (uint i=0; i<width; ++i) {
@@ -870,6 +881,16 @@ kernel void reduce_rows(device const uchar *src [[buffer(0)]], device uchar *dst
         return;
     }
     device const float *values = reinterpret_cast<device const float *>(src)+base;
+    if (op == 12) {
+        uint count = 0;
+        for (uint i=0; i<width; ++i) count += uint(order_key(values[i]) != 0);
+        reinterpret_cast<device uint *>(dst)[row] = count;
+        return;
+    }
+    if (op >= 10) {
+        reinterpret_cast<device float *>(dst)[row] = op == 13 ? sorted_median(values,width) : row_dispersion(values,width,op == 11);
+        return;
+    }
     if (op >= 6) {
         uint best = 0;
         float acc = values[0];
@@ -927,7 +948,7 @@ kernel void argsort_rows(device const float *src [[buffer(0)]], device uint *dst
     }
 }
 
-struct IndexSpec { uint op, width, count, b, c, br, cr, size; };
+struct IndexSpec { uint op, width, count, b, c, br, cr, size, start, step; };
 
 kernel void index_rows(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                        device const uint *indices [[buffer(2)]], device const float *updates [[buffer(3)]],
@@ -947,21 +968,168 @@ kernel void index_rows(device const uchar *src [[buffer(0)]], device uchar *dst 
         }
         return;
     }
-    device float *values = reinterpret_cast<device float *>(dst)+base;
     device const float *initial = reinterpret_cast<device const float *>(src)+base;
-    for (uint i=0; i<s.width; ++i) values[i] = initial[i];
+    if (s.op == 6 || s.op == 7) {
+        auto queries = reinterpret_cast<device const float *>(indices)+indicesBase;
+        auto out = reinterpret_cast<device uint *>(dst)+ulong(row)*s.count;
+        for (uint i=0; i<s.count; ++i) {
+            float query = queries[i];
+            int key = isnan(query) ? 0x7fffffff : order_key(query);
+            uint lo = 0, hi = s.width;
+            while (lo < hi) {
+                uint mid = lo+(hi-lo)/2;
+                float x = initial[mid];
+                int other = isnan(x) ? 0x7fffffff : order_key(x);
+                if (other < key || (s.op == 7 && other == key)) lo = mid+1;
+                else hi = mid;
+            }
+            out[i] = lo;
+        }
+        return;
+    }
+    device float *values = reinterpret_cast<device float *>(dst)+base;
     ulong updatesBase = ulong(row)*s.cr;
+    if (s.op == 8) {
+        auto mask = reinterpret_cast<device const uchar *>(indices)+indicesBase;
+        uint next = 0;
+        for (uint i=0; i<s.width; ++i) {
+            values[i] = next < s.count && mask[i] != 0 ? updates[updatesBase+next++] : initial[i];
+        }
+        return;
+    }
+    for (uint i=0; i<s.width; ++i) values[i] = initial[i];
+    uint op = s.op >= 9 ? s.op-8 : s.op;
     for (uint i=0; i<s.count; ++i) {
-        uint column = indices[indicesBase+i];
-        if (column >= s.width) { atomic_store_explicit(error,1u,memory_order_relaxed); continue; }
+        uint column = s.op >= 9 ? s.start+i*s.step : indices[indicesBase+i];
+        if (s.op <= 5 && column >= s.width) { atomic_store_explicit(error,1u,memory_order_relaxed); continue; }
         float x = updates[updatesBase+i];
-        switch (s.op) {
+        switch (op) {
             case 1: values[column] = x; break;
             case 2: values[column] += x; break;
             case 3: values[column] = multiply(values[column],x); break;
             case 4: values[column] = minimum(values[column],x); break;
             default: values[column] = maximum(values[column],x); break;
         }
+    }
+}
+
+kernel void unique_rows(device const float *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+                        constant uint4 &d [[buffer(2)]], uint row [[thread_position_in_grid]]) {
+    uint width = d.x, capacity = d.y, found = 0;
+    bool count = d.w;
+    src += ulong(row)*width;
+    dst += count ? row : ulong(row)*capacity;
+    float prev = 0.f;
+    for (uint i=0; i<width && (count || found<capacity); ++i) {
+        float x = src[i];
+        if (i == 0 || isnan(x) || order_key(x) != order_key(prev)) {
+            if (!count) dst[found] = as_type<uint>(x);
+            ++found;
+        }
+        prev = x;
+    }
+    if (count) dst[0] = found;
+    else for (uint i=found; i<capacity; ++i) dst[i] = d.z;
+}
+
+float norm_scale(float x, int shift) {
+    uint bits = as_type<uint>(x)&0x7fffffffu;
+    return bits < 0x00800000u ? ldexp(scale_small(x),shift-24) : ldexp(x,shift);
+}
+
+float norm_delta(float x, float anchor, int shift) {
+    float delta = add(x,-anchor);
+    if (isfinite(delta)) return norm_scale(delta,shift);
+    return norm_scale(x,shift)-norm_scale(anchor,shift);
+}
+
+void accumulate(float x, thread float &sum, thread float &correction) {
+    float y = x-correction;
+    float next = sum+y;
+    correction = (next-sum)-y;
+    sum = next;
+}
+
+uint norm_largest(device const float *src, uint n) {
+    uint largest = 0;
+    for (uint i=0; i<n; ++i) largest = max(largest,as_type<uint>(src[i])&0x7fffffffu);
+    return largest;
+}
+
+int norm_shift(uint bits) {
+    return bits < 0x00800000u ? int(clz(bits))+118 : 127-int(bits>>23);
+}
+
+float3 norm_center(device const float *src, uint n, int shift) {
+    float anchor = src[0], scaledAnchor = norm_scale(anchor,shift);
+    for (uint i=1; i<n; ++i) {
+        float x = norm_scale(src[i],shift);
+        if (signbit(x) != signbit(scaledAnchor) || abs(x)*2.f < abs(scaledAnchor) || abs(x) > abs(scaledAnchor)*2.f) {
+            anchor = 0.f;
+            break;
+        }
+    }
+    float sum = 0.f, correction = 0.f;
+    for (uint i=0; i<n; ++i) {
+        float x = norm_delta(src[i],anchor,shift);
+        float next = sum+x;
+        correction += abs(sum) >= abs(x) ? (sum-next)+x : (x-next)+sum;
+        sum = next;
+    }
+    float count = float(n), hi = sum/count;
+    return float3(anchor,hi,(fma(-hi,count,sum)+correction)/count);
+}
+
+float norm_centered(float x, int shift, float3 center) {
+    return (norm_delta(x,center.x,shift)-center.y)-center.z;
+}
+
+float norm_squares(device const float *src, uint n, int shift, float3 center, bool centered) {
+    float squares = 0.f, correction = 0.f;
+    for (uint i=0; i<n; ++i) {
+        float x = centered ? norm_centered(src[i],shift,center) : norm_scale(src[i],shift);
+        accumulate(x*x,squares,correction);
+    }
+    return squares;
+}
+
+float row_dispersion(device const float *src, uint width, bool stddev) {
+    uint largest = norm_largest(src,width);
+    if (largest >= 0x7f800000u) return NAN;
+    if (largest == 0) return 0.f;
+    int shift = norm_shift(largest);
+    float scaled = norm_squares(src,width,shift,norm_center(src,width,shift),true)/float(width);
+    float result = stddev ? sqrt(scaled) : scaled;
+    int restore = stddev ? -shift : -2*shift;
+    if (result != 0.f && ilogb(result)+restore < -126) {
+        return as_type<float>(uint(rint(ldexp(result,restore+149))));
+    }
+    return ldexp(result,restore);
+}
+
+kernel void normalize_rows(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                           constant uint4 &d [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) {
+    uint n = d.y, kind = d.z;
+    float eps = as_type<float>(d.w);
+    ulong base = ulong(pos.x)*d.x+ulong(pos.y)*n;
+    src += base;
+    dst += base;
+    uint largest = norm_largest(src,n);
+    if (largest == 0 || largest >= 0x7f800000u) {
+        for (uint i=0; i<n; ++i) dst[i] = largest == 0 ? src[i] :
+            kind == 1 || largest > 0x7f800000u ? NAN : src[i]/INFINITY;
+        return;
+    }
+    float floorValue = kind == 2 ? eps : (d.w < 0x00800000u ? sqrt(scale_small(eps))*0x1p-12f : sqrt(eps));
+    uint scaleBits = max(largest,as_type<uint>(floorValue));
+    int shift = norm_shift(scaleBits);
+    float3 center = kind == 1 ? norm_center(src,n,shift) : float3(0.f);
+    float squares = norm_squares(src,n,shift,center,kind == 1);
+    float limit = norm_scale(floorValue,shift);
+    float den = kind == 2 ? max(sqrt(squares),limit) : sqrt(squares/float(n)+limit*limit);
+    for (uint i=0; i<n; ++i) {
+        float x = kind == 1 ? norm_centered(src[i],shift,center) : norm_scale(src[i],shift);
+        dst[i] = den == 0.f ? x : x/den;
     }
 }
 )msl";
@@ -974,7 +1142,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[5];
+    static id<MTLComputePipelineState> pipelines[7];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -989,7 +1157,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1028,6 +1196,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
 struct ScanPlan {
     id<MTLComputePipelineState> pipeline;
     uint32_t dims[4];
+    uint32_t groups = 1;
 };
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
@@ -1051,8 +1220,26 @@ extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t desce
     }
 }
 
+extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWidth, uint32_t kind, float eps) {
+    @autoreleasepool {
+        uint32_t bits;
+        std::memcpy(&bits,&eps,sizeof(bits));
+        auto pipeline = rowPipeline(5);
+        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, width/groupWidth} : nullptr;
+    }
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
+}
+
+extern "C" ScanPlan *tensil_metal_unique_prepare(uint32_t width, uint32_t capacity, float fill, uint32_t count) {
+    @autoreleasepool {
+        uint32_t bits;
+        std::memcpy(&bits,&fill,sizeof(bits));
+        auto pipeline = rowPipeline(6);
+        return pipeline ? new ScanPlan{pipeline, {width,capacity,bits,count}} : nullptr;
+    }
 }
 
 static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, id<MTLBuffer> src,
@@ -1061,10 +1248,10 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
-    [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
+    [enc dispatchThreads:MTLSizeMake(rows,plan->groups,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
 }
 
-struct IndexSpec { uint32_t op, width, count, b, c, br, cr, size; };
+struct IndexSpec { uint32_t op, width, count, b, c, br, cr, size, start, step; };
 
 struct IndexPlan {
     id<MTLComputePipelineState> pipeline;
@@ -1115,9 +1302,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setComputePipelineState:plan->pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
-                [enc setBuffer:slot(s.b,args,argsLen,scratch) offset:0 atIndex:2];
+                [enc setBuffer:s.b == UINT32_MAX ? src : slot(s.b,args,argsLen,scratch) offset:0 atIndex:2];
                 [enc setBuffer:s.c == UINT32_MAX ? src : slot(s.c,args,argsLen,scratch) offset:0 atIndex:3];
-                [enc setBuffer:(__bridge id<MTLBuffer>)indexError offset:0 atIndex:4];
+                [enc setBuffer:s.op <= 5 ? (__bridge id<MTLBuffer>)indexError : dst offset:0 atIndex:4];
                 [enc setBytes:&s length:sizeof(s) atIndex:5];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
             }

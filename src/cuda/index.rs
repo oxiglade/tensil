@@ -11,13 +11,17 @@ pub(crate) struct IndexPlan {
 
 impl IndexPlan {
     pub(crate) fn new(spec: IndexSpec) -> Result<Self> {
-        if spec.op > 5 || !matches!(spec.size, 1 | 2 | 4) || (spec.op != 0 && spec.size != 4) {
+        if spec.op > 13 || !matches!(spec.size, 1 | 2 | 4) || (spec.op != 0 && spec.size != 4) {
             return Err(Error::Invalid("invalid CUDA row index operation"));
         }
         Ok(Self {
             kernel: BatchKernel::get(&INDEX_KERNEL, INDEX_PTX, c"row_index")?,
             spec,
         })
+    }
+
+    pub(crate) fn checked(&self) -> bool {
+        self.spec.op <= 5
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
@@ -42,23 +46,28 @@ impl IndexPlan {
             br,
             cr,
             size,
+            ..
         } = self.spec;
         let fits = |buffer: &Allocation, elements: u64, size: u32| {
             elements <= (buffer.bytes / size as usize) as u64
         };
-        let arg = |id, stride| {
+        let arg = |id, stride, columns, size| {
             let a = resolve(id).ok_or(Error::Invalid("missing CUDA row index argument"))?;
-            let elements = if count == 0 {
+            let elements = if columns == 0 {
                 0
             } else {
-                u64::from(rows - 1) * u64::from(stride) + u64::from(count)
+                u64::from(rows - 1) * u64::from(stride) + u64::from(columns)
             };
-            if !fits(a, elements, 4) {
+            if !fits(a, elements, size) {
                 return Err(Error::Invalid("CUDA row index argument exceeds allocation"));
             }
             Ok(a.ptr)
         };
-        let out_width = if op == 0 { count } else { width };
+        let out_width = if matches!(op, 0 | 6 | 7) {
+            count
+        } else {
+            width
+        };
         if !fits(input, u64::from(rows) * u64::from(width), size)
             || !fits(output, u64::from(rows) * u64::from(out_width), size)
         {
@@ -67,8 +76,16 @@ impl IndexPlan {
         let mut pointers = [
             input.ptr,
             output.ptr,
-            arg(b, br)?,
-            if op == 0 { 0 } else { arg(c, cr)? },
+            match op {
+                8 => arg(b, br, width, 1)?,
+                0..=7 => arg(b, br, count, 4)?,
+                _ => 0,
+            },
+            if matches!(op, 0 | 6 | 7) {
+                0
+            } else {
+                arg(c, cr, count, 4)?
+            },
             status,
         ];
         let mut spec = self.spec;
