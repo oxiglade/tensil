@@ -1248,6 +1248,32 @@ kernel void normalize_rows(device const float *src [[buffer(0)]], device float *
     }
 }
 
+#if TENSIL_SIMD_RMS
+kernel void rms_single(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                       constant uint4 &d [[buffer(2)]], uint lane [[thread_index_in_simdgroup]],
+                       uint lanes [[threads_per_simdgroup]]) {
+    uint largest = 0;
+    for (uint i=lane; i<d.y; i+=lanes) largest = max(largest,as_type<uint>(src[i])&0x7fffffffu);
+    largest = simd_max(largest);
+    if (largest == 0 || largest >= 0x7f800000u) {
+        for (uint i=lane; i<d.y; i+=lanes) dst[i] = largest == 0 ? src[i] :
+            largest > 0x7f800000u ? NAN : src[i]/INFINITY;
+        return;
+    }
+    float eps = as_type<float>(d.w);
+    float floorValue = d.w < 0x00800000u ? sqrt(scale_small(eps))*0x1p-12f : sqrt(eps);
+    int shift = norm_shift(max(largest,as_type<uint>(floorValue)));
+    float sum = 0.f, correction = 0.f;
+    for (uint i=lane; i<d.y; i+=lanes) {
+        float x = norm_scale(src[i],shift);
+        accumulate(x*x,sum,correction);
+    }
+    float limit = norm_scale(floorValue,shift);
+    float den = sqrt(simd_sum(sum)/float(d.y)+limit*limit);
+    for (uint i=lane; i<d.y; i+=lanes) dst[i] = norm_scale(src[i],shift)/den;
+}
+#endif
+
 struct BankSpec { uint inputs, outputs, experts, routes, route_stride, ids, id_stride, checked; };
 
 kernel void project_indexed(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
@@ -1293,7 +1319,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[11];
+    static id<MTLComputePipelineState> pipelines[12];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1305,10 +1331,11 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
                 options.mathMode = MTLMathModeSafe;
                 options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
             } else options.fastMathEnabled = NO;
+            options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @([device supportsFamily:MTLGPUFamilyApple7])};
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1371,6 +1398,7 @@ struct ScanPlan {
     id<MTLComputePipelineState> pipeline;
     uint32_t dims[4];
     bool norm = false;
+    id<MTLComputePipelineState> single;
 };
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
@@ -1399,7 +1427,9 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         uint32_t bits;
         std::memcpy(&bits,&eps,sizeof(bits));
         auto pipeline = rowPipeline(5);
-        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true} : nullptr;
+        auto single = kind == 0 && width == 1536 && groupWidth == width &&
+            [pipeline.device supportsFamily:MTLGPUFamilyApple7] ? rowPipeline(11) : nil;
+        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single} : nullptr;
     }
 }
 
@@ -1425,11 +1455,15 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
         if (plan->norm) dims[1] = size.width;
     }
     uint32_t groups = plan->norm ? dims[0]/dims[1] : 1;
-    [enc setComputePipelineState:plan->pipeline];
+    const bool parallel = plan->single && size.rows == 1 && groups == 1 && dims[1] == 1536;
+    auto pipeline = parallel ? plan->single : plan->pipeline;
+    [enc setComputePipelineState:pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
-    [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
+    auto lanes = MTLSizeMake(pipeline.threadExecutionWidth,1,1);
+    if (parallel) [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:lanes];
+    else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
 }
 
 struct IndexSpec { uint32_t op, width, count, b, c, br, cr, size, start, step; };
