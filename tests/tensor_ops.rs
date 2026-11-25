@@ -1996,6 +1996,47 @@ fn row_norms(device: tensil::Device) -> Result<(), Error> {
     for (group, eps) in [(0, 1.), (4, 1.), (3, 0.), (3, -1.), (3, f32::NAN)] {
         assert!(row.normalize(Norm::Rms, group, eps).is_err());
     }
+    let width = 1536;
+    let wide = RowProgram::new(&RowInput::matrix(1..=2, width)?)?
+        .normalize(Norm::Rms, width, 0.25)?
+        .prepare(&mut ws, 0)?;
+    let mut x = device.reserve_io(2 * width)?;
+    let mut y = device.reserve_io(2 * width)?;
+    for (pass, rows) in [1, 2, 1, 1, 1, 1].into_iter().enumerate() {
+        let value = |i: usize| {
+            let sign = if i / 32 % 2 == 0 { 1. } else { -1. };
+            let magnitude = match i % 32 {
+                24..=31 => 1.,
+                0..=7 => 0.5,
+                _ => 0.,
+            };
+            match (pass, i) {
+                (3, _) => sign * 0.,
+                (4, 1535) => f32::NAN,
+                (5, 0) => f32::NEG_INFINITY,
+                (5, 1535) => f32::INFINITY,
+                _ if i >= width || pass == 2 => -2. * sign * magnitude,
+                _ => sign * magnitude,
+            }
+        };
+        x.fill(rows * width, value)?;
+        wide.run_into(&mut ws, &x, &mut y)?;
+        assert_eq!(y.read()?.len(), rows * width);
+        for (r, got) in y.read()?.chunks_exact(width).enumerate() {
+            let input = (r * width..(r + 1) * width).map(|i| f64::from(value(i)));
+            let rms = (input.clone().map(|v| v * v).sum::<f64>() / width as f64 + 0.25).sqrt();
+            for (v, &actual) in input.zip(got) {
+                let want = (v / rms) as f32;
+                if want.is_nan() {
+                    assert!(actual.is_nan());
+                } else if want == 0. || rms == 0.75 {
+                    assert_eq!(actual.to_bits(), want.to_bits());
+                } else {
+                    assert!((actual - want).abs() <= 3e-6 * want.abs());
+                }
+            }
+        }
+    }
     Ok(())
 }
 

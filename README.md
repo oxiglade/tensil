@@ -131,6 +131,8 @@ FP32 `scatter` applies duplicate updates in column order, so replacement keeps t
 
 `normalize(kind, group_width, eps)` divides each row into equal, contiguous groups. For layer normalization, use `Norm::Centered` with the full row width; for grouped centering, use the number of columns in each group. Both centered and RMS normalization add `eps` before taking the square root. L2 normalization divides by the larger of the group's Euclidean norm and `eps`. Apply affine weights and bias with `binary` after normalization.
 
+On Apple7 and newer Metal GPUs, a single ungrouped 1536-wide RMSNorm row uses lane-local compensated sums followed by a SIMD reduction, so rounding can differ across row partitions and devices.
+
 Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
 
 | Other inference operations | CPU | Metal | CUDA |
