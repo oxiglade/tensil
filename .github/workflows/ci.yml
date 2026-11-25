@@ -33,6 +33,7 @@ jobs:
           cargo test --release --locked --offline --features metal --test tensor_ops metal_tensor_constants -- --exact | tee "$RUNNER_TEMP/metal.log"
           grep -Fx 'test metal_tensor_constants ... ok' "$RUNNER_TEMP/metal.log"
           cargo test --release --locked --offline --features metal --test tensor_ops prepared_row_norms -- --exact
+          MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --release --locked --offline --features metal --test tensor_ops metal_matmul_terminal_product -- --exact
           cargo test --release --locked --offline --features metal --test prefill
 
   arm64:

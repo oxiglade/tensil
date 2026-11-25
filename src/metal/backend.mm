@@ -627,6 +627,7 @@ kernel void copy_view(device const uchar *src [[buffer(0)]], device uchar *dst [
     else dst[i] = src[offset];
 }
 
+// With M5 shader validation, sums[k & 1] lost the last product of some width-128 dots.
 kernel void matmul_dense(device const float *lhs [[buffer(0)]], device float *dst [[buffer(1)]],
                          constant RunSize &s [[buffer(2)]], device const float *rhs [[buffer(3)]],
                          uint i [[thread_position_in_grid]]) {
@@ -638,13 +639,17 @@ kernel void matmul_dense(device const float *lhs [[buffer(0)]], device float *ds
         if (d != nAxis) left += ulong(coord)*s.strides[d];
         if (d != mAxis) right += ulong(coord)*s.rhs_strides[d];
     }
-    float sums[2] = {};
-    for (uint k = 0; k < s.width; ++k) {
-        sums[k & 1] += lhs[left] * rhs[right];
+    float even = 0.f, odd = 0.f;
+    for (uint pair = 0; pair < s.width/2; ++pair) {
+        even += lhs[left] * rhs[right];
+        left += s.strides[nAxis];
+        right += s.rhs_strides[mAxis];
+        odd += lhs[left] * rhs[right];
         left += s.strides[nAxis];
         right += s.rhs_strides[mAxis];
     }
-    dst[i] = sums[0] + sums[1];
+    if (s.width & 1) even += lhs[left] * rhs[right];
+    dst[i] = even + odd;
 }
 
 float exp_tail(float x, float scale) {
