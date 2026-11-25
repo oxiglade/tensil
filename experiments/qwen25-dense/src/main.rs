@@ -118,7 +118,6 @@ struct Model {
     query: Input<2>,
     key: Input<2>,
     value: Input<2>,
-    mask_slot: Input<2>,
     rotation_slot: Input<5>,
     last_slot: Input<2>,
     hidden: IoBuffer<2>,
@@ -127,7 +126,6 @@ struct Model {
     k: IoBuffer<2>,
     v: IoBuffer<2>,
     rotation: IoBuffer<5>,
-    mask: IoBuffer<2>,
     last: IoBuffer<2>,
     logits: IoBuffer<2>,
     position: usize,
@@ -157,7 +155,6 @@ impl Model {
         let query = Input::new((tokens, h))?;
         let key = Input::new((keys, kv))?;
         let value = Input::new((keys, kv))?;
-        let mask_slot = Input::new((tokens, keys))?;
         let rotation_slot = Input::new((tokens, 1, d / 2, 2, 2))?;
         let rotation = Tensor::input(&rotation_slot);
         let x = Tensor::input(&hidden_slot);
@@ -171,7 +168,7 @@ impl Model {
             .reshape((keys, heads, 1, d))?
             .permute([1, 2, 0, 3])?;
         let scores = &q.matmul(&k)? * (d as f32).sqrt().recip();
-        let probabilities = (&scores + &Tensor::input(&mask_slot))?.softmax(3)?;
+        let probabilities = scores.mask_causal()?.softmax(3)?;
         let attention = probabilities
             .matmul(&v)?
             .permute([2, 0, 1, 3])?
@@ -255,7 +252,6 @@ impl Model {
             q: query.reserve(device)?,
             k: layers[0].projected[1].reserve(device)?,
             v: layers[0].projected[2].reserve(device)?,
-            mask: mask_slot.reserve(device)?,
             rotation: rotation_slot.reserve(device)?,
             last: last_slot.reserve(device)?,
             position: 0,
@@ -267,7 +263,6 @@ impl Model {
             query,
             key,
             value,
-            mask_slot,
             rotation_slot,
             last_slot,
         })
@@ -288,13 +283,6 @@ impl Model {
             let end = pos + n;
             self.rotation.fill([n, 1, half, 2, 2], |i| {
                 self.rotary[pos * half + i / 4][i % 4]
-            })?;
-            self.mask.fill([n, end], |i| {
-                if i % end <= pos + i / end {
-                    0.
-                } else {
-                    f32::NEG_INFINITY
-                }
             })?;
             self.hidden.fill_with([n, h], |dst| {
                 self.embedding.gather_rows_into(chunk, dst).map(|_| ())
@@ -321,7 +309,6 @@ impl Model {
                         self.query.bind(&self.q),
                         self.key.bind(&b.keys),
                         self.value.bind(&b.values),
-                        self.mask_slot.bind(&self.mask),
                     ],
                     [b.output.bind(&mut self.next)],
                 )?;

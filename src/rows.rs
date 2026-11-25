@@ -1096,7 +1096,16 @@ impl PreparedRows {
                     size.rank = 1;
                     size.shape[0] = size.rows;
                     size.strides[0] = 1;
-                    if let Some(layouts) = &g.layouts {
+                    if let Some(q) = g.causal_queries {
+                        let queries = resolve(q)? as u32;
+                        if size.width < queries {
+                            return Err(Error::Invalid(
+                                "causal mask needs at least as many keys as queries",
+                            ));
+                        }
+                        size.rank = 2;
+                        size.shape[..2].copy_from_slice(&[queries, size.width]);
+                    } else if let Some(layouts) = &g.layouts {
                         size.rank = g.out.len() as u32;
                         for (s, &d) in size.shape.iter_mut().zip(g.out.iter()) {
                             *s = resolve(d)? as u32;
@@ -1418,7 +1427,7 @@ impl Stage {
                 if run.width != 0 {
                     point.width = run.width as usize;
                 }
-                point.scalar(input, out, |a| read(a.slot));
+                point.scalar(input, out, run.shape[0] as usize, |a| read(a.slot));
             }
             Self::Indexed(w, s) => {
                 s.scalar(w, elements(input), elements(read(s.ids)), elements_mut(out))?

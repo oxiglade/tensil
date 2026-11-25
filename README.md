@@ -27,6 +27,8 @@ Binary operations broadcast to the left operand’s rank. If the right operand h
 
 `Tensor::matmul` contracts the last left axis with the penultimate right axis. It broadcasts singleton batch axes and reads a directly permuted operand through its strides. Reshape vectors to matrices first. For a shorter left operand, reshape it with leading ones. If an operand needs both a reshape and a permutation, reshape first when the layout allows it: reshaping a permuted cache can force a full cache copy on every run. The same prepared plan and device give repeatable FP32 results; accumulation order may differ between implementations.
 
+`scores.mask_causal()?` takes the last two axes as queries and keys and requires at least as many keys as queries. It aligns their ends and replaces future scores with −∞, even if the original score was NaN. A general additive mask still uses ordinary addition. Neither mask skips terms in the following `P @ V`: a zero probability times NaN or infinity contributes NaN to that output column.
+
 Host arithmetic on `TensorView` and free functions on slices is frozen. Use `Tensor` for new model arithmetic. Existing eager CPU callers can still borrow host slices directly:
 
 ```rust

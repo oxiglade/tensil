@@ -33,7 +33,7 @@ __device__ float remainder_floor(float a, float b) {
 
 extern "C" __global__ void pointwise(
     const void *x, void *y, const void *b, const void *c,
-    uint32_t count, uint32_t width, uint32_t op,
+    uint32_t count, uint32_t width, uint32_t queries, uint32_t op,
     uint32_t br, uint32_t bc, uint32_t cr, uint32_t cc,
     float p, float q, float r, float t
 ) {
@@ -166,6 +166,7 @@ extern "C" __global__ void pointwise(
             case 42: z = a > 0.0f ? q * a * a + r * a
                                    : (expm1f(extreme(a, t, false)) - a) * p + r * a; break;
             case 43: z = a * p; break;
+            case 44: z = col <= width - queries + row % queries ? a : -INFINITY; break;
         }
     }
     write(y, i, z);

@@ -1261,6 +1261,121 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     Ok(())
 }
 
+fn causal_attention(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let q = Dim::dynamic(1..=3)?;
+    let k = Dim::dynamic(1..=3)?;
+    let query = Input::new((q, 1, 2, 128))?;
+    let key = Input::new((k, 1, 1, 128))?;
+    let value = Input::new((k, 1, 1, 128))?;
+    let qt = Tensor::input(&query).permute([1, 2, 0, 3])?;
+    let kt = Tensor::input(&key).permute([1, 2, 3, 0])?;
+    let vt = Tensor::input(&value).permute([1, 2, 0, 3])?;
+    let scores = &qt.matmul(&kt)? * 0.25;
+    let p = scores.mask_causal()?.softmax(3)?;
+    let y = p.matmul(&vt)?;
+    let mut ws = device.workspace()?;
+    let mut qb = query.reserve(device)?;
+    let mut kb = key.reserve(device)?;
+    let mut vb = value.reserve(device)?;
+    for request_p in [true, false] {
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&y);
+        let prob = request_p.then(|| outputs.request(&p));
+        let plan = outputs.prepare(&mut ws)?;
+        let mut result = y.reserve(device)?;
+        let mut probs = prob.as_ref().map(|p| p.reserve(device)).transpose()?;
+        let before = ALLOCS.get();
+        for (rows, keys, last_key) in [
+            (2, 3, 0.),
+            (2, 2, 0.),
+            (1, 3, 0.),
+            (2, 3, f32::NAN),
+            (2, 3, f32::INFINITY),
+        ] {
+            qb.fill([rows, 1, 2, 128], |i| if i % 128 == 0 { 1. } else { 0. })?;
+            kb.fill([keys, 1, 1, 128], |i| if i == 256 { last_key } else { 0. })?;
+            vb.fill([keys, 1, 1, 128], |i| match i / 128 {
+                0 => 3.,
+                1 => 9.,
+                _ => [24., f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 4],
+            })?;
+            let args = [query.bind(&qb), key.bind(&kb), value.bind(&vb)];
+            if let (Some(prob), Some(buf)) = (&prob, &mut probs) {
+                plan.run(&mut ws, args, [y.bind(&mut result), prob.bind(buf)])?;
+                if keys == 2 {
+                    assert_eq!(buf.read()?, &[1., 0., 0.5, 0.5, 1., 0., 0.5, 0.5]);
+                } else if rows == 2 {
+                    for head in buf.read()?.as_chunks::<6>().0 {
+                        assert_eq!(&head[..3], &[0.5, 0.5, 0.]);
+                    }
+                }
+            } else {
+                plan.run(&mut ws, args, [y.bind(&mut result)])?;
+            }
+            assert_eq!(result.shape(), Some([1, 2, rows, 128]));
+            for head in result.read()?.chunks_exact(rows * 128) {
+                if keys == 2 {
+                    assert!(head[..128].iter().all(|&v| v == 3.));
+                    assert!(head[128..].iter().all(|&v| v == 6.));
+                    continue;
+                }
+                if rows == 2 {
+                    assert_eq!(head[0], 6.);
+                    assert!(head[1..4].iter().all(|v| v.is_nan()));
+                }
+                let last = &head[(rows - 1) * 128..];
+                if last_key.is_finite() {
+                    assert!((last[0] - 12.).abs() < 2e-6);
+                    assert!(last[1].is_nan());
+                    assert_eq!(&last[2..4], &[f32::INFINITY, f32::NEG_INFINITY]);
+                } else {
+                    assert!(last.iter().all(|v| v.is_nan()));
+                }
+            }
+        }
+        qb.fill([3, 1, 2, 128], |_| 1.)?;
+        kb.fill([2, 1, 1, 128], |_| 0.)?;
+        vb.fill([2, 1, 1, 128], |_| 2.)?;
+        if let (Some(prob), Some(buf)) = (&prob, &mut probs) {
+            let err = plan.run(
+                &mut ws,
+                [query.bind(&qb), key.bind(&kb), value.bind(&vb)],
+                [y.bind(&mut result), prob.bind(buf)],
+            );
+            assert!(matches!(
+                err,
+                Err(Error::Invalid(
+                    "causal mask needs at least as many keys as queries"
+                ))
+            ));
+            assert_eq!(buf.shape(), Some([1, 2, 2, 3]));
+            assert_eq!(&buf.read()?[..3], &[0.5, 0.5, 0.]);
+            assert_eq!(result.shape(), Some([1, 2, 2, 128]));
+            assert_eq!(result.read()?[0], 6.);
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    assert!(Tensor::input(&Input::new([2])?).mask_causal().is_err());
+    assert!(Tensor::input(&Input::new([3, 2])?).mask_causal().is_err());
+    Ok(())
+}
+
+#[test]
+fn causal_mask_preserves_dense_value_product() -> Result<(), Error> {
+    causal_attention(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    causal_attention(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_causal_mask_preserves_dense_value_product() -> Result<(), Error> {
+    causal_attention(tensil::Device::Cuda)
+}
+
 fn cache_rows(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Dim, Input, Outputs, Tensor};
     let slot = Input::new((Dim::dynamic(1..=4)?, 2))?;
