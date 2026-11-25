@@ -12,6 +12,7 @@ mod indexed;
 mod metal;
 mod packed_int;
 mod row_ops;
+mod storage;
 mod tensor;
 mod unary;
 pub use attention::{scaled_dot_product_attention_into, CausalAttention};
@@ -22,7 +23,8 @@ pub use packed_int::PackedInt;
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
-pub use tensor::{dot, Comparison, Tensor};
+pub use storage::{Element, IoBuffer, Materialize, Workspace};
+pub use tensor::{dot, Comparison, Layout, Tensor};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
 

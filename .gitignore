@@ -44,6 +44,8 @@ weights/
 *.ckpt
 *.pth
 *.pt
+*.bf16
+*.weight
 *.f32
 *.u32
 *.npz

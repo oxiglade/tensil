@@ -1,9 +1,28 @@
-use super::{Error, Linear, Result, Weights};
+use super::{Element, Error, Linear, Result, Weights};
 use std::{ffi::c_void, ptr::NonNull, slice};
 
 unsafe extern "C" {
-    fn tensil_metal_buffer(bytes: usize, contents: *mut *mut f32) -> *mut c_void;
+    fn tensil_metal_buffer(bytes: usize, contents: *mut *mut c_void) -> *mut c_void;
     fn tensil_metal_drop_buffer(buffer: *mut c_void);
+    fn tensil_metal_workspace_new() -> *mut c_void;
+    fn tensil_metal_workspace_drop(workspace: *mut c_void);
+    fn tensil_metal_copy_prepare(
+        rank: u32,
+        shape: *const u32,
+        strides: *const i64,
+        offset: u64,
+        input_dtype: u32,
+        output_dtype: u32,
+        numeric: u32,
+    ) -> *mut c_void;
+    fn tensil_metal_copy_drop(plan: *mut c_void);
+    fn tensil_metal_copy_run(
+        plan: *mut c_void,
+        workspace: *mut c_void,
+        input: *mut c_void,
+        output: *mut c_void,
+        n: u32,
+    ) -> bool;
     fn tensil_metal_prepare(
         weights: *const c_void,
         scales: *const c_void,
@@ -42,35 +61,111 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-pub(super) struct Buffer {
+pub(super) struct Buffer<T = f32> {
     handle: NonNull<c_void>,
-    rows: *mut f32,
+    rows: *mut T,
     cap: usize,
 }
 
 // SAFETY: This owns a unique retain on the buffer. CPU writes require an exclusive
 // borrow, and each dispatch waits for GPU access to finish before releasing its borrows.
-unsafe impl Send for Buffer {}
+unsafe impl<T: Element> Send for Buffer<T> {}
 
-impl Buffer {
+impl<T: Element> Buffer<T> {
     pub(super) fn new(cap: usize) -> Result<Self> {
         let mut rows = std::ptr::null_mut();
-        let handle = unsafe { tensil_metal_buffer(cap * size_of::<f32>(), &mut rows) };
+        let handle = unsafe { tensil_metal_buffer((cap * size_of::<T>()).max(1), &mut rows) };
         let handle =
             NonNull::new(handle).ok_or(Error::Device("could not allocate shared Metal buffer"))?;
-        Ok(Self { handle, rows, cap })
+        Ok(Self {
+            handle,
+            rows: rows.cast(),
+            cap,
+        })
     }
-    pub(super) fn as_slice(&self) -> &[f32] {
+    pub(super) fn as_slice(&self) -> &[T] {
         unsafe { slice::from_raw_parts(self.rows, self.cap) }
     }
-    pub(super) fn as_mut_slice(&mut self) -> &mut [f32] {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
         unsafe { slice::from_raw_parts_mut(self.rows, self.cap) }
     }
 }
 
-impl Drop for Buffer {
+impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         unsafe { tensil_metal_drop_buffer(self.handle.as_ptr()) }
+    }
+}
+
+pub(super) struct Workspace(NonNull<c_void>);
+// SAFETY: Exclusive ownership of the queue moves with the workspace; runs fence before return.
+unsafe impl Send for Workspace {}
+
+impl Workspace {
+    pub(super) fn new() -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_workspace_new() })
+            .map(Self)
+            .ok_or(Error::Device("could not create Metal queue"))
+    }
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_workspace_drop(self.0.as_ptr()) }
+    }
+}
+
+pub(super) struct CopyPlan(NonNull<c_void>);
+// SAFETY: The plan owns immutable GPU metadata; no in-flight command outlives a run.
+unsafe impl Send for CopyPlan {}
+
+impl CopyPlan {
+    pub(super) fn new<const R: usize>(
+        shape: &[u32; R],
+        strides: &[i64; R],
+        offset: u64,
+        input: u32,
+        output: u32,
+        numeric: u32,
+    ) -> Result<Self> {
+        NonNull::new(unsafe {
+            tensil_metal_copy_prepare(
+                shape.len() as u32,
+                shape.as_ptr(),
+                strides.as_ptr(),
+                offset,
+                input,
+                output,
+                numeric,
+            )
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal materialization"))
+    }
+    pub(super) fn run<T, U>(
+        &self,
+        ws: &mut Workspace,
+        x: &Buffer<T>,
+        out: &mut Buffer<U>,
+        n: u32,
+    ) -> Result<()> {
+        if unsafe {
+            tensil_metal_copy_run(
+                self.0.as_ptr(),
+                ws.0.as_ptr(),
+                x.handle.as_ptr(),
+                out.handle.as_ptr(),
+                n,
+            )
+        } {
+            Ok(())
+        } else {
+            Err(Error::Device("Metal materialization failed"))
+        }
+    }
+}
+impl Drop for CopyPlan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_copy_drop(self.0.as_ptr()) }
     }
 }
 
