@@ -189,6 +189,119 @@ fn cuda_materializations() -> Result<(), Error> {
     materializations(tensil::Device::Cuda)
 }
 
+fn projection_chain(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Layout, Linear};
+    let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
+    let slot = weights.input(1..=5);
+    let mut ws = device.workspace()?;
+    let mut project = device.prepare_projection(&weights.forward(&slot))?;
+    let reverse = device.prepare_copy(Layout::contiguous([5, 3])?.slice(1, 2, 3, -1)?)?;
+    let cast = device.prepare_cast(Layout::contiguous([5, 2])?)?;
+    let transposed = device.prepare_copy(Layout::contiguous([5, 3])?.transpose())?;
+    let mut host = device.reserve_io::<f32>(15)?;
+    let mut input = device.reserve_io(15)?;
+    let mut result = device.reserve_io(10)?;
+    let mut output = device.reserve_io::<i32>(10)?;
+    let before = ALLOCS.get();
+    for n in [3, 1, 5, 2] {
+        host.fill_with(3 * n, |dst| {
+            for (i, row) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *row = [i as f32 + 1., 2., n as f32];
+            }
+            Ok(())
+        })?;
+        reverse.run_active_rows_into(&mut ws, &host, &mut input)?;
+        project.run_into(&mut ws, slot.bind_io(&input)?, &mut result)?;
+        cast.run_active_rows_into(&mut ws, &result, &mut output)?;
+        let values = output.read()?;
+        assert_eq!(values.len(), n * 2);
+        for (i, &row) in values.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(
+                row,
+                [2 * n as i32 - 5 + i as i32, n as i32 + 7 + 3 * i as i32]
+            );
+        }
+    }
+    host.fill(4, |_| 0.)?;
+    assert!(slot.bind_io(&host).is_err());
+    assert!(reverse
+        .run_active_rows_into(&mut ws, &host, &mut input)
+        .is_err());
+    assert!(transposed
+        .run_active_rows_into(&mut ws, &host, &mut input)
+        .is_err());
+    assert_eq!(input.read()?, [2., 2., 1., 2., 2., 2.]);
+    assert!(host
+        .fill_with(3, |dst| {
+            dst[1] = 17.;
+            Err(Error::Invalid("producer"))
+        })
+        .is_err());
+    reverse.run_active_rows_into(&mut ws, &host, &mut input)?;
+    assert!(input.read()?.is_empty());
+    assert_eq!(ALLOCS.get(), before);
+    cast_matrix(device)
+}
+
+fn cast_matrix(device: tensil::Device) -> Result<(), Error> {
+    let mut ws = device.workspace()?;
+    macro_rules! check_source {
+        ($values:expr) => {{
+            let values = $values;
+            let mut src = device.reserve_io(values.len())?;
+            src.fill(values.len(), |i| values[i])?;
+            macro_rules! check_dest {
+                ($ty:ty) => {{
+                    let mut dst = device.reserve_io::<$ty>(values.len())?;
+                    let plan = device.prepare_cast(tensil::Layout::contiguous([values.len()])?)?;
+                    let before = ALLOCS.get();
+                    plan.run_into(&mut ws, &src, &mut dst)?;
+                    for (&got, value) in dst.read()?.iter().zip(values) {
+                        assert_eq!(got.to_ne_bytes(), (value as $ty).to_ne_bytes());
+                    }
+                    assert_eq!(ALLOCS.get(), before);
+                }};
+            }
+            check_dest!(f32);
+            check_dest!(u32);
+            check_dest!(i32);
+            check_dest!(u16);
+            check_dest!(u8);
+        }};
+    }
+    check_source!([
+        f32::from_bits(0x7fa1_1234),
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        -0.,
+        -1.75,
+        1.75,
+        65536.,
+        2147483648.,
+        4294967296.
+    ]);
+    check_source!([0u32, 255, 256, 65535, 65536, 16777217, 1 << 31, u32::MAX]);
+    check_source!([i32::MIN, -16777217, -257, -1, 0, 65536, i32::MAX]);
+    check_source!([0u16, 255, 256, 32769, 65535]);
+    check_source!([0u8, 1, 127, 128, 255]);
+    Ok(())
+}
+
+#[test]
+fn resident_projections_and_casts() -> Result<(), Error> {
+    projection_chain(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    projection_chain(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_resident_projections_and_casts() -> Result<(), Error> {
+    projection_chain(tensil::Device::Cuda)
+}
+
 #[test]
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;
