@@ -519,12 +519,14 @@ impl PreparedRows {
         }
         let graph::Schedule {
             constants,
+            #[cfg(tensil_metal)]
+            prefill,
             geometry,
             steps,
             scratch,
             outputs,
             equal_rows,
-        } = Value::schedule(outputs, &inputs, limit)?;
+        } = Value::schedule(outputs, &inputs, limit, &ws.0)?;
         let input_dim = |d: &Dim| {
             !d.is_dynamic()
                 || inputs
@@ -637,7 +639,7 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Metal(metal::Batch::new(stages?, payloads)?)
+                Batch::Metal(metal::Batch::new(stages?, payloads, prefill)?)
             }
             #[cfg(tensil_cuda)]
             Queue::Cuda(_) => {

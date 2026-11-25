@@ -1,0 +1,176 @@
+#![cfg(all(feature = "metal", target_os = "macos"))]
+
+use tensil::{Device, Dim, Input, Outputs, Tensor};
+
+#[test]
+fn softmax_partition() -> Result<(), tensil::Error> {
+    for device in [Device::Scalar, Device::Metal] {
+        let mut ws = device.workspace()?;
+        for (n, limit, partition) in [
+            (8, usize::MAX, 0),
+            (8, usize::MAX, 1),
+            (8, usize::MAX, 2),
+            (7, 14728, 0),
+            (8, 16896, 0),
+            (512, 6291456, 0),
+        ] {
+            let x = Input::new((n, 256))?;
+            let key = Input::new((n, 128))?;
+            let value = Input::new((n, 128))?;
+            let mut outputs = Outputs::new();
+            let (k, ko) = Tensor::input(&key).append_rows(n.into(), &mut outputs)?;
+            let (v, vo) = Tensor::input(&value).append_rows(n.into(), &mut outputs)?;
+            let q = (&Tensor::input(&x) * 0.75)
+                .reshape((n, 1, 2, 128))?
+                .permute([1, 2, 0, 3])?;
+            let k = k.reshape((n, 1, 1, 128))?.permute([1, 2, 3, 0])?;
+            let v = v.reshape((n, 1, 1, 128))?.permute([1, 2, 0, 3])?;
+            let masked = (&q.matmul(&k)? * 0.125).mask_causal()?;
+            let p = match partition {
+                1 => masked
+                    .reshape((1, 2, 1, 64))?
+                    .softmax(3)?
+                    .reshape((1, 2, 8, 8))?,
+                2 => masked.softmax(2)?,
+                _ => masked.softmax(3)?,
+            };
+            let yo = outputs.request(&p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((n, 256))?);
+            let plan = outputs.prepare_with_limit(&mut ws, limit)?;
+            if n != 8 {
+                continue;
+            }
+            let (mut qb, mut kb, mut vb) = (
+                x.reserve(device)?,
+                key.reserve(device)?,
+                value.reserve(device)?,
+            );
+            qb.fill([8, 256], |_| 0.)?;
+            kb.fill([8, 128], |_| 0.)?;
+            vb.fill([8, 128], |_| 1.)?;
+            let (mut kc, mut vc, mut y) = (
+                ko.reserve(device)?,
+                vo.reserve(device)?,
+                yo.reserve(device)?,
+            );
+            plan.run(
+                &mut ws,
+                [x.bind(&qb), key.bind(&kb), value.bind(&vb)],
+                [ko.bind(&mut kc), vo.bind(&mut vc), yo.bind(&mut y)],
+            )?;
+            for (r, row) in y.read()?.as_chunks::<256>().0.iter().enumerate() {
+                let expected = match partition {
+                    1 => (r + 1) as f32 / 36.,
+                    2 => (0..=r).map(|c| 1. / (8 - c) as f32).sum(),
+                    _ => 1.,
+                };
+                assert!(row.iter().all(|&x| (x - expected).abs() < 1e-6));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
+    let rows = Dim::dynamic(1..=8)?;
+    let keys = Dim::dynamic(1..=17)?;
+    let x = Input::new((rows, 256))?;
+    let key = Input::new((rows, 128))?;
+    let value = Input::new((rows, 128))?;
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let mut run = |scale: f32, observe: bool| -> Result<Vec<f32>, tensil::Error> {
+        let mut outputs = Outputs::new();
+        let (k, ko) = Tensor::input(&key).append_rows(keys, &mut outputs)?;
+        let (v, vo) = Tensor::input(&value).append_rows(keys, &mut outputs)?;
+        let q = (&Tensor::input(&x) * 1.)
+            .reshape((rows, 1, 2, 128))?
+            .permute([1, 2, 0, 3])?;
+        let k = k.reshape((keys, 1, 1, 128))?.permute([1, 2, 3, 0])?;
+        let v = v.reshape((keys, 1, 1, 128))?.permute([1, 2, 0, 3])?;
+        let p = (&q.matmul(&k)? * scale).mask_causal()?.softmax(3)?;
+        let y = p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((rows, 256))?;
+        let yo = outputs.request(&y);
+        let po = observe.then(|| outputs.request(&p));
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut qb, mut kb, mut vb) = (
+            x.reserve(device)?,
+            key.reserve(device)?,
+            value.reserve(device)?,
+        );
+        let (mut kc, mut vc, mut yb) = (
+            ko.reserve(device)?,
+            vo.reserve(device)?,
+            yo.reserve(device)?,
+        );
+        let mut pb = po.as_ref().map(|p| p.reserve(device)).transpose()?;
+        let mut result = Vec::new();
+        let mut cursor = 0;
+        for n in [8, 8, 1] {
+            let sample = |i: usize, salt| ((i * 37 + salt) % 251) as f32 / 257. - 0.48;
+            qb.fill([n, 256], |i| sample(cursor * 256 + i, 21))?;
+            kb.fill([n, 128], |i| sample(cursor * 128 + i, 17))?;
+            vb.fill([n, 128], |i| {
+                if cursor * 128 + i == 7 * 128 + 127 {
+                    f32::INFINITY
+                } else {
+                    sample(cursor * 128 + i, 93)
+                }
+            })?;
+            if scale.is_subnormal() {
+                qb.fill([n, 256], |i| f32::from(i % 128 == 0))?;
+                kb.fill([n, 128], |i| {
+                    if cursor == 0 && i == 0 {
+                        f32::from_bits(0x7f000000)
+                    } else {
+                        0.
+                    }
+                })?;
+                vb.fill([n, 128], |i| f32::from(cursor == 0 && i < 128))?;
+            }
+            let args = [x.bind(&qb), key.bind(&kb), value.bind(&vb)];
+            let [k, v, y] = [ko.bind(&mut kc), vo.bind(&mut vc), yo.bind(&mut yb)];
+            if let (Some(po), Some(pb)) = (&po, &mut pb) {
+                plan.run(&mut ws, args, [k, v, y, po.bind(pb)])?;
+                let width = cursor + n;
+                for (r, p) in pb.read()?.chunks_exact(width).enumerate() {
+                    assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-5);
+                    assert!(p[cursor + r % n + 1..].iter().all(|&x| x == 0.));
+                }
+            } else {
+                plan.run(&mut ws, args, [k, v, y])?;
+            }
+            cursor += n;
+            assert_eq!(
+                (kc.read()?.len(), vc.read()?.len()),
+                (cursor * 128, cursor * 128)
+            );
+            result.extend_from_slice(yb.read()?);
+        }
+        Ok(result)
+    };
+    for scale in [0.125, f32::from_bits(0x00400000)] {
+        let actual = run(scale, false)?;
+        let reference = run(scale, true)?;
+        assert_eq!(actual.len(), 17 * 256);
+        for (i, (&a, &b)) in actual.iter().zip(&reference).enumerate() {
+            let r = i / 256;
+            if scale.is_subnormal() {
+                let expected = 1f32.exp() / (1f32.exp() + r as f32);
+                assert!(
+                    (a - expected).abs() < 1e-5 && (b - expected).abs() < 1e-5,
+                    "row {r}: {a}/{b} vs {expected}"
+                );
+            } else if i % 128 == 127 {
+                if r < 7 {
+                    assert!(a.is_nan() && b.is_nan());
+                } else {
+                    assert_eq!((a, b), (f32::INFINITY, f32::INFINITY));
+                }
+            } else {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+    }
+    Ok(())
+}

@@ -57,7 +57,11 @@ unsafe extern "C" {
         constants: *const NonNull<c_void>,
         constants_len: usize,
         index_error: *mut c_void,
+        prefill: *const Prefill,
+        prefill_len: usize,
+        prefill_pipeline: *mut c_void,
     ) -> bool;
+    fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
@@ -420,6 +424,18 @@ struct StageDesc {
     dst: u32,
 }
 
+#[repr(C)]
+pub(super) struct Prefill {
+    pub first: u32,
+    pub end: u32,
+    pub q: u32,
+    pub k: u32,
+    pub v: u32,
+    pub heads: u32,
+    pub groups: u32,
+    pub scale: f32,
+}
+
 pub(super) enum Stage {
     Copy(CopyPlan, u32),
     Append,
@@ -609,6 +625,8 @@ pub(super) struct Batch {
     _stages: Vec<(Stage, u32, u32)>,
     constant_handles: Vec<NonNull<c_void>>,
     _constants: Vec<Buffer<u8>>,
+    prefill: Vec<Prefill>,
+    prefill_pipeline: Option<NonNull<c_void>>,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -620,7 +638,13 @@ impl Batch {
     pub(super) fn new<'a>(
         stages: Vec<(Stage, u32, u32)>,
         data: impl Iterator<Item = &'a [u8]>,
+        prefill: Vec<Prefill>,
     ) -> Result<Self> {
+        let prefill_pipeline = if prefill.is_empty() {
+            None
+        } else {
+            NonNull::new(unsafe { tensil_metal_prefill_pipeline() })
+        };
         let constants = data
             .map(|bytes| {
                 let mut buffer = Buffer::new(bytes.len())?;
@@ -661,6 +685,8 @@ impl Batch {
             _stages: stages,
             constant_handles: constants.iter().map(Buffer::handle).collect(),
             _constants: constants,
+            prefill,
+            prefill_pipeline,
         })
     }
 
@@ -706,6 +732,10 @@ impl Batch {
                 self.constant_handles.as_ptr(),
                 self.constant_handles.len(),
                 index_error,
+                self.prefill.as_ptr(),
+                self.prefill.len(),
+                self.prefill_pipeline
+                    .map_or(std::ptr::null_mut(), NonNull::as_ptr),
             )
         } {
             if error_word.is_some_and(|word| word.as_slice()[0] != 0) {

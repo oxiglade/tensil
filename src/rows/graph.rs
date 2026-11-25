@@ -74,6 +74,8 @@ enum Source {
 
 pub(super) struct Schedule {
     pub steps: Vec<Step>,
+    #[cfg(tensil_metal)]
+    pub prefill: Vec<crate::metal::Prefill>,
     pub constants: Vec<Arc<dyn ConstantData>>,
     pub geometry: Vec<Extent<Arc<Geometry>>>,
     pub scratch: Vec<usize>,
@@ -124,7 +126,12 @@ impl Value {
         }
     }
 
-    pub fn schedule(outputs: &[Self], inputs: &[(Input, u32)], limit: usize) -> Result<Schedule> {
+    pub fn schedule(
+        outputs: &[Self],
+        inputs: &[(Input, u32)],
+        limit: usize,
+        _queue: &super::Queue,
+    ) -> Result<Schedule> {
         let n = inputs.len();
         let mut constants = Vec::new();
         let mut stages = Vec::new();
@@ -181,6 +188,107 @@ impl Value {
                 Source::Leaf(_) => Err(Error::Invalid("empty row program")),
             })
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(tensil_metal)]
+        let mut prefill = Vec::new();
+        #[cfg(tensil_metal)]
+        for end in 9..stages.len() {
+            if !matches!(_queue, super::Queue::Metal(_)) {
+                break;
+            }
+            use super::{shape::Layouts, Reduction};
+            use crate::{pointwise::Op, Binary, Reduce, Unary};
+            use Source::Stage as S;
+            let first = end - 9;
+            let group = &stages[first..=end];
+            let [(Stage::Matmul(_), [Some(q), Some(k), None], Some(qk)), (Stage::Point(scale), [Some(S(a)), None, None], _), (Stage::Point(mask), [Some(S(b)), None, None], Some(causal)), (
+                Stage::Reduce(_, Reduction::Float(Reduce::Maximum)),
+                [Some(S(c)), None, None],
+                Some(maximum),
+            ), (Stage::Point(sub), [Some(S(d)), Some(S(e)), None], Some(subtract)), (Stage::Point(exp), [Some(S(f)), None, None], _), (
+                Stage::Reduce(_, Reduction::Float(Reduce::Sum)),
+                [Some(S(g)), None, None],
+                Some(sum),
+            ), (Stage::Point(div), [Some(S(h)), Some(S(j)), None], Some(divide)), (Stage::Matmul(_), [Some(S(l)), Some(v), None], Some(pv)), (Stage::View(4), [Some(S(m)), None, None], Some(y))] =
+                group
+            else {
+                continue;
+            };
+            let Op::Scale(scale) = scale.op else { continue };
+            if !scale.is_normal()
+                || scale <= 0.
+                || !matches!(mask.op, Op::MaskCausal)
+                || !matches!(sub.op, Op::Binary(Binary::Sub))
+                || !matches!(exp.op, Op::Unary(Unary::Exp))
+                || !matches!(div.op, Op::Binary(Binary::Div))
+                || [*a, *b, *c, *d, *e, *f, *g, *h, *j, *l, *m]
+                    != [0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8].map(|i| first + i)
+                || (first..end).any(|i| last[i] > end || roots.contains(&i))
+            {
+                continue;
+            }
+            let (S(q), S(k), S(v)) = (*q, *k, *v) else {
+                continue;
+            };
+            if [q, k, v].into_iter().any(|i| i >= first) {
+                continue;
+            }
+            let (Stage::Append(ka, _), _, _) = stages[k] else {
+                continue;
+            };
+            let (Stage::Append(va, _), _, _) = stages[v] else {
+                continue;
+            };
+            let [heads, groups, queries, keys] = &*qk.out else {
+                continue;
+            };
+            let w = Dim::from(128);
+            let one = Dim::from(1);
+            let (
+                Some(Layouts::Matmul((qs, qa), (ks, ka_axes))),
+                Some(Layouts::Matmul((ps, pa), (vs, va_axes))),
+                Some(Layouts::View((ys, ya))),
+            ) = (&qk.layouts, &pv.layouts, &y.layouts)
+            else {
+                continue;
+            };
+            let heads_count = heads.max();
+            let groups_count = groups.max();
+            let broadcast_group = if *groups == one { 2 } else { usize::MAX };
+            if heads.is_dynamic()
+                || groups.is_dynamic()
+                || heads_count > 32
+                || groups_count > 32
+                || queries.min().div_ceil(8) > queries.max() / 8
+                || keys.max() > 513
+                || qk.width.as_ref() != [w]
+                || pv.width.as_ref() != [*keys]
+                || causal.causal_queries != Some(*queries)
+                || causal.width.as_ref() != [*keys]
+                || [maximum, subtract, sum, divide].into_iter().any(|g| {
+                    g.rows.as_ref() != [*heads, *groups, *queries] || g.width.as_ref() != [*keys]
+                })
+                || [sub, div].into_iter().any(|p| (p.b.row, p.b.col) != (1, 0))
+                || [ka, va].into_iter().any(|a| {
+                    a.chunk != *queries || a.prefix != *keys || a.columns != heads_count * 128
+                })
+                || qs.as_ref() != [*queries, *heads, *groups, w]
+                || qa.as_ref() != [1, 2, 0, 3]
+                || ks.as_ref() != [*keys, *heads, one, w]
+                || ka_axes.as_ref() != [1, broadcast_group, 3, 0]
+                || ps.as_ref() != qk.out.as_ref()
+                || pa.as_ref() != [0, 1, 2, 3]
+                || vs.as_ref() != [*keys, *heads, one, w]
+                || va_axes.as_ref() != [1, broadcast_group, 0, 3]
+                || ys.as_ref() != [*heads, *groups, *queries, w]
+                || ya.as_ref() != [2, 0, 1, 3]
+            {
+                continue;
+            }
+            for i in [q, k, v] {
+                last[i] = last[i].max(end);
+            }
+            prefill.push((first, end, q, k, v, heads_count, groups_count, scale));
+        }
         let leaves = n + constants.len();
         if leaves
             .checked_add(stages.len())
@@ -268,6 +376,10 @@ impl Value {
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Invalid("row scratch too large"))?;
         if bytes > limit {
+            #[cfg(tensil_metal)]
+            if !prefill.is_empty() {
+                return Self::schedule(outputs, inputs, limit, &super::Queue::Scalar);
+            }
             return Err(Error::Capacity {
                 needed: bytes,
                 available: limit,
@@ -288,6 +400,22 @@ impl Value {
             .collect();
         Ok(Schedule {
             steps,
+            #[cfg(tensil_metal)]
+            prefill: prefill
+                .into_iter()
+                .map(
+                    |(first, end, q, k, v, heads, groups, scale)| crate::metal::Prefill {
+                        first: first as u32,
+                        end: end as u32,
+                        q: locations[q],
+                        k: locations[k],
+                        v: locations[v],
+                        heads: heads as u32,
+                        groups: groups as u32,
+                        scale,
+                    },
+                )
+                .collect(),
             constants,
             geometry,
             scratch,
