@@ -6,11 +6,15 @@ include!("cuda/api.rs");
 cuda_api! {
     upload_bytes = "cuMemcpyHtoD_v2"(DevPtr, *const c_void, usize);
     download_bytes = "cuMemcpyDtoH_v2"(Handle, DevPtr, usize);
+    clear_word = "cuMemsetD32Async"(DevPtr, c_uint, usize, Handle);
+    download_async = "cuMemcpyDtoHAsync_v2"(Handle, DevPtr, usize, Handle);
 }
 
+mod index;
 mod pointwise;
 mod scan;
 mod storage;
+pub(super) use index::IndexPlan;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
@@ -134,6 +138,7 @@ pub(super) enum BatchStep {
     Projection(Plan),
     Point(PointPlan),
     Scan(ScanPlan),
+    Index(IndexPlan),
 }
 
 pub(super) fn run_batch(
@@ -148,7 +153,25 @@ pub(super) fn run_batch(
         return Err(Error::Invalid("empty CUDA batch"));
     }
     let _current = ws.context.push()?;
+    let status = if steps
+        .iter()
+        .any(|(step, _, _)| matches!(step, BatchStep::Index(_)))
+    {
+        Some(
+            ws.index_status
+                .as_ref()
+                .ok_or(Error::Invalid("CUDA index status not reserved"))?,
+        )
+    } else {
+        None
+    };
     let result = (|| {
+        if let Some(status) = status {
+            check(
+                unsafe { (ws.context.api.clear_word)(status.device.ptr, 0, 1, ws.stream) },
+                "cuMemsetD32Async index status",
+            )?;
+        }
         for (step, src, dst) in steps {
             let (before, after, dst) = if *dst == u32::MAX {
                 (&scratch[..], &scratch[0..0], &mut *output)
@@ -192,13 +215,35 @@ pub(super) fn run_batch(
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
+                    BatchStep::Index(plan) => {
+                        plan.enqueue(ws, src, dst, rows, resolve, status.unwrap().device.ptr)?
+                    }
                 }
             }
+        }
+        if let Some(status) = status {
+            check(
+                unsafe {
+                    (ws.context.api.download_async)(
+                        status.host,
+                        status.device.ptr,
+                        size_of::<u32>(),
+                        ws.stream,
+                    )
+                },
+                "cuMemcpyDtoHAsync index status",
+            )?;
         }
         Ok(())
     })();
     ws.drain();
-    result
+    result?;
+    if let Some(status) = status {
+        if unsafe { *status.host.cast::<u32>() } != 0 {
+            return Err(Error::Invalid("row index out of bounds"));
+        }
+    }
+    Ok(())
 }
 
 impl Plan {

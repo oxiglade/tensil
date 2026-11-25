@@ -140,6 +140,9 @@ impl Value {
             if let Stage::Point(p) = &mut stage {
                 p.b.slot = b;
                 p.c.slot = c;
+            } else if let Stage::Index(spec) = &mut stage {
+                spec.b = b;
+                spec.c = c;
             }
             steps.push((stage, src, dst));
             locations.push(dst);

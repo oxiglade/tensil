@@ -18,6 +18,26 @@ __device__ float scan_combine(uint32_t op, float a, float b) {
     }
 }
 
+__device__ bool order_before(const float *x, uint32_t i, uint32_t j, bool descending) {
+    float a = x[i], b = x[j];
+    bool an = isnan(a), bn = isnan(b);
+    if (an != bn) return !an;
+    if (!an && a != b) return descending ? a > b : a < b;
+    return i < j;
+}
+
+__device__ void order_sift(const float *x, uint32_t *indices, uint64_t root,
+                           uint64_t size, bool descending) {
+    uint32_t value = indices[root];
+    for (uint64_t child = 2 * root + 1; child < size; child = 2 * root + 1) {
+        if (child + 1 < size && order_before(x, indices[child], indices[child + 1], descending)) ++child;
+        if (!order_before(x, value, indices[child], descending)) break;
+        indices[root] = indices[child];
+        root = child;
+    }
+    indices[root] = value;
+}
+
 extern "C" __global__ void row_scan(const void *input, void *output, uint32_t rows, uint32_t width,
                                     uint32_t op, uint32_t reverse, uint32_t mode) {
     uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -25,6 +45,19 @@ extern "C" __global__ void row_scan(const void *input, void *output, uint32_t ro
     uint64_t base = row * width;
     const float *x = static_cast<const float *>(input);
     float *y = static_cast<float *>(output);
+    if (mode == 3) {
+        const float *values = x + base;
+        uint32_t *indices = static_cast<uint32_t *>(output) + base;
+        for (uint32_t i = 0; i < width; ++i) indices[i] = i;
+        for (uint64_t i = width / 2; i > 0; --i) order_sift(values, indices, i - 1, width, reverse);
+        for (uint64_t end = width - 1; end > 0; --end) {
+            uint32_t last = indices[end];
+            indices[end] = indices[0];
+            indices[0] = last;
+            order_sift(values, indices, 0, end, reverse);
+        }
+        return;
+    }
     if (mode == 2) {
         if (op >= 8) {
             const uint8_t *bits = static_cast<const uint8_t *>(input) + base;

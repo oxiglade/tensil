@@ -53,12 +53,16 @@ unsafe extern "C" {
         rows: u32,
         args: *const NonNull<c_void>,
         args_len: usize,
+        index_error: *mut c_void,
     ) -> bool;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
+    fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
+    fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
+    fn tensil_metal_index_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
         b2: *const f32,
@@ -123,15 +127,22 @@ impl<T> Drop for Buffer<T> {
     }
 }
 
-pub(super) struct Workspace(NonNull<c_void>);
+pub(super) struct Workspace(NonNull<c_void>, Option<Buffer<u32>>);
 // SAFETY: Exclusive ownership of the queue moves with the workspace; runs fence before return.
 unsafe impl Send for Workspace {}
 
 impl Workspace {
     pub(super) fn new() -> Result<Self> {
         NonNull::new(unsafe { tensil_metal_workspace_new() })
-            .map(Self)
+            .map(|queue| Self(queue, None))
             .ok_or(Error::Device("could not create Metal queue"))
+    }
+
+    pub(super) fn reserve_index_error(&mut self) -> Result<()> {
+        if self.1.is_none() {
+            self.1 = Some(Buffer::new(1)?);
+        }
+        Ok(())
     }
 }
 impl Drop for Workspace {
@@ -380,6 +391,7 @@ pub(super) enum Stage {
     Projection(Plan),
     Point(PointPlan),
     Scan(ScanPlan),
+    Index(IndexPlan),
 }
 
 pub(super) struct PointPlan(NonNull<c_void>);
@@ -414,6 +426,12 @@ impl ScanPlan {
             .map(Self)
             .ok_or(Error::Device("could not prepare Metal row reduction"))
     }
+
+    pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_argsort_prepare(width, descending.into()) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal row ordering"))
+    }
 }
 
 impl Drop for ScanPlan {
@@ -422,9 +440,26 @@ impl Drop for ScanPlan {
     }
 }
 
+pub(super) struct IndexPlan(NonNull<c_void>);
+
+impl IndexPlan {
+    pub(super) fn new(spec: crate::rows::IndexSpec) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal row indexing"))
+    }
+}
+
+impl Drop for IndexPlan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_index_drop(self.0.as_ptr()) }
+    }
+}
+
 pub(super) struct Batch {
     descriptors: Vec<StageDesc>,
     _stages: Vec<(Stage, u32, u32)>,
+    pub(super) checked_index: bool,
 }
 
 // SAFETY: Descriptors point into the owned native plans. Batch exposes only
@@ -442,6 +477,7 @@ impl Batch {
                     Stage::Projection(plan) => (plan.0, 1, 0),
                     Stage::Point(plan) => (plan.0, 2, 0),
                     Stage::Scan(plan) => (plan.0, 3, 0),
+                    Stage::Index(plan) => (plan.0, 4, 0),
                 };
                 StageDesc {
                     plan,
@@ -454,6 +490,9 @@ impl Batch {
             .collect();
         Self {
             descriptors,
+            checked_index: stages
+                .iter()
+                .any(|(stage, _, _)| matches!(stage, Stage::Index(_))),
             _stages: stages,
         }
     }
@@ -472,6 +511,18 @@ impl Batch {
         if rows == 0 || self.descriptors.is_empty() {
             return Ok(());
         }
+        let error_word = if self.checked_index {
+            let word =
+                ws.1.as_mut()
+                    .ok_or(Error::Invalid("Metal index error word not reserved"))?;
+            word.as_mut_slice()[0] = 0;
+            Some(word)
+        } else {
+            None
+        };
+        let index_error = error_word
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |word| word.handle().as_ptr());
         if unsafe {
             tensil_metal_run_stages(
                 ws.0.as_ptr(),
@@ -482,8 +533,12 @@ impl Batch {
                 rows,
                 args.as_ptr(),
                 args.len(),
+                index_error,
             )
         } {
+            if error_word.is_some_and(|word| word.as_slice()[0] != 0) {
+                return Err(Error::Invalid("row index out of bounds"));
+            }
             Ok(())
         } else {
             Err(Error::Device("Metal stage dispatch failed"))

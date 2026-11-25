@@ -68,6 +68,8 @@ let probabilities = e.binary(Binary::Div, &e.reduce(Reduce::Sum))?;
 
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
+`argsort` produces stable `u32` indices, with NaNs last in both directions. `topk_indices(k)` returns the first `k` descending indices even for a full-width selection. `take_along` gathers the selected bits. FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its output empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion.
+
 Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
 
 | Other inference operations | CPU | Metal | CUDA |

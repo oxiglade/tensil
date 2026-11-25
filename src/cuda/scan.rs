@@ -36,6 +36,16 @@ impl ScanPlan {
         })
     }
 
+    pub(crate) fn argsort(width: u32, descending: bool) -> Result<Self> {
+        Ok(Self {
+            kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            width,
+            op: 0,
+            reverse: descending,
+            mode: 3,
+        })
+    }
+
     // Requires the workspace context current and a fence before releasing device borrows.
     pub(super) unsafe fn enqueue(
         &self,

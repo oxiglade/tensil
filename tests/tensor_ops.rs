@@ -622,6 +622,127 @@ fn cuda_row_reductions() -> Result<(), Error> {
     row_reductions(tensil::Device::Cuda)
 }
 
+fn row_indexing(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, RowProgram, Scatter};
+    let mut ws = device.workspace()?;
+    let xslot = Input::matrix(1..=2, 8)?;
+    let prog = RowProgram::new(&xslot)?;
+    let mut x = device.reserve_io(16)?;
+    let mut ids = device.reserve_io(16)?;
+    let mut y = device.reserve_io(16)?;
+    let tiny = f32::from_bits(1);
+    let data = [
+        f32::from_bits(0x7fc01234),
+        0.,
+        -tiny,
+        -0.,
+        tiny,
+        4.,
+        f32::from_bits(0xffc0abcd),
+        4.,
+    ];
+    x.fill(16, |i| data[(i + i / 8) % 8])?;
+    for (descending, order) in [
+        (false, [2, 1, 3, 4, 5, 7, 0, 6]),
+        (true, [5, 7, 4, 1, 3, 2, 0, 6]),
+    ] {
+        let indices = prog.argsort(descending).prepare(&mut ws, 0)?;
+        let values = prog.sort(descending)?.prepare(&mut ws, 64)?;
+        let before = ALLOCS.get();
+        indices.run_into(&mut ws, &x, &mut ids)?;
+        values.run_into(&mut ws, &x, &mut y)?;
+        assert_eq!(&ids.read()?[..8], &order);
+        let second = if descending {
+            [4, 6, 3, 0, 2, 1, 5, 7]
+        } else {
+            [1, 0, 2, 3, 4, 6, 5, 7]
+        };
+        assert_eq!(&ids.read()?[8..], &second);
+        for (&v, &i) in y.read()?[..8].iter().zip(&order) {
+            assert_eq!(v.to_bits(), data[i as usize].to_bits());
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    let top = prog.topk_indices(3)?.prepare(&mut ws, 64)?;
+    top.run_into(&mut ws, &x, &mut ids)?;
+    assert_eq!(ids.read()?, &[5, 7, 4, 4, 6, 3]);
+    assert!(prog.topk_indices(0).is_err() && prog.topk_indices(9).is_err());
+    let j = Input::matrix(1..=1, 3)?;
+    let v = Input::matrix(1..=2, 3)?;
+    let mut jbuf = device.reserve_io(3)?;
+    let mut vbuf = device.reserve_io(6)?;
+    jbuf.fill(3, |i| [2u32, 0, 2][i])?;
+    let values = [10., 20., 30., 40., 50., 60., 70., 80.];
+    x.fill(16, |i| values[i % 8] + (i / 8) as f32)?;
+    vbuf.fill(6, |i| [5., -2., 3., -1., 4., -3.][i])?;
+    for (op, expected) in [
+        (Scatter::Replace, [-2., 3., 4., -3.]),
+        (Scatter::Add, [8., 38., 15., 27.]),
+        (Scatter::Product, [-20., 450., 44., 93.]),
+        (Scatter::Minimum, [-2., 3., 4., -3.]),
+        (Scatter::Maximum, [10., 30., 11., 31.]),
+    ] {
+        let plan = prog.scatter(op, &j, &v)?.prepare(&mut ws, 0)?;
+        let before = ALLOCS.get();
+        plan.run_bound_into(
+            &mut ws,
+            [xslot.bind_arg(&x), j.bind_arg(&jbuf), v.bind_arg(&vbuf)],
+            &mut y,
+        )?;
+        let got = y.read()?;
+        assert_eq!([got[0], got[2], got[8], got[10]], expected);
+        for r in 0..2 {
+            for c in [1, 3, 4, 5, 6, 7] {
+                assert_eq!(got[r * 8 + c], values[c] + r as f32);
+            }
+        }
+        jbuf.fill(3, |i| [2, 0, u32::MAX][i])?;
+        assert_eq!(
+            plan.run_bound_into(
+                &mut ws,
+                [xslot.bind_arg(&x), j.bind_arg(&jbuf), v.bind_arg(&vbuf)],
+                &mut y
+            ),
+            Err(Error::Invalid("row index out of bounds"))
+        );
+        assert!(y.read()?.is_empty());
+        jbuf.fill(3, |i| [2, 0, 2][i])?;
+        assert_eq!(ALLOCS.get(), before);
+    }
+    let gather = prog.cast::<u16>().take_along(&j)?.prepare(&mut ws, 32)?;
+    let mut words = device.reserve_io(6)?;
+    let before = ALLOCS.get();
+    for id in [2, 8, 2] {
+        jbuf.fill(3, |i| [2, 0, id][i])?;
+        let result =
+            gather.run_bound_into(&mut ws, [xslot.bind_arg(&x), j.bind_arg(&jbuf)], &mut words);
+        if id == 8 {
+            assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
+            assert!(words.read()?.is_empty());
+        } else {
+            result?;
+            assert_eq!(words.read()?, &[30, 10, 30, 31, 11, 31]);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_indexing() -> Result<(), Error> {
+    row_indexing(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_indexing(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_indexing() -> Result<(), Error> {
+    row_indexing(tensil::Device::Cuda)
+}
+
 fn row_scans(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Input, RowProgram, Scan::*, Unary};
 

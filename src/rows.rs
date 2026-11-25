@@ -6,8 +6,11 @@ use crate::{
 use std::marker::PhantomData;
 use std::sync::Arc;
 mod graph;
+mod index;
 use crate::reduce::Reduction;
 use graph::{Step, Value};
+pub(crate) use index::IndexSpec;
+pub use index::Scatter;
 
 /// A typed row value. Reusing a value shares its producer in the prepared program.
 pub struct RowProgram<T: Element = f32, I: Element = f32> {
@@ -17,6 +20,30 @@ pub struct RowProgram<T: Element = f32, I: Element = f32> {
 
 /// A named input or a computed row of the requested element type.
 pub struct RowOperand<T: Element>(Value, bool, PhantomData<T>);
+
+impl<T: Element> RowOperand<T> {
+    fn bind(&self, inputs: &mut Arc<Vec<(Input, u32)>>) -> Result<u32> {
+        let Self(v, shared, _) = self;
+        if !shared && v.inputs[0].0.rows != inputs[0].0.rows {
+            return Err(Error::Invalid(
+                "row operand cannot broadcast to stage shape",
+            ));
+        }
+        if !Arc::ptr_eq(inputs, &v.inputs) {
+            for (slot, dtype) in v.inputs.iter() {
+                if let Some((_, old)) = inputs.iter().find(|(s, _)| s.id == slot.id) {
+                    if dtype != old {
+                        return Err(Error::Invalid("row operand has conflicting element types"));
+                    }
+                } else {
+                    slot.elements()?;
+                    Arc::make_mut(inputs).push((slot.clone(), *dtype));
+                }
+            }
+        }
+        Ok(if *shared { 0 } else { v.width as u32 })
+    }
+}
 
 impl<T: Element> From<&Input> for RowOperand<T> {
     fn from(input: &Input) -> Self {
@@ -46,6 +73,8 @@ enum Stage {
         inclusive: bool,
     },
     Reduce(usize, Reduction),
+    Argsort(usize, bool),
+    Index(IndexSpec),
 }
 
 #[derive(Clone)]
@@ -239,34 +268,18 @@ impl<T: Element, I: Element> RowProgram<T, I> {
         let mut inputs = self.value.inputs.clone();
         let mut refs = [Some(self.value.node.clone()), None, None];
         let mut args = [Arg::NONE; 2];
-        for (i, RowOperand(v, shared, _)) in operands.into_iter().enumerate() {
-            if (!shared && v.inputs[0].0.rows != inputs[0].0.rows)
-                || (v.width != 1 && v.width != self.value.width)
-            {
+        for (i, operand) in operands.into_iter().enumerate() {
+            if operand.0.width != 1 && operand.0.width != self.value.width {
                 return Err(Error::Invalid(
                     "row operand cannot broadcast to stage shape",
                 ));
             }
-            if !Arc::ptr_eq(&inputs, &v.inputs) {
-                for (slot, dtype) in v.inputs.iter() {
-                    if let Some((_, old)) = inputs.iter().find(|(s, _)| s.id == slot.id) {
-                        if dtype != old {
-                            return Err(Error::Invalid(
-                                "row operand has conflicting element types",
-                            ));
-                        }
-                    } else {
-                        slot.elements()?;
-                        Arc::make_mut(&mut inputs).push((slot.clone(), *dtype));
-                    }
-                }
-            }
             args[i] = Arg {
                 slot: u32::MAX,
-                row: if shared { 0 } else { v.width as u32 },
-                col: u32::from(v.width != 1),
+                row: operand.bind(&mut inputs)?,
+                col: u32::from(operand.0.width != 1),
             };
-            refs[i + 1] = Some(v.node);
+            refs[i + 1] = Some(operand.0.node);
         }
         let [b, c] = args;
         Ok(RowProgram {
@@ -370,6 +383,12 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                                 Stage::Reduce(w, op) => metal::Stage::Scan(
                                     metal::ScanPlan::reduce(*w as u32, op.opcode())?,
                                 ),
+                                Stage::Argsort(w, desc) => {
+                                    metal::Stage::Scan(metal::ScanPlan::argsort(*w as u32, *desc)?)
+                                }
+                                Stage::Index(spec) => {
+                                    metal::Stage::Index(metal::IndexPlan::new(*spec)?)
+                                }
                             },
                             *src,
                             *dst,
@@ -409,6 +428,12 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                                 Stage::Reduce(w, op) => cuda::BatchStep::Scan(
                                     cuda::ScanPlan::reduce(*w as u32, op.opcode())?,
                                 ),
+                                Stage::Argsort(w, desc) => cuda::BatchStep::Scan(
+                                    cuda::ScanPlan::argsort(*w as u32, *desc)?,
+                                ),
+                                Stage::Index(spec) => {
+                                    cuda::BatchStep::Index(cuda::IndexPlan::new(*spec)?)
+                                }
                             },
                             *src,
                             *dst,
@@ -524,12 +549,25 @@ pub struct RowPlan<T: Element, I: Element = f32> {
 impl<T: Element, I: Element> RowPlan<T, I> {
     /// Reserve this plan's scratch in another workspace on the same backend.
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
-        match (&self.backend, &ws.0) {
+        match (&self.backend, &mut ws.0) {
             (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
-            (Batch::Metal(_), Queue::Metal(_)) => ws.1.reserve_metal(&self.scratch),
+            (Batch::Metal(batch), Queue::Metal(queue)) => {
+                if batch.checked_index {
+                    queue.reserve_index_error()?;
+                }
+                ws.1.reserve_metal(&self.scratch)
+            }
             #[cfg(tensil_cuda)]
-            (Batch::Cuda(_), Queue::Cuda(_)) => ws.1.reserve_cuda(&self.scratch),
+            (Batch::Cuda(steps), Queue::Cuda(queue)) => {
+                if steps
+                    .iter()
+                    .any(|(s, _, _)| matches!(s, crate::cuda::BatchStep::Index(_)))
+                {
+                    queue.reserve_index_status()?;
+                }
+                ws.1.reserve_cuda(&self.scratch)
+            }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => Err(Error::Invalid("row plan and workspace backends differ")),
         }
@@ -618,7 +656,8 @@ impl<T: Element, I: Element> RowPlan<T, I> {
                     _ => unreachable!(),
                 });
                 let y = bytes_mut(&mut y[..len]);
-                run_scalar(stages, rows, &args, y, scratch);
+                out.active = 0;
+                run_scalar(stages, rows, &args, y, scratch)?;
             }
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue), Memory::Metal(y)) => {
@@ -677,7 +716,7 @@ fn run_scalar(
     args: &[&[u8]],
     y: &mut [u8],
     scratch: &mut [Vec<f32>],
-) {
+) -> Result<()> {
     for (stage, src, dst) in stages {
         let (lo, dest, hi) = if *dst == u32::MAX {
             (&scratch[..], &mut *y, &[][..])
@@ -701,10 +740,10 @@ fn run_scalar(
             unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) }
         };
         let (width, size) = stage.output_spec();
-        stage.scalar(read(*src), &mut dest[..rows * width * size], |a| {
-            read(a.slot)
-        });
+        let dest = &mut dest[..rows * width * size];
+        stage.scalar(read(*src), dest, read)?;
     }
+    Ok(())
 }
 
 fn copy_rows<T: Element, U: Element>(layout: Layout<1>, src: &[u8], dst: &mut [u8]) {
@@ -747,6 +786,8 @@ impl Stage {
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Point(p) => (p.width, p.element_size()),
             Self::Scan { width, .. } => (*width, size_of::<f32>()),
+            Self::Argsort(width, _) => (*width, 4),
+            Self::Index(spec) => (spec.output_width(), spec.size as usize),
             Self::Reduce(_, op) => (
                 1,
                 if matches!(op, Reduction::All | Reduction::Any) {
@@ -758,11 +799,18 @@ impl Stage {
         }
     }
 
-    fn scalar<'a>(&self, input: &[u8], out: &mut [u8], arg: impl Fn(Arg) -> &'a [u8]) {
+    fn scalar<'a>(
+        &self,
+        input: &[u8],
+        out: &mut [u8],
+        read: impl Fn(u32) -> &'a [u8],
+    ) -> Result<()> {
         match self {
             Self::Copy(c) => (c.scalar)(c.row, input, out),
-            Self::Point(p) => p.scalar(input, out, arg),
+            Self::Point(p) => p.scalar(input, out, |a| read(a.slot)),
             Self::Reduce(width, op) => op.rows(*width, input, out),
+            Self::Argsort(width, desc) => index::argsort(*width, *desc, input, out),
+            Self::Index(spec) => spec.scalar(input, out, read)?,
             Self::Scan {
                 width,
                 op,
@@ -784,5 +832,6 @@ impl Stage {
                 }
             }
         }
+        Ok(())
     }
 }

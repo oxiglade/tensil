@@ -888,6 +888,82 @@ kernel void reduce_rows(device const uchar *src [[buffer(0)]], device uchar *dst
     for (uint i=uint(copyFirst); i<width; ++i) acc = scan_combine(op == 5 ? 0 : op,acc,values[i]);
     reinterpret_cast<device float *>(dst)[row] = op == 5 ? acc/float(width) : acc;
 }
+
+bool column_before(device const float *values, uint a, uint b, bool descending) {
+    float x = values[a], y = values[b];
+    bool xn = isnan(x), yn = isnan(y);
+    if (xn != yn) return !xn;
+    int xk = order_key(x), yk = order_key(y);
+    if (xn || xk == yk) return a < b;
+    return descending ? xk > yk : xk < yk;
+}
+
+void sift_columns(device const float *values, device uint *heap, uint root, uint size, bool descending) {
+    uint column = heap[root];
+    while (root < size/2) {
+        uint child = 2*root+1;
+        if (child+1 < size && column_before(values,heap[child],heap[child+1],descending)) ++child;
+        if (!column_before(values,column,heap[child],descending)) break;
+        heap[root] = heap[child];
+        root = child;
+    }
+    heap[root] = column;
+}
+
+kernel void argsort_rows(device const float *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+                         constant uint4 &d [[buffer(2)]], uint row [[thread_position_in_grid]]) {
+    uint width = d.x;
+    bool descending = d.y;
+    ulong base = ulong(row)*width;
+    device const float *values = src+base;
+    device uint *heap = dst+base;
+    for (uint i=0; i<width; ++i) heap[i] = i;
+    for (uint i=width/2; i>0; --i) sift_columns(values,heap,i-1,width,descending);
+    for (uint size=width; size>1; --size) {
+        uint last = heap[size-1];
+        heap[size-1] = heap[0];
+        heap[0] = last;
+        sift_columns(values,heap,0,size-1,descending);
+    }
+}
+
+struct IndexSpec { uint op, width, count, b, c, br, cr, size; };
+
+kernel void index_rows(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                       device const uint *indices [[buffer(2)]], device const float *updates [[buffer(3)]],
+                       device atomic_uint *error [[buffer(4)]], constant IndexSpec &s [[buffer(5)]],
+                       uint row [[thread_position_in_grid]]) {
+    ulong base = ulong(row)*s.width, indicesBase = ulong(row)*s.br;
+    if (s.op == 0) {
+        ulong out = ulong(row)*s.count;
+        for (uint i=0; i<s.count; ++i) {
+            uint column = indices[indicesBase+i];
+            bool valid = column < s.width;
+            if (!valid) atomic_store_explicit(error,1u,memory_order_relaxed);
+            ulong from = base+column, to = out+i;
+            if (s.size == 1) dst[to] = valid ? src[from] : uchar(0);
+            else if (s.size == 2) reinterpret_cast<device ushort *>(dst)[to] = valid ? reinterpret_cast<device const ushort *>(src)[from] : ushort(0);
+            else reinterpret_cast<device uint *>(dst)[to] = valid ? reinterpret_cast<device const uint *>(src)[from] : 0u;
+        }
+        return;
+    }
+    device float *values = reinterpret_cast<device float *>(dst)+base;
+    device const float *initial = reinterpret_cast<device const float *>(src)+base;
+    for (uint i=0; i<s.width; ++i) values[i] = initial[i];
+    ulong updatesBase = ulong(row)*s.cr;
+    for (uint i=0; i<s.count; ++i) {
+        uint column = indices[indicesBase+i];
+        if (column >= s.width) { atomic_store_explicit(error,1u,memory_order_relaxed); continue; }
+        float x = updates[updatesBase+i];
+        switch (s.op) {
+            case 1: values[column] = x; break;
+            case 2: values[column] += x; break;
+            case 3: values[column] = multiply(values[column],x); break;
+            case 4: values[column] = minimum(values[column],x); break;
+            default: values[column] = maximum(values[column],x); break;
+        }
+    }
+}
 )msl";
 
 struct PointPlan {
@@ -898,7 +974,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[3];
+    static id<MTLComputePipelineState> pipelines[5];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -913,8 +989,8 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *name = kind == 0 ? @"pointwise" : kind == 1 ? @"scan_rows" : @"reduce_rows";
-        pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&error];
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows"};
+        pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
     }
@@ -968,6 +1044,13 @@ extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op) {
     }
 }
 
+extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t descending) {
+    @autoreleasepool {
+        auto pipeline = rowPipeline(3);
+        return pipeline ? new ScanPlan{pipeline, {width,descending,0,0}} : nullptr;
+    }
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }
@@ -981,6 +1064,24 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
 }
 
+struct IndexSpec { uint32_t op, width, count, b, c, br, cr, size; };
+
+struct IndexPlan {
+    id<MTLComputePipelineState> pipeline;
+    IndexSpec spec;
+};
+
+extern "C" IndexPlan *tensil_metal_index_prepare(const IndexSpec *spec) {
+    @autoreleasepool {
+        auto pipeline = rowPipeline(4);
+        return pipeline ? new IndexPlan{pipeline, *spec} : nullptr;
+    }
+}
+
+extern "C" void tensil_metal_index_drop(IndexPlan *plan) {
+    @autoreleasepool { delete plan; }
+}
+
 struct Stage {
     const void *plan;
     uint32_t kind, width, src, dst;
@@ -988,7 +1089,7 @@ struct Stage {
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *output, void *const *scratch, uint32_t rows,
-                                       void *const *args, size_t argsLen) {
+                                       void *const *args, size_t argsLen, void *indexError) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1006,8 +1107,19 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
             } else if (stage.kind == 2) {
                 encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, args, argsLen, scratch);
-            } else {
+            } else if (stage.kind == 3) {
                 encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, rows);
+            } else {
+                auto plan = static_cast<const IndexPlan *>(stage.plan);
+                const auto &s = plan->spec;
+                [enc setComputePipelineState:plan->pipeline];
+                [enc setBuffer:src offset:0 atIndex:0];
+                [enc setBuffer:dst offset:0 atIndex:1];
+                [enc setBuffer:slot(s.b,args,argsLen,scratch) offset:0 atIndex:2];
+                [enc setBuffer:s.c == UINT32_MAX ? src : slot(s.c,args,argsLen,scratch) offset:0 atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)indexError offset:0 atIndex:4];
+                [enc setBytes:&s length:sizeof(s) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
             }
             if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
