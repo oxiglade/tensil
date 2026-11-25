@@ -79,79 +79,84 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
     let value = Input::new((rows, 128))?;
     let device = Device::Metal;
     let mut ws = device.workspace()?;
-    let mut run = |scale: f32, observe: bool| -> Result<Vec<f32>, tensil::Error> {
-        let mut outputs = Outputs::new();
-        let (k, ko) = Tensor::input(&key).append_rows(keys, &mut outputs)?;
-        let (v, vo) = Tensor::input(&value).append_rows(keys, &mut outputs)?;
-        let q = (&Tensor::input(&x) * 1.)
-            .reshape((rows, 1, 2, 128))?
-            .permute([1, 2, 0, 3])?;
-        let k = k.reshape((keys, 1, 1, 128))?.permute([1, 2, 3, 0])?;
-        let v = v.reshape((keys, 1, 1, 128))?.permute([1, 2, 0, 3])?;
-        let p = (&q.matmul(&k)? * scale).mask_causal()?.softmax(3)?;
-        let y = p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((rows, 256))?;
-        let yo = outputs.request(&y);
-        let po = observe.then(|| outputs.request(&p));
-        let plan = outputs.prepare(&mut ws)?;
-        let (mut qb, mut kb, mut vb) = (
-            x.reserve(device)?,
-            key.reserve(device)?,
-            value.reserve(device)?,
-        );
-        let (mut kc, mut vc, mut yb) = (
-            ko.reserve(device)?,
-            vo.reserve(device)?,
-            yo.reserve(device)?,
-        );
-        let mut pb = po.as_ref().map(|p| p.reserve(device)).transpose()?;
-        let mut result = Vec::new();
-        let mut cursor = 0;
-        for n in [8, 8, 1] {
-            let sample = |i: usize, salt| ((i * 37 + salt) % 251) as f32 / 257. - 0.48;
-            qb.fill([n, 256], |i| sample(cursor * 256 + i, 21))?;
-            kb.fill([n, 128], |i| sample(cursor * 128 + i, 17))?;
-            vb.fill([n, 128], |i| {
-                if cursor * 128 + i == 7 * 128 + 127 {
-                    f32::INFINITY
-                } else {
-                    sample(cursor * 128 + i, 93)
-                }
-            })?;
-            if scale.is_subnormal() {
-                qb.fill([n, 256], |i| f32::from(i % 128 == 0))?;
-                kb.fill([n, 128], |i| {
-                    if cursor == 0 && i == 0 {
-                        f32::from_bits(0x7f000000)
+    let mut run =
+        |scale: f32, observe: bool, chunks: [usize; 3]| -> Result<Vec<f32>, tensil::Error> {
+            let mut outputs = Outputs::new();
+            let (k, ko) = Tensor::input(&key).append_rows(keys, &mut outputs)?;
+            let (v, vo) = Tensor::input(&value).append_rows(keys, &mut outputs)?;
+            let q = (&Tensor::input(&x) * 1.)
+                .reshape((rows, 1, 2, 128))?
+                .permute([1, 2, 0, 3])?;
+            let k = k.reshape((keys, 1, 1, 128))?.permute([1, 2, 3, 0])?;
+            let v = v.reshape((keys, 1, 1, 128))?.permute([1, 2, 0, 3])?;
+            let p = (&q.matmul(&k)? * scale).mask_causal()?.softmax(3)?;
+            let y = p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((rows, 256))?;
+            let yo = outputs.request(&y);
+            let po = observe.then(|| outputs.request(&p));
+            let plan = outputs.prepare(&mut ws)?;
+            let (mut qb, mut kb, mut vb) = (
+                x.reserve(device)?,
+                key.reserve(device)?,
+                value.reserve(device)?,
+            );
+            let (mut kc, mut vc, mut yb) = (
+                ko.reserve(device)?,
+                vo.reserve(device)?,
+                yo.reserve(device)?,
+            );
+            let mut pb = po.as_ref().map(|p| p.reserve(device)).transpose()?;
+            let mut result = Vec::new();
+            let mut cursor = 0;
+            for n in chunks {
+                let sample = |i: usize, salt| ((i * 37 + salt) % 251) as f32 / 257. - 0.48;
+                qb.fill([n, 256], |i| sample(cursor * 256 + i, 21))?;
+                kb.fill([n, 128], |i| sample(cursor * 128 + i, 17))?;
+                vb.fill([n, 128], |i| {
+                    if cursor * 128 + i == 7 * 128 + 127 {
+                        f32::INFINITY
                     } else {
-                        0.
+                        sample(cursor * 128 + i, 93)
                     }
                 })?;
-                vb.fill([n, 128], |i| f32::from(cursor == 0 && i < 128))?;
-            }
-            let args = [x.bind(&qb), key.bind(&kb), value.bind(&vb)];
-            let [k, v, y] = [ko.bind(&mut kc), vo.bind(&mut vc), yo.bind(&mut yb)];
-            if let (Some(po), Some(pb)) = (&po, &mut pb) {
-                plan.run(&mut ws, args, [k, v, y, po.bind(pb)])?;
-                let width = cursor + n;
-                for (r, p) in pb.read()?.chunks_exact(width).enumerate() {
-                    assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-5);
-                    assert!(p[cursor + r % n + 1..].iter().all(|&x| x == 0.));
+                if scale.is_subnormal() {
+                    qb.fill([n, 256], |i| f32::from(i % 128 == 0))?;
+                    kb.fill([n, 128], |i| {
+                        if cursor == 0 && i == 0 {
+                            f32::from_bits(0x7f000000)
+                        } else {
+                            0.
+                        }
+                    })?;
+                    vb.fill([n, 128], |i| f32::from(cursor == 0 && i < 128))?;
                 }
-            } else {
-                plan.run(&mut ws, args, [k, v, y])?;
+                let args = [x.bind(&qb), key.bind(&kb), value.bind(&vb)];
+                let [k, v, y] = [ko.bind(&mut kc), vo.bind(&mut vc), yo.bind(&mut yb)];
+                if let (Some(po), Some(pb)) = (&po, &mut pb) {
+                    plan.run(&mut ws, args, [k, v, y, po.bind(pb)])?;
+                    let width = cursor + n;
+                    for (r, p) in pb.read()?.chunks_exact(width).enumerate() {
+                        assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-5);
+                        assert!(p[cursor + r % n + 1..].iter().all(|&x| x == 0.));
+                    }
+                } else {
+                    plan.run(&mut ws, args, [k, v, y])?;
+                }
+                cursor += n;
+                assert_eq!(
+                    (kc.read()?.len(), vc.read()?.len()),
+                    (cursor * 128, cursor * 128)
+                );
+                result.extend_from_slice(yb.read()?);
             }
-            cursor += n;
-            assert_eq!(
-                (kc.read()?.len(), vc.read()?.len()),
-                (cursor * 128, cursor * 128)
-            );
-            result.extend_from_slice(yb.read()?);
-        }
-        Ok(result)
-    };
-    for scale in [0.125, f32::from_bits(0x00400000)] {
-        let actual = run(scale, false)?;
-        let reference = run(scale, true)?;
+            Ok(result)
+        };
+    for (scale, chunks) in [
+        (0.125, [8, 8, 1]),
+        (0.125, [1, 8, 8]),
+        (f32::from_bits(0x00400000), [8, 8, 1]),
+    ] {
+        let actual = run(scale, false, chunks)?;
+        let reference = run(scale, true, chunks)?;
         assert_eq!(actual.len(), 17 * 256);
         for (i, (&a, &b)) in actual.iter().zip(&reference).enumerate() {
             let r = i / 256;
@@ -161,7 +166,7 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
                     (a - expected).abs() < 1e-5 && (b - expected).abs() < 1e-5,
                     "row {r}: {a}/{b} vs {expected}"
                 );
-            } else if i % 128 == 127 {
+            } else if i % 128 == 127 && (r != 0 || chunks[0] != 1) {
                 if r < 7 {
                     assert!(a.is_nan() && b.is_nan());
                 } else {
