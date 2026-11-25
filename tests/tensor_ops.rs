@@ -1204,7 +1204,7 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     );
     let (mut scores, mut applied) = (raw.reserve(device)?, weighted.reserve(device)?);
     let before = ALLOCS.get();
-    for (m, n) in [(5, 6), (2, 6), (3, 4), (1, 3)] {
+    for (m, n) in [(5, 6), (2, 6), (3, 4), (1, 3), (2, 1)] {
         x.fill([m, 2, 6, 2], |i| {
             if i % 2 == 0 {
                 (i / 24 + 1) as f32
@@ -1540,6 +1540,45 @@ fn cache_rows(device: tensil::Device) -> Result<(), Error> {
     plan.run(&mut ws, [slot.bind(&dst)], [copy.bind(&mut cache)])?;
     assert_eq!(cache.view()?.shape(), [4, 2]);
     assert_eq!(cache.read()?, &[1., 2., 30., 40., 5., 6., 7., 8.]);
+    Ok(())
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn metal_matmul_terminal_product() -> Result<(), Error> {
+    use tensil::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    // The M5 validation failure affected only a few of the 98,304 SIMD groups.
+    for width in [128, 129] {
+        let qi = Input::new((512, 2, 6, width))?;
+        let ki = Input::new((512, 2, 1, width))?;
+        let q = Tensor::input(&qi).permute([1, 2, 0, 3])?;
+        let k = Tensor::input(&ki).permute([1, 2, 3, 0])?;
+        let mut outputs = Outputs::new();
+        let dots = outputs.request(&q.matmul(&k)?);
+        let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+        let (mut qb, mut kb, mut out) = (
+            qi.reserve(device)?,
+            ki.reserve(device)?,
+            dots.reserve(device)?,
+        );
+        kb.fill([512, 2, 1, width], |i| (i + 1) as f32)?;
+        for feature in [width - 2, width - 1] {
+            qb.fill([512, 2, 6, width], |i| f32::from(i % width == feature))?;
+            plan.run(&mut ws, [qi.bind(&qb), ki.bind(&kb)], [dots.bind(&mut out)])?;
+            assert_eq!(out.shape(), Some([2, 6, 512, 512]));
+            for (i, &score) in out.read()?.iter().enumerate() {
+                let head = i / (512 * 512);
+                let key = i % 512;
+                let tag = (key * 2 + head / 6) * width + feature + 1;
+                assert_eq!(
+                    score, tag as f32,
+                    "width {width}, feature {feature}, score {i}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
