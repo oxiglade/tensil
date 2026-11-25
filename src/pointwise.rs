@@ -37,7 +37,7 @@ fn minimum(a: f32, b: f32) -> f32 {
 }
 
 impl Binary {
-    fn apply(self, a: f32, b: f32) -> f32 {
+    pub(crate) fn apply(self, a: f32, b: f32) -> f32 {
         match self {
             Self::Add => a + b,
             Self::Sub => a - b,
@@ -136,6 +136,7 @@ impl Arg {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Point {
     pub op: Op,
     pub width: usize,
@@ -280,7 +281,7 @@ impl Point {
         }
     }
 
-    pub(crate) fn scalar(&self, input: &[u8], out: &mut [u8], args: &[&[u8]]) {
+    pub(crate) fn scalar<'a>(&self, input: &[u8], out: &mut [u8], arg: impl Fn(Arg) -> &'a [u8]) {
         fn map<A: Element, B: Element>(x: &[u8], y: &mut [u8], f: impl Fn(usize, A) -> B) {
             for (i, (&a, dst)) in elements::<A>(x)
                 .iter()
@@ -290,7 +291,6 @@ impl Point {
                 *dst = f(i, a);
             }
         }
-        let arg = |a: Arg| args[a.slot as usize];
         let index = |a: Arg, i| a.index(i, self.width);
         let b = self.b;
         let c = self.c;

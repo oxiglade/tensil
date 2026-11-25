@@ -15,6 +15,31 @@ pub type Tensor<'a, const R: usize = 2, T = f32> = TensorView<R, &'a [T]>;
 /// An immutable view of a logical allocation, independent of its address and device.
 pub type Layout<const R: usize> = TensorView<R, usize>;
 
+/// FP32 prefix operations. Minimum and maximum propagate NaNs. On a tie,
+/// minimum retains the running value and maximum takes the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scan {
+    Sum,
+    Product,
+    Minimum,
+    Maximum,
+    LogAddExp,
+}
+
+#[cfg(any(tensil_metal, tensil_cuda))]
+impl Scan {
+    pub(crate) fn opcode(self) -> u32 {
+        match self {
+            Self::Sum => 0,
+            Self::Product => 1,
+            Self::Minimum => 2,
+            Self::Maximum => 3,
+            Self::LogAddExp => 4,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {
     Equal,
@@ -479,6 +504,21 @@ impl<'a, const R: usize> Tensor<'a, R> {
         self.zip_into(rhs, out, |x, y| x - y)
     }
 
+    /// First differences along `axis`. An empty or singleton axis gives an empty result.
+    pub fn diff_axis_into<'out>(
+        &self,
+        axis: usize,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
+        let width = *self
+            .shape
+            .get(axis)
+            .ok_or(Error::Invalid("invalid difference axis"))?;
+        let n = width.saturating_sub(1);
+        self.narrow(axis, width.min(1), n)?
+            .sub_into(&self.narrow(axis, 0, n)?, out)
+    }
+
     /// Like [`Self::add_into`], but multiply each pair of elements.
     pub fn mul_into<'out>(
         &self,
@@ -532,23 +572,87 @@ impl<'a, const R: usize> Tensor<'a, R> {
         axis: usize,
         out: &'out mut [f32],
     ) -> Result<Tensor<'out, R>> {
+        self.reduce_axis_into(axis, crate::Reduce::Sum, out)
+    }
+
+    /// Fold in increasing logical axis order, keeping that axis with length one.
+    /// Empty sums are zero, products one, log-sums −∞ and means NaN. Extrema
+    /// need at least one element on the reduced axis.
+    pub fn reduce_axis_into<'out>(
+        &self,
+        axis: usize,
+        op: crate::Reduce,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
         let mut shape = self.shape;
         *shape
             .get_mut(axis)
             .ok_or(Error::Invalid("invalid reduction axis"))? = 1;
+        if self.shape[axis] == 0 && matches!(op, crate::Reduce::Minimum | crate::Reduce::Maximum) {
+            return Err(Error::Invalid("empty extremum axis"));
+        }
         let active = output_prefix(out, &shape)?;
         let mut index = [0; R];
         for y in active.iter_mut() {
-            let mut sum = 0.;
-            for i in 0..self.shape[axis] {
-                index[axis] = i;
-                sum += self[index];
-            }
-            *y = sum;
-            index[axis] = 0;
+            *y = op.fold((0..self.shape[axis]).map(|i| {
+                let mut src = index;
+                src[axis] = i;
+                self[src]
+            }));
             advance(&mut index, shape);
         }
         Ok(Tensor::row_major(active, shape))
+    }
+
+    /// Scan independent lines in axis order (or from the last element when `reverse`).
+    /// Exclusive scans start at the operation's identity; inclusive scans copy the
+    /// first element. The result keeps the input shape.
+    pub fn scan_axis_into<'out>(
+        &self,
+        axis: usize,
+        op: Scan,
+        reverse: bool,
+        inclusive: bool,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
+        let mut lines = self.shape;
+        let width = *lines.get(axis).ok_or(Error::Invalid("invalid scan axis"))?;
+        let dst = output_prefix(out, &lines)?;
+        if !dst.is_empty() {
+            lines[axis] = 1;
+            let stride = lines[axis + 1..].iter().product::<usize>();
+            let mut index = [0; R];
+            for line in 0..dst.len() / width {
+                let start = line / stride * width * stride + line % stride;
+                let mut acc = match op {
+                    Scan::Sum => 0.,
+                    Scan::Product => 1.,
+                    Scan::Minimum => f32::INFINITY,
+                    Scan::Maximum | Scan::LogAddExp => f32::NEG_INFINITY,
+                };
+                for step in 0..width {
+                    let col = if reverse { width - 1 - step } else { step };
+                    index[axis] = col;
+                    let x = self[index];
+                    let prev = acc;
+                    acc = if step == 0 && inclusive {
+                        x
+                    } else {
+                        match op {
+                            Scan::Sum => acc + x,
+                            Scan::Product => acc * x,
+                            Scan::Minimum => crate::Binary::Minimum.apply(x, acc),
+                            Scan::Maximum => crate::Binary::Maximum.apply(acc, x),
+                            Scan::LogAddExp => crate::Binary::LogAddExp.apply(acc, x),
+                        }
+                    };
+                    dst[start + col * stride] = if inclusive { acc } else { prev };
+                }
+                index[axis] = 0;
+                advance(&mut index, lines);
+            }
+        }
+        Ok(Tensor::row_major(dst, self.shape))
     }
 
     /// Write a row-major product into the active prefix of `out`. Validation errors

@@ -502,6 +502,671 @@ fn cuda_row_bindings() -> Result<(), Error> {
     row_bindings(tensil::Device::Cuda)
 }
 
+fn row_reductions(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Binary, Input, Layout, Reduce::*, RowProgram, Unary};
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=5, 4)?;
+    let bias = Input::matrix(1..=1, 4)?;
+    let root = RowProgram::new(&slot)?;
+    let logits = root.binary(Binary::Add, &bias)?;
+    let max = logits.reduce(Maximum);
+    let _unused = max
+        .copy(Layout::contiguous([1])?.broadcast_to([4096])?)?
+        .unary(Unary::Exp);
+    assert!(max.binary(Binary::Div, &logits).is_err());
+    assert!(root
+        .binary(Binary::Add, &RowProgram::new(&bias)?.unary(Unary::Neg))
+        .is_err());
+    let softmax = logits.softmax()?;
+    assert!(matches!(
+        softmax.prepare(&mut ws, 179),
+        Err(Error::Capacity {
+            needed: 180,
+            available: 179
+        })
+    ));
+    let plan = softmax.prepare(&mut ws, 180)?;
+    let mut x = device.reserve_io(20)?;
+    let mut b = device.reserve_io(4)?;
+    let mut y = device.reserve_io(20)?;
+    b.fill(4, |i| [2., -3., 1., -1.][i])?;
+    let before = ALLOCS.get();
+    for n in [3, 1, 5, 2] {
+        x.fill(n * 4, |i| 1000. + (i % 4 * (i / 4 + 1)) as f32)?;
+        plan.run_bound_into(&mut ws, [bias.bind_arg(&b), slot.bind_arg(&x)], &mut y)?;
+        for (r, row) in y.read()?.as_chunks::<4>().0.iter().enumerate() {
+            let weights = [2., -3., 1., -1.].map(f64::from);
+            let terms =
+                std::array::from_fn::<_, 4, _>(|c| (weights[c] + (c * (r + 1)) as f64).exp());
+            let sum = terms.iter().sum::<f64>();
+            for (&got, t) in row.iter().zip(terms) {
+                assert!((f64::from(got) - t / sum).abs() < 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    let nan = f32::NAN;
+    let data = [-0., 0., -0., 0., 2., -3., 2., 5., 1., nan, nan, 4.];
+    x.fill(data.len(), |i| data[i])?;
+    for (op, expected) in [
+        (Sum, [0., 6., nan]),
+        (Mean, [0., 1.5, nan]),
+        (Product, [0., -60., nan]),
+        (Minimum, [-0., -3., nan]),
+        (Maximum, [0., 5., nan]),
+        (
+            LogSumExp,
+            [
+                4f32.ln(),
+                (2. * 2f64.exp() + (-3f64).exp() + 5f64.exp()).ln() as f32,
+                nan,
+            ],
+        ),
+    ] {
+        root.reduce(op)
+            .prepare(&mut ws, 0)?
+            .run_into(&mut ws, &x, &mut y)?;
+        for (&got, want) in y.read()?.iter().zip(expected) {
+            if want.is_nan() {
+                assert!(got.is_nan());
+            } else if op == LogSumExp {
+                assert!((got - want).abs() < 2e-6);
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{op:?}");
+            }
+        }
+    }
+    let mut indices = device.reserve_io(5)?;
+    for (p, expected) in [(root.argmin(), [0, 1, 1]), (root.argmax(), [0, 3, 1])] {
+        p.prepare(&mut ws, 0)?.run_into(&mut ws, &x, &mut indices)?;
+        assert_eq!(indices.read()?, &expected);
+    }
+    let mut masks = device.reserve_io(20)?;
+    let mut flags = device.reserve_io(5)?;
+    masks.fill(12, |i| [0u8, 0, 0, 0, 128, 1, 255, 1, 0, 0, 7, 0][i])?;
+    let mask = RowProgram::<u8>::typed(&slot)?;
+    for (p, expected) in [(mask.all(), [0, 1, 0]), (mask.any(), [0, 1, 1])] {
+        p.prepare(&mut ws, 0)?
+            .run_into(&mut ws, &masks, &mut flags)?;
+        assert_eq!(flags.read()?, &expected);
+    }
+    // Both computed selection arms and the mask are live at the final dispatch.
+    let select = root
+        .classify(tensil::Classify::IsNan)
+        .select::<f32>(&root.reduce(Mean), &root.unary(Unary::Neg))?;
+    select
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    for (&got, v) in y.read()?.iter().zip(data) {
+        if v.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(got.to_bits(), (-v).to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_row_reductions() -> Result<(), Error> {
+    row_reductions(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_reductions(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_reductions() -> Result<(), Error> {
+    row_reductions(tensil::Device::Cuda)
+}
+
+fn row_statistics(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Layout, Reduce, RowProgram};
+    let mut ws = device.workspace()?;
+    let row = RowProgram::new(&Input::matrix(1..=5, 4)?)?;
+    let mut x = device.reserve_io(20)?;
+    let mut y = device.reserve_io(20)?;
+    let mut counts = device.reserve_io(5)?;
+    let a = 16777216.;
+    let m = f32::MAX;
+    let tiny = f32::from_bits(1);
+    let data = [
+        a,
+        a + 2.,
+        a + 6.,
+        a,
+        m,
+        -m,
+        -m,
+        m,
+        -0.,
+        tiny,
+        -tiny,
+        0.,
+        f32::NAN,
+        1.,
+        2.,
+        3.,
+        1.,
+        m,
+        f32::INFINITY,
+        m,
+    ];
+    x.fill(20, |i| data[i])?;
+    for (p, want) in [
+        (
+            row.reduce(Reduce::Variance),
+            [6., f32::INFINITY, 0., f32::NAN, f32::NAN],
+        ),
+        (
+            row.reduce(Reduce::StdDev),
+            [6f32.sqrt(), m, tiny, f32::NAN, f32::NAN],
+        ),
+        (row.median()?, [a, 0., 0., f32::NAN, m]),
+    ] {
+        let plan = p.prepare(&mut ws, usize::MAX)?;
+        let before = ALLOCS.get();
+        plan.run_into(&mut ws, &x, &mut y)?;
+        assert_eq!(y.read()?.len(), want.len());
+        for (&got, expected) in y.read()?.iter().zip(want) {
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else if expected.is_infinite() || expected == 0. || expected == m {
+                assert_eq!(got, expected);
+            } else {
+                assert!(
+                    (got - expected).abs() <= tiny.max(2e-6 * expected),
+                    "{got} vs {expected}"
+                );
+            }
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    row.count_nonzero()
+        .prepare(&mut ws, 0)?
+        .run_into(&mut ws, &x, &mut counts)?;
+    assert_eq!(counts.read()?, &[4, 4, 2, 4, 4]);
+    x.fill(8, |i| [1., 5., 2., -6., 10., -3., 9., 6.][i])?;
+    let matrix = Layout::contiguous([2, 2])?;
+    row.copy(matrix.diagonal::<1>(0, 1, 0)?)?
+        .reduce(Reduce::Sum)
+        .prepare(&mut ws, 16 * 5)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[-5., 16.]);
+    let diff = row.diff()?;
+    diff.prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[4., -3., -8., -13., 12., -3.]);
+    diff.median()?
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!(y.read()?, &[-3., -3.]);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_statistics() -> Result<(), Error> {
+    row_statistics(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_statistics(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_statistics() -> Result<(), Error> {
+    row_statistics(tensil::Device::Cuda)
+}
+
+fn row_indexing(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, RowProgram, Scatter};
+    let mut ws = device.workspace()?;
+    let xslot = Input::matrix(1..=2, 8)?;
+    let prog = RowProgram::new(&xslot)?;
+    let mut x = device.reserve_io(16)?;
+    let mut ids = device.reserve_io(16)?;
+    let mut y = device.reserve_io(16)?;
+    let tiny = f32::from_bits(1);
+    let data = [
+        f32::from_bits(0x7fc01234),
+        0.,
+        -tiny,
+        -0.,
+        tiny,
+        4.,
+        f32::from_bits(0xffc0abcd),
+        4.,
+    ];
+    x.fill(16, |i| data[(i + i / 8) % 8])?;
+    for (descending, order) in [
+        (false, [2, 1, 3, 4, 5, 7, 0, 6]),
+        (true, [5, 7, 4, 1, 3, 2, 0, 6]),
+    ] {
+        let indices = prog.argsort(descending).prepare(&mut ws, 0)?;
+        let values = prog.sort(descending)?.prepare(&mut ws, 64)?;
+        let before = ALLOCS.get();
+        indices.run_into(&mut ws, &x, &mut ids)?;
+        values.run_into(&mut ws, &x, &mut y)?;
+        assert_eq!(&ids.read()?[..8], &order);
+        let second = if descending {
+            [4, 6, 3, 0, 2, 1, 5, 7]
+        } else {
+            [1, 0, 2, 3, 4, 6, 5, 7]
+        };
+        assert_eq!(&ids.read()?[8..], &second);
+        for (&v, &i) in y.read()?[..8].iter().zip(&order) {
+            assert_eq!(v.to_bits(), data[i as usize].to_bits());
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    let top = prog.topk_indices(3)?.prepare(&mut ws, 64)?;
+    top.run_into(&mut ws, &x, &mut ids)?;
+    assert_eq!(ids.read()?, &[5, 7, 4, 4, 6, 3]);
+    assert!(prog.topk_indices(0).is_err() && prog.topk_indices(9).is_err());
+    let bias = Input::matrix(1..=1, 8)?;
+    let mut b = device.reserve_io(8)?;
+    b.fill(8, |i| if i == 4 { 10. } else { 0. })?;
+    let routes = prog.binary(tensil::Binary::Add, &bias)?.topk_indices(2)?;
+    let weights = prog.take_along(&routes)?.prepare(&mut ws, 128)?;
+    let before = ALLOCS.get();
+    weights.run_bound_into(&mut ws, [bias.bind_arg(&b), xslot.bind_arg(&x)], &mut y)?;
+    assert_eq!(y.read()?, &[tiny, 4., 4., 4.]);
+    assert_eq!(ALLOCS.get(), before);
+    let j = Input::matrix(1..=1, 3)?;
+    let v = Input::matrix(1..=2, 3)?;
+    let mut jbuf = device.reserve_io(3)?;
+    let mut vbuf = device.reserve_io(6)?;
+    jbuf.fill(3, |i| [2u32, 0, 2][i])?;
+    let values = [10., 20., 30., 40., 50., 60., 70., 80.];
+    x.fill(16, |i| values[i % 8] + (i / 8) as f32)?;
+    vbuf.fill(6, |i| [5., -2., 3., -1., 4., -3.][i])?;
+    for (op, expected) in [
+        (Scatter::Replace, [-2., 3., 4., -3.]),
+        (Scatter::Add, [8., 38., 15., 27.]),
+        (Scatter::Product, [-20., 450., 44., 93.]),
+        (Scatter::Minimum, [-2., 3., 4., -3.]),
+        (Scatter::Maximum, [10., 30., 11., 31.]),
+    ] {
+        let plan = prog.scatter(op, &j, &v)?.prepare(&mut ws, 0)?;
+        let before = ALLOCS.get();
+        plan.run_bound_into(
+            &mut ws,
+            [xslot.bind_arg(&x), j.bind_arg(&jbuf), v.bind_arg(&vbuf)],
+            &mut y,
+        )?;
+        let got = y.read()?;
+        assert_eq!([got[0], got[2], got[8], got[10]], expected);
+        for r in 0..2 {
+            for c in [1, 3, 4, 5, 6, 7] {
+                assert_eq!(got[r * 8 + c], values[c] + r as f32);
+            }
+        }
+        jbuf.fill(3, |i| [2, 0, u32::MAX][i])?;
+        assert_eq!(
+            plan.run_bound_into(
+                &mut ws,
+                [xslot.bind_arg(&x), j.bind_arg(&jbuf), v.bind_arg(&vbuf)],
+                &mut y
+            ),
+            Err(Error::Invalid("row index out of bounds"))
+        );
+        assert!(y.read()?.is_empty());
+        jbuf.fill(3, |i| [2, 0, 2][i])?;
+        assert_eq!(ALLOCS.get(), before);
+    }
+    let gather = prog.cast::<u16>().take_along(&j)?.prepare(&mut ws, 32)?;
+    let mut words = device.reserve_io(6)?;
+    let before = ALLOCS.get();
+    for id in [2, 8, 2] {
+        jbuf.fill(3, |i| [2, 0, id][i])?;
+        let result =
+            gather.run_bound_into(&mut ws, [xslot.bind_arg(&x), j.bind_arg(&jbuf)], &mut words);
+        if id == 8 {
+            assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
+            assert!(words.read()?.is_empty());
+        } else {
+            result?;
+            assert_eq!(words.read()?, &[30, 10, 30, 31, 11, 31]);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_indexing() -> Result<(), Error> {
+    row_indexing(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_indexing(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_indexing() -> Result<(), Error> {
+    row_indexing(tensil::Device::Cuda)
+}
+
+fn row_selection(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, RowProgram, Scatter};
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=3, 6)?;
+    let row = RowProgram::new(&slot)?;
+    let mut x = device.reserve_io(18)?;
+    let mut y = device.reserve_io(18)?;
+    let mut ids = device.reserve_io(18)?;
+    let tiny = f32::from_bits(1);
+    let nan = f32::from_bits(0xffc01234);
+    let data = [nan, -0., 2., tiny, 0., f32::NAN, 0., -0., 4., 4., -0., 4.];
+    x.fill(12, |i| data[i])?;
+    let (values, counts) = row.unique(4, -9.)?;
+    let values = values.prepare(&mut ws, usize::MAX)?;
+    let counts = counts.prepare(&mut ws, usize::MAX)?;
+    let before = ALLOCS.get();
+    values.run_into(&mut ws, &x, &mut y)?;
+    counts.run_into(&mut ws, &x, &mut ids)?;
+    assert_eq!(ids.read()?, &[5, 2]);
+    assert!(y
+        .read()?
+        .iter()
+        .map(|v| v.to_bits())
+        .eq([-0., tiny, 2., nan, 0., 4., -9., -9.].map(f32::to_bits)));
+    assert_eq!(ALLOCS.get(), before);
+    let queries = Input::matrix(1..=1, 5)?;
+    let mut q = device.reserve_io(5)?;
+    q.fill(5, |i| [-tiny, 0., tiny, 1., nan][i])?;
+    for (right, expect) in [
+        (false, [0, 0, 2, 3, 4, 0, 0, 3, 3, 6]),
+        (true, [0, 2, 3, 3, 6, 0, 3, 3, 3, 6]),
+    ] {
+        row.sort(false)?
+            .searchsorted(&queries, right)?
+            .prepare(&mut ws, usize::MAX)?
+            .run_bound_into(&mut ws, [slot.bind_arg(&x), queries.bind_arg(&q)], &mut ids)?;
+        assert_eq!(ids.read()?, &expect);
+    }
+    row.partition(3)?
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    assert_eq!((y.read()?[3], y.read()?[9]), (2., 4.));
+    assert!(row.argpartition(6).is_err());
+    x.fill(12, |i| i as f32)?;
+    let mask = Input::matrix(1..=3, 6)?;
+    let updates = Input::matrix(1..=3, 2)?;
+    let mut m = device.reserve_io(18)?;
+    let mut u = device.reserve_io(6)?;
+    m.fill(12, |i| [0u8, 255, 3, 0, 1, 0, 0, 0, 0, 128, 0, 0][i])?;
+    u.fill(4, |i| [10., 20., 30., 40.][i])?;
+    let p = row.masked_scatter(&mask, &updates)?.prepare(&mut ws, 0)?;
+    let before = ALLOCS.get();
+    p.run_bound_into(
+        &mut ws,
+        [mask.bind_arg(&m), updates.bind_arg(&u), slot.bind_arg(&x)],
+        &mut y,
+    )?;
+    assert_eq!(
+        y.read()?,
+        &[0., 10., 20., 3., 4., 5., 6., 7., 8., 30., 10., 11.]
+    );
+    assert_eq!(ALLOCS.get(), before);
+    for (op, expected) in [
+        (Scatter::Replace, [20., 10., 40., 30.]),
+        (Scatter::Add, [23., 15., 49., 41.]),
+        (Scatter::Product, [60., 50., 360., 330.]),
+        (Scatter::Minimum, [3., 5., 9., 11.]),
+        (Scatter::Maximum, [20., 10., 40., 30.]),
+    ] {
+        row.slice_update(op, 5, -2, &updates)?
+            .prepare(&mut ws, 0)?
+            .run_bound_into(&mut ws, [updates.bind_arg(&u), slot.bind_arg(&x)], &mut y)?;
+        let result = y.read()?;
+        assert_eq!([result[3], result[5], result[9], result[11]], expected);
+        for i in [0, 1, 2, 4, 6, 7, 8, 10] {
+            assert_eq!(result[i], i as f32);
+        }
+    }
+    assert!(row.slice_update(Scatter::Add, 0, -1, &updates).is_err());
+    assert!(row.masked_scatter(&updates, &updates).is_err());
+    Ok(())
+}
+
+#[test]
+fn prepared_row_selection() -> Result<(), Error> {
+    row_selection(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_selection(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_selection() -> Result<(), Error> {
+    row_selection(tensil::Device::Cuda)
+}
+
+fn row_norms(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Norm, RowProgram};
+    let mut ws = device.workspace()?;
+    let row = RowProgram::new(&Input::matrix(1..=2, 6)?)?;
+    let mut x = device.reserve_io(12)?;
+    let mut y = device.reserve_io(12)?;
+    let big = 2f32.powi(100);
+    let ulp = 2f32.powi(77);
+    let vals = [
+        0.,
+        -0.,
+        0.,
+        big,
+        big + ulp,
+        big + 4. * ulp,
+        f32::MAX,
+        -f32::MAX,
+        f32::MAX,
+        0.125,
+        -0.25,
+        0.375,
+    ];
+    x.fill(12, |i| vals[i])?;
+    for group in [3, 6] {
+        for op in [Norm::Centered, Norm::Rms, Norm::L2] {
+            let p = row.normalize(op, group, 0.5)?.prepare(&mut ws, 0)?;
+            let before = ALLOCS.get();
+            p.run_into(&mut ws, &x, &mut y)?;
+            for (v, got) in vals.chunks_exact(group).zip(y.read()?.chunks_exact(group)) {
+                let mean = if op == Norm::Centered {
+                    v.iter().map(|&z| f64::from(z)).sum::<f64>() / group as f64
+                } else {
+                    0.
+                };
+                let ss = v
+                    .iter()
+                    .map(|&z| (f64::from(z) - mean).powi(2))
+                    .sum::<f64>();
+                let denom = if op == Norm::L2 {
+                    ss.sqrt().max(0.5)
+                } else {
+                    (ss / group as f64 + 0.5).sqrt()
+                };
+                for (&value, &g) in v.iter().zip(got) {
+                    let want = ((f64::from(value) - mean) / denom) as f32;
+                    if want == 0. {
+                        assert_eq!(g.to_bits(), want.to_bits(), "{op:?} group {group}");
+                    } else {
+                        assert!(
+                            (g - want).abs() <= 3e-6 * want.abs().max(1e-30),
+                            "{op:?} group {group}: {g} vs {want}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(ALLOCS.get(), before);
+        }
+    }
+    let a = 2f32.powi(28);
+    let b = 2f32.powi(60);
+    x.fill(6, |i| [a, -a, 1., b, 1., -b][i])?;
+    row.normalize(Norm::Centered, 3, 0.5)?
+        .prepare(&mut ws, 0)?
+        .run_into(&mut ws, &x, &mut y)?;
+    for (at, scale) in [(2, a), (4, b)] {
+        // Each group sums to one, even when the unit is between cancelling large terms.
+        let want = (2. / 3.) / ((2. * f64::from(scale).powi(2) + 2. / 3.) / 3. + 0.5).sqrt();
+        let got = f64::from(y.read()?[at]);
+        assert!(
+            (got / want - 1.).abs() < 3e-6,
+            "centered coordinate: {got} vs {want}"
+        );
+    }
+    for (group, eps) in [(0, 1.), (4, 1.), (3, 0.), (3, -1.), (3, f32::NAN)] {
+        assert!(row.normalize(Norm::Rms, group, eps).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_row_norms() -> Result<(), Error> {
+    row_norms(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_norms(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_norms() -> Result<(), Error> {
+    row_norms(tensil::Device::Cuda)
+}
+
+fn row_scans(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, RowProgram, Scan::*, Unary};
+
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=1, 4)?;
+    let mut x = device.reserve_io(4)?;
+    let mut y = device.reserve_io::<f32>(4)?;
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let tiny = f32::from_bits(1);
+    for (op, reverse, inclusive, values, expected) in [
+        (
+            Sum,
+            false,
+            true,
+            [16777216., 1., -16777216., 1.],
+            [16777216., 16777216., 0., 1.],
+        ),
+        (
+            Product,
+            true,
+            false,
+            [2., -3., 4., -0.5],
+            [6., -2., -0.5, 1.],
+        ),
+        (Minimum, false, true, [0., -0., nan, 2.], [0., 0., nan, nan]),
+        (
+            Maximum,
+            false,
+            true,
+            [-0., 0., tiny, -tiny],
+            [-0., 0., tiny, tiny],
+        ),
+        (
+            Minimum,
+            true,
+            false,
+            [nan, -tiny, 0., -0.],
+            [-tiny, -0., -0., inf],
+        ),
+        (Maximum, true, false, [0., nan, 2., 1.], [nan, 2., 1., -inf]),
+        (
+            LogAddExp,
+            false,
+            false,
+            [1000., 1000., -inf, nan],
+            [
+                -inf,
+                1000.,
+                (1000. + 2f64.ln()) as f32,
+                (1000. + 2f64.ln()) as f32,
+            ],
+        ),
+        (
+            LogAddExp,
+            true,
+            true,
+            [nan, inf, -inf, -inf],
+            [nan, inf, -inf, -inf],
+        ),
+        (
+            LogAddExp,
+            false,
+            false,
+            [-0., -inf, -100., 1.],
+            [-inf, -0., -0., f32::from_bits(27)],
+        ),
+    ] {
+        let plan = RowProgram::new(&slot)?
+            .scan(op, reverse, inclusive)
+            .prepare(&mut ws, 0)?;
+        let before = ALLOCS.get();
+        x.fill(4, |i| values[i])?;
+        plan.run_into(&mut ws, &x, &mut y)?;
+        for (&got, want) in y.read()?.iter().zip(expected) {
+            if want.is_nan() {
+                assert!(got.is_nan(), "{op:?}: {got}");
+            } else if op == LogAddExp && want.is_normal() {
+                assert!((got - want).abs() <= 0.000062, "{op:?}: {got} vs {want}");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{op:?}");
+            }
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+
+    const W: usize = 257;
+    let slot = Input::matrix(1..=5, W)?;
+    let plan = RowProgram::new(&slot)?
+        .unary(Unary::Neg)
+        .scan(Sum, true, false)
+        .unary(Unary::Neg)
+        .prepare(&mut ws, 2 * 5 * W * 4)?;
+    let mut x = device.reserve_io(5 * W)?;
+    let mut y = device.reserve_io(5 * W)?;
+    let before = ALLOCS.get();
+    for rows in [3, 1, 5, 2] {
+        x.fill(rows * W, |i| (i / W + rows) as f32)?;
+        plan.run_into(&mut ws, &x, &mut y)?;
+        let data = y.read()?;
+        assert_eq!(data.len(), rows * W);
+        for (i, &v) in data.iter().enumerate() {
+            assert_eq!(v, ((W - 1 - i % W) * (i / W + rows)) as f32);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_scans() -> Result<(), Error> {
+    row_scans(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_scans(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_scans() -> Result<(), Error> {
+    row_scans(tensil::Device::Cuda)
+}
+
 #[test]
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;
@@ -745,6 +1410,53 @@ fn sums_in_axis_order_and_handles_scalars() -> Result<(), Error> {
     assert_eq!(out, [6., 3., -99.]);
     assert!(scalar.sum_axis_into(0, &mut out).is_err());
     assert_eq!(out, [6., 3., -99.]);
+    Ok(())
+}
+
+#[test]
+fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
+    use tensil::Scan::*;
+    let x = Tensor::view_rows(&[[-0., 2., 5.], [4., -3., 1.]])
+        .transpose()
+        .slice(1, 1, 2, -1)?;
+    let mut out = [88.; 7];
+    let before = ALLOCS.get();
+    let differences = x.diff_axis_into(0, &mut out)?;
+    assert_eq!(differences.as_slice(), Some(&[-7., 2., 4., 3.][..]));
+    assert_eq!(
+        x.narrow(1, 0, 0)?.diff_axis_into(1, &mut [])?.shape(),
+        [3, 0]
+    );
+    for (reverse, inclusive, expected) in [
+        (false, true, [4., -0., 1., 2., 2., 7.]),
+        (false, false, [0., 0., 4., 0., 1., 2.]),
+        (true, true, [2., 7., -2., 7., 1., 5.]),
+        (true, false, [-2., 7., 1., 5., 0., 0.]),
+    ] {
+        let y = x.scan_axis_into(0, Sum, reverse, inclusive, &mut out)?;
+        assert_eq!(y.shape(), [3, 2]);
+        assert!(out[..6]
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected.map(f32::to_bits)));
+        assert_eq!(out[6], 88.);
+    }
+    x.scan_axis_into(1, Sum, false, true, &mut out)?;
+    assert_eq!(out, [4., 4., -3., -1., 1., 6., 88.]);
+    x.scan_axis_into(0, Product, true, false, &mut out)?;
+    assert_eq!(out, [-3., 10., 1., 5., 1., 1., 88.]);
+    let prior = out;
+    assert!(x.scan_axis_into(2, Sum, false, true, &mut out).is_err());
+    assert!(x
+        .scan_axis_into(0, Sum, false, true, &mut out[..5])
+        .is_err());
+    let empty = Tensor::view(&[], [0, usize::MAX, 2])?;
+    assert_eq!(
+        empty.scan_axis_into(0, Sum, true, true, &mut out)?.shape(),
+        empty.shape()
+    );
+    assert_eq!(out.map(f32::to_bits), prior.map(f32::to_bits));
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 

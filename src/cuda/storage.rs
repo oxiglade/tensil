@@ -82,6 +82,12 @@ const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 pub(crate) struct Workspace {
     pub(super) context: Context,
     pub(super) stream: Handle,
+    pub(super) index_status: Option<IndexStatus>,
+}
+
+pub(super) struct IndexStatus {
+    pub(super) device: Allocation,
+    pub(super) host: Handle,
 }
 
 // SAFETY: The workspace owns the stream and retains its primary context.
@@ -96,7 +102,25 @@ impl Workspace {
             unsafe { (context.api.stream_create)(&mut stream, 1) },
             "cuStreamCreate copy",
         )?;
-        Ok(Self { context, stream })
+        Ok(Self {
+            context,
+            stream,
+            index_status: None,
+        })
+    }
+
+    pub(crate) fn reserve_index_status(&mut self) -> Result<()> {
+        if self.index_status.is_none() {
+            let device = Allocation::new(size_of::<u32>())?;
+            let _current = self.context.push()?;
+            let mut host = null_mut();
+            check(
+                unsafe { (self.context.api.alloc_host)(&mut host, size_of::<u32>()) },
+                "cuMemAllocHost index status",
+            )?;
+            self.index_status = Some(IndexStatus { device, host });
+        }
+        Ok(())
     }
 
     pub(super) fn drain(&self) {
@@ -117,6 +141,12 @@ impl Drop for Workspace {
             unsafe { (self.context.api.stream_destroy)(self.stream) },
             "cuStreamDestroy copy",
         );
+        if let Some(status) = &self.index_status {
+            require(
+                unsafe { (self.context.api.free_host)(status.host) },
+                "cuMemFreeHost index status",
+            );
+        }
     }
 }
 

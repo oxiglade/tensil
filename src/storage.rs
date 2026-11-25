@@ -185,10 +185,7 @@ pub struct Workspace(pub(super) Queue, pub(super) Scratch, PhantomData<Cell<()>>
 
 pub(super) enum Scratch {
     Empty,
-    Scalar {
-        data: Vec<f32>,
-        first: usize,
-    },
+    Scalar(Vec<Vec<f32>>),
     #[cfg(tensil_metal)]
     Metal(crate::metal::Scratch),
     #[cfg(tensil_cuda)]
@@ -196,45 +193,37 @@ pub(super) enum Scratch {
 }
 
 impl Scratch {
-    pub(super) fn reserve_scalar(&mut self, first: usize, second: usize) -> Result<()> {
-        let (old_first, old_second) = match self {
-            Self::Scalar { data, first } => (*first, data.len() - *first),
-            _ => (0, 0),
+    pub(super) fn reserve_scalar(&mut self, sizes: &[usize]) -> Result<()> {
+        if sizes.is_empty() {
+            return Ok(());
+        }
+        if !matches!(self, Self::Scalar(_)) {
+            *self = Self::Scalar(Vec::new());
+        }
+        let Self::Scalar(buffers) = self else {
+            unreachable!()
         };
-        let first = first.max(old_first);
-        let second = second.max(old_second);
-        let total = first
-            .checked_add(second)
-            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
-            .ok_or(Error::Invalid("Scalar scratch too large"))?;
-        match self {
-            Self::Scalar { data, first: split } => {
-                data.resize(total, 0.);
-                *split = first;
+        for (i, &words) in sizes.iter().enumerate() {
+            if words > isize::MAX as usize / size_of::<f32>() {
+                return Err(Error::Invalid("Scalar scratch too large"));
             }
-            Self::Empty if total == 0 => (),
-            _ => {
-                *self = Self::Scalar {
-                    data: vec![0.; total],
-                    first,
-                }
+            match buffers.get_mut(i) {
+                Some(buf) if buf.len() < words => buf.resize(words, 0.),
+                None => buffers.push(vec![0.; words]),
+                _ => (),
             }
         }
         Ok(())
     }
 
-    pub(super) fn scalar_slices(
-        &mut self,
-        first: usize,
-        second: usize,
-    ) -> Result<(&mut [f32], &mut [f32])> {
-        if first == 0 && second == 0 {
-            return Ok((&mut [], &mut []));
+    pub(super) fn scalar_slots(&mut self, sizes: &[usize]) -> Result<&mut [Vec<f32>]> {
+        if sizes.is_empty() {
+            return Ok(&mut []);
         }
-        if let Self::Scalar { data, first: split } = self {
-            if first <= *split && second <= data.len() - *split {
-                let (a, b) = data.split_at_mut(*split);
-                return Ok((&mut a[..first], &mut b[..second]));
+        if let Self::Scalar(buffers) = self {
+            if buffers.len() >= sizes.len() && buffers.iter().zip(sizes).all(|(b, &n)| b.len() >= n)
+            {
+                return Ok(&mut buffers[..sizes.len()]);
             }
         }
         Err(Error::Invalid("Scalar scratch not reserved for this plan"))
@@ -243,9 +232,11 @@ impl Scratch {
 
 #[cfg(tensil_cuda)]
 impl Scratch {
-    pub(super) fn reserve_cuda(&mut self, sizes: [usize; 2]) -> Result<()> {
-        for (i, words) in sizes.into_iter().enumerate().take_while(|&(_, n)| n != 0) {
-            let bytes = words * size_of::<f32>();
+    pub(super) fn reserve_cuda(&mut self, sizes: &[usize]) -> Result<()> {
+        for (i, &words) in sizes.iter().enumerate() {
+            let bytes = words
+                .checked_mul(size_of::<f32>())
+                .ok_or(Error::Invalid("CUDA scratch size overflow"))?;
             if !matches!(self, Self::Cuda(_)) {
                 *self = Self::Cuda(Vec::new());
             }
@@ -263,9 +254,9 @@ impl Scratch {
 
     pub(super) fn cuda_scratch(
         &mut self,
-        sizes: [usize; 2],
+        sizes: &[usize],
     ) -> Result<&mut [crate::cuda::Allocation]> {
-        let n = sizes.partition_point(|&s| s != 0);
+        let n = sizes.len();
         if n == 0 {
             return Ok(&mut []);
         }
@@ -274,7 +265,7 @@ impl Scratch {
                 && buffers
                     .iter()
                     .zip(sizes)
-                    .all(|(b, words)| b.bytes / 4 >= words)
+                    .all(|(b, &words)| b.bytes / size_of::<f32>() >= words)
             {
                 return Ok(&mut buffers[..n]);
             }
@@ -285,16 +276,16 @@ impl Scratch {
 
 #[cfg(tensil_metal)]
 impl Scratch {
-    pub(super) fn reserve_metal(&mut self, first: usize, second: usize) -> Result<()> {
-        if first == 0 && second == 0 {
+    pub(super) fn reserve_metal(&mut self, elements: &[usize]) -> Result<()> {
+        if elements.is_empty() {
             return Ok(());
         }
-        let (first, second) = match self {
-            Self::Metal(s) if s.fits(first, second) => return Ok(()),
-            Self::Metal(s) => (first.max(s.z), second.max(s.h)),
-            _ => (first, second),
-        };
-        *self = Self::Metal(crate::metal::Scratch::new(first, second)?);
+        if let Self::Metal(s) = self {
+            return s.reserve(elements);
+        }
+        let mut scratch = crate::metal::Scratch::new();
+        scratch.reserve(elements)?;
+        *self = Self::Metal(scratch);
         Ok(())
     }
 
@@ -302,14 +293,13 @@ impl Scratch {
         &mut self,
         elements: &[usize],
     ) -> Result<&[std::ptr::NonNull<std::ffi::c_void>]> {
-        let (first, second) = match elements {
-            [] => return Ok(&[]),
-            &[first] => (first, 0),
-            &[first, second] => (first, second),
-            _ => return Err(Error::Invalid("at most two Metal scratch buffers")),
-        };
+        if elements.is_empty() {
+            return Ok(&[]);
+        }
         match self {
-            Self::Metal(s) if s.fits(first, second) => Ok(s.handles(elements.len())),
+            Self::Metal(s) => s
+                .handles(elements)
+                .ok_or(Error::Invalid("Metal scratch not reserved for this plan")),
             _ => Err(Error::Invalid("Metal scratch not reserved for this plan")),
         }
     }
@@ -319,12 +309,13 @@ impl Scratch {
 #[test]
 fn scalar_scratch_reserves_both_slots_independently() -> Result<()> {
     let mut scratch = Scratch::Empty;
-    let (a, b) = scratch.scalar_slices(0, 0)?;
-    assert!(a.is_empty() && b.is_empty());
-    scratch.reserve_scalar(2, 5)?;
-    scratch.reserve_scalar(7, 1)?;
-    assert!(scratch.scalar_slices(6, 6).is_err());
-    let (a, b) = scratch.scalar_slices(7, 5)?;
+    assert!(scratch.scalar_slots(&[])?.is_empty());
+    scratch.reserve_scalar(&[2, 5])?;
+    scratch.reserve_scalar(&[7, 1])?;
+    assert!(scratch.scalar_slots(&[6, 6]).is_err());
+    let [a, b] = scratch.scalar_slots(&[7, 5])? else {
+        unreachable!()
+    };
     a.fill(1.);
     b.fill(2.);
     assert_eq!(a, &[1.; 7]);

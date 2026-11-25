@@ -12,6 +12,7 @@ mod indexed;
 mod metal;
 mod packed_int;
 mod pointwise;
+mod reduce;
 mod row_ops;
 mod rows;
 mod storage;
@@ -23,13 +24,14 @@ pub use fp4::{MxFp4, NvFp4};
 pub use indexed::IndexedLinear;
 pub use packed_int::PackedInt;
 pub use pointwise::{Binary, Bitwise, Classify, Logical};
+pub use reduce::Reduce;
 pub use row_ops::{
-    group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
+    group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into, Norm,
 };
-pub use rows::{RowBinding, RowPlan, RowProgram};
+pub use rows::{RowBinding, RowOperand, RowPlan, RowProgram, Scatter};
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
-pub use tensor::{dot, Comparison, Layout, Tensor};
+pub use tensor::{dot, Comparison, Layout, Scan, Tensor};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -527,12 +529,12 @@ impl ProjectionPlan {
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         match (&self.kernel, &ws.0, &mut ws.1) {
             (Kernel::ScalarExpert(plan), Queue::Scalar, scratch) => {
-                scratch.reserve_scalar(plan.b1.len(), 0)?;
+                scratch.reserve_scalar(&[plan.b1.len()])?;
             }
             #[cfg(tensil_metal)]
             (Kernel::MetalExpert(_, width), Queue::Metal(_), scratch) => {
                 let z = self.x.rows.end() * width;
-                scratch.reserve_metal(z, z / 2)?;
+                scratch.reserve_metal(&[z, z / 2])?;
             }
             (Kernel::Scalar(_), Queue::Scalar, _) => (),
             #[cfg(tensil_metal)]
@@ -646,7 +648,8 @@ impl ProjectionPlan {
                 Memory::Scalar(dst),
             ) => {
                 capacity?;
-                let (z, _) = ws.1.scalar_slices(plan.b1.len(), 0)?;
+                let hidden = plan.b1.len();
+                let z = &mut ws.1.scalar_slots(&[hidden])?[0][..hidden];
                 for (input, y) in xs
                     .chunks_exact(x.width)
                     .zip(dst.chunks_exact_mut(width))

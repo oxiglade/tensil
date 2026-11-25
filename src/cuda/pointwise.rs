@@ -1,72 +1,29 @@
 use super::*;
 use crate::pointwise::PointSpec;
-use std::sync::{Arc, Mutex, Weak};
 
 const POINT_PTX: &CStr = ptx(concat!(include_str!("pointwise.ptx"), "\0"));
 
-static POINT_KERNEL: Mutex<Weak<PointKernel>> = Mutex::new(Weak::new());
-
-struct PointKernel {
-    context: Context,
-    module: Handle,
-    function: Handle,
-}
-
-// SAFETY: The immutable module retains device 0's primary context. Launch parameters are local,
-// and each batch holds exclusive workspace and output borrows through its terminal fence.
-unsafe impl Send for PointKernel {}
-unsafe impl Sync for PointKernel {}
-
-impl PointKernel {
-    fn load() -> Result<Self> {
-        let mut kernel = Self {
-            context: Context::retain()?,
-            module: null_mut(),
-            function: null_mut(),
-        };
-        let _current = kernel.context.push()?;
-        let api = kernel.context.api;
-        unsafe {
-            check(
-                (api.module_load)(&mut kernel.module, POINT_PTX.as_ptr().cast()),
-                "cuModuleLoadData pointwise",
-            )?;
-            check(
-                (api.get_function)(&mut kernel.function, kernel.module, c"pointwise".as_ptr()),
-                "cuModuleGetFunction pointwise",
-            )?;
-        }
-        Ok(kernel)
-    }
-}
+static POINT_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
 pub(crate) struct PointPlan {
-    kernel: Arc<PointKernel>,
+    kernel: Arc<BatchKernel>,
     spec: PointSpec,
 }
 
 impl PointPlan {
     pub(crate) fn new(spec: PointSpec) -> Result<Self> {
-        let mut cached = POINT_KERNEL.lock().unwrap();
-        let kernel = match cached.upgrade() {
-            Some(kernel) => kernel,
-            None => {
-                let kernel = Arc::new(PointKernel::load()?);
-                *cached = Arc::downgrade(&kernel);
-                kernel
-            }
-        };
+        let kernel = BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?;
         Ok(Self { kernel, spec })
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
-    pub(super) unsafe fn enqueue(
+    pub(super) unsafe fn enqueue<'a>(
         &self,
         ws: &Workspace,
         input: &Allocation,
         output: &mut Allocation,
         rows: u32,
-        args: &[&Allocation],
+        resolve: impl Fn(u32) -> Option<&'a Allocation>,
     ) -> Result<()> {
         let PointSpec {
             op,
@@ -106,11 +63,10 @@ impl PointPlan {
             if !used {
                 return Ok(0);
             }
-            let a = args
-                .get(id as usize)
-                .ok_or(Error::Invalid("missing CUDA pointwise argument"))?;
-            let last = u64::from(rows - 1) * u64::from(row_stride)
-                + u64::from(width - 1) * u64::from(col_stride);
+            let a = resolve(id).ok_or(Error::Invalid("missing CUDA pointwise argument"))?;
+            let last = (u64::from(rows - 1) * u64::from(row_stride))
+                .checked_add(u64::from(width - 1) * u64::from(col_stride))
+                .ok_or(Error::Invalid("CUDA pointwise argument index overflow"))?;
             let element_bytes = if op >= 112 { out_bytes } else { in_bytes };
             if last >= (a.bytes / element_bytes) as u64 {
                 return Err(Error::Invalid("CUDA pointwise argument exceeds allocation"));
@@ -158,20 +114,5 @@ impl PointPlan {
             },
             "cuLaunchKernel pointwise",
         )
-    }
-}
-
-impl Drop for PointKernel {
-    fn drop(&mut self) {
-        if !self.module.is_null() {
-            let _current = self
-                .context
-                .push()
-                .unwrap_or_else(|_| std::process::abort());
-            require(
-                unsafe { (self.context.api.module_unload)(self.module) },
-                "cuModuleUnload pointwise",
-            );
-        }
     }
 }
