@@ -2,8 +2,8 @@ use super::*;
 
 pub(crate) struct Allocation {
     context: Context,
-    ptr: DevPtr,
-    bytes: usize,
+    pub(super) ptr: DevPtr,
+    pub(super) bytes: usize,
 }
 
 // SAFETY: The primary context is retained and pushed on each calling thread.
@@ -80,8 +80,8 @@ impl Drop for Allocation {
 const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 
 pub(crate) struct Workspace {
-    context: Context,
-    stream: Handle,
+    pub(super) context: Context,
+    pub(super) stream: Handle,
 }
 
 // SAFETY: The workspace owns the stream and retains its primary context.
@@ -97,6 +97,13 @@ impl Workspace {
             "cuStreamCreate copy",
         )?;
         Ok(Self { context, stream })
+    }
+
+    pub(super) fn drain(&self) {
+        require(
+            unsafe { (self.context.api.synchronize)(self.stream) },
+            "cuStreamSynchronize workspace",
+        );
     }
 }
 
@@ -130,6 +137,10 @@ pub(crate) struct CopyPlan {
 
 // SAFETY: The plan owns immutable metadata and its module. Each run fences its workspace stream.
 unsafe impl Send for CopyPlan {}
+
+// SAFETY: cuLaunchKernel supports concurrent launches of the same function. The plan only
+// reads metadata, and each run borrows its own workspace and output until the fence completes.
+unsafe impl Sync for CopyPlan {}
 
 impl CopyPlan {
     pub(crate) fn new(
@@ -263,10 +274,7 @@ impl CopyPlan {
             },
             "cuLaunchKernel copy",
         );
-        require(
-            unsafe { (api.synchronize)(ws.stream) },
-            "cuStreamSynchronize copy",
-        );
+        ws.drain();
         launch
     }
 }
