@@ -546,6 +546,32 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
                     .all(|&v| v == -99.));
             }
         }
+        let mut weights = vec![0; 128 * 32];
+        for (c, row) in weights.chunks_exact_mut(32).enumerate() {
+            row[c % 32] = 0x3f80;
+            row[(c + 1) % 32] = (0x3f80 + ((c / 32) << 7)) as u16;
+        }
+        let w = Linear::dense_bf16([128, 32], weights)?;
+        let x = w.input(1..=64);
+        let mut input = device.buffer_for(&x)?;
+        let mut plan = device.prepare(&w.forward(&x))?;
+        let mut output = plan.output_buffer()?;
+        let value = |r: usize, k: usize| 1. + (r * 32 + k + 1) as f32 / 65536.;
+        for n in [32, 33, 64] {
+            let rows = input.fill_rows(..n, |r, row| {
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = value(r, k);
+                }
+            })?;
+            let y = plan.run_into(x.bind(&rows), &mut output)?;
+            for (r, row) in y.as_flat().chunks_exact(128).enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    let expected =
+                        value(r, c % 32) + (1 << (c / 32)) as f32 * value(r, (c + 1) % 32);
+                    assert_eq!(v, expected, "{device:?}: n={n} row={r} col={c}");
+                }
+            }
+        }
     }
     Ok(())
 }
