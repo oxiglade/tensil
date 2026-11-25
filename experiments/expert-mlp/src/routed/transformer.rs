@@ -1,5 +1,5 @@
 use super::{
-    check, floats, Block, Buffer, Device, Input, Layer, Result, ALLOCS, EXPERTS, GUARD, K,
+    check, floats, Block, Buffer, Device, RowInput, Layer, Result, ALLOCS, EXPERTS, GUARD, K,
     MAX_TOKENS, TOP,
 };
 use std::path::Path;
@@ -16,7 +16,7 @@ const KV: usize = 8 * D;
 const EPS: f32 = 1e-5;
 
 struct Dense {
-    slot: Input,
+    slot: RowInput,
     plan: Block,
     x: Buffer,
     y: Buffer,

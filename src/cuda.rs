@@ -15,11 +15,13 @@ mod index;
 mod pointwise;
 mod scan;
 mod storage;
+mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
+pub(super) use view::ViewPlan;
 
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
 const PACKED_INT_PTX: &CStr = ptx(concat!(include_str!("cuda/packed_int.ptx"), "\0"));
@@ -137,6 +139,7 @@ unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
+    View(ViewPlan),
     Projection(Plan),
     Point(PointPlan),
     Scan(ScanPlan),
@@ -149,12 +152,15 @@ pub(super) fn run_batch(
     steps: &[(BatchStep, u32, u32)],
     scratch: &mut [Allocation],
     outputs: &mut [&mut Allocation],
-    rows: u32,
+    sizes: &[crate::rows::RunSize],
     args: &[&Allocation],
     status: Option<&storage::IndexStatus>,
 ) -> Result<()> {
     if steps.is_empty() {
         return Err(Error::Invalid("empty CUDA batch"));
+    }
+    if sizes.len() != steps.len() {
+        return Err(Error::Invalid("CUDA batch needs one size per step"));
     }
     let status_ptr = status.map_or(0, |s| s.device.ptr);
     let _current = ws.context.push()?;
@@ -165,7 +171,8 @@ pub(super) fn run_batch(
                 "cuMemsetD32Async index status",
             )?;
         }
-        for (step, src, dst) in steps {
+        for ((step, src, dst), size) in steps.iter().zip(sizes) {
+            let rows = size.rows;
             let id = (*dst as usize)
                 .checked_sub(args.len())
                 .ok_or(Error::Invalid("invalid CUDA batch destination"))?;
@@ -220,11 +227,12 @@ pub(super) fn run_batch(
                             .ok_or(Error::Invalid("CUDA batch copy count overflow"))?;
                         plan.enqueue(ws, src, dst, count)?;
                     }
+                    BatchStep::View(plan) => plan.enqueue(ws, src, dst, size)?,
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
-                    BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
+                    BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows, size.width)?,
                     BatchStep::Index(plan) => {
                         plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?
                     }

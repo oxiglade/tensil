@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 use tensil::{
-    Binary, Bitwise, Classify, Comparison, Device, Element, Error, Input, IoBuffer, Logical,
+    Binary, Bitwise, Classify, Comparison, Device, Element, Error, IoBuffer, Logical, RowInput,
     RowProgram, Unary, Workspace,
 };
 
@@ -8,7 +8,7 @@ type TestResult<T = ()> = Result<T, Error>;
 const INF: f32 = f32::INFINITY;
 const NAN: f32 = f32::NAN;
 
-fn filled<T: Element>(device: Device, values: &[T]) -> TestResult<IoBuffer<T>> {
+fn filled<T: Element>(device: Device, values: &[T]) -> TestResult<IoBuffer<1, T>> {
     let mut buffer = device.reserve_io(values.len())?;
     buffer.fill(values.len(), |i| values[i])?;
     Ok(buffer)
@@ -18,9 +18,9 @@ fn one<T: Element, U: Element>(
     device: Device,
     ws: &mut Workspace,
     values: &[T],
-    build: impl FnOnce(&Input) -> TestResult<RowProgram<U, T>>,
+    build: impl FnOnce(&RowInput) -> TestResult<RowProgram<U, T>>,
 ) -> TestResult<Vec<U>> {
-    let slot = Input::matrix(1..=1, values.len())?;
+    let slot = RowInput::matrix(1..=1, values.len())?;
     let plan = build(&slot)?.prepare(ws, 0)?;
     let a = filled(device, values)?;
     let mut out = device.reserve_io(values.len())?;
@@ -33,11 +33,11 @@ fn pair<T: Element, U: Element>(
     ws: &mut Workspace,
     x: &[T],
     y: &[T],
-    build: impl FnOnce(&Input, &Input) -> TestResult<RowProgram<U, T>>,
+    build: impl FnOnce(&RowInput, &RowInput) -> TestResult<RowProgram<U, T>>,
 ) -> TestResult<Vec<U>> {
     assert_eq!(x.len(), y.len());
-    let primary = Input::matrix(1..=1, x.len())?;
-    let rhs = Input::matrix(1..=1, y.len())?;
+    let primary = RowInput::matrix(1..=1, x.len())?;
+    let rhs = RowInput::matrix(1..=1, y.len())?;
     let plan = build(&primary, &rhs)?.prepare(ws, 0)?;
     let a = filled(device, x)?;
     let b = filled(device, y)?;
@@ -477,9 +477,9 @@ fn bits(device: Device, ws: &mut Workspace) -> TestResult {
 }
 
 fn clip(device: Device, ws: &mut Workspace) -> TestResult {
-    let primary = Input::matrix(1..=3, 5)?;
-    let low = Input::matrix(1..=3, 1)?;
-    let high = Input::matrix(1..=1, 5)?;
+    let primary = RowInput::matrix(1..=3, 5)?;
+    let low = RowInput::matrix(1..=3, 1)?;
+    let high = RowInput::matrix(1..=1, 5)?;
     let plan = RowProgram::new(&primary)?
         .clip(&low, &high)?
         .prepare(ws, 0)?;
@@ -511,9 +511,9 @@ fn select<T: Element>(
     no: [T; 5],
     bits: impl Fn(T) -> u32,
 ) -> TestResult {
-    let mask = Input::matrix(1..=3, 5)?;
-    let yes_slot = Input::matrix(1..=3, 1)?;
-    let no_slot = Input::matrix(1..=1, 5)?;
+    let mask = RowInput::matrix(1..=3, 5)?;
+    let yes_slot = RowInput::matrix(1..=3, 1)?;
+    let no_slot = RowInput::matrix(1..=1, 5)?;
     let plan = RowProgram::<u8>::typed(&mask)?
         .select::<T>(&yes_slot, &no_slot)?
         .prepare(ws, 0)?;
@@ -550,8 +550,8 @@ fn select<T: Element>(
 
 fn swiglu(device: Device, ws: &mut Workspace) -> TestResult {
     const WIDTH: usize = 257;
-    let gate = Input::matrix(1..=5, WIDTH)?;
-    let up = Input::matrix(1..=1, WIDTH)?;
+    let gate = RowInput::matrix(1..=5, WIDTH)?;
+    let up = RowInput::matrix(1..=1, WIDTH)?;
     let plan = RowProgram::new(&gate)?
         .unary(Unary::Silu)
         .binary(Binary::Mul, &up)?

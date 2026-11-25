@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use tensil::{
     conv2d_into, group_norm_into, layer_norm_into, scaled_dot_product_attention_into, Conv2d,
-    Error, Tensor, Unary,
+    Error, TensorView, Unary,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -12,8 +12,8 @@ pub(crate) type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
 struct Slot<const R: usize>(usize, [usize; R]);
 
 impl<const R: usize> Slot<R> {
-    fn view(self, storage: &[Vec<f32>]) -> Result<Tensor<'_, R>> {
-        Tensor::view(&storage[self.0], self.1)
+    fn view(self, storage: &[Vec<f32>]) -> Result<TensorView<'_, R>> {
+        TensorView::view(&storage[self.0], self.1)
     }
 
     fn reshape<const S: usize>(self, shape: [usize; S]) -> Slot<S> {
@@ -102,7 +102,7 @@ impl Plan {
         let mut shape = x.1;
         shape[axis] += y.1[axis];
         self.op(shape, move |s, out| {
-            Tensor::concat_into(&[x.view(s)?, y.view(s)?], axis, out)?;
+            TensorView::concat_into(&[x.view(s)?, y.view(s)?], axis, out)?;
             Ok(())
         })
     }

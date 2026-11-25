@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::thread;
 use std::time::Instant;
-use tensil::{Device, Error, Input, Linear};
+use tensil::{Device, Error, RowInput, Linear};
 
 mod driver;
 use driver::{Memory, Plan, Source};
@@ -33,7 +33,7 @@ fn scalar(
     let layer = Linear::dense([n, k], weights)?;
     let x = layer.input(1..=rows);
     let projected = layer.forward(&x);
-    let r = Input::like(&projected);
+    let r = RowInput::like(&projected);
     let device = Device::Scalar;
     let mut raw = device.prepare(&projected)?;
     let mut fused = device.prepare(projected.add(&r).relu())?;

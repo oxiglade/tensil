@@ -1,5 +1,5 @@
 use super::{
-    floats, rms_norm_into, Device, Input, Linear, Result, Transformer, ALLOCS, EPS, GUARD, K,
+    floats, rms_norm_into, Device, RowInput, Linear, Result, Transformer, ALLOCS, EPS, GUARD, K,
     MAX_TOKENS,
 };
 use std::fs::File;
@@ -40,9 +40,9 @@ struct Model {
     norm: Vec<f32>,
     head: ProjectionPlan,
     workspace: Workspace,
-    slot: Input,
-    last: IoBuffer<f32>,
-    scores: IoBuffer<f32>,
+    slot: RowInput,
+    last: IoBuffer<1>,
+    scores: IoBuffer<1>,
     hidden: Vec<f32>,
     next: Vec<f32>,
     context: usize,

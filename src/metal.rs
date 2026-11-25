@@ -51,11 +51,12 @@ unsafe extern "C" {
         outputs: *const NonNull<c_void>,
         outputs_len: usize,
         scratch: *const NonNull<c_void>,
-        rows: u32,
+        sizes: *const crate::rows::RunSize,
         args: *const NonNull<c_void>,
         args_len: usize,
         index_error: *mut c_void,
     ) -> bool;
+    fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
@@ -182,17 +183,22 @@ unsafe impl Send for CopyPlan {}
 unsafe impl Sync for CopyPlan {}
 
 impl CopyPlan {
-    pub(super) fn new<const R: usize>(
-        shape: &[u32; R],
-        strides: &[i64; R],
+    pub(super) fn new(
+        shape: &[u32],
+        strides: &[i64],
         offset: u64,
         input: u32,
         output: u32,
         numeric: u32,
     ) -> Result<Self> {
+        if shape.len() != strides.len() {
+            return Err(Error::Invalid("invalid Metal copy layout"));
+        }
+        let rank =
+            u32::try_from(shape.len()).map_err(|_| Error::Invalid("Metal copy rank too large"))?;
         NonNull::new(unsafe {
             tensil_metal_copy_prepare(
-                shape.len() as u32,
+                rank,
                 shape.as_ptr(),
                 strides.as_ptr(),
                 offset,
@@ -417,6 +423,27 @@ pub(super) enum Stage {
     Scan(ScanPlan),
     Index(IndexPlan),
     Indexed(BankPlan),
+    View(ViewPlan),
+}
+
+pub(super) struct ViewPlan {
+    pipeline: NonNull<c_void>,
+    element_bytes: u32,
+}
+
+impl ViewPlan {
+    pub(super) fn new(element_bytes: u32) -> Result<Self> {
+        if !matches!(element_bytes, 1 | 2 | 4) {
+            return Err(Error::Invalid("invalid Metal view element size"));
+        }
+        // The native row pipeline cache retains this pipeline for the process lifetime.
+        let pipeline = NonNull::new(unsafe { tensil_metal_view_pipeline() })
+            .ok_or(Error::Device("could not prepare Metal view"))?;
+        Ok(Self {
+            pipeline,
+            element_bytes,
+        })
+    }
 }
 
 pub(super) struct PointPlan(NonNull<c_void>);
@@ -566,7 +593,7 @@ pub(super) struct Batch {
     _stages: Vec<(Stage, u32, u32)>,
 }
 
-// SAFETY: Descriptors point into the owned native plans. Batch exposes only
+// SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
 // read-only encoding; every run exclusively borrows its writable resources and fences.
 unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
@@ -583,6 +610,7 @@ impl Batch {
                     Stage::Scan(plan) => (plan.0, 3, 0),
                     Stage::Index(plan) => (plan.0, 4, 0),
                     Stage::Indexed(plan) => (plan.0, 5, 0),
+                    Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
                 };
                 StageDesc {
                     plan,
@@ -603,16 +631,20 @@ impl Batch {
     // Args are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
     // Op 14 requires proven in-range indices.
     // Indexed projections require an error word when checked and proven in-range IDs otherwise.
-    // Copy counts must be nonzero and fit u32.
+    // Copy counts must fit u32. A view's rank is at most 16; its shape and strides must
+    // map its live output elements to in-bounds source elements.
     pub(super) unsafe fn run(
         &self,
         (queue, mut error_word): (NonNull<c_void>, Option<&mut Buffer<u32>>),
         outputs: &[NonNull<c_void>],
         scratch: &[NonNull<c_void>],
-        rows: u32,
+        sizes: &[crate::rows::RunSize],
         args: &[NonNull<c_void>],
     ) -> Result<()> {
-        if rows == 0 || self.descriptors.is_empty() {
+        if sizes.len() != self.descriptors.len() {
+            return Err(Error::Invalid("wrong Metal stage size count"));
+        }
+        if self.descriptors.is_empty() {
             return Ok(());
         }
         if let Some(word) = &mut error_word {
@@ -629,7 +661,7 @@ impl Batch {
                 outputs.as_ptr(),
                 outputs.len(),
                 scratch.as_ptr(),
-                rows,
+                sizes.as_ptr(),
                 args.as_ptr(),
                 args.len(),
                 index_error,

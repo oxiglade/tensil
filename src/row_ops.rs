@@ -1,4 +1,4 @@
-use crate::{Error, Result, Tensor};
+use crate::{Error, Result, TensorView};
 
 /// Normalization of each contiguous group of columns. Centered uses population variance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,13 +84,13 @@ fn center_scale(input: &[f32], eps: f32) -> (f64, f64) {
 /// Normalize consecutive channel groups per batch in `[N, C, ...]`, using
 /// population variance across each group's channels and all spatial positions.
 pub fn group_norm_into<'out, const R: usize>(
-    input: &Tensor<'_, R>,
+    input: &TensorView<'_, R>,
     groups: usize,
     weights: &[f32],
     bias: &[f32],
     eps: f32,
     out: &'out mut [f32],
-) -> Result<Tensor<'out, R>> {
+) -> Result<TensorView<'out, R>> {
     let shape = input.shape();
     let &[batches, channels, ..] = shape.as_slice() else {
         return Err(Error::Invalid("group norm needs batch and channel axes"));
@@ -124,7 +124,7 @@ pub fn group_norm_into<'out, const R: usize>(
             }
         }
     }
-    Ok(Tensor::row_major(dst, shape))
+    Ok(TensorView::row_major(dst, shape))
 }
 
 /// Normalize the logits of one row in place. An all-masked row produces NaNs.

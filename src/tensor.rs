@@ -2,7 +2,7 @@ use super::{Error, Result};
 use std::ops::Index;
 
 #[derive(Clone, Copy, Debug)]
-pub struct TensorView<const R: usize, S> {
+pub struct StridedView<const R: usize, S> {
     pub(crate) data: S,
     shape: [usize; R],
     pub(crate) strides: [isize; R],
@@ -10,10 +10,10 @@ pub struct TensorView<const R: usize, S> {
 }
 
 /// A borrowed, strided view in CPU memory. Rank zero represents one scalar.
-pub type Tensor<'a, const R: usize = 2, T = f32> = TensorView<R, &'a [T]>;
+pub type TensorView<'a, const R: usize = 2, T = f32> = StridedView<R, &'a [T]>;
 
 /// An immutable view of a logical allocation, independent of its address and device.
-pub type Layout<const R: usize> = TensorView<R, usize>;
+pub type Layout<const R: usize> = StridedView<R, usize>;
 
 /// FP32 prefix operations. Minimum and maximum propagate NaNs. On a tie,
 /// minimum retains the running value and maximum takes the new one.
@@ -91,7 +91,7 @@ fn advance<const R: usize>(index: &mut [usize; R], shape: [usize; R]) {
     }
 }
 
-impl<const R: usize, S: Copy> TensorView<R, S> {
+impl<const R: usize, S: Copy> StridedView<R, S> {
     pub(super) fn row_major(data: S, shape: [usize; R]) -> Self {
         let mut strides = [0; R];
         if !shape.contains(&0) {
@@ -161,11 +161,11 @@ impl<const R: usize> Layout<R> {
     }
 
     /// Borrow this layout on host storage with the declared element count.
-    pub fn bind<T>(self, data: &[T]) -> Result<Tensor<'_, R, T>> {
+    pub fn bind<T>(self, data: &[T]) -> Result<TensorView<'_, R, T>> {
         if data.len() != self.data {
             return Err(Error::Invalid("tensor storage length differs from layout"));
         }
-        Ok(Tensor {
+        Ok(TensorView {
             data,
             shape: self.shape,
             strides: self.strides,
@@ -174,7 +174,7 @@ impl<const R: usize> Layout<R> {
     }
 }
 
-impl<'a, const R: usize, T: Copy> Tensor<'a, R, T> {
+impl<'a, const R: usize, T: Copy> TensorView<'a, R, T> {
     /// Borrow exactly one value per element of `shape`, in row-major order.
     pub fn from_slice(data: &'a [T], shape: [usize; R]) -> Result<Self> {
         Layout::contiguous(shape)?.bind(data)
@@ -211,7 +211,7 @@ fn at(offset: usize, stride: isize, index: usize) -> usize {
     offset.wrapping_add(index.wrapping_mul(stride as usize))
 }
 
-impl<const R: usize, S: Copy> TensorView<R, S> {
+impl<const R: usize, S: Copy> StridedView<R, S> {
     pub fn shape(&self) -> [usize; R] {
         self.shape
     }
@@ -226,7 +226,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
 
     /// Preserve logical row-major order without copying. A new axis cannot span
     /// a break in the input strides (for example, flattening a transposed matrix).
-    pub fn reshape<const N: usize>(self, shape: [usize; N]) -> Result<TensorView<N, S>> {
+    pub fn reshape<const N: usize>(self, shape: [usize; N]) -> Result<StridedView<N, S>> {
         let len = elements(&shape)?;
         if len != self.numel() {
             return Err(Error::Invalid("reshape changes element count"));
@@ -260,7 +260,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
                 }
             }
         }
-        Ok(TensorView {
+        Ok(StridedView {
             data: self.data,
             shape,
             strides,
@@ -325,7 +325,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
         a: usize,
         b: usize,
         offset: isize,
-    ) -> Result<TensorView<N, S>> {
+    ) -> Result<StridedView<N, S>> {
         if a >= R || b >= R || a == b || N != R - 1 {
             return Err(Error::Invalid("invalid diagonal axes or rank"));
         }
@@ -353,7 +353,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
                     .ok_or(Error::Invalid("diagonal stride overflow"))?;
             }
         }
-        Ok(TensorView {
+        Ok(StridedView {
             data: self.data,
             shape,
             strides,
@@ -362,7 +362,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
     }
 
     /// Align trailing axes and repeat singleton or missing leading axes without copying.
-    pub fn broadcast_to<const N: usize>(self, shape: [usize; N]) -> Result<TensorView<N, S>> {
+    pub fn broadcast_to<const N: usize>(self, shape: [usize; N]) -> Result<StridedView<N, S>> {
         let leading = N
             .checked_sub(R)
             .ok_or(Error::Invalid("broadcast cannot remove axes"))?;
@@ -375,7 +375,7 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
                 return Err(Error::Invalid("incompatible broadcast shape"));
             }
         }
-        Ok(TensorView {
+        Ok(StridedView {
             data: self.data,
             shape,
             strides,
@@ -384,9 +384,9 @@ impl<const R: usize, S: Copy> TensorView<R, S> {
     }
 }
 
-impl<const R: usize, T: Copy> Tensor<'_, R, T> {
+impl<const R: usize, T: Copy> TensorView<'_, R, T> {
     /// Materialize a strided view in row-major order in caller storage.
-    pub fn copy_into<'out>(&self, out: &'out mut [T]) -> Result<Tensor<'out, R, T>> {
+    pub fn copy_into<'out>(&self, out: &'out mut [T]) -> Result<TensorView<'out, R, T>> {
         self.map_into(out, |x| x)
     }
 
@@ -394,14 +394,14 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
         &self,
         out: &'out mut [U],
         op: impl Fn(T) -> U,
-    ) -> Result<Tensor<'out, R, U>> {
+    ) -> Result<TensorView<'out, R, U>> {
         let active = output_prefix(out, &self.shape)?;
         let mut index = [0; R];
         for y in active.iter_mut() {
             *y = op(self[index]);
             advance(&mut index, self.shape);
         }
-        Ok(Tensor::row_major(active, self.shape))
+        Ok(TensorView::row_major(active, self.shape))
     }
 
     /// Join views along one axis. Other axis lengths must match.
@@ -409,7 +409,7 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
         inputs: &[Self],
         axis: usize,
         out: &'out mut [T],
-    ) -> Result<Tensor<'out, R, T>> {
+    ) -> Result<TensorView<'out, R, T>> {
         let Some(first) = inputs.first().filter(|_| axis < R) else {
             return Err(Error::Invalid("concat needs inputs and a valid axis"));
         };
@@ -442,7 +442,7 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
                 offset += width;
             }
         }
-        Ok(Tensor::row_major(dst, shape))
+        Ok(TensorView::row_major(dst, shape))
     }
 
     /// Select positions on one axis, preserving index order and duplicates.
@@ -452,7 +452,7 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
         axis: usize,
         indices: &[u32],
         out: &'out mut [T],
-    ) -> Result<Tensor<'out, R, T>> {
+    ) -> Result<TensorView<'out, R, T>> {
         if axis >= R || indices.iter().any(|&i| i as usize >= self.shape[axis]) {
             return Err(Error::Invalid("take index or axis out of bounds"));
         }
@@ -466,11 +466,11 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
             *y = self[src];
             advance(&mut dst, shape);
         }
-        Ok(Tensor::row_major(active, shape))
+        Ok(TensorView::row_major(active, shape))
     }
 }
 
-impl<'a, const R: usize> Tensor<'a, R> {
+impl<'a, const R: usize> TensorView<'a, R> {
     /// Borrow a row-major FP32 slice, including an untyped empty slice.
     pub fn view(data: &'a [f32], shape: [usize; R]) -> Result<Self> {
         Self::from_slice(data, shape)
@@ -481,7 +481,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         &self,
         op: crate::Unary,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.map_into(out, |x| op.apply(x))
     }
 
@@ -489,18 +489,18 @@ impl<'a, const R: usize> Tensor<'a, R> {
     /// to match shapes first. Only the active prefix of `out` is written.
     pub fn add_into<'out>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.zip_into(rhs, out, |x, y| x + y)
     }
 
     /// Like [`Self::add_into`], but subtract `rhs` from `self`.
     pub fn sub_into<'out>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.zip_into(rhs, out, |x, y| x - y)
     }
 
@@ -509,7 +509,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         &self,
         axis: usize,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         let width = *self
             .shape
             .get(axis)
@@ -522,37 +522,37 @@ impl<'a, const R: usize> Tensor<'a, R> {
     /// Like [`Self::add_into`], but multiply each pair of elements.
     pub fn mul_into<'out>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.zip_into(rhs, out, |x, y| x * y)
     }
 
     /// Write `silu(self) * up` without clipping or bias. Both views must have the same shape.
     pub fn swiglu_into<'out>(
         &self,
-        up: &Tensor<'_, R>,
+        up: &TensorView<'_, R>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.zip_into(up, out, |gate, up| crate::unary::silu(gate) * up)
     }
 
     /// Compare equal-shaped FP32 views. Only `NotEqual` is true for a NaN operand.
     pub fn compare_into<'out>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         comparison: Comparison,
         out: &'out mut [bool],
-    ) -> Result<Tensor<'out, R, bool>> {
+    ) -> Result<TensorView<'out, R, bool>> {
         self.zip_into(rhs, out, |x, y| comparison.apply(x, y))
     }
 
     fn zip_into<'out, U: Copy>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         out: &'out mut [U],
         op: impl Fn(f32, f32) -> U,
-    ) -> Result<Tensor<'out, R, U>> {
+    ) -> Result<TensorView<'out, R, U>> {
         if self.shape != rhs.shape {
             return Err(Error::Invalid("elementwise shapes differ"));
         }
@@ -561,14 +561,14 @@ impl<'a, const R: usize> Tensor<'a, R> {
             for ((y, &x), &z) in active.iter_mut().zip(left).zip(right) {
                 *y = op(x, z);
             }
-            return Ok(Tensor::row_major(active, self.shape));
+            return Ok(TensorView::row_major(active, self.shape));
         }
         let mut index = [0; R];
         for y in active.iter_mut() {
             *y = op(self[index], rhs[index]);
             advance(&mut index, self.shape);
         }
-        Ok(Tensor::row_major(active, self.shape))
+        Ok(TensorView::row_major(active, self.shape))
     }
 
     /// Sum in increasing axis order starting at +0. The reduced axis has length
@@ -577,7 +577,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         &self,
         axis: usize,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         self.reduce_axis_into(axis, crate::Reduce::Sum, out)
     }
 
@@ -589,7 +589,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         axis: usize,
         op: crate::Reduce,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         let mut shape = self.shape;
         *shape
             .get_mut(axis)
@@ -607,7 +607,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
             }));
             advance(&mut index, shape);
         }
-        Ok(Tensor::row_major(active, shape))
+        Ok(TensorView::row_major(active, shape))
     }
 
     /// Scan independent lines in axis order (or from the last element when `reverse`).
@@ -620,7 +620,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         reverse: bool,
         inclusive: bool,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         let mut lines = self.shape;
         let width = *lines.get(axis).ok_or(Error::Invalid("invalid scan axis"))?;
         let dst = output_prefix(out, &lines)?;
@@ -658,7 +658,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
                 advance(&mut index, lines);
             }
         }
-        Ok(Tensor::row_major(dst, self.shape))
+        Ok(TensorView::row_major(dst, self.shape))
     }
 
     /// Write a row-major product into the active prefix of `out`. Validation errors
@@ -672,9 +672,9 @@ impl<'a, const R: usize> Tensor<'a, R> {
     /// or [`Self::broadcast_to`] to align the operands.
     ///
     /// ```
-    /// use tensil::Tensor;
-    /// let a = Tensor::view_rows(&[[2., 3., 1.], [0., -1., 4.]]);
-    /// let b = Tensor::view_rows(&[[1., 2., 0.], [3., 0., -1.]]);
+    /// use tensil::TensorView;
+    /// let a = TensorView::view_rows(&[[2., 3., 1.], [0., -1., 4.]]);
+    /// let b = TensorView::view_rows(&[[1., 2., 0.], [3., 0., -1.]]);
     /// let mut storage = [0.; 4];
     /// let y = a.matmul_into(&b.transpose(), &mut storage)?;
     /// assert_eq!(y[[1, 0]], -2.);
@@ -683,9 +683,9 @@ impl<'a, const R: usize> Tensor<'a, R> {
     /// ```
     pub fn matmul_into<'out>(
         &self,
-        rhs: &Tensor<'_, R>,
+        rhs: &TensorView<'_, R>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, R>> {
+    ) -> Result<TensorView<'out, R>> {
         let batch_rank = R
             .checked_sub(2)
             .ok_or(Error::Invalid("matmul requires rank at least two"))?;
@@ -723,13 +723,13 @@ impl<'a, const R: usize> Tensor<'a, R> {
                     lhs_offset = at(lhs_offset, lhs_strides[axis], i);
                     rhs_offset = at(rhs_offset, rhs_strides[axis], i);
                 }
-                let lhs = Tensor {
+                let lhs = TensorView {
                     data: self.data,
                     offset: lhs_offset,
                     shape: [rows, inner],
                     strides: [lhs_strides[batch_rank], lhs_strides[R - 1]],
                 };
-                let rhs = Tensor {
+                let rhs = TensorView {
                     data: rhs.data,
                     offset: rhs_offset,
                     shape: [inner, cols],
@@ -738,18 +738,18 @@ impl<'a, const R: usize> Tensor<'a, R> {
                 lhs.matmul_matrix_into(&rhs, matrix);
             }
         }
-        Ok(Tensor::row_major(active, shape))
+        Ok(TensorView::row_major(active, shape))
     }
 }
 
-impl<const R: usize> Tensor<'_, R, bool> {
+impl<const R: usize> TensorView<'_, R, bool> {
     /// Copy from `yes` where the mask is true, otherwise from `no`. Shapes must match.
     pub fn select_into<'out, T: Copy>(
         &self,
-        yes: &Tensor<'_, R, T>,
-        no: &Tensor<'_, R, T>,
+        yes: &TensorView<'_, R, T>,
+        no: &TensorView<'_, R, T>,
         out: &'out mut [T],
-    ) -> Result<Tensor<'out, R, T>> {
+    ) -> Result<TensorView<'out, R, T>> {
         if self.shape != yes.shape || self.shape != no.shape {
             return Err(Error::Invalid("select shapes differ"));
         }
@@ -759,11 +759,11 @@ impl<const R: usize> Tensor<'_, R, bool> {
             *y = if self[index] { yes[index] } else { no[index] };
             advance(&mut index, self.shape);
         }
-        Ok(Tensor::row_major(active, self.shape))
+        Ok(TensorView::row_major(active, self.shape))
     }
 }
 
-impl<S> TensorView<2, S> {
+impl<S> StridedView<2, S> {
     /// Swap the axes without copying the underlying slice.
     pub fn transpose(mut self) -> Self {
         self.shape.swap(0, 1);
@@ -772,14 +772,14 @@ impl<S> TensorView<2, S> {
     }
 }
 
-impl<T: Copy> Tensor<'_, 4, T> {
+impl<T: Copy> TensorView<'_, 4, T> {
     /// Resize the two spatial axes of `[N,C,H,W]` by nearest neighbor. The
     /// source index is `floor(output_index * input_length / output_length)`.
     pub fn resize_nearest2d_into<'out>(
         &self,
         [oh, ow]: [usize; 2],
         out: &'out mut [T],
-    ) -> Result<Tensor<'out, 4, T>> {
+    ) -> Result<TensorView<'out, 4, T>> {
         let [n, c, h, w] = self.shape;
         let shape = [n, c, oh, ow];
         let dst = output_prefix(out, &shape)?;
@@ -791,16 +791,16 @@ impl<T: Copy> Tensor<'_, 4, T> {
             let ix = ((i % ow) as u128 * w as u128 / ow as u128) as usize;
             *y = self[[i / ow / oh / c, i / ow / oh % c, iy, ix]];
         }
-        Ok(Tensor::row_major(dst, shape))
+        Ok(TensorView::row_major(dst, shape))
     }
 }
 
-impl<'a> Tensor<'a> {
+impl<'a> TensorView<'a> {
     pub fn view_rows<const W: usize>(rows: &'a [[f32; W]]) -> Self {
         Self::row_major(rows.as_flattened(), [rows.len(), W])
     }
 
-    fn matmul_matrix_into(&self, rhs: &Tensor<'_>, active: &mut [f32]) {
+    fn matmul_matrix_into(&self, rhs: &TensorView<'_>, active: &mut [f32]) {
         let inner = self.shape[1];
         let cols = rhs.shape[1];
         if self.strides == [inner as isize, 1] && rhs.strides == [1, inner as isize] {
@@ -823,7 +823,7 @@ impl<'a> Tensor<'a> {
     }
 }
 
-impl<const R: usize, T> Index<[usize; R]> for Tensor<'_, R, T> {
+impl<const R: usize, T> Index<[usize; R]> for TensorView<'_, R, T> {
     type Output = T;
     fn index(&self, index: [usize; R]) -> &Self::Output {
         let mut offset = self.offset;

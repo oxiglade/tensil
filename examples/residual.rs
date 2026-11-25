@@ -1,10 +1,10 @@
-use tensil::{Device, Error, Input, Linear};
+use tensil::{Device, Error, Linear, RowInput};
 
 fn example(device: Device) -> Result<(), Error> {
     let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
     let x = proj.input(1..=512);
     let projected = proj.forward(&x);
-    let r = Input::like(&projected);
+    let r = RowInput::like(&projected);
     let y = projected.add(&r).relu();
     let mut block = device.prepare(&y)?;
 

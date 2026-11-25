@@ -181,10 +181,11 @@ impl<T: Element, I: Element> RowProgram<T, I> {
             spec.cr = update.bind(&mut inputs)?;
             deps[2] = Some(update.0.node);
         }
-        Ok(RowProgram {
-            value: Value::apply(Stage::Index(spec), deps, inputs),
-            output: PhantomData,
-        })
+        Ok(RowProgram::flat_value(Value::apply(
+            Stage::Index(spec),
+            deps,
+            inputs,
+        )))
     }
 }
 

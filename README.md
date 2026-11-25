@@ -1,18 +1,41 @@
 # Tensil
 
-Tensil is an experimental Rust tensor library with no crate dependencies. Use borrowed FP32 tensors for eager CPU arithmetic, or prepare an inference operation once and run it repeatedly into caller-owned storage. Tensor rank is a const generic; `Tensor<'a>` defaults to a matrix. There is no general graph executor.
+Tensil is an experimental Rust tensor library with no crate dependencies. A `Tensor<R,T>` describes a computed value; `TensorView<'a,R,T>` borrows host storage. Rank is known at compile time. Prepare a plan once, then bind buffers for each run:
 
 ```rust
-let x = Tensor::view_rows(&[[1., 2., 3.]]);
-let w = Tensor::view_rows(&[[1., 0., -1.], [0., 1., 0.]]);
+let tokens = Dim::dynamic(1..=512)?;
+let x = Input::<2>::new((tokens, 4))?;
+let mut outputs = Outputs::new();
+let sum = outputs.add(&Tensor::new(&x).sum(0)?);
+let mut ws = device.workspace()?;
+let plan = outputs.prepare(&mut ws)?;
+let mut a = x.reserve(device)?;
+let mut y = sum.reserve(device)?;
+a.fill([2, 4], |i| i as f32)?;
+plan.run(&mut ws, [x.bind(&a)], [sum.bind(&mut y)])?;
+assert_eq!(y.shape(), Some([1, 4]));
+assert_eq!(y.read()?, &[4., 6., 8., 10.]);
+```
+
+Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum` keeps the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen MLP](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
+
+`IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or failed dispatch has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
+
+Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. `RowProgram` retains operations such as top-k and scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
+
+For eager CPU arithmetic, borrow host slices directly:
+
+```rust
+let x = TensorView::view_rows(&[[1., 2., 3.]]);
+let w = TensorView::view_rows(&[[1., 0., -1.], [0., 1., 0.]]);
 let mut storage = [0.; 2];
 let y = x.matmul_into(&w.transpose(), &mut storage)?;
 assert_eq!(y[[0, 0]], -2.);
 ```
 
-`Tensor::view(slice, shape)` checks the slice length. `reshape`, `permute`, `narrow` and `broadcast_to` borrow the original storage; a reshape that would need a copy returns an error. `take_into` gathers indices along one axis. `add_into`, `mul_into`, `swiglu_into` (`silu(gate) * up`) and `sum_axis_into` write row-major results into the caller’s output prefix. Matrix `transpose` swaps strides. `dot(a, b)` takes equal-length slices and returns a scalar. None of these CPU operations allocates.
+`TensorView::view(slice, shape)` checks the slice length. `reshape`, `permute`, `narrow` and `broadcast_to` borrow the original storage; a reshape that would need a copy returns an error. `take_into` gathers indices along one axis. `add_into`, `mul_into`, `swiglu_into` (`silu(gate) * up`) and `sum_axis_into` write row-major results into the caller’s output prefix. Matrix `transpose` swaps strides. `dot(a, b)` takes equal-length slices and returns a scalar. None of these CPU operations allocates.
 
-`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared projection buffers use FP32.
+`TensorView::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `TensorView::view` constructor and prepared projection buffers use FP32.
 
 `Layout` holds shape, strides and offset without borrowing storage. Compose `slice`, `diagonal`, `reshape`, `permute` and `broadcast_to` before preparing a copy. `prepare_copy` preserves the element type, `prepare_bitcopy` preserves equal-width bits and `prepare_cast` uses Rust numeric `as` semantics. All three materialize into a dense row-major prefix. I/O elements are `f32`, `u32`, `i32`, `u16` or `u8`.
 
@@ -50,8 +73,8 @@ At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows
 Elementwise stages can read a named input or another computed row. Preparing one output schedules only its reachable stages; two uses of the same row share its computation. For example, a SwiGLU uses an ordinary multiply:
 
 ```rust
-let gate = Input::matrix(1..=5, 128)?;
-let up = Input::matrix(1..=5, 128)?;
+let gate = RowInput::matrix(1..=5, 128)?;
+let up = RowInput::matrix(1..=5, 128)?;
 let plan = RowProgram::new(&gate)?.unary(Unary::Silu)
     .binary(Binary::Mul, &up)?.prepare(&mut workspace, 5 * 128 * 4)?;
 plan.run_bound_into(&mut workspace, [up.bind_arg(&u), gate.bind_arg(&g)], &mut y)?;
@@ -75,16 +98,16 @@ let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
 let mut outputs = RowOutputs::new();
 let ids = outputs.add(&ids);
 let weights = outputs.add(&weights);
-let plan = outputs.prepare(&mut workspace, scratch_limit)?;
+let plan = outputs.prepare_with_limit(&mut workspace, scratch_limit)?;
 plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
                     [ids.bind(&mut routes), weights.bind(&mut gates)])?;
 ```
 
-The plan sorts once. Add one or more distinct computed rows with the same row range. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output. If a dispatch fails, all outputs are empty.
+The plan sorts once. Independent branches may request results with different row ranges. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output. If a dispatch fails, all outputs are empty.
 
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
-Prepared reductions, scans and ordering operate across the columns of each nonempty row. They do not cross rows or accept an axis argument. Sum, product, extrema and log-sum-exp fold in column order in FP32; a reverse scan visits columns in reverse order. Mean divides the ordered sum by the width: `[1e8, 1, -1e8, 1]` gives a sum of `1` and a mean of `0.25`. Variance and standard deviation use a centered second pass. Scalar and CUDA use FP64 intermediates for these statistics, normalization and even-width median. Metal uses scaled, compensated FP32 for variance and normalization, and avoids overflow when averaging the two middle values. The statistics and norm fixtures compare finite results at relative tolerances of 2e-6 to 3e-6 with absolute floors near zero; this is not a worst-case error bound.
+`RowProgram` reductions, scans and ordering operate across the columns of each nonempty row. Sum, product, extrema and log-sum-exp fold in column order in FP32; a reverse scan visits columns in reverse order. Mean divides the ordered sum by the width: `[1e8, 1, -1e8, 1]` gives a sum of `1` and a mean of `0.25`. Variance and standard deviation use a centered second pass. Scalar and CUDA use FP64 intermediates for these statistics, normalization and even-width median. Metal uses scaled, compensated FP32 for variance and normalization, and avoids overflow when averaging the two middle values. The statistics and norm fixtures compare finite results at relative tolerances of 2e-6 to 3e-6 with absolute floors near zero; this is not a worst-case error bound.
 
 `argsort` orders FP32 values and produces stable `u32` indices, with NaNs last in both directions. `partition` and `topk_indices` currently sort the whole row. `take_along` takes `u32` indices and gathers any supported element type without changing its bits. To sort or deduplicate integer values via an FP32 cast, every integer from −16,777,216 through 16,777,216 is exact; larger adjacent IDs can collapse to the same value.
 
@@ -103,7 +126,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
-| FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
+| FP32 prefix sum, product, minimum, maximum and log-add-exp | `TensorView::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
 | Sum, product, extrema, log-sum-exp, mean, population variance and standard deviation | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
 | Argmin/argmax, mask all/any, softmax, median, count nonzero and first differences | Prepared rows | Prepared rows | Prepared rows |
 | Sort, top-k indices, partition, searchsorted, unique, gather, scatter, masked scatter and slice update | Prepared rows | Prepared rows | Prepared rows |
@@ -130,7 +153,7 @@ Add `tensil = { path = "../tensil" }` to your crate's dependencies. `cargo run -
 let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
 let x = proj.input(1..=512);
 let projected = proj.forward(&x);
-let r = Input::like(&projected);
+let r = RowInput::like(&projected);
 let mut block = device.prepare(&projected.add(&r).relu())?;
 ```
 
@@ -138,7 +161,7 @@ A block can outlive its `Linear`. Scalar blocks share the layer’s immutable we
 
 `fill_rows` writes into a reusable input buffer and returns the rows it filled. `run_into` binds those views by input handle and returns the active output after execution completes. You can read that view on the CPU or bind it to another block on the same backend. A prepared run allocates no Rust storage and creates no GPU buffers or pipelines. Metal creates a command buffer and encoder per call; driver allocations aren't measured.
 
-Match `tensil::Error::Rows` when a batch falls outside the plan’s inclusive range, and `Error::Capacity` when storage is too short. Capacity counts rows for `Buffer::view`, `Buffer::fill_rows`, and `Block::run_into`, and FP32 elements for `Tensor::matmul_into`. Validation errors leave the destination unchanged. Bad bindings, mismatched shapes and mixed devices return `Error::Invalid`; backend limitations return `Error::Unsupported`. Device operations can return `Error::Device`. `Error` is non-exhaustive, so include a fallback match arm.
+Match `tensil::Error::Rows` when a batch falls outside the plan’s inclusive range, and `Error::Capacity` when storage is too short. Capacity counts rows for `Buffer::view`, `Buffer::fill_rows`, and `Block::run_into`, and FP32 elements for `TensorView::matmul_into`. Validation errors leave the destination unchanged. Bad bindings, mismatched shapes and mixed devices return `Error::Invalid`; backend limitations return `Error::Unsupported`. Device operations can return `Error::Device`. `Error` is non-exhaustive, so include a fallback match arm.
 
 For a width-preserving residual, the same input can feed the projection and the skip. Bind it once. `as_tensor()` borrows the finished output for CPU operations without copying it or restating its shape.
 

@@ -1,20 +1,21 @@
 use crate::pointwise::{Arg, Op, Point};
 use crate::{
-    Binary, Bitwise, Classify, Comparison, Element, Error, Input, IoBuffer, Layout, Linear,
-    Logical, Memory, Queue, Result, Scan, Tensor, Unary, Workspace,
+    Binary, Bitwise, Classify, Comparison, Element, Error, IoBuffer, Layout, Linear, Logical,
+    Memory, Queue, Result, RowInput as Input, Scan, TensorView, Unary, Workspace,
 };
 use std::marker::PhantomData;
 use std::sync::Arc;
 mod bank;
 mod graph;
 mod index;
+pub(crate) mod shape;
 use crate::reduce::Reduction;
 pub(crate) use bank::BankSpec;
 use graph::{Step, Value};
 pub(crate) use index::IndexSpec;
 pub use index::Scatter;
+use shape::{Dim, Geometry};
 
-/// A typed row value. Reusing a value shares its producer in the prepared program.
 pub struct RowProgram<T: Element = f32, I: Element = f32> {
     value: Value,
     output: PhantomData<fn(I) -> T>,
@@ -26,18 +27,18 @@ pub struct RowOperand<T: Element>(Value, bool, PhantomData<T>);
 impl<T: Element> RowOperand<T> {
     fn bind(&self, inputs: &mut Arc<Vec<(Input, u32)>>) -> Result<u32> {
         let Self(v, shared, _) = self;
-        v.merge_inputs(inputs, *shared)?;
+        if !*shared && v.inputs[0].0.rows != inputs[0].0.rows {
+            return Err(Error::Invalid(
+                "row operand cannot broadcast to stage shape",
+            ));
+        }
+        v.merge_inputs(inputs)?;
         Ok(if *shared { 0 } else { v.width as u32 })
     }
 }
 
 impl Value {
-    fn merge_inputs(&self, inputs: &mut Arc<Vec<(Input, u32)>>, shared: bool) -> Result<()> {
-        if !shared && self.inputs[0].0.rows != inputs[0].0.rows {
-            return Err(Error::Invalid(
-                "row operand cannot broadcast to stage shape",
-            ));
-        }
+    fn merge_inputs(&self, inputs: &mut Arc<Vec<(Input, u32)>>) -> Result<()> {
         if !Arc::ptr_eq(inputs, &self.inputs) {
             for (slot, dtype) in self.inputs.iter() {
                 if let Some((_, old)) = inputs.iter().find(|(s, _)| s.id == slot.id) {
@@ -72,6 +73,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 
 #[derive(Clone)]
 enum Stage {
+    View(usize),
     Copy(CopyRow),
     Project(Linear),
     Indexed(Arc<[Linear]>, BankSpec),
@@ -117,10 +119,7 @@ impl RowProgram<f32> {
 impl<T: Element> RowProgram<T> {
     pub fn typed(input: &Input) -> Result<RowProgram<T, T>> {
         input.elements()?;
-        Ok(RowProgram {
-            value: Value::input(input, T::CODE),
-            output: PhantomData,
-        })
+        Ok(RowProgram::flat_value(Value::input(input, T::CODE)))
     }
 }
 
@@ -136,7 +135,7 @@ impl<I: Element> RowProgram<f32, I> {
         self.point(Op::Unary(op))
     }
 
-    /// Scan each row across its columns, with the same semantics as `Tensor::scan_axis_into`.
+    /// Scan each row across its columns, with the same semantics as `TensorView::scan_axis_into`.
     pub fn scan(&self, op: Scan, reverse: bool, inclusive: bool) -> Self {
         self.stage(Stage::Scan {
             width: self.value.width,
@@ -345,19 +344,16 @@ impl<T: Element, I: Element> RowProgram<T, I> {
             refs[i + 1] = Some(operand.0.node);
         }
         let [b, c] = args;
-        Ok(RowProgram {
-            value: Value::apply(
-                Stage::Point(Point {
-                    op,
-                    width: self.value.width,
-                    b,
-                    c,
-                }),
-                refs,
-                inputs,
-            ),
-            output: PhantomData,
-        })
+        Ok(RowProgram::flat_value(Value::apply(
+            Stage::Point(Point {
+                op,
+                width: self.value.width,
+                b,
+                c,
+            }),
+            refs,
+            inputs,
+        )))
     }
 
     fn point<U: Element>(&self, op: Op) -> RowProgram<U, I> {
@@ -370,12 +366,16 @@ impl<T: Element, I: Element> RowProgram<T, I> {
     }
 
     fn stage<U: Element>(&self, stage: Stage) -> RowProgram<U, I> {
-        RowProgram {
-            value: Value::apply(
-                stage,
-                [Some(self.value.node.clone()), None, None],
-                self.value.inputs.clone(),
-            ),
+        RowProgram::flat_value(Value::apply(
+            stage,
+            [Some(self.value.node.clone()), None, None],
+            self.value.inputs.clone(),
+        ))
+    }
+
+    fn flat_value(value: Value) -> Self {
+        Self {
+            value,
             output: PhantomData,
         }
     }
@@ -420,8 +420,25 @@ impl<T: Element, I: Element> RowProgram<T, I> {
 /// The computed rows a caller wants from one evaluation. Shared producers run once.
 #[derive(Default)]
 pub struct RowOutputs {
-    values: Vec<Value>,
+    values: Vec<(Value, usize)>,
     id: Arc<()>,
+}
+
+pub trait Requested<T: Element, const R: usize> {
+    #[doc(hidden)]
+    fn register(&self, outputs: &mut RowOutputs) -> RowOutput<R, T>;
+}
+
+impl<T: Element, I: Element> Requested<T, 1> for RowProgram<T, I> {
+    fn register(&self, outputs: &mut RowOutputs) -> RowOutput<1, T> {
+        outputs.register(&self.value)
+    }
+}
+
+impl<T: Element, const R: usize> Requested<T, R> for shape::Tensor<R, T> {
+    fn register(&self, outputs: &mut RowOutputs) -> RowOutput<R, T> {
+        outputs.register(&self.value)
+    }
 }
 
 impl RowOutputs {
@@ -431,15 +448,56 @@ impl RowOutputs {
 
     /// Request a result and keep its typed handle for binding destination buffers.
     #[must_use = "keep the handle to bind this output"]
-    pub fn add<T: Element, I: Element>(&mut self, row: &RowProgram<T, I>) -> RowOutput<T> {
-        let index = self.values.len();
-        self.values.push(row.value.clone());
-        RowOutput(self.id.clone(), index, PhantomData)
+    pub fn add<T: Element, const R: usize>(
+        &mut self,
+        value: &impl Requested<T, R>,
+    ) -> RowOutput<R, T> {
+        value.register(self)
     }
 
-    /// Reserve scratch for distinct computed results with the same row range.
-    pub fn prepare(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
-        PreparedRows::new(&self.values, self.id, ws, limit)
+    fn register<T: Element, const R: usize>(&mut self, value: &Value) -> RowOutput<R, T> {
+        let index = self.values.len();
+        self.values.push((value.clone(), size_of::<T>()));
+        let max = value
+            .dims
+            .as_ref()
+            .map(|s| s.iter().map(|d| d.max()).product())
+            .or_else(|| value.inputs[0].0.rows.end().checked_mul(value.width));
+        RowOutput(self.id.clone(), index, max, PhantomData)
+    }
+
+    /// Reserve scratch for distinct computed results.
+    pub fn prepare(self, ws: &mut Workspace) -> Result<PreparedRows> {
+        self.prepare_with_limit(ws, usize::MAX)
+    }
+
+    /// Reject a plan whose intermediate storage exceeds `limit` bytes.
+    pub fn prepare_with_limit(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
+        let mut outputs = Vec::with_capacity(self.values.len());
+        for (i, (value, bytes)) in self.values.iter().enumerate() {
+            let mut copy = matches!(*value.node, graph::Node::Input(_));
+            for (other, _) in &self.values[..i] {
+                let same = match (&*value.node, &*other.node) {
+                    (graph::Node::Input(a), graph::Node::Input(b)) => a == b,
+                    _ => Arc::ptr_eq(&value.node, &other.node),
+                };
+                if same && value.dims == other.dims {
+                    return Err(Error::Invalid("duplicate row output"));
+                }
+                copy |= same;
+            }
+            outputs.push(if let Some(dims) = value.dims.as_ref().filter(|_| copy) {
+                Value::shaped(
+                    Stage::View(*bytes),
+                    [Some(value.node.clone()), None, None],
+                    value.inputs.clone(),
+                    Geometry::flat(dims),
+                )
+            } else {
+                value.clone()
+            });
+        }
+        PreparedRows::new(&outputs, self.id, ws, limit)
     }
 }
 
@@ -450,17 +508,33 @@ impl PreparedRows {
             .ok_or(Error::Invalid("no row outputs"))?;
         let mut inputs = first.inputs.clone();
         for row in rest {
-            row.merge_inputs(&mut inputs, false)?;
+            row.merge_inputs(&mut inputs)?;
         }
-        let (steps, scratch) = Value::schedule(outputs, &inputs, limit)?;
+        let output_dims = outputs.iter().map(|v| v.dims.clone()).collect();
+        let graph::Schedule {
+            geometry,
+            steps,
+            scratch,
+            outputs,
+            equal_rows,
+        } = Value::schedule(outputs, &inputs, limit)?;
+        let bound = |d: &Dim| {
+            !d.is_dynamic()
+                || inputs
+                    .iter()
+                    .any(|(slot, _)| slot.dims.as_ref().is_some_and(|dims| dims.contains(d)))
+        };
+        for g in geometry.iter().filter_map(|(_, g)| g.as_ref()) {
+            if !g.out.iter().all(bound) {
+                return Err(Error::Invalid("dynamic dimension has no input binding"));
+            }
+        }
         #[cfg(any(tensil_cuda, tensil_metal))]
         let checked_index = steps.iter().any(|(s, _, _)| match s {
             Stage::Index(p) => p.op <= 5,
             Stage::Indexed(_, p) => p.checked != 0,
             _ => false,
         });
-        #[cfg(any(tensil_cuda, tensil_metal))]
-        let max_rows = *inputs[0].0.rows.end();
         let backend = match &ws.0 {
             Queue::Scalar => Batch::Scalar(steps.into()),
             #[cfg(tensil_metal)]
@@ -468,17 +542,24 @@ impl PreparedRows {
                 use crate::metal;
                 let stages: Result<Vec<_>> = steps
                     .iter()
-                    .map(|(s, src, dst)| {
+                    .zip(&geometry)
+                    .map(|((s, src, dst), (source, geom))| {
+                        let range = geom
+                            .as_ref()
+                            .map(|g| 1..=g.rows.iter().map(|d| d.max()).product())
+                            .unwrap_or_else(|| inputs[*source as usize].0.rows.clone());
                         Ok((
                             match s {
-                                Stage::Copy(c) => {
-                                    metal::Stage::Copy(c.native(max_rows)?, c.row.numel() as u32)
+                                Stage::View(bytes) => {
+                                    metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
-                                Stage::Project(w) => metal::Stage::Projection(metal::Plan::new(
-                                    w,
-                                    &inputs[0].0.rows,
-                                    false,
-                                )?),
+                                Stage::Copy(c) => metal::Stage::Copy(
+                                    c.native(*range.end())?,
+                                    c.row.numel() as u32,
+                                ),
+                                Stage::Project(w) => {
+                                    metal::Stage::Projection(metal::Plan::new(w, &range, false)?)
+                                }
                                 Stage::Indexed(w, s) => {
                                     metal::Stage::Indexed(metal::BankPlan::new(w, *s)?)
                                 }
@@ -540,11 +621,16 @@ impl PreparedRows {
                 use crate::cuda;
                 let stages: Result<Box<[_]>> = steps
                     .iter()
-                    .map(|(s, src, dst)| {
+                    .zip(&geometry)
+                    .map(|((s, src, dst), (source, _))| {
                         Ok((
                             match s {
-                                Stage::Copy(c) => {
-                                    cuda::BatchStep::Copy(c.native(max_rows)?, c.row.numel() as u32)
+                                Stage::Copy(c) => cuda::BatchStep::Copy(
+                                    c.native(*inputs[*source as usize].0.rows.end())?,
+                                    c.row.numel() as u32,
+                                ),
+                                Stage::View(bytes) => {
+                                    cuda::BatchStep::View(cuda::ViewPlan::new(*bytes as u32)?)
                                 }
                                 Stage::Project(w) => {
                                     cuda::BatchStep::Projection(cuda::Plan::new(w)?)
@@ -609,8 +695,11 @@ impl PreparedRows {
         let plan = Self {
             backend,
             inputs,
+            geometry,
+            output_dims,
             id,
-            widths: outputs.iter().map(|v| v.width).collect(),
+            outputs,
+            equal_rows,
             scratch,
             #[cfg(any(tensil_cuda, tensil_metal))]
             checked_index,
@@ -662,7 +751,7 @@ trait CudaArg {
 }
 
 #[cfg(tensil_cuda)]
-impl<T: Element> CudaArg for IoBuffer<T> {
+impl<T: Element, const R: usize> CudaArg for IoBuffer<R, T> {
     fn allocation(&self) -> Result<&crate::cuda::Allocation> {
         self.cuda_input(self.active)
     }
@@ -672,6 +761,7 @@ impl<T: Element> CudaArg for IoBuffer<T> {
 #[derive(Clone, Copy)]
 pub struct RowBinding<'a> {
     id: u64,
+    axes: &'a [usize],
     dtype: u32,
     active: usize,
     capacity: usize,
@@ -679,7 +769,10 @@ pub struct RowBinding<'a> {
 }
 
 impl Input {
-    pub fn bind_arg<'a, T: Element>(&self, data: &'a IoBuffer<T>) -> RowBinding<'a> {
+    pub fn bind_arg<'a, T: Element, const R: usize>(
+        &self,
+        data: &'a IoBuffer<R, T>,
+    ) -> RowBinding<'a> {
         let memory = match &data.memory {
             Memory::Scalar(x) => {
                 let slice = &x[..data.active];
@@ -695,6 +788,7 @@ impl Input {
         };
         RowBinding {
             id: self.id,
+            axes: data.logical_axes(),
             dtype: T::CODE,
             active: data.active,
             capacity: data.capacity,
@@ -706,22 +800,43 @@ impl Input {
 pub struct RowPlan<T: Element, I: Element = f32>(PreparedRows, PhantomData<fn(I) -> T>);
 
 /// A typed result handle. It does not retain the expression or its weights.
-pub struct RowOutput<T: Element>(Arc<()>, usize, PhantomData<fn() -> T>);
+pub struct RowOutput<const R: usize = 1, T: Element = f32>(
+    Arc<()>,
+    usize,
+    Option<usize>,
+    PhantomData<fn() -> T>,
+);
 
-impl<T: Element> RowOutput<T> {
-    pub fn bind<'a>(&'a self, out: &'a mut IoBuffer<T>) -> RowDestination<'a> {
+impl<T: Element, const R: usize> RowOutput<R, T> {
+    pub fn reserve(&self, device: crate::Device) -> Result<IoBuffer<R, T>> {
+        device.reserve_ranked(self.2.ok_or(Error::Invalid("missing output shape"))?)
+    }
+    pub fn bind<'a>(&'a self, out: &'a mut IoBuffer<R, T>) -> RowDestination<'a> {
         RowDestination(&self.0, self.1, out.into())
     }
 }
 
 pub struct RowDestination<'a>(&'a Arc<()>, usize, Output<'a>);
 
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct RunSize {
+    pub rows: u32,
+    pub width: u32,
+    pub rank: u32,
+    pub shape: [u32; 16],
+    pub strides: [u32; 16],
+}
+
 /// Bind one destination per requested result in a stack array at the run call site.
 pub struct PreparedRows {
     backend: Batch,
     inputs: Arc<Vec<(Input, u32)>>,
     id: Arc<()>,
-    widths: Box<[usize]>,
+    outputs: Vec<(usize, u32)>,
+    output_dims: Vec<Option<Arc<[Dim]>>>,
+    geometry: Vec<(u32, Option<Arc<Geometry>>)>,
+    equal_rows: Vec<(u32, u32)>,
     scratch: Vec<usize>,
     #[cfg(any(tensil_cuda, tensil_metal))]
     checked_index: bool,
@@ -729,6 +844,9 @@ pub struct PreparedRows {
 
 impl PreparedRows {
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+        if ws.2.len() < self.geometry.len() {
+            ws.2.resize(self.geometry.len(), RunSize::default());
+        }
         match (&self.backend, &mut ws.0) {
             (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
@@ -763,8 +881,8 @@ impl<T: Element, I: Element> RowPlan<T, I> {
     pub fn run_into(
         &self,
         ws: &mut Workspace,
-        input: &IoBuffer<I>,
-        out: &mut IoBuffer<T>,
+        input: &IoBuffer<1, I>,
+        out: &mut IoBuffer<1, T>,
     ) -> Result<()> {
         self.run_bound_into(ws, [self.0.inputs[0].0.bind_arg(input)], out)
     }
@@ -775,9 +893,9 @@ impl<T: Element, I: Element> RowPlan<T, I> {
         &self,
         ws: &mut Workspace,
         args: [RowBinding<'_>; N],
-        out: &mut IoBuffer<T>,
+        out: &mut IoBuffer<1, T>,
     ) -> Result<()> {
-        self.0.run(ws, args, [out.into()])
+        self.0.execute(ws, args, [out.into()])
     }
 }
 
@@ -790,7 +908,16 @@ impl PreparedRows {
         args: [RowBinding<'_>; N],
         outputs: [RowDestination<'_>; O],
     ) -> Result<()> {
-        if O != self.widths.len() {
+        self.run(ws, args, outputs)
+    }
+
+    pub fn run<const N: usize, const O: usize>(
+        &self,
+        ws: &mut Workspace,
+        args: [RowBinding<'_>; N],
+        outputs: [RowDestination<'_>; O],
+    ) -> Result<()> {
+        if O != self.outputs.len() {
             return Err(Error::Invalid("wrong row output count"));
         }
         let mut slots: [_; O] = std::array::from_fn(|_| None);
@@ -799,12 +926,13 @@ impl PreparedRows {
                 return Err(Error::Invalid("invalid row output binding"));
             }
         }
-        self.run(ws, args, slots.map(Option::unwrap))
+        self.execute(ws, args, slots.map(Option::unwrap))
     }
 }
 
 struct Output<'a> {
     memory: OutputMemory<'a>,
+    axes: &'a mut [usize],
     capacity: usize,
     active: &'a mut usize,
 }
@@ -820,8 +948,8 @@ enum OutputMemory<'a> {
     ),
 }
 
-impl<'a, T: Element> From<&'a mut IoBuffer<T>> for Output<'a> {
-    fn from(out: &'a mut IoBuffer<T>) -> Self {
+impl<'a, T: Element, const R: usize> From<&'a mut IoBuffer<R, T>> for Output<'a> {
+    fn from(out: &'a mut IoBuffer<R, T>) -> Self {
         let memory = match &mut out.memory {
             Memory::Scalar(y) => OutputMemory::Scalar(bytes_mut(y)),
             #[cfg(tensil_metal)]
@@ -837,12 +965,13 @@ impl<'a, T: Element> From<&'a mut IoBuffer<T>> for Output<'a> {
             memory,
             capacity: out.capacity,
             active: &mut out.active,
+            axes: &mut out.axes,
         }
     }
 }
 
 impl PreparedRows {
-    fn run<const N: usize, const O: usize>(
+    fn execute<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
         mut args: [RowBinding<'_>; N],
@@ -851,7 +980,7 @@ impl PreparedRows {
         if N != self.inputs.len() {
             return Err(Error::Invalid("wrong row input count"));
         }
-        let mut rows = 0;
+        let mut rows = [0u32; N];
         for (i, (slot, dtype)) in self.inputs.iter().enumerate() {
             let j = args[i..]
                 .iter()
@@ -862,21 +991,34 @@ impl PreparedRows {
             if a.dtype != *dtype {
                 return Err(Error::Invalid("row input element type differs"));
             }
-            if !a.active.is_multiple_of(slot.width) {
-                return Err(Error::Invalid("partial input row"));
-            }
-            let n = a.active / slot.width;
-            if !slot.rows.contains(&n) {
-                return Err(Error::Rows {
-                    rows: n,
-                    min: *slot.rows.start(),
-                    max: *slot.rows.end(),
-                });
-            }
-            if i == 0 {
-                rows = n;
-            } else if slot.rows != (1..=1) && n != rows {
-                return Err(Error::Invalid("active input rows differ"));
+            if let Some(dims) = &slot.dims {
+                if a.active == 0 || dims.len() != a.axes.len() {
+                    return Err(Error::Invalid("missing input shape"));
+                }
+                for (axis, (&d, &actual)) in dims.iter().zip(a.axes).enumerate() {
+                    if actual < d.min() || actual > d.max() {
+                        return Err(Error::Extent {
+                            input: i,
+                            axis,
+                            actual,
+                            min: d.min(),
+                            max: d.max(),
+                        });
+                    }
+                }
+            } else {
+                if !a.active.is_multiple_of(slot.width) {
+                    return Err(Error::Invalid("partial input row"));
+                }
+                let n = a.active / slot.width;
+                if !slot.rows.contains(&n) {
+                    return Err(Error::Rows {
+                        rows: n,
+                        min: *slot.rows.start(),
+                        max: *slot.rows.end(),
+                    });
+                }
+                rows[i] = n as u32;
             }
             let max = *slot.rows.end() * slot.width;
             if a.capacity < max {
@@ -895,7 +1037,85 @@ impl PreparedRows {
                 _ => return Err(Error::Invalid("row input and workspace backends differ")),
             }
         }
-        let lengths: [_; O] = std::array::from_fn(|i| rows * self.widths[i]);
+        if self
+            .equal_rows
+            .iter()
+            .any(|&(a, b)| rows[a as usize] != rows[b as usize])
+        {
+            return Err(Error::Invalid("active input rows differ"));
+        }
+        let resolve = |dim: Dim| -> Result<usize> {
+            if !dim.is_dynamic() {
+                return Ok(dim.max());
+            }
+            self.inputs
+                .iter()
+                .zip(&args)
+                .find_map(|((slot, _), arg)| {
+                    slot.dims
+                        .as_ref()?
+                        .iter()
+                        .position(|&d| d == dim)
+                        .map(|axis| arg.axes[axis])
+                })
+                .ok_or(Error::Invalid("dynamic dimension has no input binding"))
+        };
+        for (input, ((slot, _), arg)) in self.inputs.iter().zip(&args).enumerate() {
+            if let Some(dims) = &slot.dims {
+                for (axis, (&d, &actual)) in dims.iter().zip(arg.axes).enumerate() {
+                    let want = resolve(d)?;
+                    if actual != want {
+                        return Err(Error::Extent {
+                            input,
+                            axis,
+                            actual,
+                            min: want,
+                            max: want,
+                        });
+                    }
+                }
+            }
+        }
+        let count = |dims: &[Dim]| {
+            dims.iter()
+                .try_fold(1usize, |n, &d| Ok::<_, Error>(n * resolve(d)?))
+        };
+        let sizes =
+            ws.2.get_mut(..self.geometry.len())
+                .ok_or(Error::Invalid("workspace has no stage sizes for plan"))?;
+        for ((source, geometry), size) in self.geometry.iter().zip(&mut *sizes) {
+            size.width = 0;
+            if let Some(g) = geometry {
+                size.rows = count(&g.rows)? as u32;
+                if let Some(d) = g.width {
+                    size.width = resolve(d)? as u32;
+                }
+                size.rank = 1;
+                size.shape[0] = size.rows;
+                size.strides[0] = 1;
+                if let Some((source, axes)) = &g.view {
+                    size.rank = g.out.len() as u32;
+                    for (i, (&d, &axis)) in g.out.iter().zip(axes.iter()).enumerate() {
+                        size.shape[i] = resolve(d)? as u32;
+                        size.strides[i] = if axis == usize::MAX {
+                            0
+                        } else {
+                            count(&source[axis + 1..])? as u32
+                        };
+                    }
+                }
+            } else {
+                size.rows = rows[*source as usize];
+            }
+        }
+        let mut lengths = [0; O];
+        for (i, len) in lengths.iter_mut().enumerate() {
+            let (width, source) = self.outputs[i];
+            *len = match &self.output_dims[i] {
+                Some(s) => count(s)?,
+                None => rows[source as usize] as usize * width,
+            };
+        }
         for (out, len) in outputs.iter().zip(lengths) {
             if len > out.capacity {
                 return Err(Error::Capacity {
@@ -933,7 +1153,7 @@ impl PreparedRows {
                         _ => unreachable!(),
                     }
                 });
-                run_scalar(stages, rows, &args, &mut dests, scratch)?;
+                run_scalar(stages, sizes, &args, &mut dests, scratch)?;
             }
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue)) => {
@@ -951,7 +1171,7 @@ impl PreparedRows {
                     y
                 });
                 // Preparation checked every stage at max_rows; scratch and I/O stay borrowed through completion.
-                unsafe { batch.run(parts, &dests, scratch, rows as u32, &args) }?;
+                unsafe { batch.run(parts, &dests, scratch, sizes, &args) }?;
             }
             #[cfg(tensil_cuda)]
             (Batch::Cuda(batch), Queue::Cuda(queue)) => {
@@ -973,15 +1193,7 @@ impl PreparedRows {
                     current.set(crate::storage::Current::Device);
                     &mut **y
                 });
-                crate::cuda::run_batch(
-                    queue,
-                    batch,
-                    scratch,
-                    &mut dests,
-                    rows as u32,
-                    &args,
-                    status,
-                )?;
+                crate::cuda::run_batch(queue, batch, scratch, &mut dests, sizes, &args, status)?;
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => {
@@ -990,7 +1202,12 @@ impl PreparedRows {
                 ))
             }
         }
-        for (out, len) in outputs.into_iter().zip(lengths) {
+        for (i, (out, len)) in outputs.into_iter().zip(lengths).enumerate() {
+            if let Some(dims) = &self.output_dims[i] {
+                for (n, &d) in out.axes.iter_mut().zip(dims.iter()) {
+                    *n = resolve(d)?;
+                }
+            }
             *out.active = len;
         }
         Ok(())
@@ -1004,13 +1221,13 @@ fn bytes_mut<T: Element>(values: &mut [T]) -> &mut [u8] {
 
 fn run_scalar(
     stages: &[Step],
-    rows: usize,
+    sizes: &[RunSize],
     args: &[&[u8]],
     outputs: &mut [&mut [u8]],
     scratch: &mut [Vec<f32>],
 ) -> Result<()> {
     let scratch_start = args.len() + outputs.len();
-    for (stage, src, dst) in stages {
+    for ((stage, src, dst), run) in stages.iter().zip(sizes) {
         let d = *dst as usize;
         let (a, b, lo, hi, dest) = if d < scratch_start {
             let (a, rest) = outputs.split_at_mut(d - args.len());
@@ -1044,8 +1261,13 @@ fn run_scalar(
             unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) }
         };
         let (width, size) = stage.output_spec();
-        let dest = &mut dest[..rows * width * size];
-        stage.scalar(read(*src), dest, read)?;
+        let width = if run.width != 0 && matches!(stage, Stage::Normalize { .. }) {
+            run.width as usize
+        } else {
+            width
+        };
+        let dest = &mut dest[..run.rows as usize * width * size];
+        stage.scalar(run, read(*src), dest, read)?;
     }
     Ok(())
 }
@@ -1086,6 +1308,7 @@ pub(crate) fn elements_mut<T: Element>(bytes: &mut [u8]) -> &mut [T] {
 impl Stage {
     fn output_spec(&self) -> (usize, usize) {
         match self {
+            Self::View(bytes) => (1, *bytes),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Indexed(_, s) => ((s.routes * s.outputs) as usize, size_of::<f32>()),
@@ -1109,17 +1332,38 @@ impl Stage {
 
     fn scalar<'a>(
         &self,
+        run: &RunSize,
         input: &[u8],
         out: &mut [u8],
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
         match self {
+            Self::View(bytes) => {
+                for (i, y) in out.chunks_exact_mut(*bytes).enumerate() {
+                    let mut linear = i;
+                    let mut src = 0;
+                    for axis in (0..run.rank as usize).rev() {
+                        let n = run.shape[axis] as usize;
+                        src += linear % n * run.strides[axis] as usize;
+                        linear /= n;
+                    }
+                    y.copy_from_slice(&input[src * bytes..][..*bytes]);
+                }
+            }
             Self::Copy(c) => (c.scalar)(c.row, input, out),
             Self::Point(p) => p.scalar(input, out, |a| read(a.slot)),
             Self::Indexed(w, s) => {
                 s.scalar(w, elements(input), elements(read(s.ids)), elements_mut(out))?
             }
-            Self::Reduce(width, op) => op.rows(*width, input, out),
+            Self::Reduce(width, op) => op.rows(
+                if run.width == 0 {
+                    *width
+                } else {
+                    run.width as usize
+                },
+                input,
+                out,
+            ),
             Self::Argsort(width, desc) => index::argsort(*width, *desc, input, out),
             Self::Index(spec) => spec.scalar(input, out, read)?,
             Self::Unique {
@@ -1131,9 +1375,14 @@ impl Stage {
             Self::Normalize {
                 group, kind, eps, ..
             } => {
+                let group = if run.width == 0 {
+                    *group
+                } else {
+                    run.width as usize
+                };
                 for (x, y) in elements::<f32>(input)
-                    .chunks_exact(*group)
-                    .zip(elements_mut::<f32>(out).chunks_exact_mut(*group))
+                    .chunks_exact(group)
+                    .zip(elements_mut::<f32>(out).chunks_exact_mut(group))
                 {
                     kind.apply(x, *eps, y);
                 }
@@ -1145,7 +1394,7 @@ impl Stage {
                 inclusive,
             } => {
                 let x = elements::<f32>(&input[..out.len()]);
-                Tensor::row_major(x, [x.len() / width, *width])
+                TensorView::row_major(x, [x.len() / width, *width])
                     .scan_axis_into(1, *op, *reverse, *inclusive, elements_mut::<f32>(out))
                     .unwrap();
             }

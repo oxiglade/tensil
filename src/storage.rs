@@ -47,10 +47,11 @@ primitive!(u8, 4, u32::from, |x| x as u8);
 /// ```compile_fail,E0277
 /// let _ = tensil::Device::Scalar.reserve_io::<bool>(8);
 /// ```
-pub struct IoBuffer<T: Element> {
+pub struct IoBuffer<const R: usize = 1, T: Element = f32> {
     pub(super) memory: Memory<T>,
     pub(super) capacity: usize,
     pub(super) active: usize,
+    pub(super) axes: [usize; R],
     exclusive: PhantomData<Cell<()>>,
 }
 
@@ -74,11 +75,43 @@ pub(super) enum Current {
     Both,
 }
 
-impl<T: Element> IoBuffer<T> {
+pub trait BufferShape<const R: usize> {
+    fn axes(self) -> [usize; R];
+}
+
+impl<const R: usize> BufferShape<R> for [usize; R] {
+    fn axes(self) -> [usize; R] {
+        self
+    }
+}
+
+impl BufferShape<1> for usize {
+    fn axes(self) -> [usize; 1] {
+        [self]
+    }
+}
+
+impl<T: Element, const R: usize> IoBuffer<R, T> {
+    pub fn shape(&self) -> Option<[usize; R]> {
+        (self.active != 0).then(|| self.logical_axes().try_into().unwrap())
+    }
+
+    pub(super) fn logical_axes(&self) -> &[usize] {
+        if R == 1 {
+            std::slice::from_ref(&self.active)
+        } else {
+            &self.axes
+        }
+    }
+
     /// Replace the active prefix without reading its previous values. A panicking
     /// producer leaves the buffer empty; a capacity error leaves it unchanged.
-    pub fn fill(&mut self, len: usize, mut value: impl FnMut(usize) -> T) -> Result<()> {
-        self.replace(len, |dst| {
+    pub fn fill(
+        &mut self,
+        shape: impl BufferShape<R>,
+        mut value: impl FnMut(usize) -> T,
+    ) -> Result<()> {
+        self.replace(shape.axes(), |dst| {
             for (i, x) in dst.iter_mut().enumerate() {
                 *x = value(i);
             }
@@ -90,16 +123,25 @@ impl<T: Element> IoBuffer<T> {
     /// fetching device data. An error or panic from the writer leaves the buffer empty.
     pub fn fill_with(
         &mut self,
-        len: usize,
+        shape: impl BufferShape<R>,
         write: impl FnOnce(&mut [T]) -> Result<()>,
     ) -> Result<()> {
-        self.replace(len, |dst| {
+        self.replace(shape.axes(), |dst| {
             dst.fill(T::default());
             write(dst)
         })
     }
 
-    fn replace(&mut self, len: usize, write: impl FnOnce(&mut [T]) -> Result<()>) -> Result<()> {
+    fn replace(
+        &mut self,
+        axes: [usize; R],
+        write: impl FnOnce(&mut [T]) -> Result<()>,
+    ) -> Result<()> {
+        let len = axes
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or(Error::Invalid("buffer shape overflow"))?;
         if len > self.capacity {
             return Err(Error::Capacity {
                 needed: len,
@@ -108,6 +150,7 @@ impl<T: Element> IoBuffer<T> {
         }
         self.active = 0;
         write(&mut self.host_mut()[..len])?;
+        self.axes = axes;
         self.active = len;
         Ok(())
     }
@@ -181,7 +224,12 @@ impl<T: Element> IoBuffer<T> {
 }
 
 /// Reusable execution resources. Plans run serially through an exclusive borrow.
-pub struct Workspace(pub(super) Queue, pub(super) Scratch, PhantomData<Cell<()>>);
+pub struct Workspace(
+    pub(super) Queue,
+    pub(super) Scratch,
+    pub(super) Vec<crate::rows::RunSize>,
+    PhantomData<Cell<()>>,
+);
 
 pub(super) enum Scratch {
     Empty,
@@ -347,7 +395,14 @@ enum Kernel {
 }
 
 impl Device {
-    pub fn reserve_io<T: Element>(self, capacity: usize) -> Result<IoBuffer<T>> {
+    pub fn reserve_io<T: Element>(self, capacity: usize) -> Result<IoBuffer<1, T>> {
+        self.reserve_ranked(capacity)
+    }
+
+    pub(crate) fn reserve_ranked<T: Element, const R: usize>(
+        self,
+        capacity: usize,
+    ) -> Result<IoBuffer<R, T>> {
         if capacity > isize::MAX as usize / size_of::<T>() {
             return Err(Error::Invalid("I/O buffer too large"));
         }
@@ -366,6 +421,7 @@ impl Device {
             memory,
             capacity,
             active: 0,
+            axes: [0; R],
             exclusive: PhantomData,
         })
     }
@@ -380,6 +436,7 @@ impl Device {
                 Device::Cuda => Queue::Cuda(crate::cuda::Workspace::new()?),
             },
             Scratch::Empty,
+            Vec::new(),
             PhantomData,
         ))
     }
@@ -458,7 +515,7 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     ///
     /// ```compile_fail,E0499
     /// # use tensil::{IoBuffer, Materialize, Workspace};
-    /// # fn copy(plan: &Materialize<1, u8>, ws: &mut Workspace, src: &IoBuffer<u8>, out: &mut IoBuffer<u8>) {
+    /// # fn copy(plan: &Materialize<1, u8>, ws: &mut Workspace, src: &IoBuffer<1, u8>, out: &mut IoBuffer<1, u8>) {
     /// let previous = out.read().unwrap();
     /// plan.run_into(ws, src, out).unwrap();
     /// println!("{previous:?}");
@@ -467,8 +524,8 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     pub fn run_into(
         &self,
         ws: &mut Workspace,
-        src: &IoBuffer<T>,
-        dst: &mut IoBuffer<U>,
+        src: &IoBuffer<1, T>,
+        dst: &mut IoBuffer<1, U>,
     ) -> Result<()> {
         if src.active < self.layout.data {
             return Err(Error::Capacity {
@@ -484,8 +541,8 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     pub fn run_active_rows_into(
         &self,
         ws: &mut Workspace,
-        src: &IoBuffer<T>,
-        dst: &mut IoBuffer<U>,
+        src: &IoBuffer<1, T>,
+        dst: &mut IoBuffer<1, U>,
     ) -> Result<()> {
         let mut shape = self.layout.shape();
         let width = self.layout.strides.first().copied().unwrap_or(0);
@@ -516,8 +573,8 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     fn run(
         &self,
         ws: &mut Workspace,
-        src: &IoBuffer<T>,
-        dst: &mut IoBuffer<U>,
+        src: &IoBuffer<1, T>,
+        dst: &mut IoBuffer<1, U>,
         layout: Layout<R>,
     ) -> Result<()> {
         let n = layout.numel();

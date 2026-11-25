@@ -94,20 +94,26 @@ impl ScanPlan {
         input: &Allocation,
         output: &mut Allocation,
         rows: u32,
+        live_width: u32,
     ) -> Result<()> {
+        let (width, group_width) = match (self.mode, live_width) {
+            (2, w) if w != 0 => (w, 0),
+            (4, w) if w != 0 => (w, w),
+            _ => (self.width, self.group_width),
+        };
         let element_bytes = if self.mode == 2 && matches!(self.op, 8 | 9) {
             1
         } else {
             4
         };
         let input_bytes = (rows as usize)
-            .checked_mul(self.width as usize)
+            .checked_mul(width as usize)
             .and_then(|n| n.checked_mul(element_bytes))
             .ok_or(Error::Invalid("CUDA scan size overflow"))?;
         let output_bytes = match self.mode {
             2 | 6 => rows as usize * element_bytes,
             5 => (rows as usize)
-                .checked_mul(self.group_width as usize)
+                .checked_mul(group_width as usize)
                 .and_then(|n| n.checked_mul(element_bytes))
                 .ok_or(Error::Invalid("CUDA scan size overflow"))?,
             _ => input_bytes,
@@ -121,11 +127,11 @@ impl ScanPlan {
         let mut pointers = [input.ptr, output.ptr];
         let mut scalars = [
             rows,
-            self.width,
+            width,
             self.op,
             self.reverse.into(),
             self.mode,
-            self.group_width,
+            group_width,
             self.eps.to_bits(),
         ];
         let [x, y] = pointers.each_mut().map(|v| ptr::from_mut(v).cast());

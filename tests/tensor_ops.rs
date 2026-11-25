@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
-use tensil::{Error, Tensor};
+use tensil::{Error, TensorView};
 
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
@@ -21,7 +21,7 @@ unsafe impl GlobalAlloc for Count {
 fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
     let data: [f32; 24] = std::array::from_fn(|i| i as f32);
     let before = ALLOCS.get();
-    let matrix = Tensor::view(&data, [6, 4])?;
+    let matrix = TensorView::view(&data, [6, 4])?;
     let rows = matrix.narrow(0, 1, 4)?.reshape([2, 2, 2, 2])?;
     assert!(ptr::eq(&rows[[1, 0, 1, 1]], &data[15]));
     let column = matrix.transpose().narrow(0, 1, 1)?.reshape([2, 3])?;
@@ -33,7 +33,7 @@ fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
     let pairs = gaps.reshape([3, 2, 1, 2])?;
     assert!(ptr::eq(&pairs[[2, 1, 0, 1]], &data[22]));
     assert!(matrix.transpose().reshape([24]).is_err());
-    let repeats = Tensor::view(&data[..2], [2])?.broadcast_to([3, 4, 2])?;
+    let repeats = TensorView::view(&data[..2], [2])?.broadcast_to([3, 4, 2])?;
     assert!(repeats.reshape([2, 12]).is_err());
     assert!(ptr::eq(&repeats.reshape([12, 2])?[[10, 1]], &data[1]));
     assert_eq!(ALLOCS.get(), before);
@@ -44,7 +44,7 @@ fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
 fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> {
     let data: [u32; 12] = std::array::from_fn(|i| i as u32);
     let before = ALLOCS.get();
-    let reversed = Tensor::from_strides(&data, [2, 3], [-3, -1], 8)?;
+    let reversed = TensorView::from_strides(&data, [2, 3], [-3, -1], 8)?;
     assert!(reversed.as_slice().is_none());
     let mut out = [99; 7];
     reversed.reshape([6])?.copy_into(&mut out)?;
@@ -52,17 +52,17 @@ fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> 
     let column = reversed.transpose().narrow(0, 1, 1)?;
     column.broadcast_to([3, 2])?.copy_into(&mut out)?;
     assert_eq!(out, [7, 4, 7, 4, 7, 4, 99]);
-    let overlapping = Tensor::from_strides(&data, [2, 3], [1, -1], 4)?;
+    let overlapping = TensorView::from_strides(&data, [2, 3], [1, -1], 4)?;
     overlapping.copy_into(&mut out)?;
     assert_eq!(out, [4, 3, 2, 5, 4, 3, 99]);
-    assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 1).is_err());
-    assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 11).is_err());
-    assert!(Tensor::from_strides(&data, [3], [isize::MIN], 0).is_err());
+    assert!(TensorView::from_strides(&data, [2, 3], [1, -1], 1).is_err());
+    assert!(TensorView::from_strides(&data, [2, 3], [1, -1], 11).is_err());
+    assert!(TensorView::from_strides(&data, [3], [isize::MIN], 0).is_err());
     assert!(reversed.slice(1, 1, 3, -1).is_err());
     assert!(reversed.slice(1, 0, 3, isize::MIN).is_err());
-    let empty = Tensor::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
+    let empty = TensorView::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
     assert!(empty.as_slice().unwrap().is_empty());
-    assert!(Tensor::from_strides(&data, [0], [0], 13).is_err());
+    assert!(TensorView::from_strides(&data, [0], [0], 13).is_err());
     assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
@@ -74,10 +74,10 @@ fn elementwise_permuted_and_broadcast_views() -> Result<(), Error> {
     let mut sums = [-99.; 13];
     let mut products = [-99.; 13];
     let before = ALLOCS.get();
-    let x = Tensor::view(&data, [2, 3, 4])?
+    let x = TensorView::view(&data, [2, 3, 4])?
         .narrow(2, 1, 2)?
         .permute([2, 0, 1])?;
-    let y = Tensor::view(&factors, [2, 1])?.broadcast_to([2, 2, 3])?;
+    let y = TensorView::view(&factors, [2, 1])?.broadcast_to([2, 2, 3])?;
     let s = x.add_into(&y, &mut sums)?;
     let p = y.mul_into(&x, &mut products)?;
     assert_eq!(s.shape(), [2, 2, 3]);
@@ -366,7 +366,7 @@ fn row_program(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(z.read()?, &[4., 9.]);
     assert_eq!(ALLOCS.get(), before);
 
-    let column = tensil::Input::matrix(1..=1, 1)?;
+    let column = tensil::RowInput::matrix(1..=1, 1)?;
     let narrow = RowProgram::new(&column)?
         .cast::<u8>()
         .cast::<f32>()
@@ -408,10 +408,10 @@ fn cuda_row_program() -> Result<(), Error> {
 }
 
 fn row_bindings(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Comparison, Input, Layout, RowProgram};
-    let primary = Input::matrix(1..=3, 1)?;
-    let yes = Input::matrix(1..=3, 3)?;
-    let no = Input::matrix(1..=1, 1)?;
+    use tensil::{Comparison, Layout, RowInput, RowProgram};
+    let primary = RowInput::matrix(1..=3, 1)?;
+    let yes = RowInput::matrix(1..=3, 3)?;
+    let no = RowInput::matrix(1..=1, 1)?;
     let repeat = Layout::contiguous([1])?.broadcast_to([3])?;
     let program = || {
         RowProgram::<u8>::typed(&primary)?
@@ -433,7 +433,7 @@ fn row_bindings(device: tensil::Device) -> Result<(), Error> {
     assert!(RowProgram::<u8>::typed(&primary)?
         .select::<f32>(&primary, &no)
         .is_err());
-    let foreign = Input::matrix(1..=3, 3)?;
+    let foreign = RowInput::matrix(1..=3, 3)?;
     let mut a = device.reserve_io(3)?;
     let mut b = device.reserve_io(9)?;
     let mut c = device.reserve_io(1)?;
@@ -508,10 +508,10 @@ fn cuda_row_bindings() -> Result<(), Error> {
 }
 
 fn row_reductions(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Binary, Input, Layout, Reduce::*, RowProgram, Unary};
+    use tensil::{Binary, Layout, Reduce::*, RowInput, RowProgram, Unary};
     let mut ws = device.workspace()?;
-    let slot = Input::matrix(1..=5, 4)?;
-    let bias = Input::matrix(1..=1, 4)?;
+    let slot = RowInput::matrix(1..=5, 4)?;
+    let bias = RowInput::matrix(1..=1, 4)?;
     let root = RowProgram::new(&slot)?;
     let logits = root.binary(Binary::Add, &bias)?;
     let max = logits.reduce(Maximum);
@@ -628,9 +628,9 @@ fn cuda_row_reductions() -> Result<(), Error> {
 }
 
 fn row_statistics(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Input, Layout, Reduce, RowProgram};
+    use tensil::{Layout, Reduce, RowInput, RowProgram};
     let mut ws = device.workspace()?;
-    let row = RowProgram::new(&Input::matrix(1..=5, 4)?)?;
+    let row = RowProgram::new(&RowInput::matrix(1..=5, 4)?)?;
     let mut x = device.reserve_io(20)?;
     let mut y = device.reserve_io(20)?;
     let mut counts = device.reserve_io(5)?;
@@ -727,9 +727,9 @@ fn cuda_row_statistics() -> Result<(), Error> {
 }
 
 fn row_indexing(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Input, RowProgram, Scatter};
+    use tensil::{RowInput, RowProgram, Scatter};
     let mut ws = device.workspace()?;
-    let xslot = Input::matrix(1..=2, 8)?;
+    let xslot = RowInput::matrix(1..=2, 8)?;
     let prog = RowProgram::new(&xslot)?;
     let mut x = device.reserve_io(16)?;
     let mut ids = device.reserve_io(16)?;
@@ -771,7 +771,7 @@ fn row_indexing(device: tensil::Device) -> Result<(), Error> {
     top.run_into(&mut ws, &x, &mut ids)?;
     assert_eq!(ids.read()?, &[5, 7, 4, 4, 6, 3]);
     assert!(prog.topk_indices(0).is_err() && prog.topk_indices(9).is_err());
-    let bias = Input::matrix(1..=1, 8)?;
+    let bias = RowInput::matrix(1..=1, 8)?;
     let mut b = device.reserve_io(8)?;
     b.fill(8, |i| if i == 4 { 10. } else { 0. })?;
     let routes = prog.binary(tensil::Binary::Add, &bias)?.topk_indices(2)?;
@@ -780,8 +780,8 @@ fn row_indexing(device: tensil::Device) -> Result<(), Error> {
     weights.run_bound_into(&mut ws, [bias.bind_arg(&b), xslot.bind_arg(&x)], &mut y)?;
     assert_eq!(y.read()?, &[tiny, 4., 4., 4.]);
     assert_eq!(ALLOCS.get(), before);
-    let j = Input::matrix(1..=1, 3)?;
-    let v = Input::matrix(1..=2, 3)?;
+    let j = RowInput::matrix(1..=1, 3)?;
+    let v = RowInput::matrix(1..=2, 3)?;
     let mut jbuf = device.reserve_io(3)?;
     let mut vbuf = device.reserve_io(6)?;
     jbuf.fill(3, |i| [2u32, 0, 2][i])?;
@@ -857,10 +857,10 @@ fn cuda_row_indexing() -> Result<(), Error> {
 }
 
 fn row_outputs(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Binary, Input, Layout, Reduce, RowOutputs, RowProgram};
+    use tensil::{Binary, Layout, Reduce, RowInput, RowOutputs, RowProgram};
     let mut ws = device.workspace()?;
-    let slot = Input::matrix(1..=3, 3)?;
-    let bias = Input::matrix(1..=1, 3)?;
+    let slot = RowInput::matrix(1..=3, 3)?;
+    let bias = RowInput::matrix(1..=1, 3)?;
     let scores = RowProgram::new(&slot)?;
     let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
     let selected = scores.take_along(&ids)?;
@@ -869,7 +869,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let indices = outputs.add(&ids);
     let raw = outputs.add(&selected);
     let normalized = outputs.add(&weights);
-    let plan = outputs.prepare(&mut ws, usize::MAX)?;
+    let plan = outputs.prepare(&mut ws)?;
     let mut x = device.reserve_io(9)?;
     let mut b = device.reserve_io(3)?;
     let mut routes = device.reserve_io(6)?;
@@ -931,7 +931,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let gathered = outputs.add(&gathered);
     let ids = outputs.add(&ids);
     let scores_out = outputs.add(&selected);
-    let checked = outputs.prepare(&mut ws, usize::MAX)?;
+    let checked = outputs.prepare(&mut ws)?;
     let args = [slot.bind_arg(&x), bias.bind_arg(&b)];
     assert_eq!(
         checked.run_bound_into(
@@ -991,7 +991,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = RowOutputs::new();
     let forward = outputs.add(&sorted);
     let backward = outputs.add(&reverse);
-    let reversed = outputs.prepare(&mut ws, 0)?;
+    let reversed = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut first = device.reserve_io(3)?;
     let mut second = device.reserve_io(3)?;
     reversed.run_bound_into(
@@ -1002,11 +1002,11 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(first.read()?, &[2, 1, 0]);
     assert_eq!(second.read()?, &[0, 1, 2]);
 
-    let external = Input::matrix(1..=1, 3)?;
+    let external = RowInput::matrix(1..=1, 3)?;
     let mut outputs = RowOutputs::new();
     let ids = outputs.add(&sorted);
     let values = outputs.add(&scores.take_along(&external)?);
-    let pair = outputs.prepare(&mut ws, 0)?;
+    let pair = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut other = device.workspace()?;
     let args = [slot.bind_arg(&x), external.bind_arg(&second)];
     if device != tensil::Device::Scalar {
@@ -1031,11 +1031,151 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     Ok(())
 }
 
+fn shaped_values(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let q = Dim::dynamic(1..=6)?;
+    let k = Dim::dynamic(1..=6)?;
+    let a = Input::<2>::new((q, 1))?;
+    let b = Input::<2>::new((1, k))?;
+    let bias = Input::<2>::new((q, k))?;
+    let scores = (&Tensor::new(&a) * &Tensor::new(&b))?;
+    let scores = (&scores + &Tensor::new(&bias))?;
+    assert!(scores.reshape([36]).is_err());
+    let permuted = scores.reshape((q, 1, k))?.permute([2, 0, 1])?;
+    let sums = permuted.sum(1)?;
+    let probabilities = permuted.softmax(1)?;
+    let mut outputs = Outputs::new();
+    let p = outputs.add(&probabilities);
+    let s = outputs.add(&scores);
+    let t = outputs.add(&sums);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut x, mut y, mut z) = (
+        a.reserve(device)?,
+        b.reserve(device)?,
+        bias.reserve(device)?,
+    );
+    let (mut prob, mut raw, mut sum) = (p.reserve(device)?, s.reserve(device)?, t.reserve(device)?);
+    assert_eq!(raw.shape(), None);
+    let before = ALLOCS.get();
+    for (m, n) in [(5, 6), (2, 6), (3, 4)] {
+        x.fill([m, 1], |i| (i + 1) as f32)?;
+        y.fill([1, n], |j| (j + 1) as f32)?;
+        z.fill([m, n], |_| 0.)?;
+        plan.run(
+            &mut ws,
+            [bias.bind(&z), b.bind(&y), a.bind(&x)],
+            [t.bind(&mut sum), s.bind(&mut raw), p.bind(&mut prob)],
+        )?;
+        assert_eq!(raw.shape(), Some([m, n]));
+        assert_eq!(sum.shape(), Some([n, 1, 1]));
+        assert_eq!(prob.shape(), Some([n, m, 1]));
+        let raw = raw.read()?;
+        let sum = sum.read()?;
+        let prob = prob.read()?;
+        for j in 0..n {
+            assert_eq!(sum[j], ((j + 1) * m * (m + 1) / 2) as f32);
+            let denom: f64 = (1..=m).map(|i| (((j + 1) * i) as f64).exp()).sum();
+            for i in 0..m {
+                let value = ((i + 1) * (j + 1)) as f64;
+                assert_eq!(raw[i * n + j], value as f32);
+                assert!((prob[j * m + i] as f64 - value.exp() / denom).abs() < 1e-5);
+            }
+        }
+    }
+    z.fill([2, 6], |_| 1.)?;
+    assert!(plan
+        .run(
+            &mut ws,
+            [a.bind(&x), b.bind(&y), bias.bind(&z)],
+            [p.bind(&mut prob), s.bind(&mut raw), t.bind(&mut sum)]
+        )
+        .is_err());
+    assert_eq!(raw.shape(), Some([3, 4]));
+    assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn requested_reshapes_are_distinct_by_producer_and_shape() -> Result<(), Error> {
+    use tensil::{Device, Input, Outputs, Tensor};
+    let x = Input::<2>::new([2, 3])?;
+    let mut ws = Device::Scalar.workspace()?;
+    for original in [Tensor::new(&x), Tensor::new(&x).silu()] {
+        let reshaped = original.reshape([3, 2])?;
+        for (a, b) in [(&original, &reshaped), (&reshaped, &original)] {
+            for order in [[a, b, b], [b, b, a]] {
+                let mut outputs = Outputs::new();
+                let _ = order.map(|v| outputs.add(v));
+                assert!(matches!(
+                    outputs.prepare(&mut ws),
+                    Err(Error::Invalid("duplicate row output"))
+                ));
+            }
+            let mut outputs = Outputs::new();
+            let _ = [a, b].map(|v| outputs.add(v));
+            outputs.prepare(&mut ws)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_shaped_values() -> Result<(), Error> {
+    shaped_values(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    shaped_values(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_shaped_values() -> Result<(), Error> {
+    shaped_values(tensil::Device::Cuda)
+}
+
+fn independent_row_extents(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Reduce, RowInput, RowOutputs, RowProgram, Unary};
+    let mut ws = device.workspace()?;
+    let q = RowInput::matrix(1..=2, 2)?;
+    let k = RowInput::matrix(1..=5, 3)?;
+    let qs = RowProgram::new(&q)?.reduce(Reduce::Sum);
+    let ks = RowProgram::new(&k)?.unary(Unary::Abs).reduce(Reduce::Sum);
+    let mut requests = RowOutputs::new();
+    let q_sum = requests.add(&qs);
+    let k_sum = requests.add(&ks);
+    let plan = requests.prepare_with_limit(&mut ws, 60)?;
+    let mut query = device.reserve_io(4)?;
+    let mut key = device.reserve_io(15)?;
+    let mut a = device.reserve_io(2)?;
+    let mut b = device.reserve_io(5)?;
+    let before = ALLOCS.get();
+    for (m, n) in [(1, 5), (2, 2), (1, 3)] {
+        query.fill(m * 2, |i| (i + 1) as f32)?;
+        key.fill(n * 3, |i| -(i as f32) - 1.)?;
+        plan.run_bound_into(
+            &mut ws,
+            [k.bind_arg(&key), q.bind_arg(&query)],
+            [k_sum.bind(&mut b), q_sum.bind(&mut a)],
+        )?;
+        assert_eq!(a.read()?, &[3., 7.][..m]);
+        assert_eq!(b.read()?, &[6., 15., 24., 33., 42.][..n]);
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
 #[test]
 fn prepared_row_outputs() -> Result<(), Error> {
+    independent_row_extents(tensil::Device::Scalar)?;
     row_outputs(tensil::Device::Scalar)?;
     #[cfg(tensil_metal)]
-    row_outputs(tensil::Device::Metal)?;
+    {
+        independent_row_extents(tensil::Device::Metal)?;
+        row_outputs(tensil::Device::Metal)?;
+    }
     Ok(())
 }
 
@@ -1043,25 +1183,26 @@ fn prepared_row_outputs() -> Result<(), Error> {
 #[test]
 #[ignore = "requires a physical CUDA device"]
 fn cuda_row_outputs() -> Result<(), Error> {
+    independent_row_extents(tensil::Device::Cuda)?;
     row_outputs(tensil::Device::Cuda)
 }
 
 fn row_bank(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{IndexedLinear, Input, Linear, MxFp4, RowOutputs, RowProgram};
+    use tensil::{IndexedLinear, Linear, MxFp4, RowInput, RowOutputs, RowProgram};
     let mut ws = device.workspace()?;
     let dense = IndexedLinear::prepare(vec![
         Linear::from_rows(vec![[2., 1.], [1., -1.]])?,
         Linear::from_rows(vec![[1., -2.], [3., 1.]])?,
     ])?;
-    let xslot = Input::matrix(1..=2, 2)?;
-    let ids = Input::matrix(1..=1, 3)?;
+    let xslot = RowInput::matrix(1..=2, 2)?;
+    let ids = RowInput::matrix(1..=1, 3)?;
     let xrow = RowProgram::new(&xslot)?;
     let up = xrow.indexed_project(&dense, &ids)?;
     let down = up.indexed_project(&dense, &ids)?;
     let mut outputs = RowOutputs::new();
     let up = outputs.add(&up);
     let down = outputs.add(&down);
-    let plan = outputs.prepare(&mut ws, 0)?;
+    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut x = device.reserve_io(4)?;
     let mut j = device.reserve_io(3)?;
     let mut a = device.reserve_io(12)?;
@@ -1099,13 +1240,13 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         MxFp4::from_parts([1, 64], codes, vec![127, scale]).map(Linear::from)
     };
     let mx = IndexedLinear::prepare(vec![packed(0x21, 128)?, packed(0x4a, 126)?])?;
-    let hslot = Input::matrix(1..=2, 128)?;
+    let hslot = RowInput::matrix(1..=2, 128)?;
     let routes = xrow.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
     let mut outputs = RowOutputs::new();
     let routes = outputs.add(&routes);
     let h = outputs.add(&h);
-    let pair = outputs.prepare(&mut ws, 0)?;
+    let pair = outputs.prepare_with_limit(&mut ws, 0)?;
     let mut hidden = device.reserve_io(256)?;
     let mut order = device.reserve_io(4)?;
     hidden.fill(256, |i| match i % 64 {
@@ -1124,13 +1265,13 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(b.read()?, &[11., 3., 4., 14.]);
     assert_eq!(ALLOCS.get(), before);
 
-    let columns = Input::matrix(1..=1, 2)?;
+    let columns = RowInput::matrix(1..=1, 2)?;
     let routes = xrow.take_along(&columns)?.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
     let mut outputs = RowOutputs::new();
     let routes = outputs.add(&routes);
     let h = outputs.add(&h);
-    let pair = outputs.prepare(&mut ws, usize::MAX)?;
+    let pair = outputs.prepare(&mut ws)?;
     let before = ALLOCS.get();
     for first in [2, 1] {
         j.fill(2, |i| [first, 0][i])?;
@@ -1172,9 +1313,9 @@ fn cuda_row_bank() -> Result<(), Error> {
 }
 
 fn row_selection(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Input, RowProgram, Scatter};
+    use tensil::{RowInput, RowProgram, Scatter};
     let mut ws = device.workspace()?;
-    let slot = Input::matrix(1..=3, 6)?;
+    let slot = RowInput::matrix(1..=3, 6)?;
     let row = RowProgram::new(&slot)?;
     let mut x = device.reserve_io(18)?;
     let mut y = device.reserve_io(18)?;
@@ -1196,7 +1337,7 @@ fn row_selection(device: tensil::Device) -> Result<(), Error> {
         .map(|v| v.to_bits())
         .eq([-0., tiny, 2., nan, 0., 4., -9., -9.].map(f32::to_bits)));
     assert_eq!(ALLOCS.get(), before);
-    let queries = Input::matrix(1..=1, 5)?;
+    let queries = RowInput::matrix(1..=1, 5)?;
     let mut q = device.reserve_io(5)?;
     q.fill(5, |i| [-tiny, 0., tiny, 1., nan][i])?;
     for (right, expect) in [
@@ -1215,8 +1356,8 @@ fn row_selection(device: tensil::Device) -> Result<(), Error> {
     assert_eq!((y.read()?[3], y.read()?[9]), (2., 4.));
     assert!(row.argpartition(6).is_err());
     x.fill(12, |i| i as f32)?;
-    let mask = Input::matrix(1..=3, 6)?;
-    let updates = Input::matrix(1..=3, 2)?;
+    let mask = RowInput::matrix(1..=3, 6)?;
+    let updates = RowInput::matrix(1..=3, 2)?;
     let mut m = device.reserve_io(18)?;
     let mut u = device.reserve_io(6)?;
     m.fill(12, |i| [0u8, 255, 3, 0, 1, 0, 0, 0, 0, 128, 0, 0][i])?;
@@ -1270,9 +1411,9 @@ fn cuda_row_selection() -> Result<(), Error> {
 }
 
 fn row_norms(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Input, Norm, RowProgram};
+    use tensil::{Norm, RowInput, RowProgram};
     let mut ws = device.workspace()?;
-    let row = RowProgram::new(&Input::matrix(1..=2, 6)?)?;
+    let row = RowProgram::new(&RowInput::matrix(1..=2, 6)?)?;
     let mut x = device.reserve_io(12)?;
     let mut y = device.reserve_io(12)?;
     let big = 2f32.powi(100);
@@ -1364,10 +1505,10 @@ fn cuda_row_norms() -> Result<(), Error> {
 }
 
 fn row_scans(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Input, RowProgram, Scan::*, Unary};
+    use tensil::{RowInput, RowProgram, Scan::*, Unary};
 
     let mut ws = device.workspace()?;
-    let slot = Input::matrix(1..=1, 4)?;
+    let slot = RowInput::matrix(1..=1, 4)?;
     let mut x = device.reserve_io(4)?;
     let mut y = device.reserve_io::<f32>(4)?;
     let nan = f32::NAN;
@@ -1450,7 +1591,7 @@ fn row_scans(device: tensil::Device) -> Result<(), Error> {
     }
 
     const W: usize = 257;
-    let slot = Input::matrix(1..=5, W)?;
+    let slot = RowInput::matrix(1..=5, W)?;
     let plan = RowProgram::new(&slot)?
         .unary(Unary::Neg)
         .scan(Sum, true, false)
@@ -1491,8 +1632,8 @@ fn cuda_row_scans() -> Result<(), Error> {
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;
     let before = ALLOCS.get();
-    let x = Tensor::view_rows(&[[-0., f32::NAN], [-2., 3.]]).transpose();
-    let zero = Tensor::view(&[0.], [])?.broadcast_to([2, 2])?;
+    let x = TensorView::view_rows(&[[-0., f32::NAN], [-2., 3.]]).transpose();
+    let zero = TensorView::view(&[0.], [])?.broadcast_to([2, 2])?;
     let mut mask = [true; 5];
     for (op, bits) in [
         (Equal, [true, false, false, false]),
@@ -1505,9 +1646,9 @@ fn compare_and_select_strided_rows() -> Result<(), Error> {
         x.compare_into(&zero, op, &mut mask)?;
         assert_eq!(mask[..4], bits);
     }
-    let yes = Tensor::from_slice(&[7u32, 11], [2, 1])?.broadcast_to([2, 2])?;
-    let no = Tensor::from_slice(&[3u32, 5], [2])?.broadcast_to([2, 2])?;
-    let pick = Tensor::from_slice(&mask[..4], [2, 2])?;
+    let yes = TensorView::from_slice(&[7u32, 11], [2, 1])?.broadcast_to([2, 2])?;
+    let no = TensorView::from_slice(&[3u32, 5], [2])?.broadcast_to([2, 2])?;
+    let pick = TensorView::from_slice(&mask[..4], [2, 2])?;
     let mut out = [99; 5];
     pick.select_into(&yes, &no, &mut out)?;
     assert_eq!(out, [7, 5, 3, 11, 99]);
@@ -1526,7 +1667,7 @@ fn swiglu_preserves_the_negative_tail() -> Result<(), Error> {
     let gates = [-95., -2., -0., 3., 98.];
     let up = [-3., 7., 0.25, -2., 1.5];
     let mut out = [42.; 6];
-    Tensor::view(&gates, [5])?.swiglu_into(&Tensor::view(&up, [5])?, &mut out)?;
+    TensorView::view(&gates, [5])?.swiglu_into(&TensorView::view(&up, [5])?, &mut out)?;
     for ((&y, gate), u) in out.iter().zip(gates).zip(up) {
         let x = f64::from(gate);
         let expected = (x / (1.0 + (-x).exp()) * f64::from(u)) as f32;
@@ -1540,7 +1681,7 @@ fn swiglu_preserves_the_negative_tail() -> Result<(), Error> {
 #[test]
 fn channel_groups_normalize_each_strided_sample_separately() -> Result<(), Error> {
     use tensil::group_norm_into;
-    let x = Tensor::view(
+    let x = TensorView::view(
         &[
             1., 5., 90., 90., 3., 7., 90., 90., 31., 27., 5., 1., 29., 25., 3., -1.,
         ],
@@ -1563,14 +1704,14 @@ fn channel_groups_normalize_each_strided_sample_separately() -> Result<(), Error
 
 #[test]
 fn concat_joins_inner_axes_without_assuming_contiguity() -> Result<(), Error> {
-    let x = Tensor::from_slice(&[11u32, 21, 12, 22, 13, 23], [3, 2])?.transpose();
-    let y = Tensor::from_slice(&[7u32, 9], [2, 1])?;
+    let x = TensorView::from_slice(&[11u32, 21, 12, 22, 13, 23], [3, 2])?.transpose();
+    let y = TensorView::from_slice(&[7u32, 9], [2, 1])?;
     let empty = x.narrow(1, 3, 0)?;
     let mut out = [99; 11];
     let before = ALLOCS.get();
-    assert!(Tensor::concat_into(&[x, x.transpose()], 1, &mut out).is_err());
+    assert!(TensorView::concat_into(&[x, x.transpose()], 1, &mut out).is_err());
     assert_eq!(out, [99; 11]);
-    let result = Tensor::concat_into(&[empty, y, x, y], 1, &mut out)?;
+    let result = TensorView::concat_into(&[empty, y, x, y], 1, &mut out)?;
     assert_eq!(result.shape(), [2, 5]);
     assert_eq!(out, [7, 11, 12, 13, 7, 9, 21, 22, 23, 9, 99]);
     assert_eq!(ALLOCS.get(), before);
@@ -1579,7 +1720,7 @@ fn concat_joins_inner_axes_without_assuming_contiguity() -> Result<(), Error> {
 
 #[test]
 fn resize_samples_floor_coordinates_in_each_strided_plane() -> Result<(), Error> {
-    let x = Tensor::from_slice(&[1u32, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16], [1, 2, 3, 2])?
+    let x = TensorView::from_slice(&[1u32, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16], [1, 2, 3, 2])?
         .permute([0, 1, 3, 2])?;
     let mut out = [99; 13];
     let before = ALLOCS.get();
@@ -1596,7 +1737,7 @@ fn resize_samples_floor_coordinates_in_each_strided_plane() -> Result<(), Error>
 
 #[test]
 fn gelu_tracks_the_gaussian_cdf() -> Result<(), Error> {
-    let x = Tensor::view(&[-8., -4., -2., -0.5, -0., 0.75, 1.5, 3.2], [8])?;
+    let x = TensorView::view(&[-8., -4., -2., -0.5, -0., 0.75, 1.5, 3.2], [8])?;
     let mut out = [9.; 9];
     x.unary_into(tensil::Unary::Gelu, &mut out)?;
     let expected = [
@@ -1621,9 +1762,9 @@ fn gelu_tracks_the_gaussian_cdf() -> Result<(), Error> {
 #[test]
 fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
     use tensil::scaled_dot_product_attention_into as attend;
-    let q = Tensor::view(&[1., 2., -2., 0.5], [1, 4, 1, 1])?.broadcast_to([1, 4, 2, 1])?;
-    let k = Tensor::view(&[1000., f32::NAN, 1002., -4., f32::NAN, -8.], [1, 2, 3, 1])?;
-    let v = Tensor::view(
+    let q = TensorView::view(&[1., 2., -2., 0.5], [1, 4, 1, 1])?.broadcast_to([1, 4, 2, 1])?;
+    let k = TensorView::view(&[1000., f32::NAN, 1002., -4., f32::NAN, -8.], [1, 2, 3, 1])?;
+    let v = TensorView::view(
         &[
             1.,
             f32::NAN,
@@ -1641,7 +1782,7 @@ fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
         [1, 2, 2, 3],
     )?
     .permute([0, 1, 3, 2])?;
-    let mask = Tensor::from_slice(&[true, false, true, false, false, false], [2, 3])?
+    let mask = TensorView::from_slice(&[true, false, true, false, false, false], [2, 3])?
         .broadcast_to([1, 4, 2, 3])?;
     let mut out = [88.; 17];
     let mut scratch = [-99.; 4];
@@ -1695,7 +1836,7 @@ fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
 
 #[test]
 fn take_preserves_index_order_on_strided_axes() -> Result<(), Error> {
-    let x = Tensor::view_rows(&[[1., 2., 3.], [4., 5., 6.]]).transpose();
+    let x = TensorView::view_rows(&[[1., 2., 3.], [4., 5., 6.]]).transpose();
     let mut out = [-9.; 7];
     let before = ALLOCS.get();
     assert_eq!(x.take_into(0, &[2, 0, 2], &mut out)?.shape(), [3, 2]);
@@ -1715,12 +1856,12 @@ fn take_preserves_index_order_on_strided_axes() -> Result<(), Error> {
 #[test]
 fn sums_in_axis_order_and_handles_scalars() -> Result<(), Error> {
     let values = [1e8, 1., -1e8, 3.];
-    let x = Tensor::view(&values, [4, 1])?.broadcast_to([4, 2])?;
+    let x = TensorView::view(&values, [4, 1])?.broadcast_to([4, 2])?;
     let mut out = [-99.; 3];
     x.sum_axis_into(0, &mut out)?;
     assert_eq!(out, [3., 3., -99.]);
 
-    let scalar = Tensor::view(&values[3..], [])?;
+    let scalar = TensorView::view(&values[3..], [])?;
     let repeated = scalar
         .broadcast_to([usize::MAX])?
         .reshape([usize::MAX, 1])?;
@@ -1736,7 +1877,7 @@ fn sums_in_axis_order_and_handles_scalars() -> Result<(), Error> {
 #[test]
 fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
     use tensil::Scan::*;
-    let x = Tensor::view_rows(&[[-0., 2., 5.], [4., -3., 1.]])
+    let x = TensorView::view_rows(&[[-0., 2., 5.], [4., -3., 1.]])
         .transpose()
         .slice(1, 1, 2, -1)?;
     let mut out = [88.; 7];
@@ -1770,7 +1911,7 @@ fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
     assert!(x
         .scan_axis_into(0, Sum, false, true, &mut out[..5])
         .is_err());
-    let empty = Tensor::view(&[], [0, usize::MAX, 2])?;
+    let empty = TensorView::view(&[], [0, usize::MAX, 2])?;
     assert_eq!(
         empty.scan_axis_into(0, Sum, true, true, &mut out)?.shape(),
         empty.shape()
@@ -1783,7 +1924,7 @@ fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
 #[test]
 fn empty_dimensions() -> Result<(), Error> {
     let mut out = [-99.; 7];
-    let x = Tensor::view(&[], [0, usize::MAX, 2])?.reshape([2, 0, 3])?;
+    let x = TensorView::view(&[], [0, usize::MAX, 2])?.reshape([2, 0, 3])?;
     assert_eq!(x.add_into(&x, &mut out)?.shape(), [2, 0, 3]);
     assert_eq!(x.sum_axis_into(2, &mut out)?.shape(), [2, 0, 1]);
     assert_eq!(out, [-99.; 7]);
@@ -1793,11 +1934,11 @@ fn empty_dimensions() -> Result<(), Error> {
         [0, 0, 0, 0, 0, 0, (-99f32).to_bits()]
     );
 
-    let matrix = Tensor::view_rows(&[[1., 2.], [3., 4.]]);
+    let matrix = TensorView::view_rows(&[[1., 2.], [3., 4.]]);
     let empty = matrix.transpose().narrow(1, 2, 0)?.narrow(0, 1, 1)?;
     assert_eq!(empty.shape(), [1, 0]);
     assert_eq!(empty.broadcast_to([5, 0])?.shape(), [5, 0]);
-    let no_cols = Tensor::view_rows(&[[1.], [2.]]).broadcast_to([2, 0])?;
+    let no_cols = TensorView::view_rows(&[[1.], [2.]]).broadcast_to([2, 0])?;
     assert_eq!(matrix.matmul_into(&no_cols, &mut out)?.shape(), [2, 0]);
     assert_eq!(out, [0., 0., 0., 0., 0., 0., -99.]);
     Ok(())
@@ -1806,10 +1947,10 @@ fn empty_dimensions() -> Result<(), Error> {
 #[test]
 fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
     let before = ALLOCS.get();
-    let x = Tensor::view_rows(&[[1., 2., 3.], [4., 5., 6.]]);
-    assert!(Tensor::view(&[], []).is_err());
-    assert!(Tensor::view(&[0.; 5], [2, 3, 1]).is_err());
-    assert!(Tensor::view(&[], [usize::MAX, 2, 1]).is_err());
+    let x = TensorView::view_rows(&[[1., 2., 3.], [4., 5., 6.]]);
+    assert!(TensorView::view(&[], []).is_err());
+    assert!(TensorView::view(&[0.; 5], [2, 3, 1]).is_err());
+    assert!(TensorView::view(&[], [usize::MAX, 2, 1]).is_err());
     assert!(x.reshape([3]).is_err());
     assert!(x.reshape([usize::MAX, 2]).is_err());
     assert!(x.permute([1, 1]).is_err());
@@ -1819,7 +1960,7 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
     }
     assert!(x.broadcast_to([6]).is_err());
     assert!(x.broadcast_to([2, 0]).is_err());
-    assert!(Tensor::view(&[], [0])?.broadcast_to([1]).is_err());
+    assert!(TensorView::view(&[], [0])?.broadcast_to([1]).is_err());
     assert!(x.broadcast_to([usize::MAX, 2, 3]).is_err());
     let mut out = [-99.; 3];
     assert!(matches!(
@@ -1841,7 +1982,7 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
             available: 2
         })
     );
-    let huge = Tensor::view(&[], [usize::MAX, 2, 0])?;
+    let huge = TensorView::view(&[], [usize::MAX, 2, 0])?;
     assert!(matches!(
         huge.sum_axis_into(2, &mut out),
         Err(Error::Invalid(_))
@@ -1854,7 +1995,9 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
 #[test]
 #[should_panic(expected = "tensor index out of bounds")]
 fn indexing_cannot_read_past_a_subview() {
-    let x = Tensor::view_rows(&[[1., 2., 3.]]).narrow(1, 0, 2).unwrap();
+    let x = TensorView::view_rows(&[[1., 2., 3.]])
+        .narrow(1, 0, 2)
+        .unwrap();
     let _ = x[[0, 2]];
 }
 
@@ -1864,8 +2007,10 @@ fn matmul_dense_subviews_and_broadcast_fallback() -> Result<(), Error> {
     let inputs = [[-12.; 5], [1.; 5], [-2.; 5], [41.; 5]];
     let mut out = [-99.; 21];
     let before = ALLOCS.get();
-    let rhs = Tensor::view_rows(&weights).narrow(0, 2, 10)?.transpose();
-    let lhs = Tensor::view_rows(&inputs).narrow(0, 1, 2)?;
+    let rhs = TensorView::view_rows(&weights)
+        .narrow(0, 2, 10)?
+        .transpose();
+    let lhs = TensorView::view_rows(&inputs).narrow(0, 1, 2)?;
     let y = lhs.matmul_into(&rhs, &mut out)?;
     for i in 0..2 {
         for j in 0..10 {
@@ -1874,13 +2019,13 @@ fn matmul_dense_subviews_and_broadcast_fallback() -> Result<(), Error> {
         }
     }
     assert_eq!(out[20], -99.);
-    let lhs = Tensor::view(&[1., -2.], [2, 1])?.broadcast_to([2, 5])?;
+    let lhs = TensorView::view(&[1., -2.], [2, 1])?.broadcast_to([2, 5])?;
     let short = rhs.narrow(1, 4, 1)?.broadcast_to([5, 2])?;
     lhs.matmul_into(&short, &mut out)?;
     assert_eq!(out[..5], [9., 9., -18., -18., 9.]);
 
-    let lhs = Tensor::view(inputs.as_flattened(), [2, 2, 5])?.narrow(1, 1, 1)?;
-    let rhs = Tensor::view(weights.as_flattened(), [2, 10, 5])?.permute([0, 2, 1])?;
+    let lhs = TensorView::view(inputs.as_flattened(), [2, 2, 5])?.narrow(1, 1, 1)?;
+    let rhs = TensorView::view(weights.as_flattened(), [2, 10, 5])?.permute([0, 2, 1])?;
     let y = lhs.matmul_into(&rhs, &mut out)?;
     assert_eq!(y.shape(), [2, 1, 10]);
     for b in 0..2 {
@@ -1900,11 +2045,11 @@ fn matmul_broadcasts_strided_batches_in_axis_order() -> Result<(), Error> {
     let right: [f32; 75] = std::array::from_fn(|i| 7. - (i % 23) as f32);
     let mut out = [-99.; 49];
     let before = ALLOCS.get();
-    let lhs = Tensor::view(&left, [3, 1, 3, 5])?
+    let lhs = TensorView::view(&left, [3, 1, 3, 5])?
         .narrow(2, 1, 2)?
         .narrow(3, 1, 3)?
         .permute([1, 0, 2, 3])?;
-    let rhs = Tensor::view(&right, [3, 1, 5, 5])?
+    let rhs = TensorView::view(&right, [3, 1, 5, 5])?
         .narrow(0, 1, 2)?
         .narrow(2, 1, 3)?
         .narrow(3, 1, 4)?;
@@ -1926,14 +2071,14 @@ fn matmul_broadcasts_strided_batches_in_axis_order() -> Result<(), Error> {
 fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
     let mut out = [-99.; 9];
     let before = ALLOCS.get();
-    let one = Tensor::view(&[2.], [1, 1, 1, 1])?;
-    let empty = Tensor::view(&[], [0, 1, 1, 1])?;
+    let one = TensorView::view(&[2.], [1, 1, 1, 1])?;
+    let empty = TensorView::view(&[], [0, 1, 1, 1])?;
     for (lhs, rhs) in [(empty, one), (one, empty), (empty, empty)] {
         assert_eq!(lhs.matmul_into(&rhs, &mut out)?.shape(), [0, 1, 1, 1]);
     }
     let wide = one.broadcast_to([1, 2, 1, 1])?;
     let huge = one.broadcast_to([usize::MAX, 1, 1, 1])?;
-    let no_rows = Tensor::view(&[], [usize::MAX, 1, 0, 1])?;
+    let no_rows = TensorView::view(&[], [usize::MAX, 1, 0, 1])?;
     assert_eq!(
         no_rows.matmul_into(&wide, &mut out)?.shape(),
         [usize::MAX, 2, 0, 1]
@@ -1947,7 +2092,7 @@ fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
         empty.matmul_into(&two, &mut out),
         Err(Error::Invalid(_))
     ));
-    let vector = Tensor::view(&[1., 2.], [2])?;
+    let vector = TensorView::view(&[1., 2.], [2])?;
     assert!(matches!(
         vector.matmul_into(&vector, &mut out),
         Err(Error::Invalid(_))
@@ -1966,8 +2111,8 @@ fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
     );
     assert_eq!(out, [-99.; 9]);
 
-    let lhs = Tensor::view(&[1.; 4], [2, 2, 1])?.narrow(2, 0, 0)?;
-    let rhs = Tensor::view(&[3.; 2], [1, 1, 2])?.narrow(1, 0, 0)?;
+    let lhs = TensorView::view(&[1.; 4], [2, 2, 1])?.narrow(2, 0, 0)?;
+    let rhs = TensorView::view(&[3.; 2], [1, 1, 2])?.narrow(1, 0, 0)?;
     assert_eq!(lhs.matmul_into(&rhs, &mut out)?.shape(), [2, 2, 2]);
     assert_eq!(
         out.map(f32::to_bits),
