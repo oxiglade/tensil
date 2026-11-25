@@ -572,6 +572,30 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
                 }
             }
         }
+        let mut weights = vec![0; 64 * 4096];
+        for (c, row) in weights.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+            row[c * 3] = 0xbf80;
+            row[4095 - c] = 0x4000;
+        }
+        let w = Linear::dense_bf16([64, 4096], weights)?;
+        let x = w.input(1..=2);
+        let mut input = device.buffer_for(&x)?;
+        let mut plan = device.prepare(&w.forward(&x))?;
+        let mut output = plan.output_buffer()?;
+        let value = |r: usize, k: usize| 1. + (r * 4096 + k) as f32 / 65536.;
+        for n in [1, 2] {
+            let rows = input.fill_rows(..n, |r, row| {
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = value(r, k);
+                }
+            })?;
+            let y = plan.run_into(x.bind(&rows), &mut output)?;
+            for (r, row) in y.as_flat().as_chunks::<64>().0.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    assert_eq!(v, 2. * value(r, 4095 - c) - value(r, c * 3));
+                }
+            }
+        }
     }
     Ok(())
 }
