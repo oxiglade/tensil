@@ -66,13 +66,25 @@ let e = logits.binary(Binary::Sub, &logits.reduce(Reduce::Maximum))?.unary(Unary
 let probabilities = e.binary(Binary::Div, &e.reduce(Reduce::Sum))?;
 ```
 
+Use `prepare_pair` when two computed outputs must survive the run. For example, bias can change the selected expert IDs without changing the scores used to weight them:
+
+```rust
+let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
+let selected = scores.take_along(&ids)?;
+let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
+let plan = ids.prepare_pair(&weights, &mut workspace, scratch_limit)?;
+plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)], &mut routes, &mut gates)?;
+```
+
+The plan sorts once. Both caller-owned outputs can feed later plans without a host read. The two values must be distinct computed nodes with the same row range; their widths and element types can differ. A validation error preserves both outputs. If a dispatch fails, both outputs are empty.
+
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
 Prepared reductions, scans and ordering operate across the columns of each nonempty row. They do not cross rows or accept an axis argument. Sum, product, extrema and log-sum-exp fold in column order in FP32; a reverse scan visits columns in reverse order. Mean divides the ordered sum by the width: `[1e8, 1, -1e8, 1]` gives a sum of `1` and a mean of `0.25`. Variance and standard deviation use a centered second pass. Scalar and CUDA use FP64 intermediates for these statistics, normalization and even-width median. Metal uses scaled, compensated FP32 for variance and normalization, and avoids overflow when averaging the two middle values. The statistics and norm fixtures compare finite results at relative tolerances of 2e-6 to 3e-6 with absolute floors near zero; this is not a worst-case error bound.
 
 `argsort` orders FP32 values and produces stable `u32` indices, with NaNs last in both directions. `partition` and `topk_indices` currently sort the whole row. `take_along` takes `u32` indices and gathers any supported element type without changing its bits. To sort or deduplicate integer values via an FP32 cast, every integer from −16,777,216 through 16,777,216 is exact; larger adjacent IDs can collapse to the same value.
 
-FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its output empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion. Gather checks indices even if an `argsort` in the same plan produced them.
+FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its outputs empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion. A gather from `argsort` or `topk_indices` in the same plan needs no status word when the sorted row is no wider than the source of the gather. Slicing those indices preserves their bound; passing them as an external input does not.
 
 `unique(capacity, fill)` returns sorted FP32 values and a `u32` count for each row. It pads short results with `fill` and keeps the smallest `capacity` values on overflow; the count is never truncated. Signed zeros form one group, retaining the first sign, and each NaN counts separately. Preparing the two outputs separately sorts twice. `masked_scatter` consumes one update per nonzero mask byte within each row. Unused updates are ignored; when updates run out, the remaining destination values stay unchanged. A width-one update is consumed once, not broadcast.
 

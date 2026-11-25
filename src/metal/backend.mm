@@ -955,11 +955,11 @@ kernel void index_rows(device const uchar *src [[buffer(0)]], device uchar *dst 
                        device atomic_uint *error [[buffer(4)]], constant IndexSpec &s [[buffer(5)]],
                        uint row [[thread_position_in_grid]]) {
     ulong base = ulong(row)*s.width, indicesBase = ulong(row)*s.br;
-    if (s.op == 0) {
+    if (s.op == 0 || s.op == 14) {
         ulong out = ulong(row)*s.count;
         for (uint i=0; i<s.count; ++i) {
             uint column = indices[indicesBase+i];
-            bool valid = column < s.width;
+            bool valid = s.op == 14 || column < s.width;
             if (!valid) atomic_store_explicit(error,1u,memory_order_relaxed);
             ulong from = base+column, to = out+i;
             if (s.size == 1) dst[to] = valid ? src[from] : uchar(0);
@@ -1176,19 +1176,26 @@ extern "C" void tensil_metal_point_drop(PointPlan *plan) {
     @autoreleasepool { delete plan; }
 }
 
-static id<MTLBuffer> slot(uint32_t index, void *const *args, size_t argsLen, void *const *scratch) {
-    return (__bridge id<MTLBuffer>)(index < argsLen ? args[index] : scratch[index-argsLen]);
-}
+struct Slots {
+    void *const *args, *const *outputs, *const *scratch;
+    size_t argsLen, outputsLen;
+
+    id<MTLBuffer> operator[](size_t index) const {
+        if (index < argsLen) return (__bridge id<MTLBuffer>)args[index];
+        index -= argsLen;
+        if (index < outputsLen) return (__bridge id<MTLBuffer>)outputs[index];
+        return (__bridge id<MTLBuffer>)scratch[index-outputsLen];
+    }
+};
 
 static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan, id<MTLBuffer> src,
-                        id<MTLBuffer> dst, uint32_t rows, void *const *args, size_t argsLen,
-                        void *const *scratch) {
+                        id<MTLBuffer> dst, uint32_t rows, const Slots &slots) {
     const auto &s = plan->spec;
     [enc setComputePipelineState:plan->pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
-    [enc setBuffer:s.b == UINT32_MAX ? src : slot(s.b,args,argsLen,scratch) offset:0 atIndex:2];
-    [enc setBuffer:s.c == UINT32_MAX ? src : slot(s.c,args,argsLen,scratch) offset:0 atIndex:3];
+    [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
+    [enc setBuffer:s.c == UINT32_MAX ? src : slots[s.c] offset:0 atIndex:3];
     [enc setBytes:&s length:sizeof(s) atIndex:4];
     [enc dispatchThreads:MTLSizeMake(s.width,rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];
 }
@@ -1275,7 +1282,7 @@ struct Stage {
 };
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
-                                       void *output, void *const *scratch, uint32_t rows,
+                                       void *const *outputs, size_t outputsLen, void *const *scratch, uint32_t rows,
                                        void *const *args, size_t argsLen, void *indexError) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
@@ -1284,16 +1291,17 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         auto enc = [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
+        const Slots slots{args, outputs, scratch, argsLen, outputsLen};
         for (size_t i = 0; i < len; ++i) {
             const auto &stage = stages[i];
-            auto src = slot(stage.src,args,argsLen,scratch);
-            auto dst = stage.dst == UINT32_MAX ? (__bridge id<MTLBuffer>)output : slot(stage.dst,args,argsLen,scratch);
+            auto src = slots[stage.src];
+            auto dst = slots[stage.dst];
             if (stage.kind == 0) {
                 encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.width);
             } else if (stage.kind == 1) {
                 encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
             } else if (stage.kind == 2) {
-                encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, args, argsLen, scratch);
+                encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, slots);
             } else if (stage.kind == 3) {
                 encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, rows);
             } else {
@@ -1302,8 +1310,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setComputePipelineState:plan->pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
-                [enc setBuffer:s.b == UINT32_MAX ? src : slot(s.b,args,argsLen,scratch) offset:0 atIndex:2];
-                [enc setBuffer:s.c == UINT32_MAX ? src : slot(s.c,args,argsLen,scratch) offset:0 atIndex:3];
+                [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
+                [enc setBuffer:s.c == UINT32_MAX ? src : slots[s.c] offset:0 atIndex:3];
                 [enc setBuffer:s.op <= 5 ? (__bridge id<MTLBuffer>)indexError : dst offset:0 atIndex:4];
                 [enc setBytes:&s length:sizeof(s) atIndex:5];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];

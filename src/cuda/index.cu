@@ -10,7 +10,7 @@ __device__ void gather(const void *input, void *output, const uint32_t *indices,
     auto y = static_cast<T *>(output) + row * s.count;
     for (uint32_t i = 0; i < s.count; ++i) {
         uint32_t j = indices[row * s.br + i];
-        if (j < s.width) {
+        if (s.op == 14 || j < s.width) {
             y[i] = static_cast<const T *>(input)[row * s.width + j];
         } else {
             atomicExch(status, 1u);
@@ -28,7 +28,7 @@ extern "C" __global__ void row_index(const void *input, void *output, const void
     uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     auto indices = static_cast<const uint32_t *>(arg);
-    if (s.op == 0) {
+    if (s.op == 0 || s.op == 14) {
         if (!s.count) return;
         if (s.size == 1) gather<uint8_t>(input, output, indices, status, row, s);
         else if (s.size == 2) gather<uint16_t>(input, output, indices, status, row, s);

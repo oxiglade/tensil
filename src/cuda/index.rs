@@ -11,17 +11,16 @@ pub(crate) struct IndexPlan {
 
 impl IndexPlan {
     pub(crate) fn new(spec: IndexSpec) -> Result<Self> {
-        if spec.op > 13 || !matches!(spec.size, 1 | 2 | 4) || (spec.op != 0 && spec.size != 4) {
+        if spec.op > 14
+            || !matches!(spec.size, 1 | 2 | 4)
+            || (!matches!(spec.op, 0 | 14) && spec.size != 4)
+        {
             return Err(Error::Invalid("invalid CUDA row index operation"));
         }
         Ok(Self {
             kernel: BatchKernel::get(&INDEX_KERNEL, INDEX_PTX, c"row_index")?,
             spec,
         })
-    }
-
-    pub(crate) fn checked(&self) -> bool {
-        self.spec.op <= 5
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
@@ -63,13 +62,9 @@ impl IndexPlan {
             }
             Ok(a.ptr)
         };
-        let out_width = if matches!(op, 0 | 6 | 7) {
-            count
-        } else {
-            width
-        };
+        let out_width = self.spec.output_width() as u64;
         if !fits(input, u64::from(rows) * u64::from(width), size)
-            || !fits(output, u64::from(rows) * u64::from(out_width), size)
+            || !fits(output, u64::from(rows) * out_width, size)
         {
             return Err(Error::Invalid("CUDA row index exceeds allocation"));
         }
@@ -78,10 +73,10 @@ impl IndexPlan {
             output.ptr,
             match op {
                 8 => arg(b, br, width, 1)?,
-                0..=7 => arg(b, br, count, 4)?,
+                0..=7 | 14 => arg(b, br, count, 4)?,
                 _ => 0,
             },
-            if matches!(op, 0 | 6 | 7) {
+            if matches!(op, 0 | 6 | 7 | 14) {
                 0
             } else {
                 arg(c, cr, count, 4)?
