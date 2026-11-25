@@ -12,7 +12,7 @@ esac
 mkdir -p "$build" "$fixture"
 if [ ! -f "$fixture/expert.bin" ]; then python3 ../residual-api/fetch_expert.py "$fixture/expert.bin"; fi
 python3 ../residual-api/oracle.py "$fixture/expert.bin" "$fixture/oracle.bin"
-xcrun clang++ -std=c++17 -fobjc-arc -O2 -ffp-contract=off -DTENSIL_METAL_BENCH bench.mm ../../src/metal.mm -framework Foundation -framework Metal -o "$build/bench"
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -ffp-contract=off -DTENSIL_METAL_BENCH bench.mm ../../src/metal/backend.mm -framework Foundation -framework Metal -o "$build/bench"
 "$build/bench" "$fixture/expert.bin" "$fixture/oracle.bin" reuse.metal
 if [ -n "${1-}" ]; then
     "$MLX_PYTHON" mlx_dense.py "$fixture/expert.bin" "$fixture/oracle.bin"
