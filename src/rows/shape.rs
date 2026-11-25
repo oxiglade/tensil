@@ -131,11 +131,16 @@ impl<const R: usize, T: Element> Input<R, T> {
 
 type ViewAxes = (Arc<[Dim]>, Arc<[usize]>);
 
+pub(super) enum Layouts {
+    View(ViewAxes),
+    Matmul(ViewAxes, ViewAxes),
+}
+
 pub(super) struct Geometry {
     pub out: Arc<[Dim]>,
     pub rows: Arc<[Dim]>,
-    pub width: Option<Dim>,
-    pub view: Option<ViewAxes>,
+    pub width: Box<[Dim]>,
+    pub layouts: Option<Layouts>,
 }
 
 impl Geometry {
@@ -144,8 +149,8 @@ impl Geometry {
         Self {
             rows: out.clone(),
             out,
-            width: None,
-            view: None,
+            width: Box::default(),
+            layouts: None,
         }
     }
 
@@ -153,8 +158,8 @@ impl Geometry {
         Self {
             out: dims.into(),
             rows: dims[..dims.len() - 1].into(),
-            width: Some(width),
-            view: None,
+            width: Box::new([width]),
+            layouts: None,
         }
     }
 }
@@ -250,7 +255,7 @@ impl<const R: usize, T: Element> Tensor<R, T> {
             return Err(Error::Unsupported("tensor views support at most 16 axes"));
         }
         let mut size = Geometry::flat(&dims);
-        size.view = Some((Arc::from(self.dims), Arc::from(axes)));
+        size.layouts = Some(Layouts::View((Arc::from(self.dims), Arc::from(axes))));
         Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
     }
 
@@ -292,10 +297,10 @@ impl<const R: usize, T: Element> Tensor<R, T> {
 }
 
 impl<const R: usize> Tensor<R> {
-    fn unary(&self, op: Unary) -> Self {
+    fn unary(&self, op: Op) -> Self {
         self.stage(
             Stage::Point(Point {
-                op: Op::Unary(op),
+                op,
                 width: 1,
                 b: Arg::NONE,
                 c: Arg::NONE,
@@ -306,10 +311,10 @@ impl<const R: usize> Tensor<R> {
     }
 
     pub fn exp(&self) -> Self {
-        self.unary(Unary::Exp)
+        self.unary(Op::Unary(Unary::Exp))
     }
     pub fn silu(&self) -> Self {
-        self.unary(Unary::Silu)
+        self.unary(Op::Unary(Unary::Silu))
     }
 
     fn zip<const S: usize>(&self, op: Binary, rhs: &Tensor<S>) -> Result<Self> {
@@ -337,14 +342,24 @@ impl<const R: usize> Tensor<R> {
             }
         }
         let lhs = self.broadcast_to(dims)?;
-        let rhs = rhs.broadcast_to(dims)?;
+        let first = rhs.dims.iter().position(|&d| d != 1.into()).unwrap_or(S);
+        let split = leading + first;
+        let mut geometry = Geometry::flat(&dims);
+        let (rhs_node, width, row, col) = if split != 0 && rhs.dims[first..] == dims[split..] {
+            geometry.rows = dims[..split].into();
+            geometry.width = dims[split..].into();
+            (rhs.value.node.clone(), max_elements(&dims[split..])?, 0, 1)
+        } else {
+            (rhs.broadcast_to(dims)?.value.node, 1, 1, 0)
+        };
         let mut inputs = lhs.value.inputs;
         rhs.value.merge_inputs(&mut inputs)?;
         let stage = Stage::Point(Point {
             op: Op::Binary(op),
-            width: 1,
+            width,
             b: Arg {
-                row: 1,
+                row,
+                col,
                 ..Arg::NONE
             },
             c: Arg::NONE,
@@ -352,9 +367,9 @@ impl<const R: usize> Tensor<R> {
         Ok(Self::from_value(
             Value::shaped(
                 stage,
-                [Some(lhs.value.node), Some(rhs.value.node), None],
+                [Some(lhs.value.node), Some(rhs_node), None],
                 inputs,
-                Geometry::flat(&dims),
+                geometry,
             ),
             dims,
         ))
@@ -367,6 +382,89 @@ impl<const R: usize> Tensor<R> {
     /// Multiply values after broadcasting to the rank of `self`.
     pub fn mul<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
         self.zip(Binary::Mul, rhs)
+    }
+
+    fn matrix_operand(&self, dims: &[Dim]) -> (Arc<graph::Node>, ViewAxes) {
+        let leading = dims.len() - R;
+        let axes =
+            (0..dims.len()).map(|i| i.checked_sub(leading).filter(|&j| self.dims[j] == dims[i]));
+        if let graph::Node::Apply(Stage::View(_), [Some(src), _, _], Some(g)) = &*self.value.node {
+            if let Some(Layouts::View((source, perm))) = &g.layouts {
+                // A reshape shares the node but changes the meaning of its axes.
+                if *g.out == self.dims {
+                    let mapped = axes.map(|j| j.map_or(usize::MAX, |j| perm[j])).collect();
+                    return (src.clone(), (source.clone(), mapped));
+                }
+            }
+        }
+        (
+            self.value.node.clone(),
+            (
+                self.dims.into(),
+                axes.map(|j| j.unwrap_or(usize::MAX)).collect(),
+            ),
+        )
+    }
+
+    /// Multiply the trailing matrices, broadcasting leading batch axes to the left rank.
+    /// FP32 accumulation order is unspecified; the same plan and device are repeatable.
+    pub fn matmul<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        if R < 2 || S < 2 {
+            return Err(Error::Invalid(
+                "matmul requires two matrix axes; reshape vectors first",
+            ));
+        }
+        if S > R {
+            return Err(Error::Invalid(
+                "reshape the left matmul operand with leading ones",
+            ));
+        }
+        if R > 16 {
+            return Err(Error::Unsupported("matmul supports at most 16 axes"));
+        }
+        let inner = self.dims[R - 1];
+        if inner != rhs.dims[S - 2] {
+            return Err(Error::Shape {
+                op: "matmul contraction",
+                axis: R - 1,
+                left: inner,
+                right: rhs.dims[S - 2],
+            });
+        }
+        let mut dims = self.dims;
+        for (i, &right) in rhs.dims[..S - 2].iter().enumerate() {
+            let axis = R - S + i;
+            if dims[axis] == 1.into() {
+                dims[axis] = right;
+            } else if right != 1.into() && right != dims[axis] {
+                return Err(Error::Shape {
+                    op: "matmul batch",
+                    axis,
+                    left: dims[axis],
+                    right,
+                });
+            }
+        }
+        let (lhs, a) = self.matrix_operand(&dims);
+        dims[R - 1] = rhs.dims[S - 1];
+        max_elements(&dims)?;
+        let mut rhs_dims = dims;
+        rhs_dims[R - 2] = inner;
+        let (rhs_node, b) = rhs.matrix_operand(&rhs_dims);
+        let mut geometry = Geometry::flat(&dims);
+        geometry.width = Box::new([inner]);
+        geometry.layouts = Some(Layouts::Matmul(a, b));
+        let mut inputs = self.value.inputs.clone();
+        rhs.value.merge_inputs(&mut inputs)?;
+        Ok(Self::from_value(
+            Value::shaped(
+                Stage::Matmul(u32::MAX),
+                [Some(lhs), Some(rhs_node), None],
+                inputs,
+                geometry,
+            ),
+            dims,
+        ))
     }
 
     fn along(&self, axis: usize, f: impl FnOnce(&Self, Dim) -> Result<Self>) -> Result<Self> {
@@ -468,5 +566,12 @@ impl<const R: usize, const S: usize> Mul<&Tensor<S>> for &Tensor<R> {
     type Output = Result<Tensor<R>>;
     fn mul(self, rhs: &Tensor<S>) -> Self::Output {
         Tensor::mul(self, rhs)
+    }
+}
+
+impl<const R: usize> Mul<f32> for &Tensor<R> {
+    type Output = Tensor<R>;
+    fn mul(self, rhs: f32) -> Self::Output {
+        self.unary(Op::Scale(rhs))
     }
 }

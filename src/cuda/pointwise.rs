@@ -22,7 +22,7 @@ impl PointPlan {
         ws: &Workspace,
         input: &Allocation,
         output: &mut Allocation,
-        rows: u32,
+        size: &crate::rows::RunSize,
         resolve: impl Fn(u32) -> Option<&'a Allocation>,
     ) -> Result<()> {
         let PointSpec {
@@ -39,6 +39,8 @@ impl PointPlan {
             r,
             t,
         } = self.spec;
+        let rows = size.rows;
+        let width = if size.width == 0 { width } else { size.width };
         let count = rows
             .checked_mul(width)
             .ok_or(Error::Invalid("CUDA pointwise count overflow"))?;
@@ -46,7 +48,7 @@ impl PointPlan {
             return Ok(());
         }
         let (in_bytes, out_bytes, uses_b, uses_c) = match op {
-            0..=42 => (4, 4, false, false),
+            0..=43 => (4, 4, false, false),
             64..=76 => (4, 4, true, op == 75),
             80..=91 => (4, 1, op <= 86, false),
             96..=99 => (1, 1, op != 99, false),

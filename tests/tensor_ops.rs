@@ -1136,6 +1136,164 @@ fn cuda_shaped_values() -> Result<(), Error> {
     shaped_values(tensil::Device::Cuda)
 }
 
+fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let q = Dim::dynamic(1..=6)?;
+    let k = Dim::dynamic(1..=6)?;
+    let query = Input::new((q, 2, 6, 2))?;
+    let key = Input::new((k, 2, 1, 2))?;
+    let value = Input::new((k, 2, 1, 1))?;
+    let qt = Tensor::input(&query).permute([1, 2, 0, 3])?;
+    let kt = Tensor::input(&key).permute([1, 2, 3, 0])?;
+    let vt = Tensor::input(&value).permute([1, 2, 0, 3])?;
+    let dots = qt.matmul(&kt)?;
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let raw = outputs.request(&dots);
+    let weighted = outputs.request(&dots.matmul(&vt)?);
+    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let (mut x, mut y, mut z) = (
+        query.reserve(device)?,
+        key.reserve(device)?,
+        value.reserve(device)?,
+    );
+    let (mut scores, mut applied) = (raw.reserve(device)?, weighted.reserve(device)?);
+    let before = ALLOCS.get();
+    for (m, n) in [(5, 6), (2, 6), (3, 4), (1, 3)] {
+        x.fill([m, 2, 6, 2], |i| {
+            if i % 2 == 0 {
+                (i / 24 + 1) as f32
+            } else {
+                (1 + i / 2 % 12) as f32
+            }
+        })?;
+        y.fill([n, 2, 1, 2], |i| {
+            if i % 2 == 0 {
+                (1 + i / 4) as f32
+            } else {
+                (i / 2 % 2) as f32
+            }
+        })?;
+        z.fill([n, 2, 1, 1], |i| (2 + i) as f32)?;
+        plan.run(
+            &mut ws,
+            [key.bind(&y), value.bind(&z), query.bind(&x)],
+            [weighted.bind(&mut applied), raw.bind(&mut scores)],
+        )?;
+        assert_eq!(scores.shape(), Some([2, 6, m, n]));
+        assert_eq!(applied.shape(), Some([2, 6, m, 1]));
+        for head in 0..12 {
+            for row in 0..m {
+                let mut sum = 0;
+                for col in 0..n {
+                    let dot = (row + 1) * (col + 1) + (head + 1) * (head / 6);
+                    assert_eq!(scores.read()?[(head * m + row) * n + col], dot as f32);
+                    sum += dot * (2 + col * 2 + head / 6);
+                }
+                assert_eq!(applied.read()?[head * m + row], sum as f32);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    let a = Tensor::input(&Input::new([2, 3, 1, 1])?);
+    let b = Tensor::input(&Input::new([3, 2, 1, 1])?);
+    assert!(matches!(a.matmul(&b), Err(Error::Shape { axis: 0, .. })));
+    assert!(Tensor::input(&Input::new((1, q))?)
+        .matmul(&Tensor::input(&Input::new((k, 1))?))
+        .is_err());
+    assert!(a.matmul(&Tensor::input(&Input::new([1])?)).is_err());
+
+    let query = Input::new((q, 2))?;
+    let key = Input::new((q, 2))?;
+    let x = Tensor::input(&query);
+    let scores = x.matmul(&Tensor::input(&key).permute([1, 0])?)?;
+    let p = scores.softmax(1)?;
+    let mut outputs = Outputs::new();
+    let raw = outputs.request(&scores);
+    let prob = outputs.request(&p);
+    let y = outputs.request(&p.matmul(&x)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut outputs = Outputs::new();
+    let scaled = outputs.request(&x.mul(&Tensor::constant([2], &[-2., 3.])?)?);
+    let scale = outputs.prepare_with_limit(&mut ws, 0)?;
+    let (mut a, mut b) = (query.reserve(device)?, key.reserve(device)?);
+    let (mut dots, mut probs) = (raw.reserve(device)?, prob.reserve(device)?);
+    let (mut result, mut product) = (y.reserve(device)?, scaled.reserve(device)?);
+    let values = [[1., 0.], [0., 1.], [1., 1.]];
+    let expected = [[0., 2., -1.], [1., 0., 2.], [1., 2., 1.]];
+    for n in [3, 2] {
+        a.fill([n, 2], |i| values[i / 2][i % 2])?;
+        b.fill([n, 2], |i| [0., 1., 2., 0., -1., 2.][i])?;
+        scale.run(&mut ws, [query.bind(&a)], [scaled.bind(&mut product)])?;
+        plan.run(
+            &mut ws,
+            [query.bind(&a), key.bind(&b)],
+            [
+                raw.bind(&mut dots),
+                prob.bind(&mut probs),
+                y.bind(&mut result),
+            ],
+        )?;
+        assert_eq!(probs.shape(), Some([n, n]));
+        for (row, weights) in expected[..n].iter().enumerate() {
+            assert_eq!(&dots.read()?[row * n..][..n], &weights[..n]);
+            let denom: f64 = weights[..n].iter().map(|&v| f64::from(v).exp()).sum();
+            for d in 0..2 {
+                let want: f64 = (0..n)
+                    .map(|j| f64::from(weights[j]).exp() / denom * f64::from(values[j][d]))
+                    .sum();
+                assert!((f64::from(result.read()?[row * 2 + d]) - want).abs() < 1e-6);
+                assert_eq!(product.read()?[row * 2 + d], values[row][d] * [-2., 3.][d]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cache_rows(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=4)?, 2))?;
+    let mut cache = slot.reserve(device)?;
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let copy = outputs.request(&Tensor::input(&slot));
+    let plan = outputs.prepare(&mut ws)?;
+    let mut dst = copy.reserve(device)?;
+    cache.write_rows(0, &TensorView::view(&[1., 2., 3., 4., 5., 6.], [3, 2])?)?;
+    plan.run(&mut ws, [slot.bind(&cache)], [copy.bind(&mut dst)])?;
+    // Patch a device result before its first host read.
+    dst.write_rows(3, &TensorView::view_rows(&[[7., 8.]]))?;
+    dst.write_rows(1, &TensorView::view_rows(&[[30., 40.]]))?;
+    let invalid = TensorView::view_rows(&[[99., 99.]]);
+    assert!(dst.write_rows(4, &invalid).is_err());
+    assert!(dst.write_rows(5, &invalid).is_err());
+    assert!(dst.write_rows(0, &TensorView::view_rows(&[[0.]])).is_err());
+    plan.run(&mut ws, [slot.bind(&dst)], [copy.bind(&mut cache)])?;
+    assert_eq!(cache.view()?.shape(), [4, 2]);
+    assert_eq!(cache.read()?, &[1., 2., 30., 40., 5., 6., 7., 8.]);
+    Ok(())
+}
+
+#[test]
+fn prepared_computed_matmul() -> Result<(), Error> {
+    computed_matmul(tensil::Device::Scalar)?;
+    cache_rows(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    {
+        computed_matmul(tensil::Device::Metal)?;
+        cache_rows(tensil::Device::Metal)?;
+    }
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_computed_matmul() -> Result<(), Error> {
+    computed_matmul(tensil::Device::Cuda)?;
+    cache_rows(tensil::Device::Cuda)
+}
+
 #[test]
 fn tensor_constant_checks_shape_and_exact_length() {
     use tensil::Tensor;

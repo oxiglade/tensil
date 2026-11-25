@@ -15,7 +15,7 @@
 .visible .entry view_copy(
 	.param .u64 view_copy_param_0,
 	.param .u64 view_copy_param_1,
-	.param .align 4 .b8 view_copy_param_2[140],
+	.param .align 4 .b8 view_copy_param_2[204],
 	.param .u32 view_copy_param_3
 )
 {

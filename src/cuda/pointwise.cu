@@ -165,6 +165,7 @@ extern "C" __global__ void pointwise(
             case 41: z = a < 0.0f ? p * a : a; break;
             case 42: z = a > 0.0f ? q * a * a + r * a
                                    : (expm1f(extreme(a, t, false)) - a) * p + r * a; break;
+            case 43: z = a * p; break;
         }
     }
     write(y, i, z);

@@ -101,6 +101,7 @@ pub enum Bitwise {
 #[derive(Clone, Copy)]
 pub(crate) enum Op {
     Unary(Unary),
+    Scale(f32),
     NanToNum([f32; 3]),
     LeakyRelu(f32),
     Xielu([f32; 4]),
@@ -219,6 +220,7 @@ impl Point {
             Op::Unary(Unary::Softplus) => 40,
             Op::LeakyRelu(_) => 41,
             Op::Xielu(_) => 42,
+            Op::Scale(_) => 43,
             Op::Binary(Binary::Add) => 64,
             Op::Binary(Binary::Sub) => 65,
             Op::Binary(Binary::Mul) => 66,
@@ -261,7 +263,7 @@ impl Point {
                 [p, q, r, 0.]
             }
             Op::Xielu(params) => params,
-            Op::LeakyRelu(slope) => [slope, 0., 0., 0.],
+            Op::LeakyRelu(slope) | Op::Scale(slope) => [slope, 0., 0., 0.],
             Op::Unary(Unary::NanToNum) => [0., f32::MAX, f32::MIN, 0.],
             _ => [0.; 4],
         };
@@ -296,6 +298,7 @@ impl Point {
         let c = self.c;
         match self.op {
             Op::Unary(op) => map(input, out, |_, a| op.apply(a)),
+            Op::Scale(scale) => map(input, out, |_, x: f32| x * scale),
             Op::LeakyRelu(slope) => map(input, out, |_, x: f32| if x < 0. { slope * x } else { x }),
             Op::Xielu([an, ap, beta, eps]) => map(input, out, |_, x: f32| {
                 if x > 0. {

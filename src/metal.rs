@@ -59,6 +59,7 @@ unsafe extern "C" {
         index_error: *mut c_void,
     ) -> bool;
     fn tensil_metal_view_pipeline() -> *mut c_void;
+    fn tensil_metal_matmul_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
@@ -413,7 +414,7 @@ impl Drop for Scratch {
 struct StageDesc {
     plan: NonNull<c_void>,
     kind: u32,
-    width: u32,
+    param: u32,
     src: u32,
     dst: u32,
 }
@@ -426,6 +427,7 @@ pub(super) enum Stage {
     Index(IndexPlan),
     Indexed(BankPlan),
     View(ViewPlan),
+    Matmul(MatmulPlan, u32),
 }
 
 pub(super) struct ViewPlan {
@@ -445,6 +447,16 @@ impl ViewPlan {
             pipeline,
             element_bytes,
         })
+    }
+}
+
+pub(super) struct MatmulPlan(NonNull<c_void>);
+
+impl MatmulPlan {
+    pub(super) fn new() -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_matmul_pipeline() })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal matmul"))
     }
 }
 
@@ -617,7 +629,7 @@ impl Batch {
         let descriptors = stages
             .iter()
             .map(|(stage, src, dst)| {
-                let (plan, kind, width) = match stage {
+                let (plan, kind, param) = match stage {
                     Stage::Copy(plan, width) => (plan.0, 0, *width),
                     Stage::Projection(plan) => (plan.0, 1, 0),
                     Stage::Point(plan) => (plan.0, 2, 0),
@@ -625,11 +637,12 @@ impl Batch {
                     Stage::Index(plan) => (plan.0, 4, 0),
                     Stage::Indexed(plan) => (plan.0, 5, 0),
                     Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
+                    Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
                 };
                 StageDesc {
                     plan,
                     kind,
-                    width,
+                    param,
                     src: *src,
                     dst: *dst,
                 }
@@ -649,6 +662,8 @@ impl Batch {
     // Indexed projections require an error word when checked and proven in-range IDs otherwise.
     // Copy counts must fit u32. A view's rank is at most 16; its shape and strides must
     // map its live output elements to in-bounds source elements.
+    // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists
+    // must address valid FP32 inputs for every output coordinate and contraction index.
     pub(super) unsafe fn run(
         &self,
         (queue, mut error_word): (NonNull<c_void>, Option<&mut Buffer<u32>>),

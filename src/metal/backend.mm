@@ -573,7 +573,7 @@ struct PointSpec {
     float p, q, r, t;
 };
 
-struct RunSize { uint32_t rows, width, rank, shape[16], strides[16]; };
+struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16]; };
 
 static NSString *const pointShader = @R"msl(
 #include <metal_stdlib>
@@ -581,7 +581,7 @@ static NSString *const pointShader = @R"msl(
 using namespace metal;
 struct PointSpec { uint op, width, b, c, br, bc, cr, cc; float p, q, r, t; };
 
-struct RunSize { uint rows, width, rank, shape[16], strides[16]; };
+struct RunSize { uint rows, width, rank, shape[16], strides[16], rhs_strides[16]; };
 
 kernel void copy_view(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                       constant RunSize &s [[buffer(2)]], constant uint &bytes [[buffer(3)]],
@@ -596,6 +596,26 @@ kernel void copy_view(device const uchar *src [[buffer(0)]], device uchar *dst [
     if (bytes == 4) reinterpret_cast<device uint *>(dst)[i] = reinterpret_cast<device const uint *>(src)[offset];
     else if (bytes == 2) reinterpret_cast<device ushort *>(dst)[i] = reinterpret_cast<device const ushort *>(src)[offset];
     else dst[i] = src[offset];
+}
+
+kernel void matmul_dense(device const float *lhs [[buffer(0)]], device float *dst [[buffer(1)]],
+                         constant RunSize &s [[buffer(2)]], device const float *rhs [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+    uint mAxis = s.rank-2, nAxis = s.rank-1, rest = i;
+    ulong left = 0, right = 0;
+    for (uint axis = s.rank; axis > 0; --axis) {
+        uint d = axis-1, coord = rest % s.shape[d];
+        rest /= s.shape[d];
+        if (d != nAxis) left += ulong(coord)*s.strides[d];
+        if (d != mAxis) right += ulong(coord)*s.rhs_strides[d];
+    }
+    float sums[2] = {};
+    for (uint k = 0; k < s.width; ++k) {
+        sums[k & 1] += lhs[left] * rhs[right];
+        left += s.strides[nAxis];
+        right += s.rhs_strides[mAxis];
+    }
+    dst[i] = sums[0] + sums[1];
 }
 
 float exp_tail(float x, float scale) {
@@ -808,6 +828,7 @@ float unary(uint op, float x, constant PointSpec &s) {
         case 40: return maximum(x,0.f)+log_one_plus(exp(-abs(x)));
         case 41: return !isnan(x) && order_key(x) < 0 ? multiply(s.p,x) : x;
         case 42: return !isnan(x) && order_key(x) > 0 ? s.q*x*x+s.r*x : (exp_minus_one(minimum(x,s.t))-x)*s.p+s.r*x;
+        case 43: return multiply(x, s.p);
         default: return NAN;
     }
 }
@@ -1247,7 +1268,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[9];
+    static id<MTLComputePipelineState> pipelines[10];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1262,7 +1283,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1272,6 +1293,10 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 
 extern "C" void *tensil_metal_view_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(8); }
+}
+
+extern "C" void *tensil_metal_matmul_pipeline() {
+    @autoreleasepool { return (__bridge void *)rowPipeline(9); }
 }
 
 extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
@@ -1300,15 +1325,16 @@ struct Slots {
 };
 
 static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan, id<MTLBuffer> src,
-                        id<MTLBuffer> dst, uint32_t rows, const Slots &slots) {
-    const auto &s = plan->spec;
+                        id<MTLBuffer> dst, const RunSize &size, const Slots &slots) {
+    auto s = plan->spec;
+    if (size.width) s.width = size.width;
     [enc setComputePipelineState:plan->pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
     [enc setBuffer:s.c == UINT32_MAX ? src : slots[s.c] offset:0 atIndex:3];
     [enc setBytes:&s length:sizeof(s) atIndex:4];
-    [enc dispatchThreads:MTLSizeMake(s.width,rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];
+    [enc dispatchThreads:MTLSizeMake(s.width,size.rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];
 }
 
 struct ScanPlan {
@@ -1431,7 +1457,7 @@ static void encodeBank(id<MTLComputeCommandEncoder> enc, const BankPlan *plan, i
 
 struct Stage {
     const void *plan;
-    uint32_t kind, width, src, dst;
+    uint32_t kind, param, src, dst;
 };
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
@@ -1454,23 +1480,24 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             auto src = slots[stage.src];
             auto dst = slots[stage.dst];
             if (stage.kind == 0) {
-                encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.width);
+                encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.param);
             } else if (stage.kind == 1) {
                 encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
             } else if (stage.kind == 2) {
-                encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, slots);
+                encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, size, slots);
             } else if (stage.kind == 3) {
                 encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, size);
             } else if (stage.kind == 5) {
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);
-            } else if (stage.kind == 6) {
+            } else if (stage.kind == 6 || stage.kind == 7) {
                 auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
                 [enc setBytes:&size length:sizeof(size) atIndex:2];
-                [enc setBytes:&stage.width length:sizeof(stage.width) atIndex:3];
+                if (stage.kind == 6) [enc setBytes:&stage.param length:sizeof(stage.param) atIndex:3];
+                else [enc setBuffer:slots[stage.param] offset:0 atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
             } else {
                 auto plan = static_cast<const IndexPlan *>(stage.plan);

@@ -1,7 +1,5 @@
 // CUDA 12.9: nvcc -arch=compute_61 --ptx --fmad=false -U_GNU_SOURCE view.cu -o view.ptx
-#include <stdint.h>
-
-struct RunSize { uint32_t rows, width, rank, shape[16], strides[16]; };
+#include "run_size.cuh"
 
 extern "C" __global__ void view_copy(const void *input, void *output, RunSize size,
                                      uint32_t element_bytes) {
