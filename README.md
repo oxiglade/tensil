@@ -1,6 +1,183 @@
 # Tensil
 
-Tensil is a Rust tensor library in development. The hardware probes run without third-party dependencies; there is no public tensor API yet.
+Tensil is an experimental Rust tensor library with no crate dependencies. Use borrowed FP32 tensors for eager CPU arithmetic, or prepare an inference operation once and run it repeatedly into caller-owned storage. Tensor rank is a const generic; `Tensor<'a>` defaults to a matrix. There is no general graph executor.
+
+```rust
+let x = Tensor::view_rows(&[[1., 2., 3.]]);
+let w = Tensor::view_rows(&[[1., 0., -1.], [0., 1., 0.]]);
+let mut storage = [0.; 2];
+let y = x.matmul_into(&w.transpose(), &mut storage)?;
+assert_eq!(y[[0, 0]], -2.);
+```
+
+`Tensor::view(slice, shape)` checks the slice length. `reshape`, `permute`, `narrow` and `broadcast_to` borrow the original storage; a reshape that would need a copy returns an error. `take_into` gathers indices along one axis. `add_into`, `mul_into`, `swiglu_into` (`silu(gate) * up`) and `sum_axis_into` write row-major results into the caller’s output prefix. Matrix `transpose` swaps strides. `dot(a, b)` takes equal-length slices and returns a scalar. None of these CPU operations allocates.
+
+`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared GPU buffers remain FP32.
+
+| Other inference operations | CPU | Metal | CUDA |
+| --- | --- | --- | --- |
+| `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
+| Grouped Conv2d (NCHW/OIHW), affine GroupNorm | FP32 views | No public device operation | No public device operation |
+| Strided copy, axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
+| Elementwise subtract, exp, sin, cos, SiLU, erf-form GELU | FP32 views | No public device operation | No public device operation |
+| RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
+| Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
+| Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |
+| Causal grouped-query attention, with optional sink logits | Prepared | Prepared | Unsupported |
+| Biased, interleaved gpt-oss expert | Prepared | Prepared | Unsupported |
+
+`CausalAttention::prepare` reserves a fixed KV window and a maximum input batch. Pass token-major Q/K/V with RoPE already applied to Q and K. Each call appends the new rows; `position()` counts all tokens since the last `reset()`, including tokens that have fallen out of the window. Metal stages slices into prepared device buffers and waits before returning. For windows longer than 128 tokens, it computes softmax over successive 128-key tiles, so threadgroup storage does not grow with the window.
+
+The [dense Llama caller](experiments/dense-llama/src/main.rs) runs all 30 layers of [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) on CPU using public operations. It widens BF16 weights at load and shares the embedding matrix with the output projection. To check the five-token prompt “The capital of France is”, pass that revision’s `model.safetensors` to `python3 experiments/dense-llama/oracle.py model.safetensors fixture 504 3575 282 4649 314` (NumPy required). Then run `cargo run --manifest-path experiments/dense-llama/Cargo.toml --release --locked --offline -- fixture`. It compares the last-token logits and three cached continuations against uncached FP64 inference, first with one prefill and then with a split prefill.
+
+The [diffusion caller](experiments/diffusion/README.md) runs one guided tiny Stable Diffusion U-Net step on CPU. It checks both condition predictions, their guided combination and the next latent against Diffusers. The scheduler and checkpoint loader belong to the caller; the `tensil` crate has no dependencies on them.
+
+The dense CPU projection computes eight output columns together so the compiler can vectorize across columns without reordering each dot product. It uses stable Rust, with no SIMD crate or runtime ISA selector. The same source runs on x86-64, AArch64 and WebAssembly, including Wasm builds with `-C target-feature=+simd128`.
+
+## Prepare a projection
+
+Add `tensil = { path = "../tensil" }` to your crate's dependencies. `cargo run --offline --example residual` in this checkout runs the [3 → 2 FP32 residual](examples/residual.rs) at 7, 8, then 7 rows. On an Apple Silicon Mac, add `--features metal` to run it on Metal too; Metal uses the Xcode command-line tools at build time. On x86-64 Linux with an NVIDIA driver, add `--features cuda` to run it on `Device::Cuda`. No CUDA toolkit is needed.
+
+```rust
+let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
+let x = proj.input(1..=512);
+let projected = proj.forward(&x);
+let r = Input::like(&projected);
+let mut block = device.prepare(&projected.add(&r).relu())?;
+```
+
+A block can outlive its `Linear`. Scalar blocks share the layer’s immutable weights; GPU blocks keep their own device copies. You can prepare a block and its buffers on one thread and move them to a worker. GPU blocks and buffers implement `Send`, not `Sync`: give each concurrent worker its own resources.
+
+`fill_rows` writes into a reusable input buffer and returns the rows it filled. `run_into` binds those views by input handle and returns the active output after execution completes. You can read that view on the CPU or bind it to another block on the same backend. A prepared run allocates no Rust storage and creates no GPU buffers or pipelines. Metal creates a command buffer and encoder per call; driver allocations aren't measured.
+
+Match `tensil::Error::Rows` when a batch falls outside the plan’s inclusive range, and `Error::Capacity` when storage is too short. Capacity counts rows for `Buffer::view`, `Buffer::fill_rows`, and `Block::run_into`, and FP32 elements for `Tensor::matmul_into`. Validation errors leave the destination unchanged. Bad bindings, mismatched shapes and mixed devices return `Error::Invalid`; backend limitations return `Error::Unsupported`. Device operations can return `Error::Device`. `Error` is non-exhaustive, so include a fallback match arm.
+
+For a width-preserving residual, the same input can feed the projection and the skip. Bind it once. `as_tensor()` borrows the finished output for CPU operations without copying it or restating its shape.
+
+```rust
+let mut block = device.prepare(proj.forward(&x).add(&x).relu())?;
+let y = block.run_into(x.bind(&rows), &mut out)?.as_tensor();
+```
+
+Pass `Linear::dense([outputs, inputs], values)` for FP32 weights, or construct a checked packed weight and pass it to `Linear::from`. Activations and outputs stay FP32 for all formats.
+
+| Weight layout | Constructor | Scalar CPU | Metal | CUDA |
+| --- | --- | --- | --- | --- |
+| Row-major FP32 | `Linear::dense` | Yes | Direct or tiled | Direct |
+| Row-major BF16 bits | `Linear::dense_bf16` | Yes | Direct or tiled | Unsupported |
+| MXFP4, E2M1 + one UE8M0 byte per 32 weights | `MxFp4::from_parts` | Yes | Direct or tiled, scale bytes 2–252 | Direct, scale bytes 2–252 |
+| Signed integers, 2 through 8 bits | `PackedInt::from_parts` or `PackedInt::quantize` | Yes | Direct, scale limits below | Direct |
+| ModelOpt row-major NVFP4, E2M1 + one E4M3FN byte per 16 weights + FP32 tensor multiplier | `NvFp4::from_parts` | Yes | Direct, scale limits below | Direct |
+
+`linear.gather_rows_into(indices, out)` reads selected weight rows on the CPU in any of these formats, including repeated rows. It decodes directly into the FP32 output rather than expanding the matrix at load. The gpt-oss caller keeps its embedding and vocabulary matrices in BF16; selecting a token widens one embedding row, and projecting logits widens each head weight before multiplication.
+
+`PackedInt` restarts on a byte boundary at every output row. Signed two’s-complement codes start at the low bit and can cross bytes. Each row has a positive finite FP32 scale. `quantize` rounds ties to even and uses a symmetric range: at 2 bits it emits −1, 0 and 1, while `from_parts` also accepts −2. This layout is not a GGUF block format.
+
+For NVFP4, pass unswizzled scale bytes `0x00..=0x7e` and the dequantization multiplier (`weight_scale_2` in ModelOpt). Packed loaders check scale fields and storage lengths. A finite scale can still produce an infinite FP32 weight; multiplying it by a zero activation yields NaN. NVFP4 combines the two scales first, so a zero code can also decode to NaN if their product overflows. Metal `prepare` rejects unsupported formats rather than running them on CPU.
+
+Metal checks scales before uploading packed weights. For an integer row the scale must be normal, and multiplying it by the magnitude of the most negative code must stay finite. For NVFP4, each combined scale used by a block must be zero or give a normal weight at magnitude 0.5 and a finite weight at 6. These checks cover every possible code, even codes absent from the row or block.
+
+The Metal signed integer and NVFP4 kernels use separate FP32 multiplies and adds in input order. The dense and MXFP4 kernels may contract a multiply and add, so even their direct paths can round differently from Scalar. Metal does not screen dense weights for subnormals. On M1, subnormal operands and results can flush to zero; use Scalar if you need gradual underflow.
+
+For raw MXFP4 with at least 128 input features and 1–3 active rows, Metal can split each dot product across a 32-lane SIMD group on Apple7 or newer GPUs. On M1 and M5, a group computes four output columns when both widths are at least 2,048 and the output width is divisible by four. It reuses each load of eight FP32 activations across those columns. The group adds the lanes’ partial sums. This changes the rounding order relative to Scalar and to a fused projection, even with a zero residual. The kernel reads the original packed weights and needs no temporary buffer.
+
+Each prepared Metal block has its own command queue, compiled pipelines and copy of the weights. Prepare it outside the inference loop. On supported GPUs, tiling requires the input width to be divisible by 32 and the output width by 64. A projection with 50,257 outputs uses the direct kernel even with a full batch.
+
+For raw MXFP4 tiles with at least 768 inputs and more than 64 outputs, the M1 kernel reads 16 consecutive weights per thread and shares one scale across them. On M5 each thread stages eight adjacent FP32 activations from one row. A threadgroup computes 32 output columns, or 16 when the projection expands the feature width and the plan allows at most 128 rows. These kernels keep the original packed weights and FP32 accumulation order.
+
+For signed INT4, Metal interleaves the packed bytes of up to 32 output rows during preparation. Neighboring GPU threads can then load neighboring bytes. The device copy uses the same number of bytes as the original; the caller still supplies ordinary row-major packed weights.
+
+On eligible shapes, raw FP32 uses the tile from 1 active row and raw MXFP4 from 4. Fused projections keep the 32-row cutoff. On a base M1, the dense tile beat direct from one row on 2,880 → 5,760 and 1,536 → 2,048 projections, but neither kernel consistently won on 64 → 64 wall time. These are dispatch defaults, not performance guarantees. The MXFP4 tile decodes four weights at a time from the original bytes and reuses them across up to 32 rows. Crossing a dispatch boundary can change the last bits of the same FP32 row. No checkpoint or Python installation is needed for `cargo test --offline`.
+
+## CUDA buffers keep a host mirror
+
+The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Each buffer owns pinned host memory and device memory. `run_into` downloads the active output before returning, so `Rows::as_flat()` remains infallible. Chaining uses the device copy directly. Filling rows on the host invalidates the device copy; a later binding uploads any prefix elements that are no longer current.
+
+CUDA keeps the packed codes and scales on the device and decodes weights during the dot product. For signed INT4 it loads each byte once, accumulating the low nibble before the high nibble and skipping the padding on odd-width rows. An NVFP4 plan also stores a 512-byte table of block scales multiplied by the tensor scale. Neither path expands the matrix into FP32 weights.
+
+Do not reset the device’s primary context while Tensil blocks or buffers are alive. They share it with other CUDA code in the process. If a stream cannot be synchronized, Tensil aborts rather than release Rust borrows while the GPU may still use them. Context restoration and resource cleanup failures also abort. The backend does not recover from device loss.
+
+Run `cargo test --release --features cuda --test prepared -- --ignored --skip expert_check::checkpoint` on a CUDA machine to check the dense and packed kernels without downloading a model. The separate `experiments/cuda-projection` crate compares transfer strategies on synthetic FP32 weights; run it with `cargo run --release --locked --offline --manifest-path experiments/cuda-projection/Cargo.toml`.
+
+The 93 → 1,025 → 37 chain compares four ways to pass the intermediate. `bounce` copies it through both plans’ host buffers. `resident` passes its device address. `mirror` also downloads it once so a caller can inspect the intermediate immediately. All three wait after each projection. `pair` puts both kernels on one stream and waits only for the final output. Each timed path fills the host inputs and reads the final result. Byte counts cover explicit CUDA copies, not managed-memory migration.
+
+## MXFP4 checkpoint probe
+
+Run `sh experiments/residual-api/run.sh --expert` with stable Rust and Python 3. The script downloads the packed weights and scales for layer 0, expert 0, `mlp1_weight` from the [pinned gpt-oss-20b checkpoint](https://huggingface.co/openai/gpt-oss-20b/tree/6cee5e81ee83917806bbde320786a8fb61efebee/original). It caches the 8,812,808-byte fixture under `target/` and checks its SHA-256 before computing reference values.
+
+To check the same fixture on CUDA, set `TENSIL_EXPERT` and `TENSIL_ORACLE` to the paths of `target/residual-api/expert.bin` and `target/residual-api/oracle.bin`. Run `cargo test --release --features cuda --test prepared expert_check::checkpoint -- --ignored --exact`.
+
+Scalar Rust, Metal and CUDA read one E2M1 nibble per weight and one UE8M0 scale per 32 weights. Activations stay FP32. Each GPU plan owns a packed copy; neither GPU backend expands the weight matrix. Both accept scale bytes 2 through 252 to keep decoded nonzero weights normal and finite. This expert uses 118 through 124. CUDA decodes in software on the GTX 1060; it does not need native FP4 instructions.
+
+An independent Python decoder uses integer sums to check the 2,880 → 5,760 projection. The test compares every FP32 output bit for 7, 8, 7, 1 and 512 active rows, first before ReLU and then with a synthetic residual. A fractional one-hot exposes activation narrowing. The test checks the inactive host rows and counts Rust allocations around `run_into`, including its first call. The `--expert` script sets `TENSIL_METAL_COUNTERS=1` for the checkpoint test to also count Metal buffers, pipelines, command buffers and encoders. Normal builds omit these counters.
+
+## Full expert benchmark
+
+`device.prepare_gpt_oss_expert(&up.forward(&x), &b1, &down, &b2)` returns a `Block` with one input. The up projection produces alternating gate and linear values. After adding `b1`, the block caps the gate at 7 and clamps the linear value to [−7, 7]. The down projection consumes `gate * sigmoid(1.702 * gate) * (linear + 1)` and adds `b2`. Both biases are FP32 slices, one value per output of the corresponding projection. The plan owns its biases and scratch and can outlive both layers.
+
+Scalar uses one row of scratch. Metal reserves `12 * max_rows * hidden_width` bytes for private FP32 intermediates. It submits the whole expert once and returns only after the command buffer completes successfully. The Metal result can differ from Scalar in the last bits because projection sums and `exp` round differently. CUDA returns `Error::Unsupported` for this operation; the two-projection caller still works there.
+
+If both M5 expert projections have four-column vector and 32-column tile pipelines, they use the vector path through seven active rows and tile from eight. This cutoff does not apply to standalone projections. On a 2,880-wide expert at seven rows, the vector path reduced median GPU time by 24% and wall time by 15–16% across four M5 Max runs. At eight rows it missed the 10% wall-time threshold in three runs.
+
+When the M5 down projection uses a 32-column MXFP4 tile at up to 64 active rows and its output width does not exceed the hidden width, it computes three partial sums per output. The first goes to the output. The other two reuse the up-projection buffer after SwiGLU has finished reading it. The bias kernel adds all three before adding bias. This changes FP32 rounding without reserving more storage or submitting more GPU workgroups for the bias step.
+
+`experiments/expert-mlp` compares the prepared block with two ordinary projections of gpt-oss-20b layer 0, expert 0. The ordinary caller applies the biases and SwiGLU on the CPU. Both timers start with populated input rows and end with the final FP32 output in caller-owned host memory. They exclude preparation and validation. This measures one expert on deterministic activations, not routing or token throughput.
+
+From `experiments/expert-mlp` in the source checkout, generate the fixture with `python3 expert.py target/fixture` (NumPy required). Run `cargo run --release --locked --offline -- scalar target/fixture forward`, then `python3 check_raw.py target/fixture` for the bitwise FP32 projection check. For Metal use `cargo run --release --locked --offline --features metal -- metal target/fixture forward`; for CUDA replace `metal` with `cuda` in both places. Use `reverse` to visit 64 rows before 1. `python3 mlx_expert.py target/fixture forward` runs the matched host-output comparison with MLX 0.32.4 on Metal. Python and the checkpoint are benchmark dependencies only.
+
+Use `metal-expert` instead of `metal` to time the prepared block after a three-second warmup, with 101 observations per shape. On M5, set `MLX_ENABLE_TF32=0` for the FP32 reference comparison: the default MLX 0.32.4 path exceeded this fixture’s per-row tolerance at 64 rows.
+
+## Routed expert timing
+
+The routed caller measures layer 0 of gpt-oss-20b after the router has selected four experts per token. The fixture captures the post-attention inputs, expert IDs and gates for a 512-token prefill and the next token using the same attention cache. The 32-token case uses the first 32 prefill rows. Replay widens the captured BF16 inputs and gates to FP32 without changing their values. The expert weights stay in the checkpoint’s original MXFP4 format.
+
+On an Apple Silicon Mac, start in `experiments/expert-mlp` with Python 3.12, NumPy, tokenizers, `mlx-lm==0.32.2` and `mlx==0.32.4`. The fetch reads about 1.64 GB from the pinned checkpoint and checks the byte ranges and digests. Keep the working files outside the source tree or under `target`:
+
+```sh
+bench=$PWD
+mkdir -p target/routed && cd target/routed
+export MLX_ENABLE_TF32=0
+bash "$bench/fetch_routed.sh"
+python3 "$bench/routed_capture.py" capture
+python3 "$bench/routed_oracle.py" fixture
+python3 "$bench/routed_capture.py" prefix32
+cargo run --manifest-path "$bench/Cargo.toml" --release --locked --offline --features metal -- metal-routed fixture forward
+python3 "$bench/routed_capture.py" time forward 1 32 512
+```
+
+Both timers end with the weighted sum in caller-owned FP32 host memory. Tensil counts assignments, gathers rows, runs each nonempty expert once and combines in the original top-four order. MLX uses mlx-lm’s `experts(x, indices)`, then weights and sums its outputs. Neither timer includes the router, model loading or reference checks. Both check each output row against an independently decoded FP64 reference. These are layer latencies on one routing distribution, not model tokens per second.
+
+Use `reverse` for the opposite size order. The Tensil plans accept up to 512 rows each; `cap32` times the same 32 tokens with a smaller reservation. `check` skips the timing loop. `profile` measures the host phases separately from the designated comparison. `scalar-routed fixture check` runs the same caller without Metal.
+
+Four workers beat MLX on the single decode token; MLX won at both prefill sizes. Each cell gives the pooled median / p90 in milliseconds on an M5 Max, with 512-row plans for Tensil and TF32 disabled for MLX. All four crossed blocks agreed on the direction for both metrics (101 samples per block and cell, after a three-second warmup).
+
+| Tokens | Tensil, four workers | Tensil, serial | MLX |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.210 / 0.253 | 0.574 / 0.614 | 0.247 / 0.270 |
+| 32 | 2.486 / 2.610 | 6.275 / 6.434 | 2.232 / 2.310 |
+| 512 | 11.317 / 11.589 | 19.752 / 19.985 | 10.357 / 10.442 |
+
+Peak process footprint across all three sizes was 1.234 GB for the workers, 1.197 GB for serial and 1.276–1.298 GB for MLX. The four workers share one bank of weights; each has its own input and output buffers.
+
+With the original four-row tile cutoff, the serial M5 Max baseline took 0.587, 7.299 and 19.772 ms at 1, 32 and 512 tokens; TF32-off MLX took 0.255, 2.225 and 10.383 ms. At 32 and 512, summed GPU spans alone were 3.665 and 12.661 ms. Eliminating host waits while keeping that GPU work serial would not close the prefill gap.
+
+For a smaller memory footprint, set `EXPERT_CHUNK=128` on the serial caller. A 512-token input still runs: any expert assigned more than 128 rows takes multiple calls. In the four-row-cutoff baseline this reduced process footprint after prefill from 1.197 GB to 0.764 GB. The caller made 35 submissions instead of 32 and took 20.17 ms. At `EXPERT_CHUNK=64` it used 0.691 GB, made 49 submissions and took 21.81–21.84 ms. These limits belong to the caller, not the library.
+
+Each reserved row costs 34,560 bytes of Metal scratch for one 2,880-wide expert. Keeping 32 plans per layer for all 24 layers would reserve 3.40 GB of scratch at cap 128, in addition to 10.18 GB of packed expert weights and FP32 biases. This is an extrapolation, not a full-model run. Chunked outputs passed the same per-row reference bound; changing the row count can change the selected kernel and the last FP32 bits.
+
+`workers` and `workers-reverse` run four persistent workers sharing one bank of 32 experts; `workers-check` checks all four worker assignments per input size. The workers use 512-row plans regardless of `EXPERT_CHUNK`. Each owns its input and output buffers and locks the expert it runs. The caller assigns each active expert to just one worker per call. The timer includes grouping, waking the workers, waiting for their results and combining in captured rank order.
+
+## MXFP4 weight reuse on M1
+
+Run `sh experiments/weight-reuse/run.sh > timings.log` on an Apple Silicon Mac with macOS 15 or later and the Xcode tools. `python3 experiments/weight-reuse/summarize.py < timings.log` reports first-call and warm median milliseconds per shape and path. Set `MLX_PYTHON` to a Python interpreter with MLX 0.32.4 and NumPy to include the optional dense FP32 reference.
+
+The benchmark times the raw Metal projection from the checkpoint probe, a kernel that reuses each decoded weight across up to eight input rows, and expansion to INT8 followed by either one-row or eight-row FP32 multiplication. Both expansion paths unpack the whole expert on every call. They share one preallocated workspace: 16,588,800 coefficient bytes, 5,760 row exponents and a 64-byte test guard. One byte below that reservation, the benchmark selects packed reuse and requests no weight workspace. It also times a pre-expanded dense FP32 kernel; those 66,355,200 persistent weight bytes are outside the budget comparison. The limit is local to the benchmark, not a library API or a bound on driver memory.
+
+The two sweeps visit the shapes in opposite orders and rotate kernel order between rounds. Each variant’s first call per shape is checked against the integer-derived oracle. The next two calls warm up the kernel; the median uses the following ten. Wall time includes encoding, expansion where used, commit and wait. GPU time spans the command buffer. The two measurements exclude output validation and preparation.
+
+For the dense control, set `MLX_PYTHON` and run `sh experiments/weight-reuse/run.sh --blocked > dense.log`. Both the original `dense8` and blocked Metal kernels use the same pre-expanded weights. The blocked kernel computes a 32 × 64 output tile with four SIMD groups, loading 32 input features at a time into threadgroup memory. It uses FP32 matrix fragments for both inputs and accumulators. This probe supports the fixture’s aligned widths and whole eight-row fragments, not arbitrary tails. It checks all native output bits and inactive rows after calls 0 and 12, outside the timer. Call 12 contributes to the median. The MLX reference runs both shape orders on the same fixture. Compare warm wall medians at 64 and 512 routed rows; the 8-row case is diagnostic.
+
+For the matched packed test, run the same command with `--matched`. At 64 and 65 routed rows, the dense, direct MXFP4, and timed INT8 expansion paths share the same FP32 tile multiply. The final partial fragment stages into threadgroup memory and writes only active rows. MLX runs dense `matmul` on expanded FP32 values and `quantized_matmul(mode='mxfp4')` on the original codes and scales. The INT8 expansion is benchmark-only; the library uses its own dense and packed tiles.
 
 ## Metal active rows
 
