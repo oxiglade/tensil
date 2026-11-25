@@ -506,9 +506,17 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, ResidualPlan *pla
     }
 }
 
+extern "C" void *tensil_metal_scratch(size_t elements) {
+    @autoreleasepool {
+        auto buffer = [sharedDevice() newBufferWithLength:elements*sizeof(float) options:MTLResourceStorageModePrivate];
+        if (buffer) count(0);
+        return (__bridge_retained void *)buffer;
+    }
+}
+
 struct ExpertSteps {
     id<MTLComputePipelineState> activate, bias;
-    id<MTLBuffer> z, h, b1, b2;
+    id<MTLBuffer> b1, b2;
     id<MTLSharedEvent> ready;
     uint64_t generation;
 };
@@ -554,16 +562,14 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
         auto mode = MTLResourceStorageModeShared;
         auto a = [device newBufferWithBytes:b1 length:size_t(pairs)*8 options:mode];
         auto b = [device newBufferWithBytes:b2 length:size_t(width)*4 options:mode];
-        auto z = [device newBufferWithLength:size_t(rows)*pairs*8 options:MTLResourceStorageModePrivate];
-        auto h = [device newBufferWithLength:size_t(rows)*pairs*4 options:MTLResourceStorageModePrivate];
-        if (!a || !b || !z || !h) return nullptr;
+        if (!a || !b) return nullptr;
         count(1); count(1);
-        count(0); count(0); count(0); count(0);
+        count(0); count(0);
         id<MTLSharedEvent> ready = nil;
         if (@available(macOS 26.0, *)) {
             if (down->tile && down->tileCols == 32 && width <= pairs && rows >= 33) ready = [device newSharedEvent];
         }
-        return new ExpertSteps{activate, bias, z, h, a, b, ready, 0};
+        return new ExpertSteps{activate, bias, a, b, ready, 0};
     }
 }
 
@@ -586,7 +592,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
     }
 }
 
-extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *input, void *output, unsigned n) {
+extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -595,25 +601,26 @@ extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, Ex
         if (!enc) return false;
         count(3);
         id<MTLBuffer> out = (__bridge id<MTLBuffer>)output;
-        encodeProjection(enc, up, (__bridge id<MTLBuffer>)input, nil, steps->z, n);
+        id<MTLBuffer> z = (__bridge id<MTLBuffer>)scratchZ, h = (__bridge id<MTLBuffer>)scratchH;
+        encodeProjection(enc, up, (__bridge id<MTLBuffer>)input, nil, z, n);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         unsigned pairs = up->width/2;
         [enc setComputePipelineState:steps->activate];
-        [enc setBuffer:steps->z offset:0 atIndex:0];
+        [enc setBuffer:z offset:0 atIndex:0];
         [enc setBuffer:steps->b1 offset:0 atIndex:1];
-        [enc setBuffer:steps->h offset:0 atIndex:2];
+        [enc setBuffer:h offset:0 atIndex:2];
         [enc setBytes:&pairs length:sizeof(pairs) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((size_t(pairs)+31)/32,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         bool split = down->tile && down->tileCols == 32 && n >= down->minTileRows && n <= 64 && down->width <= pairs;
-        encodeProjection(enc, down, steps->h, nil, out, n, split ? steps->z : nil);
+        encodeProjection(enc, down, h, nil, out, n, split ? z : nil);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:steps->bias];
         [enc setBuffer:out offset:0 atIndex:0];
         [enc setBuffer:steps->b2 offset:0 atIndex:1];
         unsigned dims[] = {down->width, split ? n*down->width : 0};
         [enc setBytes:dims length:sizeof(dims) atIndex:2];
-        [enc setBuffer:steps->z offset:0 atIndex:3];
+        [enc setBuffer:z offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake((size_t(down->width)+31)/32,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         [enc endEncoding];
         auto ready = split && n >= 33 ? steps->ready : nil;

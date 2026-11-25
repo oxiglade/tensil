@@ -181,7 +181,113 @@ impl<T: Element> IoBuffer<T> {
 }
 
 /// Reusable execution resources. Plans run serially through an exclusive borrow.
-pub struct Workspace(pub(super) Queue, PhantomData<Cell<()>>);
+pub struct Workspace(pub(super) Queue, pub(super) Scratch, PhantomData<Cell<()>>);
+
+pub(super) enum Scratch {
+    Empty,
+    Scalar {
+        data: Vec<f32>,
+        first: usize,
+    },
+    #[cfg(tensil_metal)]
+    Metal(crate::metal::Scratch),
+}
+
+impl Scratch {
+    pub(super) fn reserve_scalar(&mut self, first: usize, second: usize) -> Result<()> {
+        let (old_first, old_second) = match self {
+            Self::Scalar { data, first } => (*first, data.len() - *first),
+            _ => (0, 0),
+        };
+        let first = first.max(old_first);
+        let second = second.max(old_second);
+        let total = first
+            .checked_add(second)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+            .ok_or(Error::Invalid("Scalar scratch too large"))?;
+        match self {
+            Self::Scalar { data, first: split } => {
+                data.resize(total, 0.);
+                *split = first;
+            }
+            Self::Empty if total == 0 => (),
+            _ => {
+                *self = Self::Scalar {
+                    data: vec![0.; total],
+                    first,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn scalar_slices(
+        &mut self,
+        first: usize,
+        second: usize,
+    ) -> Result<(&mut [f32], &mut [f32])> {
+        if first == 0 && second == 0 {
+            return Ok((&mut [], &mut []));
+        }
+        if let Self::Scalar { data, first: split } = self {
+            if first <= *split && second <= data.len() - *split {
+                let (a, b) = data.split_at_mut(*split);
+                return Ok((&mut a[..first], &mut b[..second]));
+            }
+        }
+        Err(Error::Invalid("Scalar scratch not reserved for this plan"))
+    }
+}
+
+#[cfg(tensil_metal)]
+impl Scratch {
+    pub(super) fn reserve_metal(&mut self, first: usize, second: usize) -> Result<()> {
+        if first == 0 && second == 0 {
+            return Ok(());
+        }
+        let (first, second) = match self {
+            Self::Metal(s) if s.fits(first, second) => return Ok(()),
+            Self::Metal(s) => (first.max(s.z), second.max(s.h)),
+            _ => (first, second),
+        };
+        *self = Self::Metal(crate::metal::Scratch::new(first, second)?);
+        Ok(())
+    }
+
+    pub(super) fn metal_handles(
+        &mut self,
+        elements: &[usize],
+    ) -> Result<&[std::ptr::NonNull<std::ffi::c_void>]> {
+        let (first, second) = match elements {
+            [] => return Ok(&[]),
+            &[first] => (first, 0),
+            &[first, second] => (first, second),
+            _ => return Err(Error::Invalid("at most two Metal scratch buffers")),
+        };
+        match self {
+            Self::Metal(s) if s.fits(first, second) => Ok(s.handles(elements.len())),
+            _ => Err(Error::Invalid("Metal scratch not reserved for this plan")),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_scratch_reserves_both_slots_independently() -> Result<()> {
+    let mut scratch = Scratch::Empty;
+    let (a, b) = scratch.scalar_slices(0, 0)?;
+    assert!(a.is_empty() && b.is_empty());
+    scratch.reserve_scalar(2, 5)?;
+    scratch.reserve_scalar(7, 1)?;
+    assert!(scratch.scalar_slices(6, 6).is_err());
+    let (a, b) = scratch.scalar_slices(7, 5)?;
+    a.fill(1.);
+    b.fill(2.);
+    assert_eq!(a, &[1.; 7]);
+    assert_eq!(b, &[2.; 5]);
+    Ok(())
+}
+
 pub(super) enum Queue {
     Scalar,
     #[cfg(tensil_metal)]
@@ -238,6 +344,7 @@ impl Device {
                 #[cfg(tensil_cuda)]
                 Device::Cuda => Queue::Cuda(crate::cuda::Workspace::new()?),
             },
+            Scratch::Empty,
             PhantomData,
         ))
     }

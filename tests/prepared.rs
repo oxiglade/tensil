@@ -362,6 +362,59 @@ fn interleaved_expert() -> Result<(), Error> {
 }
 
 #[test]
+fn expert_plans_reuse_workspace_across_batches_and_workers() -> Result<(), Error> {
+    for &device in DEVICES {
+        let run = |bias: f32| -> Result<(), Error> {
+            let up = Linear::from_rows(vec![[1.], [0.]])?;
+            let down = Linear::from_rows(vec![[1.]])?;
+            let a = up.input(1..=2);
+            let b = up.input(1..=2);
+            let mut first =
+                device.prepare_gpt_oss_expert_plan(&up.forward(&a), &[0., 0.], &down, &[bias])?;
+            let mut second =
+                device.prepare_gpt_oss_expert_plan(&up.forward(&b), &[0., 2.], &down, &[-bias])?;
+            let mut ws = device.workspace()?;
+            let mut x = device.reserve_io(2)?;
+            let mut y = device.reserve_io(2)?;
+            x.fill(2, |i| i as f32 + 1.)?;
+            y.fill(2, |_| -99.)?;
+            assert!(matches!(
+                first.run_into(&mut ws, a.bind_io(&x)?, &mut y),
+                Err(Error::Invalid(_))
+            ));
+            assert_eq!(y.read()?, &[-99.; 2]);
+            first.reserve_workspace(&mut ws)?;
+            let before = ALLOCS.get();
+            for (other, rows) in [(false, 2), (true, 1), (false, 2)] {
+                x.fill(rows, |i| i as f32 + 1.)?;
+                let (plan, slot, scale, offset) = if other {
+                    (&mut second, &b, 3., -bias)
+                } else {
+                    (&mut first, &a, 1., bias)
+                };
+                plan.run_into(&mut ws, slot.bind_io(&x)?, &mut y)?;
+                let out = y.read()?;
+                assert_eq!(out.len(), rows);
+                for (i, &value) in out.iter().enumerate() {
+                    let t = i as f64 + 1.;
+                    let expected = scale * t / (1. + (-1.702 * t).exp()) + f64::from(offset);
+                    assert!((f64::from(value) - expected).abs() < 2e-5);
+                }
+            }
+            assert_eq!(ALLOCS.get(), before);
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| run(5.));
+            let b = scope.spawn(|| run(-11.));
+            a.join().unwrap()?;
+            b.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn borrowed_matrix_product() -> Result<(), Error> {
     let mut out = [-99.; 9];
     let before = ALLOCS.get();

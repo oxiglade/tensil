@@ -267,6 +267,20 @@ impl Device {
         down: &Linear,
         b2: &[f32],
     ) -> Result<Block> {
+        let plan = self.prepare_gpt_oss_expert_plan(up, b1, down, b2)?;
+        let mut workspace = self.workspace()?;
+        plan.reserve_workspace(&mut workspace)?;
+        Ok(Block { workspace, plan })
+    }
+
+    /// Prepare an expert for a caller-owned workspace. Reserve its scratch before running.
+    pub fn prepare_gpt_oss_expert_plan(
+        self,
+        up: &Projection,
+        b1: &[f32],
+        down: &Linear,
+        b2: &[f32],
+    ) -> Result<ProjectionPlan> {
         let Projection(layer, x) = up;
         let (k, up_width) = layer.widths();
         let (h, width) = down.widths();
@@ -287,10 +301,11 @@ impl Device {
                 down: down.clone(),
                 b1: b1.into(),
                 b2: b2.into(),
-                z: vec![0.; up_width],
             })),
             #[cfg(tensil_metal)]
-            Self::Metal => Kernel::MetalExpert(metal::Expert::new(layer, down, b1, b2, &x.rows)?),
+            Self::Metal => {
+                Kernel::MetalExpert(metal::Expert::new(layer, down, b1, b2, &x.rows)?, up_width)
+            }
             #[cfg(tensil_cuda)]
             Self::Cuda => {
                 return Err(Error::Unsupported(
@@ -298,15 +313,12 @@ impl Device {
                 ))
             }
         };
-        Ok(Block {
-            workspace: self.workspace()?,
-            plan: ProjectionPlan {
-                device: self,
-                x: x.clone(),
-                residual: None,
-                output,
-                kernel,
-            },
+        Ok(ProjectionPlan {
+            device: self,
+            x: x.clone(),
+            residual: None,
+            output,
+            kernel,
         })
     }
 
@@ -437,7 +449,7 @@ enum Kernel {
     #[cfg(tensil_metal)]
     Metal(metal::Plan),
     #[cfg(tensil_metal)]
-    MetalExpert(metal::Expert),
+    MetalExpert(metal::Expert, usize),
     #[cfg(tensil_cuda)]
     Cuda(cuda::Plan),
 }
@@ -446,18 +458,17 @@ struct ScalarExpert {
     down: Linear,
     b1: Box<[f32]>,
     b2: Box<[f32]>,
-    z: Vec<f32>,
 }
 impl ScalarExpert {
-    fn project(&mut self, x: &[f32], y: &mut [f32]) {
-        self.up.project(x, &mut self.z);
-        let h = self.z.len() / 2;
+    fn project(&self, x: &[f32], y: &mut [f32], z: &mut [f32]) {
+        self.up.project(x, z);
+        let h = z.len() / 2;
         for j in 0..h {
-            let g = (self.z[2 * j] + self.b1[2 * j]).clamp(f32::NEG_INFINITY, 7.);
-            let v = (self.z[2 * j + 1] + self.b1[2 * j + 1]).clamp(-7., 7.);
-            self.z[j] = (g * (1. / (1. + (-1.702 * g).exp()))) * (v + 1.);
+            let g = (z[2 * j] + self.b1[2 * j]).clamp(f32::NEG_INFINITY, 7.);
+            let v = (z[2 * j + 1] + self.b1[2 * j + 1]).clamp(-7., 7.);
+            z[j] = (g * (1. / (1. + (-1.702 * g).exp()))) * (v + 1.);
         }
-        self.down.project(&self.z[..h], y);
+        self.down.project(&z[..h], y);
         for (v, bias) in y.iter_mut().zip(&self.b2) {
             *v += bias;
         }
@@ -501,6 +512,28 @@ impl Block {
 }
 
 impl ProjectionPlan {
+    /// Grow the workspace to fit this plan's maximum batch. Runs never grow it.
+    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+        match (&self.kernel, &ws.0, &mut ws.1) {
+            (Kernel::ScalarExpert(plan), Queue::Scalar, scratch) => {
+                scratch.reserve_scalar(plan.b1.len(), 0)?;
+            }
+            #[cfg(tensil_metal)]
+            (Kernel::MetalExpert(_, width), Queue::Metal(_), scratch) => {
+                let z = self.x.rows.end() * width;
+                scratch.reserve_metal(z, z / 2)?;
+            }
+            (Kernel::Scalar(_), Queue::Scalar, _) => (),
+            #[cfg(tensil_metal)]
+            (Kernel::Metal(_), Queue::Metal(_), _) => (),
+            #[cfg(tensil_cuda)]
+            (Kernel::Cuda(_), Queue::Cuda(_), _) => (),
+            #[cfg(any(tensil_metal, tensil_cuda))]
+            _ => return Err(Error::Invalid("device mismatch")),
+        }
+        Ok(())
+    }
+
     /// Write whole rows into a resident output; no host read is implied. Capacity
     /// errors count rows. All input and output buffers must match the workspace.
     pub fn run_into<'b, const N: usize>(
@@ -602,25 +635,28 @@ impl ProjectionPlan {
                 Memory::Scalar(dst),
             ) => {
                 capacity?;
+                let (z, _) = ws.1.scalar_slices(plan.b1.len(), 0)?;
                 for (input, y) in xs
                     .chunks_exact(x.width)
                     .zip(dst.chunks_exact_mut(width))
                     .take(n)
                 {
-                    plan.project(input, y);
+                    plan.project(input, y, z);
                 }
             }
             #[cfg(tensil_metal)]
             (
-                Kernel::MetalExpert(plan),
-                Queue::Metal(ws),
+                Kernel::MetalExpert(plan, hidden2),
+                Queue::Metal(queue),
                 Memory::Metal(x),
                 None,
                 Memory::Metal(dst),
             ) => {
                 capacity?;
+                let z = n * *hidden2;
+                let scratch = ws.1.metal_handles(&[z, z / 2])?;
                 out.active = 0;
-                plan.run(ws, x, dst, n as u32)?;
+                plan.run(queue, scratch, x, dst, n as u32)?;
             }
             #[cfg(tensil_metal)]
             (

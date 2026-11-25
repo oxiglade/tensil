@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, Input};
+use tensil::{Block, Buffer, Device, Input, IoBuffer, ProjectionPlan, Workspace};
 
 pub(super) mod transformer;
 mod workers;
@@ -85,9 +85,9 @@ fn combine(dst: &mut [f32], parts: &[f32], gates: &[f32]) {
 }
 
 struct Layer {
-    blocks: Vec<(Input, Block)>,
+    blocks: Vec<(Input, ProjectionPlan)>,
     xs: Buffer,
-    ys: Buffer,
+    ys: IoBuffer<f32>,
     chunk: usize,
     positions: Vec<usize>,
     parts: Vec<f32>,
@@ -101,7 +101,7 @@ impl Layer {
             let up = layer(&path, "mlp1.bin", 2 * K)?;
             let down = layer(&path, "mlp2.bin", K)?;
             let slot = up.input(1..=chunk);
-            let block = device.prepare_gpt_oss_expert(
+            let block = device.prepare_gpt_oss_expert_plan(
                 &up.forward(&slot),
                 &floats(&path, "b1.bin", 2 * K)?,
                 &down,
@@ -111,7 +111,7 @@ impl Layer {
         }
         Ok(Self {
             xs: device.buffer_for(&blocks[0].0)?,
-            ys: blocks[0].1.output_buffer()?,
+            ys: device.reserve_io(chunk * K)?,
             blocks,
             chunk,
             positions: vec![0; capacity * TOP],
@@ -121,6 +121,7 @@ impl Layer {
 
     fn run<const PROFILE: bool>(
         &mut self,
+        ws: &mut Workspace,
         x: &[f32],
         ids: &[u32],
         gates: &[f32],
@@ -145,12 +146,13 @@ impl Layer {
                     phases[1] += t.elapsed();
                 }
                 let start = stamp();
-                let y = block.run_into(slot.bind(&x), &mut self.ys)?;
+                block.run_into(ws, slot.bind(&x), &mut self.ys)?;
+                let y = self.ys.read()?;
                 if let Some(t) = start {
                     phases[2] += t.elapsed();
                 }
                 let start = stamp();
-                for (&p, row) in positions.iter().zip(y.iter()) {
+                for (&p, row) in positions.iter().zip(y.chunks_exact(K)) {
                     self.parts[p * K..][..K].copy_from_slice(row);
                 }
                 if let Some(t) = start {
@@ -184,6 +186,8 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
     }
     let start = Instant::now();
     let mut layer = Layer::prepare(device, dir, cap, chunk)?;
+    let mut ws = device.workspace()?;
+    layer.blocks[0].1.reserve_workspace(&mut ws)?;
     println!(
         "prepare_including_io_ms={:.3} capacity={cap} expert_chunk={chunk}",
         start.elapsed().as_secs_f64() * 1e3
@@ -206,9 +210,21 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
             let before = ALLOCS.get();
             let start = Instant::now();
             let phases = if order == "profile" {
-                layer.run::<true>(&batch.x, &batch.ids, &batch.gates, &mut output[..n * K])?
+                layer.run::<true>(
+                    &mut ws,
+                    &batch.x,
+                    &batch.ids,
+                    &batch.gates,
+                    &mut output[..n * K],
+                )?
             } else {
-                layer.run::<false>(&batch.x, &batch.ids, &batch.gates, &mut output[..n * K])?
+                layer.run::<false>(
+                    &mut ws,
+                    &batch.x,
+                    &batch.ids,
+                    &batch.gates,
+                    &mut output[..n * K],
+                )?
             };
             black_box(&output[..n * K]);
             let ms = start.elapsed().as_secs_f64() * 1e3;

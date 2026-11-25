@@ -76,12 +76,16 @@ impl Model {
                 cap.min(128),
             )?);
         }
+        let mut workspace = device.workspace()?;
+        layers[0].experts.blocks[0]
+            .1
+            .reserve_workspace(&mut workspace)?;
         Ok(Self {
+            workspace,
             embeddings: bf16(&dir.join("embed_tokens.bf16"), [vocab, K])?,
             vocab,
             norm: floats(dir, "norm.weight.bin", K)?,
             layers,
-            workspace: device.workspace()?,
             last: device.reserve_io(K)?,
             scores: device.reserve_io(vocab)?,
             slot,
@@ -110,7 +114,11 @@ impl Model {
         }
         self.embeddings.gather_rows_into(tokens, &mut self.hidden)?;
         for b in &mut self.layers {
-            b.run(&self.hidden[..n * K], &mut self.next[..n * K])?;
+            b.run(
+                &mut self.workspace,
+                &self.hidden[..n * K],
+                &mut self.next[..n * K],
+            )?;
             std::mem::swap(&mut self.hidden, &mut self.next);
         }
         self.last.fill_with(K, |row| {

@@ -134,6 +134,8 @@ An independent Python decoder uses integer sums to check the 2,880 → 5,760 pro
 
 Scalar uses one row of scratch. Metal reserves `12 * max_rows * hidden_width` bytes for private FP32 intermediates. It submits the whole expert once and returns only after the command buffer completes successfully. The Metal result can differ from Scalar in the last bits because projection sums and `exp` round differently. CUDA returns `Error::Unsupported` for this operation; the two-projection caller still works there.
 
+For serial reuse, `prepare_gpt_oss_expert_plan` returns a `ProjectionPlan` without a queue or scratch. Call `plan.reserve_workspace(&mut workspace)` at setup for the plans that will share it, then pass that workspace as the first argument to `plan.run_into`. Reservation grows capacity without shrinking it. Runs reuse that capacity without allocating scratch.
+
 If both M5 expert projections have four-column vector and 32-column tile pipelines, they use the vector path through seven active rows and tile from eight. This cutoff does not apply to standalone projections. On a 2,880-wide expert at seven rows, the vector path reduced median GPU time by 24% and wall time by 15–16% across four M5 Max runs. At eight rows it missed the 10% wall-time threshold in three runs.
 
 When the M5 down projection uses a 32-column MXFP4 tile at up to 64 active rows and its output width does not exceed the hidden width, it computes three partial sums per output. The first goes to the output. The other two reuse the up-projection buffer after SwiGLU has finished reading it. The bias kernel adds all three before adding bias. This changes FP32 rounding without reserving more storage or submitting more GPU workgroups for the bias step.
@@ -180,9 +182,9 @@ With the original four-row tile cutoff, the serial M5 Max baseline took 0.587, 7
 
 For a smaller memory footprint, set `EXPERT_CHUNK=128` on the serial caller. A 512-token input still runs: any expert assigned more than 128 rows takes multiple calls. In the four-row-cutoff baseline this reduced process footprint after prefill from 1.197 GB to 0.764 GB. The caller made 35 submissions instead of 32 and took 20.17 ms. At `EXPERT_CHUNK=64` it used 0.691 GB, made 49 submissions and took 21.81–21.84 ms. These limits belong to the caller, not the library.
 
-Each reserved row costs 34,560 bytes of Metal scratch for one 2,880-wide expert. Keeping 32 plans per layer for all 24 layers would reserve 3.40 GB of scratch at cap 128, in addition to 10.18 GB of packed expert weights and FP32 biases. This is an extrapolation, not a full-model run. Chunked outputs passed the same per-row reference bound; changing the row count can change the selected kernel and the last FP32 bits.
+Each reserved row costs 34,560 bytes of Metal scratch for one 2,880-wide expert. The serial 24-layer model requests one 4.42 MB scratch pair at cap 128, compared with 3.40 GB for 768 independently prepared blocks. These figures count buffer lengths, not resident memory. Changing the row count can change the selected kernel and the last FP32 bits.
 
-`workers` and `workers-reverse` run four persistent workers sharing one bank of 32 experts; `workers-check` checks all four worker assignments per input size. The workers use 512-row plans regardless of `EXPERT_CHUNK`. Each owns its input and output buffers and locks the expert it runs. The caller assigns each active expert to just one worker per call. The timer includes grouping, waking the workers, waiting for their results and combining in captured rank order.
+`workers` and `workers-reverse` run four persistent workers sharing one bank of 32 experts; `workers-check` checks all four worker assignments per input size. The workers use 512-row plans regardless of `EXPERT_CHUNK`. Each owns its workspace and input and output buffers, and locks the expert it runs. The caller assigns each active expert to just one worker per call. The timer includes grouping, waking the workers, waiting for their results and combining in captured rank order.
 
 ## MXFP4 weight reuse on M1
 

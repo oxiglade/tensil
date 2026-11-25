@@ -52,11 +52,14 @@ unsafe extern "C" {
         rows: u32,
     ) -> *mut c_void;
     fn tensil_metal_drop_steps(steps: *mut c_void);
+    fn tensil_metal_scratch(elements: usize) -> *mut c_void;
     fn tensil_metal_run_expert(
         up: *mut c_void,
         down: *mut c_void,
         steps: *mut c_void,
         workspace: *mut c_void,
+        z: *mut c_void,
+        h: *mut c_void,
         x: *mut c_void,
         out: *mut c_void,
         n: u32,
@@ -283,13 +286,57 @@ impl Drop for Plan {
     }
 }
 
+pub(super) struct Scratch {
+    handles: [NonNull<c_void>; 2],
+    pub(super) z: usize,
+    pub(super) h: usize,
+}
+
+// SAFETY: Scratch owns its buffers, and dispatch fences before releasing the borrow.
+unsafe impl Send for Scratch {}
+
+impl Scratch {
+    pub(super) fn new(z: usize, h: usize) -> Result<Self> {
+        let alloc = |len: usize| {
+            if len > isize::MAX as usize / size_of::<f32>() {
+                return Err(Error::Invalid("Metal scratch too large"));
+            }
+            NonNull::new(unsafe { tensil_metal_scratch(len.max(1)) })
+                .ok_or(Error::Device("could not allocate Metal scratch"))
+        };
+        let a = alloc(z)?;
+        let b = alloc(h).inspect_err(|_| unsafe { tensil_metal_drop_buffer(a.as_ptr()) })?;
+        Ok(Self {
+            handles: [a, b],
+            z,
+            h,
+        })
+    }
+
+    pub(super) fn fits(&self, z: usize, h: usize) -> bool {
+        z <= self.z && h <= self.h
+    }
+
+    pub(super) fn handles(&mut self, count: usize) -> &[NonNull<c_void>] {
+        &self.handles[..count]
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for handle in self.handles {
+            unsafe { tensil_metal_drop_buffer(handle.as_ptr()) }
+        }
+    }
+}
+
 pub(super) struct Expert {
     up: Plan,
     down: Plan,
     steps: NonNull<c_void>,
 }
 
-// SAFETY: The steps and their private buffers belong to this plan; run waits before returning.
+// SAFETY: The steps belong to this plan; run waits before returning.
 unsafe impl Send for Expert {}
 
 impl Expert {
@@ -317,6 +364,7 @@ impl Expert {
     pub(super) fn run(
         &mut self,
         ws: &mut Workspace,
+        scratch: &[NonNull<c_void>],
         x: &Buffer,
         out: &mut Buffer,
         n: u32,
@@ -327,6 +375,8 @@ impl Expert {
                 self.down.0.as_ptr(),
                 self.steps.as_ptr(),
                 ws.0.as_ptr(),
+                scratch[0].as_ptr(),
+                scratch[1].as_ptr(),
                 x.handle.as_ptr(),
                 out.handle.as_ptr(),
                 n,
