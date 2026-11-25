@@ -24,6 +24,13 @@ kernel void project_f32(device const float *x [[buffer(0)]], device const float 
     uint i = p.y*dims.z+p.x;
     y[i] = dims.w ? max(0.f, sum+r[i]) : sum;
 }
+kernel void project_dense_vec(device const float4 *x [[buffer(0)]], device const Dense4 *w [[buffer(2)]], device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]], uint col [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint k4 = d.y/4;
+    float4 acc = 0;
+    for (uint i=lane; i<k4; i+=32) acc += x[i] * widen(w[col*k4+i]);
+    float sum = simd_sum((acc.x+acc.y)+(acc.z+acc.w));
+    if (!lane) y[col] = sum;
+}
 constant float e2m1[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 inline float4 unpack4(ushort u) {
     return float4(e2m1[u&15], e2m1[(u>>4)&15], e2m1[(u>>8)&15], e2m1[u>>12]);
@@ -365,11 +372,12 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         else options.fastMathEnabled = NO;
         const bool mx = scales && !nvTable && !bits;
         const unsigned groups = mx ? inputs/32 : nvTable ? inputs/16 : inputs;
-        const unsigned minTileRows = fused ? 32 : (mx ? 4 : 1);
         const bool apple7 = [device supportsFamily:MTLGPUFamilyApple7];
+        const bool denseVec = !scales && !fused && apple7 && minRows == 1 && inputs >= 128 && inputs%4 == 0;
+        const unsigned minTileRows = fused ? 32 : (mx ? 4 : denseVec ? 2 : 1);
         const bool tiled = (mx || (!scales && inputs%32==0)) && width%64==0 && maxRows>=minTileRows && apple7;
-        const bool vector = mx && !fused && apple7 && inputs>=128 && minRows<minTileRows;
-        const bool wideVec = vector && inputs>=2048 && width>=2048 && width%4==0;
+        const bool vector = denseVec || (mx && !fused && apple7 && inputs>=128 && minRows<minTileRows);
+        const bool wideVec = mx && vector && inputs>=2048 && width>=2048 && width%4==0;
         unsigned vecCols = vector ? 1 : 0;
         const bool wideMx = tiled && mx && !fused && inputs>=768 && width>64;
         bool groupLoad = false;
@@ -403,7 +411,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         }
         id<MTLComputePipelineState> vec = nil;
         if (vector) {
-            auto fn = [lib newFunctionWithName:@"project_mx_vec"];
+            auto fn = [lib newFunctionWithName:denseVec ? @"project_dense_vec" : @"project_mx_vec"];
             if (fn) vec = [device newComputePipelineStateWithFunction:fn error:&err];
             if (vec) count(1);
             if (vec.threadExecutionWidth != 32 || vec.maxTotalThreadsPerThreadgroup < 32) vec = nil;
