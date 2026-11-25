@@ -66,17 +66,21 @@ let e = logits.binary(Binary::Sub, &logits.reduce(Reduce::Maximum))?.unary(Unary
 let probabilities = e.binary(Binary::Div, &e.reduce(Reduce::Sum))?;
 ```
 
-Use `prepare_pair` when two computed outputs must survive the run. For example, bias can change the selected expert IDs without changing the scores used to weight them:
+Use `RowOutputs` to request the results of one evaluation. For example, bias can change the selected expert IDs without changing the scores used to weight them:
 
 ```rust
 let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
 let selected = scores.take_along(&ids)?;
 let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
-let plan = ids.prepare_pair(&weights, &mut workspace, scratch_limit)?;
-plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)], &mut routes, &mut gates)?;
+let mut outputs = RowOutputs::new();
+let ids = outputs.add(&ids);
+let weights = outputs.add(&weights);
+let plan = outputs.prepare(&mut workspace, scratch_limit)?;
+plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
+                    [ids.bind(&mut routes), weights.bind(&mut gates)])?;
 ```
 
-The plan sorts once. Both caller-owned outputs can feed later plans without a host read. The two values must be distinct computed nodes with the same row range; their widths and element types can differ. A validation error preserves both outputs. If a dispatch fails, both outputs are empty.
+The plan sorts once. Add one or more distinct computed rows with the same row range. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output. If a dispatch fails, all outputs are empty.
 
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
