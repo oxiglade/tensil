@@ -25,13 +25,6 @@ kernel void project_f32(device const float *x [[buffer(0)]], device const float 
     uint i = p.y*dims.z+p.x;
     y[i] = dims.w ? max(0.f, sum+r[i]) : sum;
 }
-kernel void project_dense_vec(device const float4 *x [[buffer(0)]], device const Dense4 *w [[buffer(2)]], device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]], uint col [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint k4 = d.y/4;
-    float4 acc = 0;
-    for (uint i=lane; i<k4; i+=32) acc += x[i] * widen(w[col*k4+i]);
-    float sum = simd_sum((acc.x+acc.y)+(acc.z+acc.w));
-    if (!lane) y[col] = sum;
-}
 constant float e2m1[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 inline float4 unpack4(ushort u) {
     return float4(e2m1[u&15], e2m1[(u>>4)&15], e2m1[(u>>8)&15], e2m1[u>>12]);
@@ -142,6 +135,15 @@ NSString *activeRowsShader() { return shader; }
 
 static NSString *const tileShader = @R"(
 #include <metal_simdgroup_matrix>
+#if TENSIL_BF16
+kernel void project_dense_vec(device const float4 *x [[buffer(0)]], device const Dense4 *w [[buffer(2)]], device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]], uint col [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint k4 = d.y/4;
+    float4 acc = 0;
+    for (uint i=lane; i<k4; i+=32) acc += x[i] * widen(w[col*k4+i]);
+    float sum = simd_sum((acc.x+acc.y)+(acc.z+acc.w));
+    if (!lane) y[col] = sum;
+}
+#endif
 kernel void project_tile(device const float4 *x [[buffer(0)]],
 #if TENSIL_TILE_COLS == 32
                              device float *partial [[buffer(1)]],
