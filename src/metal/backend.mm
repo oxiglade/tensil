@@ -25,6 +25,13 @@ kernel void project_f32(device const float *x [[buffer(0)]], device const float 
     uint i = p.y*dims.z+p.x;
     y[i] = dims.w ? max(0.f, sum+r[i]) : sum;
 }
+kernel void project_dense_vec(device const float4 *x [[buffer(0)]], device const Dense4 *w [[buffer(2)]], device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]], uint col [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint k4 = d.y/4;
+    float4 acc = 0;
+    for (uint i=lane; i<k4; i+=32) acc += x[i] * widen(w[col*k4+i]);
+    float sum = simd_sum((acc.x+acc.y)+(acc.z+acc.w));
+    if (!lane) y[col] = sum;
+}
 constant float e2m1[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 inline float4 unpack4(ushort u) {
     return float4(e2m1[u&15], e2m1[(u>>4)&15], e2m1[(u>>8)&15], e2m1[u>>12]);
@@ -247,6 +254,7 @@ struct ResidualPlan {
     id<MTLBuffer> nvTable;
     unsigned groups, width, minTileRows, tileCols, vecCols;
     id<MTLComputePipelineState> expansion;
+    id<MTLComputePipelineState> singleDown;
 };
 
 static id<MTLComputePipelineState> expansionPipeline(id<MTLDevice> device) {
@@ -525,7 +533,13 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
             expansion = expansionPipeline(device);
             if (expansion) count(1);
         }
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion};
+        id<MTLComputePipelineState> singleDown = nil;
+        if (bf16 && !fused && tile && minRows <= 1 && inputs >= 4096 && inputs/4 >= width && uint64_t(inputs)*width <= INT32_MAX) {
+            singleDown = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"project_dense_vec"] error:&err];
+            if (singleDown.threadExecutionWidth != 32 || singleDown.maxTotalThreadsPerThreadgroup < 32) singleDown = nil;
+            if (singleDown) count(1);
+        }
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown};
     }
 }
 
@@ -540,7 +554,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool vector = plan->vec && n<plan->minTileRows;
     bool expansion = plan->expansion && n>=32 && n%32==0 && !partial && !r &&
         uint64_t(n)*plan->width <= INT32_MAX;
-    [enc setComputePipelineState:expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    bool down = plan->singleDown && n == 1 && !partial && !r;
+    [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:0 atIndex:2];
@@ -549,7 +564,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     [enc setBytes:dims length:sizeof(dims) atIndex:4];
     if (plan->scales) [enc setBuffer:plan->scales offset:0 atIndex:5];
     if (plan->nvTable) [enc setBuffer:plan->nvTable offset:0 atIndex:6];
-    if (expansion) {
+    if (down) {
+        [enc dispatchThreadgroups:MTLSizeMake(plan->width,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    } else if (expansion) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
