@@ -1,0 +1,12 @@
+[package]
+name = "expert-mlp"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tensil = { path = "../.." }
+
+[features]
+metal = ["tensil/metal"]
+cuda = ["tensil/cuda"]
