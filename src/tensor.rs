@@ -2,18 +2,18 @@ use super::{Error, Result};
 use std::ops::Index;
 
 #[derive(Clone, Copy, Debug)]
-pub struct View<const R: usize, S> {
-    data: S,
+pub struct TensorView<const R: usize, S> {
+    pub(crate) data: S,
     shape: [usize; R],
-    strides: [isize; R],
-    offset: usize,
+    pub(crate) strides: [isize; R],
+    pub(crate) offset: usize,
 }
 
 /// A borrowed, strided view in CPU memory. Rank zero represents one scalar.
-pub type Tensor<'a, const R: usize = 2, T = f32> = View<R, &'a [T]>;
+pub type Tensor<'a, const R: usize = 2, T = f32> = TensorView<R, &'a [T]>;
 
 /// An immutable view of a logical allocation, independent of its address and device.
-pub type Layout<const R: usize> = View<R, usize>;
+pub type Layout<const R: usize> = TensorView<R, usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {
@@ -53,7 +53,7 @@ fn advance<const R: usize>(index: &mut [usize; R], shape: [usize; R]) {
     }
 }
 
-impl<const R: usize, S: Copy> View<R, S> {
+impl<const R: usize, S: Copy> TensorView<R, S> {
     pub(super) fn row_major(data: S, shape: [usize; R]) -> Self {
         let mut strides = [0; R];
         if !shape.contains(&0) {
@@ -75,7 +75,11 @@ impl<const R: usize, S: Copy> View<R, S> {
 impl<const R: usize> Layout<R> {
     /// Describe a row-major allocation without allocating storage.
     pub fn contiguous(shape: [usize; R]) -> Result<Self> {
-        Ok(Self::row_major(elements(&shape)?, shape))
+        let count = elements(&shape)?;
+        if count > isize::MAX as usize {
+            return Err(Error::Invalid("tensor too large for signed strides"));
+        }
+        Ok(Self::row_major(count, shape))
     }
 
     /// Validate the entire reachable range. Strides and offset count elements.
@@ -169,7 +173,7 @@ fn at(offset: usize, stride: isize, index: usize) -> usize {
     offset.wrapping_add(index.wrapping_mul(stride as usize))
 }
 
-impl<const R: usize, S: Copy> View<R, S> {
+impl<const R: usize, S: Copy> TensorView<R, S> {
     pub fn shape(&self) -> [usize; R] {
         self.shape
     }
@@ -184,7 +188,7 @@ impl<const R: usize, S: Copy> View<R, S> {
 
     /// Preserve logical row-major order without copying. A new axis cannot span
     /// a break in the input strides (for example, flattening a transposed matrix).
-    pub fn reshape<const N: usize>(self, shape: [usize; N]) -> Result<View<N, S>> {
+    pub fn reshape<const N: usize>(self, shape: [usize; N]) -> Result<TensorView<N, S>> {
         let len = elements(&shape)?;
         if len != self.numel() {
             return Err(Error::Invalid("reshape changes element count"));
@@ -218,7 +222,7 @@ impl<const R: usize, S: Copy> View<R, S> {
                 }
             }
         }
-        Ok(View {
+        Ok(TensorView {
             data: self.data,
             shape,
             strides,
@@ -242,19 +246,85 @@ impl<const R: usize, S: Copy> View<R, S> {
     }
 
     /// Borrow `len` consecutive positions starting at `start` along `axis`.
-    pub fn narrow(mut self, axis: usize, start: usize, len: usize) -> Result<Self> {
-        if axis >= R || start > self.shape[axis] || len > self.shape[axis] - start {
-            return Err(Error::Invalid("narrow outside tensor shape"));
+    pub fn narrow(self, axis: usize, start: usize, len: usize) -> Result<Self> {
+        self.slice(axis, start, len, 1)
+    }
+
+    /// Take `len` positions starting at `start` with a nonzero signed step.
+    pub fn slice(mut self, axis: usize, start: usize, len: usize, step: isize) -> Result<Self> {
+        if axis >= R || step == 0 || start > self.shape[axis] {
+            return Err(Error::Invalid("invalid slice axis, start or step"));
+        }
+        if len != 0 {
+            let span = (len - 1).checked_mul(step.unsigned_abs());
+            let end = span.and_then(|span| {
+                if step < 0 {
+                    start.checked_sub(span)
+                } else {
+                    start.checked_add(span)
+                }
+            });
+            if start >= self.shape[axis] || end.is_none_or(|end| end >= self.shape[axis]) {
+                return Err(Error::Invalid("slice outside tensor shape"));
+            }
         }
         self.shape[axis] = len;
         if !self.shape.contains(&0) {
             self.offset = at(self.offset, self.strides[axis], start);
+            if len > 1 {
+                self.strides[axis] = self.strides[axis]
+                    .checked_mul(step)
+                    .ok_or(Error::Invalid("slice stride overflow"))?;
+            }
         }
         Ok(self)
     }
 
+    /// Keep the other axes in order and append the diagonal of `(a,b)` as the
+    /// last axis. A positive offset starts farther along `b`.
+    pub fn diagonal<const N: usize>(
+        self,
+        a: usize,
+        b: usize,
+        offset: isize,
+    ) -> Result<TensorView<N, S>> {
+        if a >= R || b >= R || a == b || N != R - 1 {
+            return Err(Error::Invalid("invalid diagonal axes or rank"));
+        }
+        let (row, col) = if offset < 0 {
+            (offset.unsigned_abs(), 0)
+        } else {
+            (0, offset as usize)
+        };
+        let len = self.shape[a]
+            .saturating_sub(row)
+            .min(self.shape[b].saturating_sub(col));
+        let axes = (0..R).filter(|&axis| axis != a && axis != b);
+        let mut shape = [len; N];
+        let mut strides = [0; N];
+        for (i, axis) in axes.enumerate() {
+            shape[i] = self.shape[axis];
+            strides[i] = self.strides[axis];
+        }
+        let mut origin = self.offset;
+        if !shape.contains(&0) {
+            origin = at(at(origin, self.strides[a], row), self.strides[b], col);
+            if len > 1 {
+                strides[N - 1] = self.strides[a]
+                    .checked_add(self.strides[b])
+                    .ok_or(Error::Invalid("diagonal stride overflow"))?;
+            }
+        }
+        Ok(TensorView {
+            data: self.data,
+            shape,
+            strides,
+            offset: origin,
+        })
+    }
+
     /// Align trailing axes and repeat singleton or missing leading axes without copying.
-    pub fn broadcast_to<const N: usize>(self, shape: [usize; N]) -> Result<View<N, S>> {
+    pub fn broadcast_to<const N: usize>(self, shape: [usize; N]) -> Result<TensorView<N, S>> {
         let leading = N
             .checked_sub(R)
             .ok_or(Error::Invalid("broadcast cannot remove axes"))?;
@@ -267,7 +337,7 @@ impl<const R: usize, S: Copy> View<R, S> {
                 return Err(Error::Invalid("incompatible broadcast shape"));
             }
         }
-        Ok(View {
+        Ok(TensorView {
             data: self.data,
             shape,
             strides,
@@ -282,11 +352,11 @@ impl<const R: usize, T: Copy> Tensor<'_, R, T> {
         self.map_into(out, |x| x)
     }
 
-    fn map_into<'out>(
+    pub(crate) fn map_into<'out, U>(
         &self,
-        out: &'out mut [T],
-        op: impl Fn(T) -> T,
-    ) -> Result<Tensor<'out, R, T>> {
+        out: &'out mut [U],
+        op: impl Fn(T) -> U,
+    ) -> Result<Tensor<'out, R, U>> {
         let active = output_prefix(out, &self.shape)?;
         let mut index = [0; R];
         for y in active.iter_mut() {
@@ -577,7 +647,7 @@ impl<const R: usize> Tensor<'_, R, bool> {
     }
 }
 
-impl<S> View<2, S> {
+impl<S> TensorView<2, S> {
     /// Swap the axes without copying the underlying slice.
     pub fn transpose(mut self) -> Self {
         self.shape.swap(0, 1);
