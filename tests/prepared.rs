@@ -547,7 +547,7 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
             }
         }
         let mut weights = vec![0; 128 * 32];
-        for (c, row) in weights.chunks_exact_mut(32).enumerate() {
+        for (c, row) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             row[c % 32] = 0x3f80;
             row[(c + 1) % 32] = (0x3f80 + ((c / 32) << 7)) as u16;
         }
@@ -564,7 +564,7 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
                 }
             })?;
             let y = plan.run_into(x.bind(&rows), &mut output)?;
-            for (r, row) in y.as_flat().chunks_exact(128).enumerate() {
+            for (r, row) in y.as_flat().as_chunks::<128>().0.iter().enumerate() {
                 for (c, &v) in row.iter().enumerate() {
                     let expected =
                         value(r, c % 32) + (1 << (c / 32)) as f32 * value(r, (c + 1) % 32);
