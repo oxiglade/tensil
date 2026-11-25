@@ -67,6 +67,12 @@ unsafe extern "C" {
     fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
     fn tensil_metal_index_drop(plan: *mut c_void);
+    fn tensil_metal_bank_prepare(
+        spec: *const crate::rows::BankSpec,
+        weights: *mut c_void,
+        scales: *mut c_void,
+    ) -> *mut c_void;
+    fn tensil_metal_bank_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
         b2: *const f32,
@@ -410,6 +416,7 @@ pub(super) enum Stage {
     Point(PointPlan),
     Scan(ScanPlan),
     Index(IndexPlan),
+    Indexed(BankPlan),
 }
 
 pub(super) struct PointPlan(NonNull<c_void>);
@@ -486,6 +493,74 @@ impl Drop for IndexPlan {
     }
 }
 
+pub(super) struct BankPlan(NonNull<c_void>);
+
+impl BankPlan {
+    pub(super) fn new(weights: &[Linear], spec: crate::rows::BankSpec) -> Result<Self> {
+        if weights.is_empty() || weights.len() != spec.experts as usize {
+            return Err(Error::Invalid("invalid Metal weight bank size"));
+        }
+        let mx = matches!(weights[0].0.as_ref(), Weights::Mx(_));
+        let parts = weights
+            .iter()
+            .map(|w| {
+                if w.widths() != (spec.inputs as usize, spec.outputs as usize) {
+                    return Err(Error::Invalid("invalid Metal weight bank dimensions"));
+                }
+                match w.0.as_ref() {
+                    Weights::Dense { data, .. } if !mx => {
+                        let bytes = unsafe {
+                            slice::from_raw_parts(
+                                data.as_ptr().cast(),
+                                size_of_val(data.as_slice()),
+                            )
+                        };
+                        Ok((bytes, &[][..]))
+                    }
+                    Weights::Mx(w) if mx => {
+                        if !w.0.scales.iter().all(|s| (2..=252).contains(s)) {
+                            return Err(Error::Unsupported(
+                                "Metal requires MXFP4 scales in 2..=252",
+                            ));
+                        }
+                        Ok((w.0.codes.as_slice(), w.0.scales.as_slice()))
+                    }
+                    _ => Err(Error::Unsupported(
+                        "Metal weight bank requires homogeneous FP32 or MXFP4",
+                    )),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (weight_len, scale_len) = (parts[0].0.len(), parts[0].1.len());
+        let bytes = weight_len
+            .checked_mul(parts.len())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(Error::Invalid("Metal weight bank too large"))?;
+        let mut packed = Buffer::<u8>::new(bytes)?;
+        let mut scales = mx
+            .then(|| Buffer::<u8>::new(scale_len * parts.len()))
+            .transpose()?;
+        for (i, (data, scale)) in parts.into_iter().enumerate() {
+            packed.as_mut_slice()[i * weight_len..][..weight_len].copy_from_slice(data);
+            if let Some(scales) = &mut scales {
+                scales.as_mut_slice()[i * scale_len..][..scale_len].copy_from_slice(scale);
+            }
+        }
+        let scales = scales
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.handle().as_ptr());
+        NonNull::new(unsafe { tensil_metal_bank_prepare(&spec, packed.handle().as_ptr(), scales) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal indexed projection"))
+    }
+}
+
+impl Drop for BankPlan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_bank_drop(self.0.as_ptr()) }
+    }
+}
+
 pub(super) struct Batch {
     descriptors: Vec<StageDesc>,
     _stages: Vec<(Stage, u32, u32)>,
@@ -507,6 +582,7 @@ impl Batch {
                     Stage::Point(plan) => (plan.0, 2, 0),
                     Stage::Scan(plan) => (plan.0, 3, 0),
                     Stage::Index(plan) => (plan.0, 4, 0),
+                    Stage::Indexed(plan) => (plan.0, 5, 0),
                 };
                 StageDesc {
                     plan,
@@ -526,6 +602,7 @@ impl Batch {
     // SAFETY: Every index must name a live buffer of the required format and size.
     // Args are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
     // Op 14 requires proven in-range indices.
+    // Indexed projections require an error word when checked and proven in-range IDs otherwise.
     // Copy counts must be nonzero and fit u32.
     pub(super) unsafe fn run(
         &self,

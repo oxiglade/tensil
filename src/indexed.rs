@@ -1,8 +1,9 @@
 use crate::{tensor::output_prefix, Error, Linear, Result, Tensor};
+use std::sync::Arc;
 
-/// Equal-shaped host projections selected by a per-token, per-route index.
+/// Equal-shaped projections selected by a per-token, per-route index.
 pub struct IndexedLinear {
-    weights: Vec<Linear>,
+    pub(crate) weights: Arc<[Linear]>,
     row: Vec<f32>,
     outputs: usize,
 }
@@ -18,7 +19,7 @@ impl IndexedLinear {
             return Err(Error::Invalid("projection bank shapes differ"));
         }
         Ok(Self {
-            weights,
+            weights: weights.into(),
             row: vec![0.; inputs],
             outputs,
         })

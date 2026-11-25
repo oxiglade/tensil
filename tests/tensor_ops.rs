@@ -178,7 +178,12 @@ fn materializations(device: tensil::Device) -> Result<(), Error> {
 fn prepared_materializations() -> Result<(), Error> {
     materializations(tensil::Device::Scalar)?;
     #[cfg(tensil_metal)]
-    materializations(tensil::Device::Metal)?;
+    {
+        assert!(tensil::Device::Metal
+            .reserve_io::<u8>(isize::MAX as usize)
+            .is_err());
+        materializations(tensil::Device::Metal)?;
+    }
     Ok(())
 }
 
@@ -966,6 +971,125 @@ fn prepared_row_pair() -> Result<(), Error> {
 #[ignore = "requires a physical CUDA device"]
 fn cuda_row_pair() -> Result<(), Error> {
     row_pair(tensil::Device::Cuda)
+}
+
+fn row_bank(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{IndexedLinear, Input, Linear, MxFp4, RowProgram};
+    let mut ws = device.workspace()?;
+    let dense = IndexedLinear::prepare(vec![
+        Linear::from_rows(vec![[2., 1.], [1., -1.]])?,
+        Linear::from_rows(vec![[1., -2.], [3., 1.]])?,
+    ])?;
+    let xslot = Input::matrix(1..=2, 2)?;
+    let ids = Input::matrix(1..=1, 3)?;
+    let xrow = RowProgram::new(&xslot)?;
+    let up = xrow.indexed_project(&dense, &ids)?;
+    let down = up.indexed_project(&dense, &ids)?;
+    let plan = up.prepare_pair(&down, &mut ws, 0)?;
+    let mut x = device.reserve_io(4)?;
+    let mut j = device.reserve_io(3)?;
+    let mut a = device.reserve_io(12)?;
+    let mut b = device.reserve_io(12)?;
+    x.fill(4, |i| [2., -1., -3., 4.][i])?;
+    let before = ALLOCS.get();
+    for bad in [false, true, false] {
+        j.fill(3, |i| [1u32, 0, if bad { 2 } else { 1 }][i])?;
+        let result = plan.run_bound_into(
+            &mut ws,
+            [ids.bind_arg(&j), xslot.bind_arg(&x)],
+            &mut a,
+            &mut b,
+        );
+        if bad {
+            assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
+            assert!(a.read()?.is_empty() && b.read()?.is_empty());
+        } else {
+            result?;
+            assert_eq!(
+                a.read()?,
+                &[4., 5., 3., 3., 4., 5., -11., -5., -2., -7., -11., -5.]
+            );
+            assert_eq!(
+                b.read()?,
+                &[-6., 17., 9., 0., -6., 17., -1., -38., -11., 5., -1., -38.]
+            );
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+
+    let packed = |byte, scale| {
+        let mut codes = vec![0; 32];
+        codes[0] = 0x02;
+        codes[31] = byte;
+        MxFp4::from_parts([1, 64], codes, vec![127, scale]).map(Linear::from)
+    };
+    let mx = IndexedLinear::prepare(vec![packed(0x21, 128)?, packed(0x4a, 126)?])?;
+    let hslot = Input::matrix(1..=2, 128)?;
+    let routes = xrow.argsort(true);
+    let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
+    let pair = routes.prepare_pair(&h, &mut ws, 0)?;
+    let mut hidden = device.reserve_io(256)?;
+    let mut order = device.reserve_io(4)?;
+    hidden.fill(256, |i| match i % 64 {
+        0 => (i / 64 + 1) as f32,
+        62 => 4.,
+        63 => 3.,
+        _ => 0.,
+    })?;
+    let before = ALLOCS.get();
+    pair.run_bound_into(
+        &mut ws,
+        [hslot.bind_arg(&hidden), xslot.bind_arg(&x)],
+        &mut order,
+        &mut b,
+    )?;
+    assert_eq!(order.read()?, &[0, 1, 1, 0]);
+    assert_eq!(b.read()?, &[11., 3., 4., 14.]);
+    assert_eq!(ALLOCS.get(), before);
+
+    let columns = Input::matrix(1..=1, 2)?;
+    let routes = xrow.take_along(&columns)?.argsort(true);
+    let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
+    let pair = routes.prepare_pair(&h, &mut ws, usize::MAX)?;
+    let before = ALLOCS.get();
+    for first in [2, 1] {
+        j.fill(2, |i| [first, 0][i])?;
+        let result = pair.run_bound_into(
+            &mut ws,
+            [
+                columns.bind_arg(&j),
+                xslot.bind_arg(&x),
+                hslot.bind_arg(&hidden),
+            ],
+            &mut order,
+            &mut b,
+        );
+        if first == 2 {
+            assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
+            assert!(order.read()?.is_empty() && b.read()?.is_empty());
+        } else {
+            result?;
+            assert_eq!(order.read()?, &[1, 0, 0, 1]);
+            assert_eq!(b.read()?, &[2., 12., 13., 5.]);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_row_bank() -> Result<(), Error> {
+    row_bank(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_bank(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_bank() -> Result<(), Error> {
+    row_bank(tensil::Device::Cuda)
 }
 
 fn row_selection(device: tensil::Device) -> Result<(), Error> {

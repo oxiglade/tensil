@@ -5,9 +5,11 @@ use crate::{
 };
 use std::marker::PhantomData;
 use std::sync::Arc;
+mod bank;
 mod graph;
 mod index;
 use crate::reduce::Reduction;
+pub(crate) use bank::BankSpec;
 use graph::{Step, Value};
 pub(crate) use index::IndexSpec;
 pub use index::Scatter;
@@ -65,6 +67,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 enum Stage {
     Copy(CopyRow),
     Project(Linear),
+    Indexed(Arc<[Linear]>, BankSpec),
     Point(Point),
     Scan {
         width: usize,
@@ -431,9 +434,11 @@ impl<const O: usize> PreparedRows<O> {
     ) -> Result<Self> {
         let (steps, scratch) = Value::schedule(outputs, &inputs, limit)?;
         #[cfg(any(tensil_cuda, tensil_metal))]
-        let checked_index = steps
-            .iter()
-            .any(|(s, _, _)| matches!(s, Stage::Index(p) if p.op <= 5));
+        let checked_index = steps.iter().any(|(s, _, _)| match s {
+            Stage::Index(p) => p.op <= 5,
+            Stage::Indexed(_, p) => p.checked != 0,
+            _ => false,
+        });
         #[cfg(any(tensil_cuda, tensil_metal))]
         let max_rows = *inputs[0].0.rows.end();
         let backend = match &ws.0 {
@@ -454,6 +459,9 @@ impl<const O: usize> PreparedRows<O> {
                                     &inputs[0].0.rows,
                                     false,
                                 )?),
+                                Stage::Indexed(w, s) => {
+                                    metal::Stage::Indexed(metal::BankPlan::new(w, *s)?)
+                                }
                                 Stage::Point(p) => {
                                     metal::Stage::Point(metal::PointPlan::new(p.spec())?)
                                 }
@@ -520,6 +528,9 @@ impl<const O: usize> PreparedRows<O> {
                                 }
                                 Stage::Project(w) => {
                                     cuda::BatchStep::Projection(cuda::Plan::new(w)?)
+                                }
+                                Stage::Indexed(w, s) => {
+                                    cuda::BatchStep::Indexed(cuda::BankPlan::new(w, *s)?)
                                 }
                                 Stage::Point(p) => {
                                     cuda::BatchStep::Point(cuda::PointPlan::new(p.spec())?)
@@ -1040,6 +1051,7 @@ impl Stage {
         match self {
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
+            Self::Indexed(_, s) => ((s.routes * s.outputs) as usize, size_of::<f32>()),
             Self::Point(p) => (p.width, p.element_size()),
             Self::Scan { width, .. } => (*width, size_of::<f32>()),
             Self::Argsort(width, _) | Self::Normalize { width, .. } => (*width, 4),
@@ -1067,6 +1079,9 @@ impl Stage {
         match self {
             Self::Copy(c) => (c.scalar)(c.row, input, out),
             Self::Point(p) => p.scalar(input, out, |a| read(a.slot)),
+            Self::Indexed(w, s) => {
+                s.scalar(w, elements(input), elements(read(s.ids)), elements_mut(out))?
+            }
             Self::Reduce(width, op) => op.rows(*width, input, out),
             Self::Argsort(width, desc) => index::argsort(*width, *desc, input, out),
             Self::Index(spec) => spec.scalar(input, out, read)?,

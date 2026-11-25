@@ -164,6 +164,8 @@ impl Value {
             } else if let Stage::Index(spec) = &mut stage {
                 spec.b = b;
                 spec.c = c;
+            } else if let Stage::Indexed(_, spec) = &mut stage {
+                spec.ids = b;
             }
             steps.push((stage, src, dst));
             locations.push(dst);

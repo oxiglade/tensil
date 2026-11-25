@@ -10,10 +10,12 @@ cuda_api! {
     download_async = "cuMemcpyDtoHAsync_v2"(Handle, DevPtr, usize, Handle);
 }
 
+mod bank;
 mod index;
 mod pointwise;
 mod scan;
 mod storage;
+pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
@@ -139,6 +141,7 @@ pub(super) enum BatchStep {
     Point(PointPlan),
     Scan(ScanPlan),
     Index(IndexPlan),
+    Indexed(BankPlan),
 }
 
 pub(super) fn run_batch(
@@ -153,6 +156,7 @@ pub(super) fn run_batch(
     if steps.is_empty() {
         return Err(Error::Invalid("empty CUDA batch"));
     }
+    let status_ptr = status.map_or(0, |s| s.device.ptr);
     let _current = ws.context.push()?;
     let result = (|| {
         if let Some(status) = status {
@@ -221,14 +225,12 @@ pub(super) fn run_batch(
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
-                    BatchStep::Index(plan) => plan.enqueue(
-                        ws,
-                        src,
-                        dst,
-                        rows,
-                        resolve,
-                        status.map_or(0, |s| s.device.ptr),
-                    )?,
+                    BatchStep::Index(plan) => {
+                        plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?
+                    }
+                    BatchStep::Indexed(plan) => {
+                        plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?
+                    }
                 }
             }
         }
