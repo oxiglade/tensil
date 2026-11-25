@@ -25,6 +25,19 @@ pub enum Comparison {
     GreaterEqual,
 }
 
+impl Comparison {
+    pub(crate) fn apply(self, a: f32, b: f32) -> bool {
+        match self {
+            Self::Equal => a == b,
+            Self::NotEqual => a != b,
+            Self::Less => a < b,
+            Self::LessEqual => a <= b,
+            Self::Greater => a > b,
+            Self::GreaterEqual => a >= b,
+        }
+    }
+}
+
 fn elements(shape: &[usize]) -> Result<usize> {
     if shape.contains(&0) {
         return Ok(0);
@@ -491,14 +504,7 @@ impl<'a, const R: usize> Tensor<'a, R> {
         comparison: Comparison,
         out: &'out mut [bool],
     ) -> Result<Tensor<'out, R, bool>> {
-        self.zip_into(rhs, out, |x, y| match comparison {
-            Comparison::Equal => x == y,
-            Comparison::NotEqual => x != y,
-            Comparison::Less => x < y,
-            Comparison::LessEqual => x <= y,
-            Comparison::Greater => x > y,
-            Comparison::GreaterEqual => x >= y,
-        })
+        self.zip_into(rhs, out, |x, y| comparison.apply(x, y))
     }
 
     fn zip_into<'out, U: Copy>(
