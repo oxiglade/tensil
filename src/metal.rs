@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
         plan: *mut c_void,
+        workspace: *mut c_void,
         x: *mut c_void,
         r: *mut c_void,
         out: *mut c_void,
@@ -55,6 +56,7 @@ unsafe extern "C" {
         up: *mut c_void,
         down: *mut c_void,
         steps: *mut c_void,
+        workspace: *mut c_void,
         x: *mut c_void,
         out: *mut c_void,
         n: u32,
@@ -115,8 +117,10 @@ impl Drop for Workspace {
 }
 
 pub(super) struct CopyPlan(NonNull<c_void>);
-// SAFETY: The plan owns immutable GPU metadata; no in-flight command outlives a run.
+// SAFETY: Runs share only the immutable layout and pipeline. Each run borrows its
+// workspace and output exclusively and waits before releasing its borrows.
 unsafe impl Send for CopyPlan {}
+unsafe impl Sync for CopyPlan {}
 
 impl CopyPlan {
     pub(super) fn new<const R: usize>(
@@ -249,6 +253,7 @@ impl Plan {
     }
     pub(super) fn run(
         &mut self,
+        ws: &mut Workspace,
         x: &Buffer,
         r: Option<&Buffer>,
         out: &mut Buffer,
@@ -257,6 +262,7 @@ impl Plan {
         let done = unsafe {
             tensil_metal_run(
                 self.0.as_ptr(),
+                ws.0.as_ptr(),
                 x.handle.as_ptr(),
                 r.map_or(std::ptr::null_mut(), |r| r.handle.as_ptr()),
                 out.handle.as_ptr(),
@@ -308,12 +314,19 @@ impl Expert {
         .ok_or(Error::Device("could not prepare Metal expert"))?;
         Ok(Self { up, down, steps })
     }
-    pub(super) fn run(&mut self, x: &Buffer, out: &mut Buffer, n: u32) -> Result<()> {
+    pub(super) fn run(
+        &mut self,
+        ws: &mut Workspace,
+        x: &Buffer,
+        out: &mut Buffer,
+        n: u32,
+    ) -> Result<()> {
         let done = unsafe {
             tensil_metal_run_expert(
                 self.up.0.as_ptr(),
                 self.down.0.as_ptr(),
                 self.steps.as_ptr(),
+                ws.0.as_ptr(),
                 x.handle.as_ptr(),
                 out.handle.as_ptr(),
                 n,

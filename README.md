@@ -28,6 +28,8 @@ assert_eq!(output.read()?, &[0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
 
 A completed output can be another plan’s input without a `read()`. On Metal the host borrows the same shared bytes. On discrete CUDA the first host read of a device-written output uses staging reserved with that I/O buffer. Calling `fill` replaces the active prefix and does not fetch the previous contents.
 
+Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
+
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
@@ -106,7 +108,7 @@ On eligible shapes, raw FP32 uses the tile from 1 active row and raw MXFP4 from 
 
 ## CUDA buffers keep a host mirror
 
-The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Each buffer owns pinned host memory and device memory. `run_into` downloads the active output before returning, so `Rows::as_flat()` remains infallible. Chaining uses the device copy directly. Filling rows on the host invalidates the device copy; a later binding uploads any prefix elements that are no longer current.
+The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. `Block::run_into` downloads its active output so `Rows::as_flat()` remains infallible. `ProjectionPlan::run_into` leaves its output on the device until `read()`. Host fills invalidate the device copy.
 
 CUDA keeps the packed codes and scales on the device and decodes weights during the dot product. For signed INT4 it loads each byte once, accumulating the low nibble before the high nibble and skipping the padding on odd-width rows. An NVFP4 plan also stores a 512-byte table of block scales multiplied by the tensor scale. Neither path expands the matrix into FP32 weights.
 

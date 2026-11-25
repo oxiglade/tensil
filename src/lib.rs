@@ -24,6 +24,7 @@ pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
+use storage::{Memory, Queue};
 pub use tensor::{dot, Comparison, Layout, Tensor};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
@@ -100,7 +101,25 @@ impl Input {
         Ok(len)
     }
     pub fn bind<'a>(&'a self, rows: &Rows<'a>) -> Binding<'a> {
-        Binding(self, *rows)
+        Binding {
+            slot: self,
+            buffer: &rows.buffer.storage,
+            width: rows.buffer.width,
+            n: rows.n,
+        }
+    }
+
+    /// Bind the filled prefix as whole rows of this input's width.
+    pub fn bind_io<'a>(&'a self, buffer: &'a IoBuffer<f32>) -> Result<Binding<'a>> {
+        if !buffer.active.is_multiple_of(self.width) {
+            return Err(Error::Invalid("partial input row"));
+        }
+        Ok(Binding {
+            slot: self,
+            buffer,
+            width: self.width,
+            n: buffer.active / self.width,
+        })
     }
 }
 
@@ -280,15 +299,26 @@ impl Device {
             }
         };
         Ok(Block {
-            device: self,
-            x: x.clone(),
-            residual: None,
-            output,
-            kernel,
+            workspace: self.workspace()?,
+            plan: ProjectionPlan {
+                device: self,
+                x: x.clone(),
+                residual: None,
+                output,
+                kernel,
+            },
         })
     }
 
     pub fn prepare(self, expr: impl Into<Expression>) -> Result<Block> {
+        Ok(Block {
+            plan: self.prepare_projection(expr)?,
+            workspace: self.workspace()?,
+        })
+    }
+
+    /// Prepare a projection without reserving a queue. Supply a workspace at run time.
+    pub fn prepare_projection(self, expr: impl Into<Expression>) -> Result<ProjectionPlan> {
         let Expression(p, r) = expr.into();
         let output = Input::like(&p);
         let Projection(layer, x) = p;
@@ -307,7 +337,7 @@ impl Device {
             #[cfg(tensil_cuda)]
             Self::Cuda => Kernel::Cuda(cuda::Plan::new(&layer)?),
         };
-        Ok(Block {
+        Ok(ProjectionPlan {
             device: self,
             x,
             residual: r,
@@ -316,30 +346,15 @@ impl Device {
         })
     }
     pub fn buffer_for(self, spec: &Input) -> Result<Buffer> {
-        let len = spec.elements()?;
-        let storage = match self {
-            Self::Scalar => Storage::Scalar(vec![0.; len].into_boxed_slice()),
-            #[cfg(tensil_metal)]
-            Self::Metal => Storage::Metal(metal::Buffer::new(len)?),
-            #[cfg(tensil_cuda)]
-            Self::Cuda => Storage::Cuda(cuda::Buffer::new(len)?),
-        };
         Ok(Buffer {
-            storage,
+            storage: self.reserve_io(spec.elements()?)?,
             width: spec.width,
             cap: *spec.rows.end(),
         })
     }
 }
-enum Storage {
-    Scalar(Box<[f32]>),
-    #[cfg(tensil_metal)]
-    Metal(metal::Buffer),
-    #[cfg(tensil_cuda)]
-    Cuda(cuda::Buffer),
-}
 pub struct Buffer {
-    storage: Storage,
+    storage: IoBuffer<f32>,
     width: usize,
     cap: usize,
 }
@@ -367,19 +382,14 @@ impl Buffer {
         mut f: impl FnMut(usize, &mut [f32]),
     ) -> Result<Rows<'_>> {
         self.check_capacity(range.end)?;
-        let data: &mut [f32] = match &mut self.storage {
-            Storage::Scalar(s) => s.as_mut(),
-            #[cfg(tensil_metal)]
-            Storage::Metal(b) => b.as_mut_slice(),
-            #[cfg(tensil_cuda)]
-            Storage::Cuda(b) => b.as_mut_slice(),
-        };
+        let data = self.storage.host_mut();
         for (i, row) in data[..range.end * self.width]
             .chunks_exact_mut(self.width)
             .enumerate()
         {
             f(i, row);
         }
+        self.storage.active = range.end * self.width;
         Ok(Rows {
             buffer: self,
             n: range.end,
@@ -399,14 +409,7 @@ impl<'a> Rows<'a> {
         self.n == 0
     }
     pub fn as_flat(&self) -> &'a [f32] {
-        let data: &[f32] = match &self.buffer.storage {
-            Storage::Scalar(s) => s.as_ref(),
-            #[cfg(tensil_metal)]
-            Storage::Metal(b) => b.as_slice(),
-            #[cfg(tensil_cuda)]
-            Storage::Cuda(b) => b.as_slice(),
-        };
-        &data[..self.n * self.buffer.width]
+        &self.buffer.storage.host()[..self.n * self.buffer.width]
     }
     /// Borrow the active rows for eager CPU arithmetic, including completed device output.
     pub fn as_tensor(&self) -> Tensor<'a> {
@@ -416,7 +419,13 @@ impl<'a> Rows<'a> {
         self.as_flat().chunks_exact(self.buffer.width)
     }
 }
-pub struct Binding<'a>(&'a Input, Rows<'a>);
+#[derive(Clone, Copy)]
+pub struct Binding<'a> {
+    slot: &'a Input,
+    buffer: &'a IoBuffer<f32>,
+    width: usize,
+    n: usize,
+}
 impl<'a> From<Binding<'a>> for [Binding<'a>; 1] {
     fn from(b: Binding<'a>) -> Self {
         [b]
@@ -455,6 +464,11 @@ impl ScalarExpert {
     }
 }
 pub struct Block {
+    workspace: Workspace,
+    plan: ProjectionPlan,
+}
+
+pub struct ProjectionPlan {
     x: Input,
     residual: Option<Input>,
     output: Input,
@@ -463,16 +477,42 @@ pub struct Block {
 }
 impl Block {
     pub fn output_buffer(&self) -> Result<Buffer> {
-        self.device.buffer_for(&self.output)
+        self.plan.device.buffer_for(&self.plan.output)
     }
     pub fn run_into<'out, 'b, const N: usize>(
         &mut self,
         bindings: impl Into<[Binding<'b>; N]>,
         out: &'out mut Buffer,
     ) -> Result<Rows<'out>> {
+        if out.width != self.plan.output.width {
+            return Err(Error::Invalid("output width"));
+        }
+        self.plan
+            .run_into(&mut self.workspace, bindings, &mut out.storage)?;
+        if let Err(e) = out.storage.read() {
+            out.storage.active = 0;
+            return Err(e);
+        }
+        Ok(Rows {
+            n: out.storage.active / out.width,
+            buffer: out,
+        })
+    }
+}
+
+impl ProjectionPlan {
+    /// Write whole rows into a resident output; no host read is implied. Capacity
+    /// errors count rows. All input and output buffers must match the workspace.
+    pub fn run_into<'b, const N: usize>(
+        &mut self,
+        ws: &mut Workspace,
+        bindings: impl Into<[Binding<'b>; N]>,
+        out: &mut IoBuffer<f32>,
+    ) -> Result<()> {
         let mut x = None;
         let mut r = None;
-        for Binding(slot, rows) in bindings.into() {
+        for rows in bindings.into() {
+            let slot = rows.slot;
             let target = if slot.id == self.x.id {
                 &mut x
             } else if self.residual.as_ref().is_some_and(|s| slot.id == s.id) {
@@ -483,7 +523,7 @@ impl Block {
             if target.replace(rows).is_some() {
                 return Err(Error::Invalid("duplicate input"));
             }
-            if slot.width != rows.buffer.width {
+            if slot.width != rows.width {
                 return Err(Error::Invalid("input width"));
             }
         }
@@ -502,9 +542,6 @@ impl Block {
         if r.is_some_and(|r| r.n != n) {
             return Err(Error::Invalid("input and residual row counts differ"));
         }
-        if out.width != self.output.width {
-            return Err(Error::Invalid("output width"));
-        }
         if !self.x.rows.contains(&n) {
             return Err(Error::Rows {
                 rows: n,
@@ -512,73 +549,119 @@ impl Block {
                 max: *self.x.rows.end(),
             });
         }
-        let capacity = out.check_capacity(n);
+        let width = self.output.width;
+        let available = out.capacity / width;
+        let capacity = if n > available {
+            Err(Error::Capacity {
+                needed: n,
+                available,
+            })
+        } else {
+            Ok(())
+        };
         match (
             &mut self.kernel,
-            &x.buffer.storage,
-            r.map(|r| &r.buffer.storage),
-            &mut out.storage,
+            &mut ws.0,
+            &x.buffer.memory,
+            r.map(|r| &r.buffer.memory),
+            &mut out.memory,
         ) {
-            (Kernel::Scalar(layer), Storage::Scalar(xs), residual, Storage::Scalar(dst)) => {
+            (
+                Kernel::Scalar(layer),
+                Queue::Scalar,
+                Memory::Scalar(xs),
+                residual,
+                Memory::Scalar(dst),
+            ) => {
                 let rs = match residual {
-                    Some(Storage::Scalar(rs)) => Some(rs),
+                    Some(Memory::Scalar(rs)) => Some(rs),
                     None => None,
                     #[cfg(any(tensil_metal, tensil_cuda))]
                     _ => return Err(Error::Invalid("device mismatch")),
                 };
                 capacity?;
                 for (i, (input, y)) in xs
-                    .chunks_exact(x.buffer.width)
-                    .zip(dst.chunks_exact_mut(out.width))
+                    .chunks_exact(x.width)
+                    .zip(dst.chunks_exact_mut(width))
                     .take(n)
                     .enumerate()
                 {
                     layer.project(input, y);
                     if let Some(rs) = rs {
-                        for (v, skip) in y.iter_mut().zip(&rs[i * out.width..]) {
+                        for (v, skip) in y.iter_mut().zip(&rs[i * width..]) {
                             *v = (*v + skip).max(0.);
                         }
                     }
                 }
             }
-            (Kernel::ScalarExpert(plan), Storage::Scalar(xs), _, Storage::Scalar(dst)) => {
+            (
+                Kernel::ScalarExpert(plan),
+                Queue::Scalar,
+                Memory::Scalar(xs),
+                _,
+                Memory::Scalar(dst),
+            ) => {
                 capacity?;
                 for (input, y) in xs
-                    .chunks_exact(x.buffer.width)
-                    .zip(dst.chunks_exact_mut(out.width))
+                    .chunks_exact(x.width)
+                    .zip(dst.chunks_exact_mut(width))
                     .take(n)
                 {
                     plan.project(input, y);
                 }
             }
             #[cfg(tensil_metal)]
-            (Kernel::MetalExpert(plan), Storage::Metal(x), None, Storage::Metal(out)) => {
+            (
+                Kernel::MetalExpert(plan),
+                Queue::Metal(ws),
+                Memory::Metal(x),
+                None,
+                Memory::Metal(dst),
+            ) => {
                 capacity?;
-                plan.run(x, out, n as u32)?;
+                out.active = 0;
+                plan.run(ws, x, dst, n as u32)?;
             }
             #[cfg(tensil_metal)]
-            (Kernel::Metal(plan), Storage::Metal(x), residual, Storage::Metal(out)) => {
+            (
+                Kernel::Metal(plan),
+                Queue::Metal(ws),
+                Memory::Metal(x),
+                residual,
+                Memory::Metal(dst),
+            ) => {
                 let r = match residual {
                     None => None,
-                    Some(Storage::Metal(r)) => Some(r),
+                    Some(Memory::Metal(r)) => Some(r),
                     _ => return Err(Error::Invalid("device mismatch")),
                 };
                 capacity?;
-                plan.run(x, r, out, n as u32)?;
+                out.active = 0;
+                plan.run(ws, x, r, dst, n as u32)?;
             }
             #[cfg(tensil_cuda)]
-            (Kernel::Cuda(plan), Storage::Cuda(x), residual, Storage::Cuda(out)) => {
-                let r = match residual {
-                    None => None,
-                    Some(Storage::Cuda(r)) => Some(r),
-                    _ => return Err(Error::Invalid("device mismatch")),
-                };
+            (
+                Kernel::Cuda(plan),
+                Queue::Cuda(ws),
+                Memory::Cuda { .. },
+                None | Some(Memory::Cuda { .. }),
+                Memory::Cuda {
+                    allocation,
+                    current,
+                    ..
+                },
+            ) => {
                 capacity?;
-                plan.run(x, r, out, n)?;
+                let x = x.buffer.cuda_input(n * x.width)?;
+                let r = r.map(|r| r.buffer.cuda_input(n * r.width)).transpose()?;
+                out.active = 0;
+                plan.run(ws, x, r, allocation, n)?;
+                current.set(storage::Current::Device);
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => return Err(Error::Invalid("device mismatch")),
         }
-        Ok(Rows { buffer: out, n })
+        out.active = n * width;
+        Ok(())
     }
 }

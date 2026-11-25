@@ -238,7 +238,6 @@ kernel void project_tile(device const float4 *x [[buffer(0)]],
 )";
 
 struct ResidualPlan {
-    id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> project;
     id<MTLComputePipelineState> vec;
     id<MTLComputePipelineState> tile;
@@ -373,7 +372,7 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
 
 extern "C" bool tensil_metal_copy_run(void *plan, void *workspace, void *input, void *output, uint32_t n) {
     @autoreleasepool {
-        auto p = static_cast<CopyPlan *>(plan);
+        auto p = static_cast<const CopyPlan *>(plan);
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
         count(2);
@@ -454,7 +453,6 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
             if (!project) { NSLog(@"%@", err); return nullptr; }
             count(1);
         }
-        auto queue = [device newCommandQueue];
         size_t stride = bits ? (size_t(inputs)*bits+7)/8 : scales ? inputs/2 : size_t(inputs)*(bf16 ? sizeof(uint16_t) : sizeof(float));
         id<MTLBuffer> w;
         if (bits == 4) {
@@ -476,8 +474,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         if (w) count(0);
         if (s) count(0);
         if (table) count(0);
-        if (!queue || !w || (scales && !s) || (nvTable && !table)) return nullptr;
-        return new ResidualPlan{queue, project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols};
+        if (!w || (scales && !s) || (nvTable && !table)) return nullptr;
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols};
     }
 }
 
@@ -573,9 +571,9 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
     @autoreleasepool { delete steps; }
 }
 
-extern "C" bool tensil_metal_run(ResidualPlan *plan, void *x, void *r, void *out, unsigned n) {
+extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        auto cb = [plan->queue commandBuffer];
+        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
@@ -588,9 +586,9 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *x, void *r, void *out
     }
 }
 
-extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *input, void *output, unsigned n) {
+extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        auto cb = [up->queue commandBuffer];
+        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];

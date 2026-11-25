@@ -1,11 +1,12 @@
 use super::{
-    floats, rms_norm_into, Block, Buffer, Device, Input, Linear, Result, Transformer, ALLOCS, EPS,
-    GUARD, K, MAX_TOKENS,
+    floats, rms_norm_into, Device, Input, Linear, Result, Transformer, ALLOCS, EPS, GUARD, K,
+    MAX_TOKENS,
 };
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
+use tensil::{IoBuffer, ProjectionPlan, Workspace};
 
 const VOCAB: usize = 201088;
 
@@ -37,10 +38,11 @@ struct Model {
     vocab: usize,
     layers: Vec<Transformer>,
     norm: Vec<f32>,
-    head: Block,
+    head: ProjectionPlan,
+    workspace: Workspace,
     slot: Input,
-    last: Buffer,
-    scores: Buffer,
+    last: IoBuffer<f32>,
+    scores: IoBuffer<f32>,
     hidden: Vec<f32>,
     next: Vec<f32>,
     context: usize,
@@ -57,7 +59,7 @@ impl Model {
     ) -> Result<Self> {
         let head = bf16(&dir.join("lm_head.bf16"), [vocab, K])?;
         let slot = head.input(1..=1);
-        let plan = device.prepare(&head.forward(&slot))?;
+        let plan = device.prepare_projection(&head.forward(&slot))?;
         drop(head);
         let mut layers = Vec::with_capacity(depth);
         for i in 0..depth {
@@ -79,8 +81,9 @@ impl Model {
             vocab,
             norm: floats(dir, "norm.weight.bin", K)?,
             layers,
-            last: device.buffer_for(&slot)?,
-            scores: plan.output_buffer()?,
+            workspace: device.workspace()?,
+            last: device.reserve_io(K)?,
+            scores: device.reserve_io(vocab)?,
             slot,
             head: plan,
             hidden: vec![0.; cap * K],
@@ -110,19 +113,15 @@ impl Model {
             b.run(&self.hidden[..n * K], &mut self.next[..n * K])?;
             std::mem::swap(&mut self.hidden, &mut self.next);
         }
-        rms_norm_into(
-            &self.hidden[(n - 1) * K..n * K],
-            &self.norm,
-            EPS,
-            &mut self.next[..K],
+        self.last.fill_with(K, |row| {
+            rms_norm_into(&self.hidden[(n - 1) * K..n * K], &self.norm, EPS, row)
+        })?;
+        self.head.run_into(
+            &mut self.workspace,
+            self.slot.bind_io(&self.last)?,
+            &mut self.scores,
         )?;
-        let last = self
-            .last
-            .fill_rows(..1, |_, row| row.copy_from_slice(&self.next[..K]))?;
-        let logits = self
-            .head
-            .run_into(self.slot.bind(&last), &mut self.scores)?;
-        dst[..vocab].copy_from_slice(logits.as_flat());
+        dst[..vocab].copy_from_slice(self.scores.read()?);
         Ok(argmax(&dst[..vocab]) as u32)
     }
 }
