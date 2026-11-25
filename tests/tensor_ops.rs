@@ -1105,6 +1105,40 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(raw.shape(), Some([3, 4]));
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
+    shaped_windows(device)
+}
+
+fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::<3, u16>::new((Dim::dynamic(1..=3)?, Dim::dynamic(1..=5)?, 4))?;
+    let x = Tensor::input(&slot);
+    for (axis, start, len) in [
+        (1, 0, 2),
+        (0, 1, 1),
+        (2, usize::MAX, 1),
+        (3, 0, 1),
+        (2, 1, 0),
+    ] {
+        assert!(x.narrow(axis, start, len).is_err());
+    }
+    assert!(x.tail(1, 2).is_err());
+    let mut outputs = Outputs::new();
+    let mid = outputs.request(&x.tail(1, 1)?.narrow(2, 1, 2)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut out = mid.reserve(device)?;
+    let before = ALLOCS.get();
+    for (b, t) in [(2, 3), (1, 5), (1, 2), (3, 1)] {
+        input.fill([b, t, 4], |i| (100 * t + i) as u16)?;
+        plan.run(&mut ws, [slot.bind(&input)], [mid.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([b, 1, 2]));
+        for (j, row) in out.read()?.as_chunks::<2>().0.iter().enumerate() {
+            let base = (100 * t + (j * t + t - 1) * 4) as u16;
+            assert_eq!(*row, [base + 1, base + 2]);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 

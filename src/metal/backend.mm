@@ -610,7 +610,7 @@ kernel void append_f32(device const uint *src [[buffer(0)]], device uint *dst [[
 kernel void copy_view(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                       constant RunSize &s [[buffer(2)]], constant uint &bytes [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
-    ulong offset = 0;
+    ulong offset = s.width;
     uint rest = i;
     for (uint axis = s.rank; axis > 0; --axis) {
         uint extent = s.shape[axis-1];

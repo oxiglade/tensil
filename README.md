@@ -19,6 +19,8 @@ assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 
 Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum` keeps the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen MLP](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
 
+`x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
+
 `IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
 
 A prepared plan is immutable and shareable. `run` borrows a workspace exclusively and returns after computation completes. Host accessors never wait for unfinished computation. On a discrete device the first `read` or `view` can still block on a download, and `write_rows` can synchronize an upload. The number of runs counts caller-visible computation waits, not internal command buffers.
