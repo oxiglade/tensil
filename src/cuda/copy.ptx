@@ -8,12 +8,17 @@
     .param .u64 metadata,
     .param .u64 offset,
     .param .u32 rank,
-    .param .u32 element_bytes,
-    .param .u32 count
+    .param .u32 input_width,
+    .param .u32 output_width,
+    .param .u32 count,
+    .param .u32 input_dtype,
+    .param .u32 output_dtype,
+    .param .u32 numeric_cast
 ) {
     .reg .pred %p;
-    .reg .b32 %r<13>;
+    .reg .b32 %r<15>;
     .reg .b64 %rd<10>;
+    .reg .f32 %f;
     ld.param.u32 %r0, [count];
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %tid.x;
@@ -25,7 +30,7 @@
     ld.param.u64 %rd2, [metadata];
     ld.param.u64 %rd3, [offset];
     ld.param.u32 %r4, [rank];
-    ld.param.u32 %r5, [element_bytes];
+    ld.param.u32 %r5, [input_width];
     mov.u32 %r6, %r3;
     mov.u32 %r7, 0;
 axis:
@@ -43,15 +48,59 @@ axis:
 address:
     cvt.u64.u32 %rd6, %r5;
     mad.lo.u64 %rd7, %rd3, %rd6, %rd0;
-    mul.wide.u32 %rd8, %r3, %r5;
+    ld.param.u32 %r11, [output_width];
+    mul.wide.u32 %rd8, %r3, %r11;
     add.u64 %rd9, %rd1, %rd8;
     setp.eq.u32 %p, %r5, 1;
-    @%p bra byte_copy;
+    @%p bra load_byte;
+    setp.eq.u32 %p, %r5, 2;
+    @%p bra load_short;
     ld.global.b32 %r10, [%rd7];
+    bra convert;
+load_short:
+    ld.global.u16 %r10, [%rd7];
+    bra convert;
+load_byte:
+    ld.global.u8 %r10, [%rd7];
+convert:
+    ld.param.u32 %r12, [numeric_cast];
+    setp.eq.u32 %p, %r12, 0;
+    @%p bra store;
+    ld.param.u32 %r13, [input_dtype];
+    ld.param.u32 %r14, [output_dtype];
+    setp.eq.u32 %p, %r13, 0;
+    @%p bra from_float;
+    setp.ne.u32 %p, %r14, 0;
+    @%p bra store;
+    setp.eq.u32 %p, %r13, 2;
+    @%p cvt.rn.f32.s32 %f, %r10;
+    @!%p cvt.rn.f32.u32 %f, %r10;
+    mov.b32 %r10, %f;
+    bra store;
+from_float:
+    mov.b32 %f, %r10;
+    setp.nan.f32 %p, %f, %f;
+    @%p mov.u32 %r10, 0;
+    @%p bra store;
+    setp.eq.u32 %p, %r14, 2;
+    @%p cvt.rzi.sat.s32.f32 %r10, %f;
+    @%p bra store;
+    cvt.rzi.sat.u32.f32 %r10, %f;
+    setp.eq.u32 %p, %r11, 2;
+    @%p min.u32 %r10, %r10, 65535;
+    setp.eq.u32 %p, %r11, 1;
+    @%p min.u32 %r10, %r10, 255;
+store:
+    setp.eq.u32 %p, %r11, 1;
+    @%p bra store_byte;
+    setp.eq.u32 %p, %r11, 2;
+    @%p bra store_short;
     st.global.b32 [%rd9], %r10;
     ret;
-byte_copy:
-    ld.global.u8 %r10, [%rd7];
+store_short:
+    st.global.u16 [%rd9], %r10;
+    ret;
+store_byte:
     st.global.u8 [%rd9], %r10;
     ret;
 }
