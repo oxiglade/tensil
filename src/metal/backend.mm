@@ -673,6 +673,15 @@ bool close(float a, float b, int ak, int bk, bool ordered, constant PointSpec &s
     return abs(order_key(add(a,-b))) <= order_key(add(s.q,multiply(s.p,abs(b))));
 }
 
+float log_add_exp(float a, float b) {
+    if (a == -INFINITY) return b;
+    if (b == -INFINITY) return a;
+    float m = maximum(a,b);
+    if (!isfinite(m)) return m;
+    float d = -abs(a-b);
+    return d < -80.f ? add(m,exp_tail(d,1.f)) : m+log_one_plus(exp(d));
+}
+
 float unary(uint op, float x, constant PointSpec &s) {
     switch (op) {
         case 0: return x < -80.f ? exp_tail(x,1.f) : exp(x);
@@ -803,11 +812,7 @@ kernel void pointwise(device const uchar *src [[buffer(0)]], device uchar *dst [
         case 71: value = maximum(a,rhs); break;
         case 72: value = minimum(a,rhs); break;
         case 73: value = atan2(a,rhs); break;
-        case 74: {
-            float m = maximum(a,rhs);
-            value = isnan(m) || isinf(m) ? m : m+log_one_plus(exp(-abs(a-rhs)));
-            break;
-        }
+        case 74: value = log_add_exp(a,rhs); break;
         case 75: value = minimum(maximum(a,rhs),reinterpret_cast<device const float *>(c)[ci]); break;
         case 76: {
             float gate = minimum(a,s.p), up = minimum(maximum(rhs,-s.p),s.p);
@@ -818,6 +823,34 @@ kernel void pointwise(device const uchar *src [[buffer(0)]], device uchar *dst [
     }
     reinterpret_cast<device float *>(dst)[i] = value;
 }
+
+kernel void scan_rows(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                      constant uint4 &d [[buffer(2)]], uint row [[thread_position_in_grid]]) {
+    uint width = d.x, op = d.y;
+    if (width == 0) return;
+    bool reverse = d.z, inclusive = d.w;
+    ulong base = ulong(row)*width;
+    uint start = 0;
+    float acc = op == 0 ? 0.f : op == 1 ? 1.f : op == 2 ? INFINITY : -INFINITY;
+    if (inclusive) {
+        ulong first = base+(reverse ? width-1 : 0);
+        dst[first] = acc = src[first];
+        start = 1;
+    }
+    for (uint step=start; step<width; ++step) {
+        ulong i = base+(reverse ? width-1-step : step);
+        float x = src[i];
+        if (!inclusive) dst[i] = acc;
+        switch (op) {
+            case 0: acc = add(acc,x); break;
+            case 1: acc = multiply(acc,x); break;
+            case 2: acc = minimum(x,acc); break;
+            case 3: acc = maximum(acc,x); break;
+            default: acc = log_add_exp(acc,x); break;
+        }
+        if (inclusive) dst[i] = acc;
+    }
+}
 )msl";
 
 struct PointPlan {
@@ -825,26 +858,35 @@ struct PointPlan {
     PointSpec spec;
 };
 
-extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
-    @autoreleasepool {
-        static std::mutex mutex;
-        static id<MTLComputePipelineState> pipeline;
-        std::lock_guard lock(mutex);
-        if (!pipeline) {
-            auto device = sharedDevice();
+static id<MTLComputePipelineState> rowPipeline(bool scan) {
+    static std::mutex mutex;
+    static id<MTLLibrary> lib;
+    static id<MTLComputePipelineState> point, rowScan;
+    std::lock_guard lock(mutex);
+    auto &pipeline = scan ? rowScan : point;
+    if (!pipeline) {
+        auto device = sharedDevice();
+        NSError *error = nil;
+        if (!lib) {
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15.0, *)) {
                 options.mathMode = MTLMathModeSafe;
                 options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
             } else options.fastMathEnabled = NO;
-            NSError *error = nil;
-            auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
-            if (!lib) { NSLog(@"%@", error); return nullptr; }
-            pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"pointwise"] error:&error];
-            if (!pipeline) { NSLog(@"%@", error); return nullptr; }
-            count(1);
+            lib = [device newLibraryWithSource:pointShader options:options error:&error];
+            if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        return new PointPlan{pipeline, *spec};
+        pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:scan ? @"scan_rows" : @"pointwise"] error:&error];
+        if (!pipeline) { NSLog(@"%@", error); return nil; }
+        count(1);
+    }
+    return pipeline;
+}
+
+extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
+    @autoreleasepool {
+        auto pipeline = rowPipeline(false);
+        return pipeline ? new PointPlan{pipeline, *spec} : nullptr;
     }
 }
 
@@ -862,6 +904,31 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     [enc setBuffer:s.c == UINT32_MAX ? src : (__bridge id<MTLBuffer>)args[s.c] offset:0 atIndex:3];
     [enc setBytes:&s length:sizeof(s) atIndex:4];
     [enc dispatchThreads:MTLSizeMake(s.width,rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];
+}
+
+struct ScanPlan {
+    id<MTLComputePipelineState> pipeline;
+    uint32_t dims[4];
+};
+
+extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
+    @autoreleasepool {
+        auto pipeline = rowPipeline(true);
+        return pipeline ? new ScanPlan{pipeline, {width,op,reverse,inclusive}} : nullptr;
+    }
+}
+
+extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
+    @autoreleasepool { delete plan; }
+}
+
+static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, id<MTLBuffer> src,
+                       id<MTLBuffer> dst, uint32_t rows) {
+    [enc setComputePipelineState:plan->pipeline];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
 }
 
 struct Stage {
@@ -887,8 +954,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.width);
             } else if (stage.kind == 1) {
                 encodeProjection(enc, static_cast<const ResidualPlan *>(stage.plan), src, nil, dst, rows);
-            } else {
+            } else if (stage.kind == 2) {
                 encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, rows, args);
+            } else {
+                encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, rows);
             }
             if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             src = dst;

@@ -70,6 +70,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
+| FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
 | RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
 | Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |

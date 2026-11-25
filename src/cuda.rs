@@ -1,5 +1,6 @@
 use super::{Error, Linear, Result, Weights};
 use std::ptr;
+use std::sync::{Arc, Mutex, Weak};
 
 include!("cuda/api.rs");
 cuda_api! {
@@ -8,8 +9,10 @@ cuda_api! {
 }
 
 mod pointwise;
+mod scan;
 mod storage;
 pub(super) use pointwise::PointPlan;
+pub(super) use scan::ScanPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
 
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
@@ -53,6 +56,63 @@ impl Drop for Context {
     }
 }
 
+struct BatchKernel {
+    context: Context,
+    module: Handle,
+    function: Handle,
+}
+
+// SAFETY: The module is immutable and retains device 0's primary context. Each
+// launch uses local parameters and borrows its workspace through the batch fence.
+unsafe impl Send for BatchKernel {}
+unsafe impl Sync for BatchKernel {}
+
+impl BatchKernel {
+    fn get(cache: &Mutex<Weak<Self>>, source: &CStr, entry: &CStr) -> Result<Arc<Self>> {
+        let mut cached = cache.lock().unwrap();
+        if let Some(kernel) = cached.upgrade() {
+            return Ok(kernel);
+        }
+        let mut kernel = Self {
+            context: Context::retain()?,
+            module: null_mut(),
+            function: null_mut(),
+        };
+        {
+            let _current = kernel.context.push()?;
+            let api = kernel.context.api;
+            unsafe {
+                check(
+                    (api.module_load)(&mut kernel.module, source.as_ptr().cast()),
+                    "cuModuleLoadData batch kernel",
+                )?;
+                check(
+                    (api.get_function)(&mut kernel.function, kernel.module, entry.as_ptr()),
+                    "cuModuleGetFunction batch kernel",
+                )?;
+            }
+        }
+        let kernel = Arc::new(kernel);
+        *cached = Arc::downgrade(&kernel);
+        Ok(kernel)
+    }
+}
+
+impl Drop for BatchKernel {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            let _current = self
+                .context
+                .push()
+                .unwrap_or_else(|_| std::process::abort());
+            require(
+                unsafe { (self.context.api.module_unload)(self.module) },
+                "cuModuleUnload batch kernel",
+            );
+        }
+    }
+}
+
 pub(super) struct Plan {
     context: Context,
     module: Handle,
@@ -73,6 +133,7 @@ pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
     Projection(Plan),
     Point(PointPlan),
+    Scan(ScanPlan),
 }
 
 pub(super) fn run_batch(
@@ -126,6 +187,7 @@ pub(super) fn run_batch(
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, args)?,
+                    BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
                 }
             }
         }

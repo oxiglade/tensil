@@ -15,6 +15,31 @@ pub type Tensor<'a, const R: usize = 2, T = f32> = TensorView<R, &'a [T]>;
 /// An immutable view of a logical allocation, independent of its address and device.
 pub type Layout<const R: usize> = TensorView<R, usize>;
 
+/// FP32 prefix operations. Minimum and maximum propagate NaNs. On a tie,
+/// minimum retains the running value and maximum takes the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scan {
+    Sum,
+    Product,
+    Minimum,
+    Maximum,
+    LogAddExp,
+}
+
+#[cfg(any(tensil_metal, tensil_cuda))]
+impl Scan {
+    pub(crate) fn opcode(self) -> u32 {
+        match self {
+            Self::Sum => 0,
+            Self::Product => 1,
+            Self::Minimum => 2,
+            Self::Maximum => 3,
+            Self::LogAddExp => 4,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {
     Equal,
@@ -549,6 +574,57 @@ impl<'a, const R: usize> Tensor<'a, R> {
             advance(&mut index, shape);
         }
         Ok(Tensor::row_major(active, shape))
+    }
+
+    /// Scan independent lines in axis order (or from the last element when `reverse`).
+    /// Exclusive scans start at the operation's identity; inclusive scans copy the
+    /// first element. The result keeps the input shape.
+    pub fn scan_axis_into<'out>(
+        &self,
+        axis: usize,
+        op: Scan,
+        reverse: bool,
+        inclusive: bool,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
+        let mut lines = self.shape;
+        let width = *lines.get(axis).ok_or(Error::Invalid("invalid scan axis"))?;
+        let dst = output_prefix(out, &lines)?;
+        if !dst.is_empty() {
+            lines[axis] = 1;
+            let stride = lines[axis + 1..].iter().product::<usize>();
+            let mut index = [0; R];
+            for line in 0..dst.len() / width {
+                let start = line / stride * width * stride + line % stride;
+                let mut acc = match op {
+                    Scan::Sum => 0.,
+                    Scan::Product => 1.,
+                    Scan::Minimum => f32::INFINITY,
+                    Scan::Maximum | Scan::LogAddExp => f32::NEG_INFINITY,
+                };
+                for step in 0..width {
+                    let col = if reverse { width - 1 - step } else { step };
+                    index[axis] = col;
+                    let x = self[index];
+                    let prev = acc;
+                    acc = if step == 0 && inclusive {
+                        x
+                    } else {
+                        match op {
+                            Scan::Sum => acc + x,
+                            Scan::Product => acc * x,
+                            Scan::Minimum => crate::Binary::Minimum.apply(x, acc),
+                            Scan::Maximum => crate::Binary::Maximum.apply(acc, x),
+                            Scan::LogAddExp => crate::Binary::LogAddExp.apply(acc, x),
+                        }
+                    };
+                    dst[start + col * stride] = if inclusive { acc } else { prev };
+                }
+                index[axis] = 0;
+                advance(&mut index, lines);
+            }
+        }
+        Ok(Tensor::row_major(dst, self.shape))
     }
 
     /// Write a row-major product into the active prefix of `out`. Validation errors

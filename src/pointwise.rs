@@ -37,7 +37,7 @@ fn minimum(a: f32, b: f32) -> f32 {
 }
 
 impl Binary {
-    fn apply(self, a: f32, b: f32) -> f32 {
+    pub(crate) fn apply(self, a: f32, b: f32) -> f32 {
         match self {
             Self::Add => a + b,
             Self::Sub => a - b,

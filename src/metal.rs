@@ -56,6 +56,8 @@ unsafe extern "C" {
     ) -> bool;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
+    fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
+    fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
         b2: *const f32,
@@ -360,6 +362,7 @@ pub(super) enum Stage {
     Copy(CopyPlan, u32),
     Projection(Plan),
     Point(PointPlan),
+    Scan(ScanPlan),
 }
 
 pub(super) struct PointPlan(NonNull<c_void>);
@@ -375,6 +378,24 @@ impl PointPlan {
 impl Drop for PointPlan {
     fn drop(&mut self) {
         unsafe { tensil_metal_point_drop(self.0.as_ptr()) }
+    }
+}
+
+pub(super) struct ScanPlan(NonNull<c_void>);
+
+impl ScanPlan {
+    pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
+        NonNull::new(unsafe {
+            tensil_metal_scan_prepare(width, op.opcode(), reverse.into(), inclusive.into())
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal row scan"))
+    }
+}
+
+impl Drop for ScanPlan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_scan_drop(self.0.as_ptr()) }
     }
 }
 
@@ -406,6 +427,11 @@ impl Batch {
                 Stage::Point(plan) => StageDesc {
                     plan: plan.0,
                     kind: 2,
+                    width: 0,
+                },
+                Stage::Scan(plan) => StageDesc {
+                    plan: plan.0,
+                    kind: 3,
                     width: 0,
                 },
             })

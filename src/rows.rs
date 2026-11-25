@@ -1,7 +1,7 @@
 use crate::pointwise::{Arg, Op, Point};
 use crate::{
     Binary, Bitwise, Classify, Comparison, Element, Error, Input, IoBuffer, Layout, Linear,
-    Logical, Memory, Queue, Result, Unary, Workspace,
+    Logical, Memory, Queue, Result, Scan, Tensor, Unary, Workspace,
 };
 use std::marker::PhantomData;
 
@@ -17,6 +17,12 @@ enum Stage {
     Copy(CopyRow),
     Project(Linear),
     Point(Point),
+    Scan {
+        width: usize,
+        op: Scan,
+        reverse: bool,
+        inclusive: bool,
+    },
 }
 
 struct CopyRow {
@@ -58,6 +64,17 @@ impl<I: Element> RowProgram<f32, I> {
 
     pub fn unary(self, op: Unary) -> Self {
         self.point(Op::Unary(op), Arg::NONE, Arg::NONE)
+    }
+
+    /// Scan each row across its columns, with the same semantics as `Tensor::scan_axis_into`.
+    pub fn scan(mut self, op: Scan, reverse: bool, inclusive: bool) -> Self {
+        self.stages.push(Stage::Scan {
+            width: self.width,
+            op,
+            reverse,
+            inclusive,
+        });
+        self
     }
 
     pub fn nan_to_num(self, nan: f32, posinf: f32, neginf: f32) -> Self {
@@ -293,6 +310,17 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                             Stage::Point(p) => {
                                 metal::Stage::Point(metal::PointPlan::new(p.spec())?)
                             }
+                            Stage::Scan {
+                                width,
+                                op,
+                                reverse,
+                                inclusive,
+                            } => metal::Stage::Scan(metal::ScanPlan::new(
+                                *width as u32,
+                                *op,
+                                *reverse,
+                                *inclusive,
+                            )?),
                         })
                     })
                     .collect();
@@ -313,6 +341,17 @@ impl<T: Element, I: Element> RowProgram<T, I> {
                             Stage::Point(p) => {
                                 cuda::BatchStep::Point(cuda::PointPlan::new(p.spec())?)
                             }
+                            Stage::Scan {
+                                width,
+                                op,
+                                reverse,
+                                inclusive,
+                            } => cuda::BatchStep::Scan(cuda::ScanPlan::new(
+                                *width as u32,
+                                *op,
+                                *reverse,
+                                *inclusive,
+                            )?),
                         })
                     })
                     .collect();
@@ -643,6 +682,7 @@ impl Stage {
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Point(p) => (p.width, p.element_size()),
+            Self::Scan { width, .. } => (*width, size_of::<f32>()),
         }
     }
 
@@ -650,6 +690,17 @@ impl Stage {
         match self {
             Self::Copy(c) => (c.scalar)(c.row, input, out),
             Self::Point(p) => p.scalar(input, out, args),
+            Self::Scan {
+                width,
+                op,
+                reverse,
+                inclusive,
+            } => {
+                let x = elements::<f32>(input);
+                Tensor::row_major(x, [x.len() / width, *width])
+                    .scan_axis_into(1, *op, *reverse, *inclusive, elements_mut::<f32>(out))
+                    .unwrap();
+            }
             Self::Project(layer) => {
                 let (k, m) = layer.widths();
                 for (x, y) in elements::<f32>(input)
