@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -530,7 +531,10 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         if (table) count(0);
         if (!w || (scales && !s) || (nvTable && !table)) return nullptr;
         id<MTLComputePipelineState> expansion = nil;
-        if (bf16 && !fused && tiled && maxRows>=32 && width/4 >= inputs &&
+        const bool multirowDown = inputs == 8960 && width == 1536 &&
+            (uint64_t(std::max(minRows, 32u))+31)/32*32 <= std::min(maxRows, 512u);
+        if (bf16 && !fused && tiled && maxRows>=32 &&
+            (width/4 >= inputs || multirowDown) &&
             uint64_t(width)*inputs <= INT32_MAX) {
             expansion = expansionPipeline(device);
             if (expansion) count(1);
@@ -555,7 +559,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     bool expansion = plan->expansion && n>=32 && n%32==0 && !partial && !r &&
-        uint64_t(n)*plan->width <= INT32_MAX;
+        (n <= 512 || plan->width/4 >= plan->groups) &&
+        uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
     [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
