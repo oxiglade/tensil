@@ -619,19 +619,34 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
 #[cfg(tensil_metal)]
 #[test]
 fn dense_bf16_contraction_replays_live_rows() -> Result<(), Error> {
-    const INPUTS: usize = 8960;
-    const OUTPUTS: usize = 1536;
-    let mut weights = vec![0; OUTPUTS * INPUTS];
-    for (c, row) in weights.chunks_exact_mut(INPUTS).enumerate() {
-        row[c * 3] = 0xbf80;
-        row[INPUTS - 1 - c] = 0x4000;
+    check_bf16_live_rows(8960, 1536, 3, &[32, 33, 512, 1])
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn dense_bf16_projection_replays_live_rows() -> Result<(), Error> {
+    check_bf16_live_rows(1536, 256, 1, &[32, 160, 192, 416, 448, 512, 33, 1])?;
+    check_bf16_live_rows(1536, 1536, 1, &[32, 192, 224, 512, 33, 1])
+}
+
+#[cfg(tensil_metal)]
+fn check_bf16_live_rows(
+    inputs: usize,
+    outputs: usize,
+    stride: usize,
+    counts: &[usize],
+) -> Result<(), Error> {
+    let mut weights = vec![0; outputs * inputs];
+    for (c, row) in weights.chunks_exact_mut(inputs).enumerate() {
+        row[c * stride] = 0xbf80;
+        row[inputs - 1 - c] = 0x4000;
     }
-    let layer = Linear::dense_bf16([OUTPUTS, INPUTS], weights)?;
+    let layer = Linear::dense_bf16([outputs, inputs], weights)?;
     let x = layer.input(1..=512);
     let mut input = Device::Metal.buffer_for(&x)?;
     let mut plan = Device::Metal.prepare(&layer.forward(&x))?;
     let mut output = plan.output_buffer()?;
-    for n in [32, 33, 512, 1] {
+    for &n in counts {
         output.fill_rows(..512, |_, row| row.fill(-99.))?;
         let rows = input.fill_rows(..n, |r, row| {
             for (k, v) in row.iter_mut().enumerate() {
@@ -639,14 +654,14 @@ fn dense_bf16_contraction_replays_live_rows() -> Result<(), Error> {
             }
         })?;
         let y = plan.run_into(x.bind(&rows), &mut output)?;
-        assert_eq!(y.as_flat().len(), n * OUTPUTS);
-        for (r, row) in y.as_flat().chunks_exact(OUTPUTS).enumerate() {
+        assert_eq!(y.as_flat().len(), n * outputs);
+        for (r, row) in y.as_flat().chunks_exact(outputs).enumerate() {
             for (c, &v) in row.iter().enumerate() {
-                let expected = (r * 16384 + 2 * (INPUTS - 1) - 5 * c) as f32;
-                assert_eq!(v, expected, "n={n} row={r} col={c}");
+                let expected = (r * 16384 + 2 * (inputs - 1)) as f32 - ((stride + 2) * c) as f32;
+                assert_eq!(v, expected, "outputs={outputs} n={n} row={r} col={c}");
             }
         }
-        assert!(output.view(..512)?.as_flat()[n * OUTPUTS..]
+        assert!(output.view(..512)?.as_flat()[n * outputs..]
             .iter()
             .all(|&v| v == -99.));
     }
