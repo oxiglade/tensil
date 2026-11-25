@@ -119,11 +119,13 @@ def check(binary, backend, root):
     reference = [oracle(weights, req['prompt'] + req['continuation'][:i])
                  for req in requests for i in range(req['decode_steps'] + 1)]
     capture = root / 'logits.jsonl'
-    command = [binary, backend, str(root), str(request)]
+    args = [backend, str(root), str(request)]
     tolerance = 2e-5 if backend == 'scalar' else 2e-4
     for cap in [5, 3, 1]:
-        result = subprocess.check_output([*command, str(cap), str(capture)], text=True)
+        precision = ['--working-precision', 'fp32'] if cap == 3 else []
+        result = subprocess.check_output([binary, *precision, *args, str(cap), str(capture)], text=True)
         storage, *steps = map(json.loads, result.splitlines())
+        assert all(r['working_precision'] == 'fp32' for r in [storage, *steps])
         assert storage['embedding_bytes'] == 416
         assert storage['tied_duplicate_bytes'] == (0 if backend == 'scalar' else 416)
         assert storage['last_row_f32_bytes'] == storage['last_row_copy_bytes'] == 64
@@ -147,7 +149,7 @@ def check(binary, backend, root):
                             ({'shape': [16, 13]}, 'expected [13, 16]'),
                             ({'dtype': 'I32'}, 'only dense BF16/F32 supported')]:
         write_shard(path, {**header, key: {**entry, **change}}, payload)
-        result = subprocess.run([*command, '3'], capture_output=True, text=True)
+        result = subprocess.run([binary, *args, '3'], capture_output=True, text=True)
         assert result.returncode != 0 and message in result.stderr, result.stderr
     print('rejected shifted offset, transposed shape, and packed dtype')
 

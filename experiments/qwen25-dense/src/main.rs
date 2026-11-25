@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tensil::{
     topk_into, Device, Dim, Input, IoBuffer, Linear, Outputs, PreparedRows, RowOutput, Tensor,
-    Workspace,
+    WorkingPrecision, Workspace,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -336,6 +336,7 @@ fn time_pairs(
     seq: &mut Sequence,
     req: &Request,
     logits: &mut [f32],
+    precision: &str,
 ) -> Result<()> {
     if req.decode_steps != 1 || req.continuation.len() != 1 {
         return Err("timing requires one forced continuation token per prompt".into());
@@ -380,6 +381,7 @@ fn time_pairs(
         println!(
             "{}",
             json!({"case": format!("{operation}-{n}"), "first_ms": first[step],
+            "working_precision": precision,
             "raw_ms": raw, "median_ms": sorted[10], "p90_ms": sorted[18],
             "chunks": if step == 0 { n.div_ceil(model.cap) } else { 1 },
             "warm_pairs": warm_pairs, "teacher_id": req.continuation[0], "argmax": top1[step],
@@ -407,9 +409,16 @@ fn footprint() -> Option<[u64; 2]> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (precision, args) = match args.as_slice() {
+        [flag, value, rest @ ..] if flag == "--working-precision" => (
+            value.to_str().ok_or("invalid precision name")?.parse()?,
+            rest,
+        ),
+        rest => (WorkingPrecision::default(), rest),
+    };
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: qwen25-dense scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]"
+            "usage: qwen25-dense [--working-precision fp32] scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]"
                 .into(),
         );
     }
@@ -463,12 +472,16 @@ fn main() -> Result<()> {
     cfg.validate(context, cap)?;
     let before = (args.len() == 5).then(footprint).flatten();
     let started = Instant::now();
-    let mut model = Model::load(dir, cfg, device, cap, context)?;
+    let mut model = match precision {
+        WorkingPrecision::F32 => Model::load(dir, cfg, device, cap, context)?,
+    };
     let mut seq = model.sequence(device)?;
     let load_s = started.elapsed().as_secs_f64();
+    let precision = precision.to_string();
     println!(
         "{}",
         json!({"load_s": load_s, "row_cap": cap, "context": context, "timing_order": mode.filter(|_| timed),
+        "working_precision": precision,
         "baseline_footprint_bytes": before, "loaded_footprint_bytes": (args.len() == 5).then(footprint).flatten(),
         "embedding_bytes": model.embedding_bytes, "tied_duplicate_bytes": model.tied_duplicate_bytes,
         "last_row_f32_bytes": model.cfg.hidden_size * size_of::<f32>(), "last_row_copy_bytes": model.cfg.hidden_size * size_of::<f32>(),
@@ -479,7 +492,7 @@ fn main() -> Result<()> {
     let mut logits = vec![0.; model.cfg.vocab_size];
     if timed {
         for req in &reqs {
-            time_pairs(&mut model, &mut seq, req, &mut logits)?;
+            time_pairs(&mut model, &mut seq, req, &mut logits, &precision)?;
         }
         return Ok(());
     }
@@ -504,6 +517,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({"case": case, "step": step, "input_rows": n, "chunks": n.div_ceil(cap),
+                    "working_precision": precision,
                     "position": seq.position, "phase_footprint_bytes": phase,
                     "seconds": seconds, "argmax": next[0]})
             );

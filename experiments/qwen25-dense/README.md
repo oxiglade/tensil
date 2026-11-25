@@ -3,8 +3,10 @@
 Build this standalone experiment with `cargo build --release --locked` from this directory. Add `--features metal` for the macOS backend. On the hub, run builds and each benchmark arm through the shared `turn.py` and `guarded.py`.
 
 ```text
-target/release/qwen25-dense scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]
+target/release/qwen25-dense [--working-precision fp32] scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]
 ```
+
+`fp32` is the default and the only supported working precision; `bf16` is rejected. Each stdout record includes `working_precision`.
 
 `CHECKPOINT` is an existing snapshot with `config.json` and either one `model.safetensors` or a `model.safetensors.index.json` naming its shards. The caller checks dtype, shape, byte extents and shard assignments before reading each tensor from the native files. Use a verified snapshot; the caller does not check the revision or hash the shards. Dense BF16 matrices remain BF16 in storage and use FP32 activations and accumulators. Norm and bias vectors are FP32.
 
