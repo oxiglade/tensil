@@ -1,14 +1,17 @@
-use super::{Error, Input, Result, Stage};
+use super::{
+    shape::{Dim, Geometry},
+    Error, Input, Result, Stage,
+};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) enum Node {
     Input(u64),
-    Apply(Stage, [Option<Arc<Node>>; 3]),
+    Apply(Stage, [Option<Arc<Node>>; 3], Option<Arc<Geometry>>),
 }
 
 impl Node {
     fn take_parents(&mut self, pending: &mut Vec<Arc<Node>>) {
-        if let Self::Apply(_, deps) = self {
+        if let Self::Apply(_, deps, _) = self {
             pending.extend(deps.iter_mut().filter_map(Option::take));
         }
     }
@@ -32,10 +35,19 @@ pub(super) struct Value {
     pub node: Arc<Node>,
     pub inputs: Arc<Vec<(Input, u32)>>,
     pub width: usize,
+    pub dims: Option<Arc<[Dim]>>,
     pub index_bound: Option<usize>,
 }
 
 pub(super) type Step = (Stage, u32, u32);
+
+pub(super) struct Schedule {
+    pub steps: Vec<Step>,
+    pub geometry: Vec<(u32, Option<Arc<Geometry>>)>,
+    pub scratch: Vec<usize>,
+    pub outputs: Vec<(usize, u32)>,
+    pub equal_rows: Vec<(u32, u32)>,
+}
 
 impl Value {
     pub fn input(input: &Input, dtype: u32) -> Self {
@@ -43,6 +55,7 @@ impl Value {
             node: Arc::new(Node::Input(input.id)),
             inputs: Arc::new(vec![(input.clone(), dtype)]),
             width: input.width,
+            dims: input.dims.clone(),
             index_bound: None,
         }
     }
@@ -58,16 +71,28 @@ impl Value {
                 Stage::Argsort(width, _) => Some(width),
                 _ => None,
             },
-            node: Arc::new(Node::Apply(stage, deps)),
+            node: Arc::new(Node::Apply(stage, deps, None)),
+            dims: None,
             inputs,
         }
     }
 
-    pub fn schedule(
-        outputs: &[Self],
-        inputs: &[(Input, u32)],
-        limit: usize,
-    ) -> Result<(Vec<Step>, Vec<usize>)> {
+    pub fn shaped(
+        stage: Stage,
+        deps: [Option<Arc<Node>>; 3],
+        inputs: Arc<Vec<(Input, u32)>>,
+        size: Geometry,
+    ) -> Self {
+        Self {
+            width: stage.output_spec().0,
+            dims: Some(size.out.clone()),
+            index_bound: None,
+            node: Arc::new(Node::Apply(stage, deps, Some(Arc::new(size)))),
+            inputs,
+        }
+    }
+
+    pub fn schedule(outputs: &[Self], inputs: &[(Input, u32)], limit: usize) -> Result<Schedule> {
         let n = inputs.len();
         let mut stages = Vec::new();
         let mut ids = HashMap::new();
@@ -87,12 +112,12 @@ impl Value {
                     .iter()
                     .position(|(input, _)| input.id == *id)
                     .unwrap(),
-                Node::Apply(_, deps) if !visited => {
+                Node::Apply(_, deps, _) if !visited => {
                     pending.push((node, true));
                     pending.extend(deps.iter().rev().flatten().map(|d| (d.as_ref(), false)));
                     continue;
                 }
-                Node::Apply(stage, deps) => {
+                Node::Apply(stage, deps, geometry) => {
                     let i = stages.len();
                     let reads = deps
                         .each_ref()
@@ -102,7 +127,7 @@ impl Value {
                             last[src - n] = i;
                         }
                     }
-                    stages.push((stage, reads));
+                    stages.push((stage, reads, geometry));
                     last.push(i);
                     n + i
                 }
@@ -113,25 +138,32 @@ impl Value {
         if roots.iter().any(|&id| id < n) {
             return Err(Error::Invalid("empty row program"));
         }
-        if roots
-            .iter()
-            .enumerate()
-            .any(|(i, id)| roots[..i].contains(id))
-        {
-            return Err(Error::Invalid("duplicate row output"));
-        }
         if n.checked_add(stages.len())
             .is_none_or(|count| count > u32::MAX as usize)
         {
             return Err(Error::Invalid("too many row values"));
         }
 
-        let rows = *inputs[0].0.rows.end();
         let mut locations: Vec<u32> = (0..n as u32).collect();
+        let mut row_sources = locations.clone();
+        let mut equal_rows = Vec::new();
         let mut ends = Vec::new();
         let mut scratch: Vec<usize> = Vec::new();
         let mut steps = Vec::with_capacity(stages.len());
-        for (i, (stage, reads)) in stages.into_iter().enumerate() {
+        let mut geometry = Vec::with_capacity(stages.len());
+        for (i, (stage, reads, shape)) in stages.into_iter().enumerate() {
+            let source = row_sources[reads[0].unwrap()];
+            for &dep in reads[1..].iter().flatten() {
+                let side = row_sources[dep];
+                if side != source && inputs[side as usize].0.rows != (1..=1) {
+                    equal_rows.push((source, side));
+                }
+            }
+            let rows = shape
+                .as_ref()
+                .map_or(*inputs[source as usize].0.rows.end(), |g| {
+                    g.rows.iter().map(|d| d.max()).product()
+                });
             let (width, size) = stage.output_spec();
             let bytes = rows
                 .checked_mul(width)
@@ -168,7 +200,9 @@ impl Value {
                 spec.ids = b;
             }
             steps.push((stage, src, dst));
+            geometry.push((source, shape.clone()));
             locations.push(dst);
+            row_sources.push(source);
         }
         let bytes = scratch
             .iter()
@@ -181,6 +215,18 @@ impl Value {
                 available: limit,
             });
         }
-        Ok((steps, scratch))
+        equal_rows.sort_unstable();
+        equal_rows.dedup();
+        Ok(Schedule {
+            steps,
+            geometry,
+            scratch,
+            outputs: outputs
+                .iter()
+                .zip(roots)
+                .map(|(v, r)| (v.width, row_sources[r]))
+                .collect(),
+            equal_rows,
+        })
     }
 }

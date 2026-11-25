@@ -28,6 +28,8 @@ pub use reduce::Reduce;
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into, Norm,
 };
+pub use rows::shape::{Dim, Input, Tensor};
+pub use rows::RowOutputs as Outputs;
 pub use rows::{
     PreparedRows, RowBinding, RowDestination, RowOperand, RowOutput, RowOutputs, RowPlan,
     RowProgram, Scatter,
@@ -42,6 +44,19 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    Shape {
+        op: &'static str,
+        axis: usize,
+        left: Dim,
+        right: Dim,
+    },
+    Extent {
+        input: usize,
+        axis: usize,
+        actual: usize,
+        min: usize,
+        max: usize,
+    },
     /// The active row count is outside the plan's inclusive range.
     Rows { rows: usize, min: usize, max: usize },
     /// Storage is too short. Counts are rows for buffer views, fills, and
@@ -58,6 +73,22 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Shape {
+                op,
+                axis,
+                left,
+                right,
+            } => write!(f, "{op} axis {axis}: {left} differs from {right}"),
+            Self::Extent {
+                input,
+                axis,
+                actual,
+                min,
+                max,
+            } => write!(
+                f,
+                "input {input} axis {axis}: {actual} outside {min}..={max}"
+            ),
             Self::Rows { rows, min, max } => {
                 write!(f, "active row count {rows} is outside {min}..={max}")
             }
@@ -74,13 +105,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone)]
-pub struct Input {
+pub struct RowInput {
     id: u64,
     rows: RangeInclusive<usize>,
     width: usize,
+    dims: Option<Arc<[Dim]>>,
 }
 
-impl Input {
+impl RowInput {
     fn new(rows: RangeInclusive<usize>, width: usize) -> Self {
         static LAST_ID: Mutex<u64> = Mutex::new(0);
         let mut last = LAST_ID.lock().unwrap();
@@ -89,17 +121,10 @@ impl Input {
             id: *last,
             rows,
             width,
+            dims: None,
         }
     }
-    /// Declare a matrix input without an existing projection.
-    pub fn matrix(rows: RangeInclusive<usize>, width: usize) -> Result<Self> {
-        let input = Self::new(rows, width);
-        input.elements()?;
-        Ok(input)
-    }
-    pub fn like(p: &Projection) -> Self {
-        Self::new(p.1.rows.clone(), p.0.widths().1)
-    }
+
     fn elements(&self) -> Result<usize> {
         let len = self
             .rows
@@ -116,6 +141,17 @@ impl Input {
         }
         Ok(len)
     }
+}
+
+impl RowInput {
+    pub fn matrix(rows: RangeInclusive<usize>, width: usize) -> Result<Self> {
+        let input = Self::new(rows, width);
+        input.elements()?;
+        Ok(input)
+    }
+    pub fn like(p: &Projection) -> Self {
+        Self::new(p.1.rows.clone(), p.0.widths().1)
+    }
     pub fn bind<'a>(&'a self, rows: &Rows<'a>) -> Binding<'a> {
         Binding {
             slot: self,
@@ -126,7 +162,7 @@ impl Input {
     }
 
     /// Bind the filled prefix as whole rows of this input's width.
-    pub fn bind_io<'a>(&'a self, buffer: &'a IoBuffer<f32>) -> Result<Binding<'a>> {
+    pub fn bind_io<'a>(&'a self, buffer: &'a IoBuffer<1>) -> Result<Binding<'a>> {
         if !buffer.active.is_multiple_of(self.width) {
             return Err(Error::Invalid("partial input row"));
         }
@@ -221,10 +257,10 @@ impl Linear {
             Weights::Int(w) => (w.inputs, w.parts().1.len()),
         }
     }
-    pub fn input(&self, rows: RangeInclusive<usize>) -> Input {
-        Input::new(rows, self.widths().0)
+    pub fn input(&self, rows: RangeInclusive<usize>) -> RowInput {
+        RowInput::new(rows, self.widths().0)
     }
-    pub fn forward(&self, x: &Input) -> Projection {
+    pub fn forward(&self, x: &RowInput) -> Projection {
         Projection(self.clone(), x.clone())
     }
 
@@ -245,12 +281,12 @@ impl Linear {
     }
 }
 #[derive(Clone)]
-pub struct Projection(Linear, Input);
-pub struct Sum(Projection, Input);
+pub struct Projection(Linear, RowInput);
+pub struct Sum(Projection, RowInput);
 #[derive(Clone)]
-pub struct Expression(Projection, Option<Input>);
+pub struct Expression(Projection, Option<RowInput>);
 impl Projection {
-    pub fn add(&self, r: &Input) -> Sum {
+    pub fn add(&self, r: &RowInput) -> Sum {
         Sum(self.clone(), r.clone())
     }
 }
@@ -312,8 +348,8 @@ impl Device {
             return Err(Error::Invalid("incompatible expert dimensions"));
         }
         x.elements()?;
-        Input::like(up).elements()?;
-        let output = Input::new(x.rows.clone(), width);
+        RowInput::like(up).elements()?;
+        let output = RowInput::new(x.rows.clone(), width);
         output.elements()?;
         let kernel = match self {
             Self::Scalar => Kernel::ScalarExpert(Box::new(ScalarExpert {
@@ -352,7 +388,7 @@ impl Device {
     /// Prepare a projection without reserving a queue. Supply a workspace at run time.
     pub fn prepare_projection(self, expr: impl Into<Expression>) -> Result<ProjectionPlan> {
         let Expression(p, r) = expr.into();
-        let output = Input::like(&p);
+        let output = RowInput::like(&p);
         let Projection(layer, x) = p;
         x.elements()?;
         output.elements()?;
@@ -377,7 +413,7 @@ impl Device {
             kernel,
         })
     }
-    pub fn buffer_for(self, spec: &Input) -> Result<Buffer> {
+    pub fn buffer_for(self, spec: &RowInput) -> Result<Buffer> {
         Ok(Buffer {
             storage: self.reserve_io(spec.elements()?)?,
             width: spec.width,
@@ -386,7 +422,7 @@ impl Device {
     }
 }
 pub struct Buffer {
-    storage: IoBuffer<f32>,
+    storage: IoBuffer<1>,
     width: usize,
     cap: usize,
 }
@@ -453,8 +489,8 @@ impl<'a> Rows<'a> {
 }
 #[derive(Clone, Copy)]
 pub struct Binding<'a> {
-    slot: &'a Input,
-    buffer: &'a IoBuffer<f32>,
+    slot: &'a RowInput,
+    buffer: &'a IoBuffer<1>,
     width: usize,
     n: usize,
 }
@@ -500,9 +536,9 @@ pub struct Block {
 }
 
 pub struct ProjectionPlan {
-    x: Input,
-    residual: Option<Input>,
-    output: Input,
+    x: RowInput,
+    residual: Option<RowInput>,
+    output: RowInput,
     device: Device,
     kernel: Kernel,
 }
@@ -560,7 +596,7 @@ impl ProjectionPlan {
         &mut self,
         ws: &mut Workspace,
         bindings: impl Into<[Binding<'b>; N]>,
-        out: &mut IoBuffer<f32>,
+        out: &mut IoBuffer<1>,
     ) -> Result<()> {
         let mut x = None;
         let mut r = None;

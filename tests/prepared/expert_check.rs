@@ -1,4 +1,4 @@
-use super::{Device, Error, Input, Linear, ALLOCS};
+use super::{Device, Error, Linear, RowInput, ALLOCS};
 use std::{env, fs};
 use tensil::MxFp4;
 
@@ -15,12 +15,12 @@ fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> 
     let setup = resources();
     let x = layer.input(1..=512);
     let projected = layer.forward(&x);
-    let r = Input::like(&projected);
+    let r = RowInput::like(&projected);
     let mut raw = device.prepare(&projected)?;
     let mut fused = device.prepare(projected.add(&r).relu())?;
     let mut input = device.buffer_for(&x)?;
     let mut residual = device.buffer_for(&r)?;
-    let mut out = device.buffer_for(&Input::like(&layer.forward(&layer.input(1..=513))))?;
+    let mut out = device.buffer_for(&RowInput::like(&layer.forward(&layer.input(1..=513))))?;
     let width = expected.len() / 8;
     assert!(matches!(
         device.prepare(projected.add(&layer.input(1..=512)).relu()),
@@ -337,7 +337,7 @@ fn cuda_mx_codes() -> Result<(), Error> {
     assert!(out.view(..17)?.as_flat()[16 * width..]
         .iter()
         .all(|&v| v == -12345.));
-    let r = Input::like(&layer.forward(&x));
+    let r = RowInput::like(&layer.forward(&x));
     let mut fused = device.prepare(layer.forward(&x).add(&r).relu())?;
     let mut skip = device.buffer_for(&r)?;
     let skip = skip.fill_rows(..1, |_, row| row.fill(f32::from_bits(1)))?;

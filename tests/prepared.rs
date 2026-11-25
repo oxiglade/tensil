@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use tensil::{dot, Device, Error, Input, Linear, NvFp4, PackedInt, TensorView};
+use tensil::{dot, Device, Error, Linear, NvFp4, PackedInt, RowInput, TensorView};
 
 #[path = "prepared/expert_check.rs"]
 mod expert_check;
@@ -29,7 +29,7 @@ fn check(device: Device) -> Result<(), Error> {
     let proj = Linear::dense([2, 3], vec![-2., 1., 3., 3., -1., 1.])?;
     let x = proj.input(1..=512);
     let mut raw = device.prepare(&proj.forward(&x))?;
-    let r = Input::like(&proj.forward(&x));
+    let r = RowInput::like(&proj.forward(&x));
     let y = proj.forward(&x).add(&r).relu();
     let mut block = device.prepare(&y)?;
     let mut ib = device.buffer_for(&x)?;
@@ -60,7 +60,7 @@ fn check(device: Device) -> Result<(), Error> {
     let input = ib.view(..7)?;
     let residual = rb.view(..8)?;
     let foreign = proj.input(1..=512);
-    let short_spec = Input::like(&proj.forward(&proj.input(1..=1)));
+    let short_spec = RowInput::like(&proj.forward(&proj.input(1..=1)));
     let mut short = device.buffer_for(&short_spec)?;
     short.fill_rows(..1, |_, r| r.fill(-99.))?;
     let mut wrong_width = device.buffer_for(&proj.input(1..=1))?;
@@ -501,7 +501,7 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
             let bf16 = Linear::dense_bf16([outputs, inputs], bits)?;
             let fp32 = Linear::dense([outputs, inputs], wide)?;
             let x = bf16.input(1..=34);
-            let skip = Input::like(&bf16.forward(&x));
+            let skip = RowInput::like(&bf16.forward(&x));
             let mut ib = device.buffer_for(&x)?;
             let mut rb = device.buffer_for(&skip)?;
             let rows = ib.fill_rows(..33, |r, row| {
@@ -608,7 +608,7 @@ fn cuda_projection() -> Result<(), Error> {
     let down = Linear::from_rows(vec![[2., -1., 3.], [-1., 4., 1.]])?;
     let up = Linear::from_rows(vec![[3., -2.]])?;
     let x = down.input(1..=4);
-    let h = Input::like(&down.forward(&x));
+    let h = RowInput::like(&down.forward(&x));
     let mut a = device.prepare(&down.forward(&x))?;
     let mut b = device.prepare(&up.forward(&h))?;
     let mut input = device.buffer_for(&x)?;
@@ -700,7 +700,7 @@ const GPU: Device = Device::Metal;
 fn check_gpu_rounding(layer: &Linear) -> Result<(), Error> {
     let x = layer.input(1..=3);
     let h = layer.forward(&x);
-    let r = Input::like(&h);
+    let r = RowInput::like(&h);
     let run = |device: Device, fused: bool| -> Result<Vec<u32>, Error> {
         let mut block = device.prepare(if fused { h.add(&r).relu() } else { (&h).into() })?;
         let mut out = block.output_buffer()?;
@@ -1098,7 +1098,7 @@ fn rectangular_projection_preserves_inactive_rows() -> Result<(), Error> {
     )?;
     let x = layer.input(1..=66);
     let h = layer.forward(&x);
-    let r = Input::like(&h);
+    let r = RowInput::like(&h);
     for &device in DEVICES {
         let mut raw = device.prepare(&h)?;
         let mut fused = device.prepare(h.add(&r).relu())?;

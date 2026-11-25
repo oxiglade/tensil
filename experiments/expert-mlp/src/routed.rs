@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, Input, IoBuffer, ProjectionPlan, Workspace};
+use tensil::{Block, Buffer, Device, RowInput, IoBuffer, ProjectionPlan, Workspace};
 
 pub(super) mod transformer;
 mod workers;
@@ -85,9 +85,9 @@ fn combine(dst: &mut [f32], parts: &[f32], gates: &[f32]) {
 }
 
 struct Layer {
-    blocks: Vec<(Input, ProjectionPlan)>,
+    blocks: Vec<(RowInput, ProjectionPlan)>,
     xs: Buffer,
-    ys: IoBuffer<f32>,
+    ys: IoBuffer<1>,
     chunk: usize,
     positions: Vec<usize>,
     parts: Vec<f32>,
@@ -174,10 +174,10 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     use tensil::{IndexedLinear, RowProgram};
     const CAP: usize = 32;
     let mut ws = device.workspace()?;
-    let ids = Input::matrix(1..=CAP, TOP)?;
-    let x = Input::matrix(1..=CAP, K)?;
-    let h = Input::matrix(1..=CAP, TOP * K)?;
-    let mut prepare = |slot: &Input, name, bias, width| -> Result<_> {
+    let ids = RowInput::matrix(1..=CAP, TOP)?;
+    let x = RowInput::matrix(1..=CAP, K)?;
+    let h = RowInput::matrix(1..=CAP, TOP * K)?;
+    let mut prepare = |slot: &RowInput, name, bias, width| -> Result<_> {
         let mut weights = Vec::new();
         let mut biases = Vec::new();
         for e in 0..EXPERTS {

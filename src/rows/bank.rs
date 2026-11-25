@@ -48,14 +48,11 @@ impl<I: Element> RowProgram<f32, I> {
             id_stride: ids.bind(&mut inputs)?,
             checked: u32::from(!ids.0.index_bound.is_some_and(|n| n <= weights.len())),
         };
-        Ok(Self {
-            value: Value::apply(
-                Stage::Indexed(weights.clone(), spec),
-                [Some(self.value.node.clone()), Some(ids.0.node), None],
-                inputs,
-            ),
-            output: PhantomData,
-        })
+        Ok(Self::flat_value(Value::apply(
+            Stage::Indexed(weights.clone(), spec),
+            [Some(self.value.node.clone()), Some(ids.0.node), None],
+            inputs,
+        )))
     }
 }
 
