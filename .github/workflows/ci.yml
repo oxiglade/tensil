@@ -32,6 +32,7 @@ jobs:
         run: |
           cargo test --release --locked --offline --features metal --test tensor_ops metal_tensor_constants -- --exact | tee "$RUNNER_TEMP/metal.log"
           grep -Fx 'test metal_tensor_constants ... ok' "$RUNNER_TEMP/metal.log"
+          cargo test --release --locked --offline --features metal --test tensor_ops prepared_row_norms -- --exact
 
   arm64:
     name: ARM64 tensor tests
