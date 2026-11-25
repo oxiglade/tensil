@@ -17,13 +17,13 @@ impl PointPlan {
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
-    pub(super) unsafe fn enqueue(
+    pub(super) unsafe fn enqueue<'a>(
         &self,
         ws: &Workspace,
         input: &Allocation,
         output: &mut Allocation,
         rows: u32,
-        args: &[&Allocation],
+        resolve: impl Fn(u32) -> Option<&'a Allocation>,
     ) -> Result<()> {
         let PointSpec {
             op,
@@ -63,11 +63,10 @@ impl PointPlan {
             if !used {
                 return Ok(0);
             }
-            let a = args
-                .get(id as usize)
-                .ok_or(Error::Invalid("missing CUDA pointwise argument"))?;
-            let last = u64::from(rows - 1) * u64::from(row_stride)
-                + u64::from(width - 1) * u64::from(col_stride);
+            let a = resolve(id).ok_or(Error::Invalid("missing CUDA pointwise argument"))?;
+            let last = (u64::from(rows - 1) * u64::from(row_stride))
+                .checked_add(u64::from(width - 1) * u64::from(col_stride))
+                .ok_or(Error::Invalid("CUDA pointwise argument index overflow"))?;
             let element_bytes = if op >= 112 { out_bytes } else { in_bytes };
             if last >= (a.bytes / element_bytes) as u64 {
                 return Err(Error::Invalid("CUDA pointwise argument exceeds allocation"));

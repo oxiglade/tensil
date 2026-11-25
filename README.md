@@ -45,9 +45,9 @@ plan.run_into(&mut workspace, &x, &mut y)?;
 assert_eq!(y.read()?, &[0, 7]);
 ```
 
-At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows need 40. A 99-byte limit fails at preparation. Serial plans reuse the workspace's two scratch slots; each slot retains its largest reservation. The limit covers this plan's scratch, not I/O, weights, earlier reservations or driver memory. A second worker can share the plan after calling `plan.reserve_workspace(&mut other_workspace)?` during setup.
+At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows need 40. A 99-byte limit fails at preparation. Preparation reserves scratch for intermediate values until their last read. Serial plans share slots; each slot retains its largest reservation. The limit covers this plan's scratch, not I/O, weights, earlier reservations or driver memory. A second worker can share the plan after calling `plan.reserve_workspace(&mut other_workspace)?` during setup.
 
-Elementwise nodes read the previous stage and, for binary or ternary operations, named input slots. For example, a SwiGLU uses the same multiply as an ordinary tensor product:
+Elementwise stages can read a named input or another computed row. Preparing one output schedules only its reachable stages; two uses of the same row share its computation. For example, a SwiGLU uses an ordinary multiply:
 
 ```rust
 let gate = Input::matrix(1..=5, 128)?;
@@ -59,7 +59,14 @@ plan.run_bound_into(&mut workspace, [up.bind_arg(&u), gate.bind_arg(&g)], &mut y
 
 Bind each slot once, in any order, even if several stages read it. A side input with one column repeats across the row; one declared as `1..=1` repeats across rows. Other axes must match. To broadcast or slice the primary within a row, use a `copy` node with the corresponding layout. ReGLU and GEGLU use `Relu`, `Gelu`, `GeluTanh` or `GeluQuick` followed by multiplication. `clamped_swiglu` also supports clipping the gate and shifting the up branch. Use separate gate and up slots or materialize the two views of packed rows first.
 
-Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. The plan does not reduce masks for `allclose` or `array_equal`. Bitwise operations use `u32`.
+Computed operands must have the receiver's row range. A one-column reduction broadcasts across its own row. For example, `logits.softmax()?` prepares the same computation as:
+
+```rust
+let e = logits.binary(Binary::Sub, &logits.reduce(Reduce::Maximum))?.unary(Unary::Exp);
+let probabilities = e.binary(Binary::Div, &e.reduce(Reduce::Sum))?;
+```
+
+Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
 Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
 
@@ -71,7 +78,9 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
 | FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
-| RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
+| Sum, product, extrema, log-sum-exp and mean | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
+| Argmin/argmax, mask all/any, softmax | Prepared rows | Prepared rows | Prepared rows |
+| RMSNorm, affine LayerNorm, split-half RoPE, top-k | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
 | Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |
 | Causal grouped-query attention, with optional sink logits | Prepared | Prepared | Unsupported |

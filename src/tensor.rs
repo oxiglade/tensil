@@ -557,19 +557,32 @@ impl<'a, const R: usize> Tensor<'a, R> {
         axis: usize,
         out: &'out mut [f32],
     ) -> Result<Tensor<'out, R>> {
+        self.reduce_axis_into(axis, crate::Reduce::Sum, out)
+    }
+
+    /// Fold in increasing logical axis order, keeping that axis with length one.
+    /// Empty sums are zero, products one, log-sums −∞ and means NaN. Extrema
+    /// need at least one element on the reduced axis.
+    pub fn reduce_axis_into<'out>(
+        &self,
+        axis: usize,
+        op: crate::Reduce,
+        out: &'out mut [f32],
+    ) -> Result<Tensor<'out, R>> {
         let mut shape = self.shape;
         *shape
             .get_mut(axis)
             .ok_or(Error::Invalid("invalid reduction axis"))? = 1;
+        if self.shape[axis] == 0 && matches!(op, crate::Reduce::Minimum | crate::Reduce::Maximum) {
+            return Err(Error::Invalid("empty extremum axis"));
+        }
         let active = output_prefix(out, &shape)?;
         let mut index = [0; R];
         for y in active.iter_mut() {
-            let mut sum = 0.;
-            for i in 0..self.shape[axis] {
+            *y = op.fold((0..self.shape[axis]).map(|i| {
                 index[axis] = i;
-                sum += self[index];
-            }
-            *y = sum;
+                self[index]
+            }));
             index[axis] = 0;
             advance(&mut index, shape);
         }

@@ -12,6 +12,7 @@ mod indexed;
 mod metal;
 mod packed_int;
 mod pointwise;
+mod reduce;
 mod row_ops;
 mod rows;
 mod storage;
@@ -23,10 +24,11 @@ pub use fp4::{MxFp4, NvFp4};
 pub use indexed::IndexedLinear;
 pub use packed_int::PackedInt;
 pub use pointwise::{Binary, Bitwise, Classify, Logical};
+pub use reduce::Reduce;
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
-pub use rows::{RowBinding, RowPlan, RowProgram};
+pub use rows::{RowBinding, RowOperand, RowPlan, RowProgram};
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
 pub use tensor::{dot, Comparison, Layout, Scan, Tensor};
@@ -532,7 +534,7 @@ impl ProjectionPlan {
             #[cfg(tensil_metal)]
             (Kernel::MetalExpert(_, width), Queue::Metal(_), scratch) => {
                 let z = self.x.rows.end() * width;
-                scratch.reserve_metal(z, z / 2)?;
+                scratch.reserve_metal(&[z, z / 2])?;
             }
             (Kernel::Scalar(_), Queue::Scalar, _) => (),
             #[cfg(tensil_metal)]

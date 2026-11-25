@@ -48,15 +48,16 @@ unsafe extern "C" {
         workspace: *mut c_void,
         stages: *const StageDesc,
         len: usize,
-        input: *mut c_void,
         output: *mut c_void,
         scratch: *const NonNull<c_void>,
         rows: u32,
         args: *const NonNull<c_void>,
+        args_len: usize,
     ) -> bool;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
+    fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
@@ -308,38 +309,52 @@ impl Drop for Plan {
 
 pub(super) struct Scratch {
     handles: Vec<NonNull<c_void>>,
-    pub(super) z: usize,
-    pub(super) h: usize,
+    capacities: Vec<usize>,
 }
 
 // SAFETY: Scratch owns its buffers, and dispatch fences before releasing the borrow.
 unsafe impl Send for Scratch {}
 
 impl Scratch {
-    pub(super) fn new(z: usize, h: usize) -> Result<Self> {
-        let mut pair = Self {
-            handles: Vec::with_capacity(2),
-            z,
-            h,
-        };
-        for len in [z, h].into_iter().take_while(|&n| n != 0) {
-            if len > isize::MAX as usize / size_of::<f32>() {
-                return Err(Error::Invalid("Metal scratch too large"));
-            }
-            pair.handles.push(
-                NonNull::new(unsafe { tensil_metal_scratch(len) })
-                    .ok_or(Error::Device("could not allocate Metal scratch"))?,
-            );
+    pub(super) fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            capacities: Vec::new(),
         }
-        Ok(pair)
     }
 
-    pub(super) fn fits(&self, z: usize, h: usize) -> bool {
-        z <= self.z && h <= self.h
+    pub(super) fn reserve(&mut self, sizes: &[usize]) -> Result<()> {
+        if sizes
+            .iter()
+            .any(|&n| n > isize::MAX as usize / size_of::<f32>())
+        {
+            return Err(Error::Invalid("Metal scratch too large"));
+        }
+        for (i, &words) in sizes.iter().enumerate() {
+            if self.capacities.get(i).is_some_and(|&n| n >= words) {
+                continue;
+            }
+            let buffer = NonNull::new(unsafe { tensil_metal_scratch(words.max(1)) })
+                .ok_or(Error::Device("could not allocate Metal scratch"))?;
+            if i == self.handles.len() {
+                self.handles.push(buffer);
+                self.capacities.push(words.max(1));
+            } else {
+                let old = std::mem::replace(&mut self.handles[i], buffer);
+                self.capacities[i] = words;
+                unsafe { tensil_metal_drop_buffer(old.as_ptr()) }
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn handles(&mut self, count: usize) -> &[NonNull<c_void>] {
-        &self.handles[..count]
+    pub(super) fn handles(&mut self, sizes: &[usize]) -> Option<&[NonNull<c_void>]> {
+        let handles = self.handles.get(..sizes.len())?;
+        self.capacities
+            .iter()
+            .zip(sizes)
+            .all(|(have, need)| have >= need)
+            .then_some(handles)
     }
 }
 
@@ -356,6 +371,8 @@ struct StageDesc {
     plan: NonNull<c_void>,
     kind: u32,
     width: u32,
+    src: u32,
+    dst: u32,
 }
 
 pub(super) enum Stage {
@@ -391,6 +408,12 @@ impl ScanPlan {
         .map(Self)
         .ok_or(Error::Device("could not prepare Metal row scan"))
     }
+
+    pub(super) fn reduce(width: u32, op: u32) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_reduce_prepare(width, op) })
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal row reduction"))
+    }
 }
 
 impl Drop for ScanPlan {
@@ -401,7 +424,7 @@ impl Drop for ScanPlan {
 
 pub(super) struct Batch {
     descriptors: Vec<StageDesc>,
-    _stages: Vec<Stage>,
+    _stages: Vec<(Stage, u32, u32)>,
 }
 
 // SAFETY: Descriptors point into the owned native plans. Batch exposes only
@@ -410,30 +433,23 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
-    pub(super) fn new(stages: Vec<Stage>) -> Self {
+    pub(super) fn new(stages: Vec<(Stage, u32, u32)>) -> Self {
         let descriptors = stages
             .iter()
-            .map(|stage| match stage {
-                Stage::Copy(plan, width) => StageDesc {
-                    plan: plan.0,
-                    kind: 0,
-                    width: *width,
-                },
-                Stage::Projection(plan) => StageDesc {
-                    plan: plan.0,
-                    kind: 1,
-                    width: 0,
-                },
-                Stage::Point(plan) => StageDesc {
-                    plan: plan.0,
-                    kind: 2,
-                    width: 0,
-                },
-                Stage::Scan(plan) => StageDesc {
-                    plan: plan.0,
-                    kind: 3,
-                    width: 0,
-                },
+            .map(|(stage, src, dst)| {
+                let (plan, kind, width) = match stage {
+                    Stage::Copy(plan, width) => (plan.0, 0, *width),
+                    Stage::Projection(plan) => (plan.0, 1, 0),
+                    Stage::Point(plan) => (plan.0, 2, 0),
+                    Stage::Scan(plan) => (plan.0, 3, 0),
+                };
+                StageDesc {
+                    plan,
+                    kind,
+                    width,
+                    src: *src,
+                    dst: *dst,
+                }
             })
             .collect();
         Self {
@@ -442,14 +458,12 @@ impl Batch {
         }
     }
 
-    // SAFETY: Stage formats and counts must fit their buffers; copy counts must
-    // be nonzero and fit u32. Pass the required (0/1/2) live, exclusive scratch
-    // handles in workspace order, distinct from each other and input/output.
-    // Input and aux handles must stay live, read-only, and disjoint from writes until return.
+    // SAFETY: Every index must name a live buffer of the required format and size.
+    // Args are read-only, scratch is exclusive, and no stage may alias a read with its destination.
+    // Copy counts must be nonzero and fit u32.
     pub(super) unsafe fn run<U>(
         &self,
         ws: &mut Workspace,
-        input: NonNull<c_void>,
         output: &mut Buffer<U>,
         scratch: &[NonNull<c_void>],
         rows: u32,
@@ -463,11 +477,11 @@ impl Batch {
                 ws.0.as_ptr(),
                 self.descriptors.as_ptr(),
                 self.descriptors.len(),
-                input.as_ptr(),
                 output.handle.as_ptr(),
                 scratch.as_ptr(),
                 rows,
                 args.as_ptr(),
+                args.len(),
             )
         } {
             Ok(())

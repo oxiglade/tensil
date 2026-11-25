@@ -502,6 +502,126 @@ fn cuda_row_bindings() -> Result<(), Error> {
     row_bindings(tensil::Device::Cuda)
 }
 
+fn row_reductions(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Binary, Input, Layout, Reduce::*, RowProgram, Unary};
+    let mut ws = device.workspace()?;
+    let slot = Input::matrix(1..=5, 4)?;
+    let bias = Input::matrix(1..=1, 4)?;
+    let root = RowProgram::new(&slot)?;
+    let logits = root.binary(Binary::Add, &bias)?;
+    let max = logits.reduce(Maximum);
+    let _unused = max
+        .copy(Layout::contiguous([1])?.broadcast_to([4096])?)?
+        .unary(Unary::Exp);
+    assert!(max.binary(Binary::Div, &logits).is_err());
+    assert!(root
+        .binary(Binary::Add, &RowProgram::new(&bias)?.unary(Unary::Neg))
+        .is_err());
+    let softmax = logits.softmax()?;
+    assert!(matches!(
+        softmax.prepare(&mut ws, 179),
+        Err(Error::Capacity {
+            needed: 180,
+            available: 179
+        })
+    ));
+    let plan = softmax.prepare(&mut ws, 180)?;
+    let mut x = device.reserve_io(20)?;
+    let mut b = device.reserve_io(4)?;
+    let mut y = device.reserve_io(20)?;
+    b.fill(4, |i| [2., -3., 1., -1.][i])?;
+    let before = ALLOCS.get();
+    for n in [3, 1, 5, 2] {
+        x.fill(n * 4, |i| 1000. + (i % 4 * (i / 4 + 1)) as f32)?;
+        plan.run_bound_into(&mut ws, [bias.bind_arg(&b), slot.bind_arg(&x)], &mut y)?;
+        for (r, row) in y.read()?.as_chunks::<4>().0.iter().enumerate() {
+            let weights = [2., -3., 1., -1.].map(f64::from);
+            let terms =
+                std::array::from_fn::<_, 4, _>(|c| (weights[c] + (c * (r + 1)) as f64).exp());
+            let sum = terms.iter().sum::<f64>();
+            for (&got, t) in row.iter().zip(terms) {
+                assert!((f64::from(got) - t / sum).abs() < 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    let nan = f32::NAN;
+    let data = [-0., 0., -0., 0., 2., -3., 2., 5., 1., nan, nan, 4.];
+    x.fill(data.len(), |i| data[i])?;
+    for (op, expected) in [
+        (Sum, [0., 6., nan]),
+        (Mean, [0., 1.5, nan]),
+        (Product, [0., -60., nan]),
+        (Minimum, [-0., -3., nan]),
+        (Maximum, [0., 5., nan]),
+        (
+            LogSumExp,
+            [
+                4f32.ln(),
+                (2. * 2f64.exp() + (-3f64).exp() + 5f64.exp()).ln() as f32,
+                nan,
+            ],
+        ),
+    ] {
+        root.reduce(op)
+            .prepare(&mut ws, 0)?
+            .run_into(&mut ws, &x, &mut y)?;
+        for (&got, want) in y.read()?.iter().zip(expected) {
+            if want.is_nan() {
+                assert!(got.is_nan());
+            } else if op == LogSumExp {
+                assert!((got - want).abs() < 2e-6);
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{op:?}");
+            }
+        }
+    }
+    let mut indices = device.reserve_io(5)?;
+    for (p, expected) in [(root.argmin(), [0, 1, 1]), (root.argmax(), [0, 3, 1])] {
+        p.prepare(&mut ws, 0)?.run_into(&mut ws, &x, &mut indices)?;
+        assert_eq!(indices.read()?, &expected);
+    }
+    let mut masks = device.reserve_io(20)?;
+    let mut flags = device.reserve_io(5)?;
+    masks.fill(12, |i| [0u8, 0, 0, 0, 128, 1, 255, 1, 0, 0, 7, 0][i])?;
+    let mask = RowProgram::<u8>::typed(&slot)?;
+    for (p, expected) in [(mask.all(), [0, 1, 0]), (mask.any(), [0, 1, 1])] {
+        p.prepare(&mut ws, 0)?
+            .run_into(&mut ws, &masks, &mut flags)?;
+        assert_eq!(flags.read()?, &expected);
+    }
+    // Both computed selection arms and the mask are live at the final dispatch.
+    let select = root
+        .classify(tensil::Classify::IsNan)
+        .select::<f32>(&root.reduce(Mean), &root.unary(Unary::Neg))?;
+    select
+        .prepare(&mut ws, usize::MAX)?
+        .run_into(&mut ws, &x, &mut y)?;
+    for (&got, v) in y.read()?.iter().zip(data) {
+        if v.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(got.to_bits(), (-v).to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_row_reductions() -> Result<(), Error> {
+    row_reductions(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    row_reductions(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_row_reductions() -> Result<(), Error> {
+    row_reductions(tensil::Device::Cuda)
+}
+
 fn row_scans(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Input, RowProgram, Scan::*, Unary};
 

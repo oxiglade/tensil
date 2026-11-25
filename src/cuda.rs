@@ -138,42 +138,46 @@ pub(super) enum BatchStep {
 
 pub(super) fn run_batch(
     ws: &mut Workspace,
-    steps: &[BatchStep],
-    input: &Allocation,
+    steps: &[(BatchStep, u32, u32)],
     scratch: &mut [Allocation],
     output: &mut Allocation,
     rows: u32,
     args: &[&Allocation],
 ) -> Result<()> {
-    let last = steps
-        .len()
-        .checked_sub(1)
-        .ok_or(Error::Invalid("empty CUDA batch"))?;
-    if scratch.len() < last.min(2) {
-        return Err(Error::Invalid("insufficient CUDA batch scratch"));
+    if steps.is_empty() {
+        return Err(Error::Invalid("empty CUDA batch"));
     }
     let _current = ws.context.push()?;
     let result = (|| {
-        for (i, step) in steps.iter().enumerate() {
-            let (src, dst) = if i == 0 {
-                (
-                    input,
-                    if i == last {
-                        &mut *output
-                    } else {
-                        &mut scratch[0]
-                    },
-                )
-            } else if i == last {
-                (&scratch[(i - 1) % 2], &mut *output)
+        for (step, src, dst) in steps {
+            let (before, after, dst) = if *dst == u32::MAX {
+                (&scratch[..], &scratch[0..0], &mut *output)
             } else {
-                let (a, b) = scratch.split_at_mut(1);
-                if i % 2 == 0 {
-                    (&b[0], &mut a[0])
+                let index = (*dst as usize)
+                    .checked_sub(args.len())
+                    .filter(|&i| i < scratch.len())
+                    .ok_or(Error::Invalid("invalid CUDA batch destination"))?;
+                let (before, rest) = scratch.split_at_mut(index);
+                let (dst, after) = rest.split_first_mut().unwrap();
+                (&*before, &*after, dst)
+            };
+            let resolve = |id: u32| {
+                if id == u32::MAX {
+                    return None;
+                }
+                let id = id as usize;
+                if id < args.len() {
+                    args.get(id).copied()
                 } else {
-                    (&a[0], &mut b[0])
+                    let index = id - args.len();
+                    if index < before.len() {
+                        before.get(index)
+                    } else {
+                        after.get(index.checked_sub(before.len() + 1)?)
+                    }
                 }
             };
+            let src = resolve(*src).ok_or(Error::Invalid("invalid CUDA batch source"))?;
             // All buffers stay borrowed through the fence; reuses are ordered on this stream.
             unsafe {
                 match step {
@@ -186,7 +190,7 @@ pub(super) fn run_batch(
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
-                    BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, args)?,
+                    BatchStep::Point(plan) => plan.enqueue(ws, src, dst, rows, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows)?,
                 }
             }

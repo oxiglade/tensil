@@ -232,9 +232,11 @@ impl Scratch {
 
 #[cfg(tensil_cuda)]
 impl Scratch {
-    pub(super) fn reserve_cuda(&mut self, sizes: [usize; 2]) -> Result<()> {
-        for (i, words) in sizes.into_iter().enumerate().take_while(|&(_, n)| n != 0) {
-            let bytes = words * size_of::<f32>();
+    pub(super) fn reserve_cuda(&mut self, sizes: &[usize]) -> Result<()> {
+        for (i, &words) in sizes.iter().enumerate() {
+            let bytes = words
+                .checked_mul(size_of::<f32>())
+                .ok_or(Error::Invalid("CUDA scratch size overflow"))?;
             if !matches!(self, Self::Cuda(_)) {
                 *self = Self::Cuda(Vec::new());
             }
@@ -252,9 +254,9 @@ impl Scratch {
 
     pub(super) fn cuda_scratch(
         &mut self,
-        sizes: [usize; 2],
+        sizes: &[usize],
     ) -> Result<&mut [crate::cuda::Allocation]> {
-        let n = sizes.partition_point(|&s| s != 0);
+        let n = sizes.len();
         if n == 0 {
             return Ok(&mut []);
         }
@@ -263,7 +265,7 @@ impl Scratch {
                 && buffers
                     .iter()
                     .zip(sizes)
-                    .all(|(b, words)| b.bytes / 4 >= words)
+                    .all(|(b, &words)| b.bytes / size_of::<f32>() >= words)
             {
                 return Ok(&mut buffers[..n]);
             }
@@ -274,16 +276,16 @@ impl Scratch {
 
 #[cfg(tensil_metal)]
 impl Scratch {
-    pub(super) fn reserve_metal(&mut self, first: usize, second: usize) -> Result<()> {
-        if first == 0 && second == 0 {
+    pub(super) fn reserve_metal(&mut self, elements: &[usize]) -> Result<()> {
+        if elements.is_empty() {
             return Ok(());
         }
-        let (first, second) = match self {
-            Self::Metal(s) if s.fits(first, second) => return Ok(()),
-            Self::Metal(s) => (first.max(s.z), second.max(s.h)),
-            _ => (first, second),
-        };
-        *self = Self::Metal(crate::metal::Scratch::new(first, second)?);
+        if let Self::Metal(s) = self {
+            return s.reserve(elements);
+        }
+        let mut scratch = crate::metal::Scratch::new();
+        scratch.reserve(elements)?;
+        *self = Self::Metal(scratch);
         Ok(())
     }
 
@@ -291,14 +293,13 @@ impl Scratch {
         &mut self,
         elements: &[usize],
     ) -> Result<&[std::ptr::NonNull<std::ffi::c_void>]> {
-        let (first, second) = match elements {
-            [] => return Ok(&[]),
-            &[first] => (first, 0),
-            &[first, second] => (first, second),
-            _ => return Err(Error::Invalid("at most two Metal scratch buffers")),
-        };
+        if elements.is_empty() {
+            return Ok(&[]);
+        }
         match self {
-            Self::Metal(s) if s.fits(first, second) => Ok(s.handles(elements.len())),
+            Self::Metal(s) => s
+                .handles(elements)
+                .ok_or(Error::Invalid("Metal scratch not reserved for this plan")),
             _ => Err(Error::Invalid("Metal scratch not reserved for this plan")),
         }
     }
