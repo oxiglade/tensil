@@ -104,6 +104,36 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Selects the working element type when building a model's graph. Buffers,
+/// including caches, take their type from the graph's input and output handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkingPrecision {
+    #[default]
+    F32,
+}
+
+impl std::str::FromStr for WorkingPrecision {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "fp32" => Ok(Self::F32),
+            "bf16" => Err(Error::Unsupported(
+                "BF16 working precision is not implemented",
+            )),
+            _ => Err(Error::Invalid("unknown working precision")),
+        }
+    }
+}
+
+impl fmt::Display for WorkingPrecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::F32 => f.write_str("fp32"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RowInput {
     id: u64,

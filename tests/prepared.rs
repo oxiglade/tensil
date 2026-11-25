@@ -5,6 +5,22 @@ use tensil::{dot, Device, Error, Linear, NvFp4, PackedInt, RowInput, TensorView}
 #[path = "prepared/expert_check.rs"]
 mod expert_check;
 
+#[test]
+fn working_precision_names() {
+    use tensil::WorkingPrecision;
+    let precision = WorkingPrecision::default();
+    assert_eq!(precision.to_string(), "fp32");
+    assert_eq!("fp32".parse(), Ok(precision));
+    assert!(matches!(
+        "bf16".parse::<WorkingPrecision>(),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        "bf61".parse::<WorkingPrecision>(),
+        Err(Error::Invalid(_))
+    ));
+}
+
 const DEVICES: &[Device] = &[
     Device::Scalar,
     #[cfg(tensil_metal)]
