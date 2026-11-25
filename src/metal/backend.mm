@@ -260,6 +260,15 @@ struct ResidualPlan {
     id<MTLComputePipelineState> singleDown;
 };
 
+static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
+    if (inputs != 1536) return false;
+    const auto fits = [=](unsigned lo, unsigned hi) {
+        return (uint64_t(std::max(first, lo))+31)/32*32 <= std::min(last, hi);
+    };
+    if (width == 256) return fits(32,160) || fits(448,512);
+    return width == 1536 && fits(32,192);
+}
+
 static id<MTLComputePipelineState> expansionPipeline(id<MTLDevice> device) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
@@ -534,7 +543,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         const bool multirowDown = inputs == 8960 && width == 1536 &&
             (uint64_t(std::max(minRows, 32u))+31)/32*32 <= std::min(maxRows, 512u);
         if (bf16 && !fused && tiled && maxRows>=32 &&
-            (width/4 >= inputs || multirowDown) &&
+            (width/4 >= inputs || multirowDown || projectionRows(inputs,width,minRows,maxRows)) &&
             uint64_t(width)*inputs <= INT32_MAX) {
             expansion = expansionPipeline(device);
             if (expansion) count(1);
@@ -559,7 +568,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     bool expansion = plan->expansion && n>=32 && n%32==0 && !partial && !r &&
-        (n <= 512 || plan->width/4 >= plan->groups) &&
+        (plan->width/4 >= plan->groups || (plan->groups == 8960 && n <= 512) ||
+         projectionRows(plan->groups,plan->width,n,n)) &&
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
     [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
