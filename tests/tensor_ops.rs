@@ -198,6 +198,7 @@ fn projection_chain(device: tensil::Device) -> Result<(), Error> {
     let reverse = device.prepare_copy(Layout::contiguous([5, 3])?.slice(1, 2, 3, -1)?)?;
     let cast = device.prepare_cast(Layout::contiguous([5, 2])?)?;
     let transposed = device.prepare_copy(Layout::contiguous([5, 3])?.transpose())?;
+    let no_columns = device.prepare_copy(Layout::strided(15, [5, 0], [3, 1], 15)?)?;
     let mut host = device.reserve_io::<f32>(15)?;
     let mut input = device.reserve_io(15)?;
     let mut result = device.reserve_io(10)?;
@@ -231,6 +232,9 @@ fn projection_chain(device: tensil::Device) -> Result<(), Error> {
         .run_active_rows_into(&mut ws, &host, &mut input)
         .is_err());
     assert_eq!(input.read()?, [2., 2., 1., 2., 2., 2.]);
+    host.fill(3, |_| 1.)?;
+    no_columns.run_active_rows_into(&mut ws, &host, &mut input)?;
+    assert!(input.read()?.is_empty());
     assert!(host
         .fill_with(3, |dst| {
             dst[1] = 17.;
@@ -256,7 +260,9 @@ fn cast_matrix(device: tensil::Device) -> Result<(), Error> {
                     let plan = device.prepare_cast(tensil::Layout::contiguous([values.len()])?)?;
                     let before = ALLOCS.get();
                     plan.run_into(&mut ws, &src, &mut dst)?;
-                    for (&got, value) in dst.read()?.iter().zip(values) {
+                    let output = dst.read()?;
+                    assert_eq!(output.len(), values.len());
+                    for (&got, value) in output.iter().zip(values) {
                         assert_eq!(got.to_ne_bytes(), (value as $ty).to_ne_bytes());
                     }
                     assert_eq!(ALLOCS.get(), before);

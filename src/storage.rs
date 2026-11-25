@@ -345,7 +345,7 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
         src: &IoBuffer<T>,
         dst: &mut IoBuffer<U>,
     ) -> Result<()> {
-        let shape = self.layout.shape();
+        let mut shape = self.layout.shape();
         let width = self.layout.strides.first().copied().unwrap_or(0);
         if width <= 0 || (width as usize).checked_mul(shape[0]) != Some(self.layout.data) {
             return Err(Error::Invalid("layout has no leading storage row"));
@@ -361,10 +361,12 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
                 "active input does not fit whole prepared rows",
             ));
         }
-        let rows = src.active / width as usize;
-        let mut shape = shape;
-        shape[0] = rows;
-        let offset = if rows == 0 { 0 } else { self.layout.offset };
+        shape[0] = src.active / width as usize;
+        let offset = if shape.contains(&0) {
+            0
+        } else {
+            self.layout.offset
+        };
         let layout = Layout::strided(src.active, shape, self.layout.strides, offset)?;
         self.run(ws, src, dst, layout)
     }

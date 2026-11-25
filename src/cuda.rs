@@ -211,6 +211,9 @@ impl Plan {
 
 impl Drop for Plan {
     fn drop(&mut self) {
+        if self.module.is_null() {
+            return;
+        }
         let _current = self
             .context
             .push()
@@ -220,9 +223,7 @@ impl Drop for Plan {
             if self.weights != 0 {
                 require((api.free)(self.weights), "cuMemFree weights");
             }
-            if !self.module.is_null() {
-                require((api.module_unload)(self.module), "cuModuleUnload");
-            }
+            require((api.module_unload)(self.module), "cuModuleUnload");
         }
     }
 }
