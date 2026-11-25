@@ -1,10 +1,12 @@
 use super::{
-    check, floats, Block, Buffer, Device, ExpertWorkspace, Input, Layer, Result, ALLOCS, EXPERTS,
-    GUARD, K, MAX_TOKENS, TOP,
+    check, floats, Block, Buffer, Device, Input, Layer, Result, ALLOCS, EXPERTS, GUARD, K,
+    MAX_TOKENS, TOP,
 };
 use std::path::Path;
 use std::time::Instant;
-use tensil::{rms_norm_into, rope_in_place, softmax, topk_into, CausalAttention, Linear};
+use tensil::{
+    rms_norm_into, rope_in_place, softmax, topk_into, CausalAttention, Linear, Workspace,
+};
 
 pub(crate) mod model;
 
@@ -134,7 +136,7 @@ impl Transformer {
                 cap,
                 &floats(dir, "self_attn.sinks.bin", Q / D)?,
             )?,
-            experts: Layer::prepare(device, dir, cap, expert_cap, true)?,
+            experts: Layer::prepare(device, dir, cap, expert_cap)?,
             norm1: floats(dir, "input_layernorm.weight.bin", K)?,
             norm2: floats(dir, "post_attention_layernorm.weight.bin", K)?,
             freq: yarn_freqs(false),
@@ -151,12 +153,7 @@ impl Transformer {
         })
     }
 
-    fn run(
-        &mut self,
-        hidden: &[f32],
-        out: &mut [f32],
-        workspace: &mut ExpertWorkspace,
-    ) -> Result<()> {
+    fn run(&mut self, ws: &mut Workspace, hidden: &[f32], out: &mut [f32]) -> Result<()> {
         let n = hidden.len() / K;
         assert_eq!(hidden.len(), n * K);
         let normed = &mut self.normed[..n * K];
@@ -219,8 +216,7 @@ impl Transformer {
             softmax(values);
         }
         let out = &mut out[..n * K];
-        self.experts
-            .run::<false>(normed, ids, gates, out, workspace)?;
+        self.experts.run::<false>(ws, normed, ids, gates, out)?;
         for (o, r) in out.iter_mut().zip(residual) {
             *o += *r;
         }
@@ -230,17 +226,17 @@ impl Transformer {
 
 fn check_case(
     block: &mut Transformer,
+    ws: &mut Workspace,
     path: &Path,
     n: usize,
     at: usize,
     output: &mut [f32],
-    workspace: &mut ExpertWorkspace,
 ) -> Result<()> {
     let hidden = floats(path, "hidden.bin", n * K)?;
     output.fill(GUARD);
     let before = ALLOCS.get();
     let t = Instant::now();
-    block.run(&hidden, output, workspace)?;
+    block.run(ws, &hidden, output)?;
     let ms = t.elapsed().as_secs_f64() * 1000.;
     assert_eq!(ALLOCS.get(), before);
     assert_eq!(block.attention.position(), at + n);
@@ -285,7 +281,8 @@ pub(crate) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         _ => return Err("invalid transformer order".into()),
     };
     let mut block = Transformer::load(device, dir, MAX_TOKENS, 128, 128)?;
-    let mut workspace = block.experts.expert_workspace()?;
+    let mut ws = device.workspace()?;
+    block.experts.blocks[0].1.reserve_workspace(&mut ws)?;
     // The layer-0 fixture was recorded with mlx-lm 0.32.2, which ignores truncate=false.
     block.freq = yarn_freqs(true);
     let mut output = vec![GUARD; (MAX_TOKENS + 1) * K];
@@ -293,8 +290,8 @@ pub(crate) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         let prefill = dir.join(format!("prefill-{n}"));
         let decode = dir.join(format!("decode-{n}"));
         block.attention.reset();
-        check_case(&mut block, &prefill, n, 0, &mut output, &mut workspace)?;
-        check_case(&mut block, &decode, 1, n, &mut output, &mut workspace)?;
+        check_case(&mut block, &mut ws, &prefill, n, 0, &mut output)?;
+        check_case(&mut block, &mut ws, &decode, 1, n, &mut output)?;
         if order != "check" {
             let x = floats(&prefill, "hidden.bin", n * K)?;
             let next = floats(&decode, "hidden.bin", K)?;
@@ -306,7 +303,7 @@ pub(crate) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
                 let before = ALLOCS.get();
                 for (cell, input) in samples.iter_mut().zip([x.as_slice(), &next]) {
                     let start = Instant::now();
-                    block.run(input, &mut output, &mut workspace)?;
+                    block.run(&mut ws, input, &mut output)?;
                     std::hint::black_box(&output[..input.len()]);
                     cell[i] = start.elapsed().as_secs_f64() * 1000.;
                 }

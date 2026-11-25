@@ -42,12 +42,12 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         positions,
         parts,
         ..
-    } = Layer::prepare(device, dir, MAX_TOKENS, MAX_TOKENS, false)?;
+    } = Layer::prepare(device, dir, MAX_TOKENS, MAX_TOKENS)?;
     let mut buffers = vec![(xs, ys)];
     for _ in 1..TOP {
         buffers.push((
             device.buffer_for(&blocks[0].0)?,
-            blocks[0].1.output_buffer()?,
+            device.reserve_io(MAX_TOKENS * K)?,
         ));
     }
     let blocks: Vec<_> = blocks.into_iter().map(Mutex::new).collect();
@@ -70,6 +70,8 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut workers = Vec::with_capacity(TOP);
         for (lane, (mut xs, mut ys)) in buffers.into_iter().enumerate() {
+            let mut ws = device.workspace()?;
+            blocks[0].lock().unwrap().1.reserve_workspace(&mut ws)?;
             let (jobs, requests) = mpsc::sync_channel::<(&Batch, usize)>(1);
             let (finish, results) = mpsc::sync_channel(1);
             let finish = Sender(Some(finish), thread::current());
@@ -91,9 +93,10 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
                                 })?;
                                 let mut plan = blocks[expert].lock().unwrap();
                                 let (input, block) = &mut *plan;
-                                let y = block.run_into(input.bind(&x), &mut ys)?;
+                                block.run_into(&mut ws, input.bind(&x), &mut ys)?;
+                                let y = ys.read()?;
                                 let mut parts = parts.lock().unwrap();
-                                for (&slot, row) in slots.iter().zip(y.iter()) {
+                                for (&slot, row) in slots.iter().zip(y.chunks_exact(K)) {
                                     parts[slot * K..][..K].copy_from_slice(row);
                                 }
                             }

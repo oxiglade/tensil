@@ -1,0 +1,532 @@
+use crate::{Device, Error, Layout, Result};
+#[cfg(tensil_cuda)]
+use std::slice;
+use std::{cell::Cell, marker::PhantomData};
+
+mod sealed {
+    pub trait Primitive: Copy + Default + Send {
+        const CODE: u32;
+        fn bits(self) -> u32;
+        fn raw(bits: u32) -> Self;
+        fn cast<T: Primitive>(x: T) -> Self;
+    }
+}
+
+/// Plain tensor elements with no padding or invalid bit patterns. Device masks use `u8`.
+pub trait Element: sealed::Primitive {}
+
+macro_rules! primitive {
+    ($ty:ty, $code:literal, $bits:expr, $raw:expr) => {
+        impl Element for $ty {}
+        impl sealed::Primitive for $ty {
+            const CODE: u32 = $code;
+            fn bits(self) -> u32 {
+                ($bits)(self)
+            }
+            fn raw(bits: u32) -> Self {
+                ($raw)(bits)
+            }
+            fn cast<T: sealed::Primitive>(x: T) -> Self {
+                match T::CODE {
+                    0 => f32::from_bits(x.bits()) as Self,
+                    2 => x.bits() as i32 as Self,
+                    _ => x.bits() as Self,
+                }
+            }
+        }
+    };
+}
+primitive!(f32, 0, f32::to_bits, f32::from_bits);
+primitive!(u32, 1, |x| x, |x| x);
+primitive!(i32, 2, |x| x as u32, |x| x as i32);
+primitive!(u16, 3, u32::from, |x| x as u16);
+primitive!(u8, 4, u32::from, |x| x as u8);
+
+/// A plan input or requested output. Only the last completed fill or run is readable.
+///
+/// ```compile_fail,E0277
+/// let _ = tensil::Device::Scalar.reserve_io::<bool>(8);
+/// ```
+pub struct IoBuffer<T: Element> {
+    pub(super) memory: Memory<T>,
+    pub(super) capacity: usize,
+    pub(super) active: usize,
+    exclusive: PhantomData<Cell<()>>,
+}
+
+pub(super) enum Memory<T: Element> {
+    Scalar(Box<[T]>),
+    #[cfg(tensil_metal)]
+    Metal(crate::metal::Buffer<T>),
+    #[cfg(tensil_cuda)]
+    Cuda {
+        allocation: crate::cuda::Allocation,
+        staging: Box<[T]>,
+        current: Cell<Current>,
+    },
+}
+
+#[cfg(tensil_cuda)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Current {
+    Host,
+    Device,
+    Both,
+}
+
+impl<T: Element> IoBuffer<T> {
+    /// Replace the active prefix without reading its previous values. A panicking
+    /// producer leaves the buffer empty; a capacity error leaves it unchanged.
+    pub fn fill(&mut self, len: usize, mut value: impl FnMut(usize) -> T) -> Result<()> {
+        self.replace(len, |dst| {
+            for (i, x) in dst.iter_mut().enumerate() {
+                *x = value(i);
+            }
+            Ok(())
+        })
+    }
+
+    /// Write a new prefix with a host operation. The slice starts at zero without
+    /// fetching device data. An error or panic from the writer leaves the buffer empty.
+    pub fn fill_with(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [T]) -> Result<()>,
+    ) -> Result<()> {
+        self.replace(len, |dst| {
+            dst.fill(T::default());
+            write(dst)
+        })
+    }
+
+    fn replace(&mut self, len: usize, write: impl FnOnce(&mut [T]) -> Result<()>) -> Result<()> {
+        if len > self.capacity {
+            return Err(Error::Capacity {
+                needed: len,
+                available: self.capacity,
+            });
+        }
+        self.active = 0;
+        write(&mut self.host_mut()[..len])?;
+        self.active = len;
+        Ok(())
+    }
+
+    pub(super) fn host_mut(&mut self) -> &mut [T] {
+        match &mut self.memory {
+            Memory::Scalar(s) => s,
+            #[cfg(tensil_metal)]
+            Memory::Metal(b) => b.as_mut_slice(),
+            #[cfg(tensil_cuda)]
+            Memory::Cuda {
+                staging, current, ..
+            } => {
+                current.set(Current::Host);
+                staging
+            }
+        }
+    }
+
+    pub(super) fn host(&self) -> &[T] {
+        match &self.memory {
+            Memory::Scalar(s) => s,
+            #[cfg(tensil_metal)]
+            Memory::Metal(b) => b.as_slice(),
+            #[cfg(tensil_cuda)]
+            Memory::Cuda { staging, .. } => staging,
+        }
+    }
+
+    /// Borrow completed values. Shared storage is borrowed in place; a discrete
+    /// backend stages the active prefix only on its first read after a run.
+    pub fn read(&mut self) -> Result<&[T]> {
+        #[cfg(tensil_cuda)]
+        if let Memory::Cuda {
+            allocation,
+            staging,
+            current,
+        } = &mut self.memory
+        {
+            if current.get() == Current::Device {
+                let dst = &mut staging[..self.active];
+                // Element is sealed to primitives for which all bit patterns are valid.
+                let bytes =
+                    unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), size_of_val(dst)) };
+                allocation.download(bytes)?;
+                current.set(Current::Both);
+            }
+        }
+        Ok(&self.host()[..self.active])
+    }
+
+    #[cfg(tensil_cuda)]
+    pub(super) fn cuda_input(&self, needed: usize) -> Result<&crate::cuda::Allocation> {
+        let Memory::Cuda {
+            allocation,
+            staging,
+            current,
+        } = &self.memory
+        else {
+            return Err(Error::Invalid("device mismatch"));
+        };
+        // Only legacy Rows can bind past the active prefix. Their host tail is authoritative.
+        if current.get() == Current::Host || needed > self.active {
+            let src = &staging[..self.active.max(needed)];
+            let bytes = unsafe { slice::from_raw_parts(src.as_ptr().cast(), size_of_val(src)) };
+            allocation.upload(bytes)?;
+            current.set(Current::Both);
+        }
+        Ok(allocation)
+    }
+}
+
+/// Reusable execution resources. Plans run serially through an exclusive borrow.
+pub struct Workspace(pub(super) Queue, pub(super) Scratch, PhantomData<Cell<()>>);
+
+pub(super) enum Scratch {
+    Empty,
+    Scalar {
+        data: Vec<f32>,
+        first: usize,
+    },
+    #[cfg(tensil_metal)]
+    Metal(crate::metal::Scratch),
+}
+
+impl Scratch {
+    pub(super) fn reserve_scalar(&mut self, first: usize, second: usize) -> Result<()> {
+        let (old_first, old_second) = match self {
+            Self::Scalar { data, first } => (*first, data.len() - *first),
+            _ => (0, 0),
+        };
+        let first = first.max(old_first);
+        let second = second.max(old_second);
+        let total = first
+            .checked_add(second)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+            .ok_or(Error::Invalid("Scalar scratch too large"))?;
+        match self {
+            Self::Scalar { data, first: split } => {
+                data.resize(total, 0.);
+                *split = first;
+            }
+            Self::Empty if total == 0 => (),
+            _ => {
+                *self = Self::Scalar {
+                    data: vec![0.; total],
+                    first,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn scalar_slices(
+        &mut self,
+        first: usize,
+        second: usize,
+    ) -> Result<(&mut [f32], &mut [f32])> {
+        if first == 0 && second == 0 {
+            return Ok((&mut [], &mut []));
+        }
+        if let Self::Scalar { data, first: split } = self {
+            if first <= *split && second <= data.len() - *split {
+                let (a, b) = data.split_at_mut(*split);
+                return Ok((&mut a[..first], &mut b[..second]));
+            }
+        }
+        Err(Error::Invalid("Scalar scratch not reserved for this plan"))
+    }
+}
+
+#[cfg(tensil_metal)]
+impl Scratch {
+    pub(super) fn reserve_metal(&mut self, first: usize, second: usize) -> Result<()> {
+        if first == 0 && second == 0 {
+            return Ok(());
+        }
+        let (first, second) = match self {
+            Self::Metal(s) if s.fits(first, second) => return Ok(()),
+            Self::Metal(s) => (first.max(s.z), second.max(s.h)),
+            _ => (first, second),
+        };
+        *self = Self::Metal(crate::metal::Scratch::new(first, second)?);
+        Ok(())
+    }
+
+    pub(super) fn metal_handles(
+        &mut self,
+        elements: &[usize],
+    ) -> Result<&[std::ptr::NonNull<std::ffi::c_void>]> {
+        let (first, second) = match elements {
+            [] => return Ok(&[]),
+            &[first] => (first, 0),
+            &[first, second] => (first, second),
+            _ => return Err(Error::Invalid("at most two Metal scratch buffers")),
+        };
+        match self {
+            Self::Metal(s) if s.fits(first, second) => Ok(s.handles(elements.len())),
+            _ => Err(Error::Invalid("Metal scratch not reserved for this plan")),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_scratch_reserves_both_slots_independently() -> Result<()> {
+    let mut scratch = Scratch::Empty;
+    let (a, b) = scratch.scalar_slices(0, 0)?;
+    assert!(a.is_empty() && b.is_empty());
+    scratch.reserve_scalar(2, 5)?;
+    scratch.reserve_scalar(7, 1)?;
+    assert!(scratch.scalar_slices(6, 6).is_err());
+    let (a, b) = scratch.scalar_slices(7, 5)?;
+    a.fill(1.);
+    b.fill(2.);
+    assert_eq!(a, &[1.; 7]);
+    assert_eq!(b, &[2.; 5]);
+    Ok(())
+}
+
+pub(super) enum Queue {
+    Scalar,
+    #[cfg(tensil_metal)]
+    Metal(crate::metal::Workspace),
+    #[cfg(tensil_cuda)]
+    Cuda(crate::cuda::Workspace),
+}
+
+/// A checked input layout and a kernel that writes a dense row-major prefix.
+pub struct Materialize<const R: usize, T: Element, U: Element = T> {
+    layout: Layout<R>,
+    kernel: Kernel,
+    convert: fn(T) -> U,
+}
+
+enum Kernel {
+    Scalar,
+    #[cfg(tensil_metal)]
+    Metal(Option<crate::metal::CopyPlan>),
+    #[cfg(tensil_cuda)]
+    Cuda(Option<crate::cuda::CopyPlan>),
+}
+
+impl Device {
+    pub fn reserve_io<T: Element>(self, capacity: usize) -> Result<IoBuffer<T>> {
+        if capacity > isize::MAX as usize / size_of::<T>() {
+            return Err(Error::Invalid("I/O buffer too large"));
+        }
+        let memory = match self {
+            Device::Scalar => Memory::Scalar(vec![T::default(); capacity].into()),
+            #[cfg(tensil_metal)]
+            Device::Metal => Memory::Metal(crate::metal::Buffer::new(capacity)?),
+            #[cfg(tensil_cuda)]
+            Device::Cuda => Memory::Cuda {
+                allocation: crate::cuda::Allocation::new(capacity * size_of::<T>())?,
+                staging: vec![T::default(); capacity].into(),
+                current: Cell::new(Current::Host),
+            },
+        };
+        Ok(IoBuffer {
+            memory,
+            capacity,
+            active: 0,
+            exclusive: PhantomData,
+        })
+    }
+
+    pub fn workspace(self) -> Result<Workspace> {
+        Ok(Workspace(
+            match self {
+                Device::Scalar => Queue::Scalar,
+                #[cfg(tensil_metal)]
+                Device::Metal => Queue::Metal(crate::metal::Workspace::new()?),
+                #[cfg(tensil_cuda)]
+                Device::Cuda => Queue::Cuda(crate::cuda::Workspace::new()?),
+            },
+            Scratch::Empty,
+            PhantomData,
+        ))
+    }
+
+    pub fn prepare_copy<const R: usize, T: Element>(
+        self,
+        layout: Layout<R>,
+    ) -> Result<Materialize<R, T>> {
+        self.prepare_bitcopy(layout)
+    }
+
+    /// Reinterpret equal-width elements while materializing, preserving all bits.
+    pub fn prepare_bitcopy<const R: usize, T: Element, U: Element>(
+        self,
+        layout: Layout<R>,
+    ) -> Result<Materialize<R, T, U>> {
+        if size_of::<T>() != size_of::<U>() {
+            return Err(Error::Invalid("bit copy changes element width"));
+        }
+        Materialize::new(self, layout, false)
+    }
+
+    /// Materialize with Rust's numeric `as` conversion, including float-to-integer saturation.
+    pub fn prepare_cast<const R: usize, T: Element, U: Element>(
+        self,
+        layout: Layout<R>,
+    ) -> Result<Materialize<R, T, U>> {
+        Materialize::new(self, layout, true)
+    }
+}
+
+impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
+    fn new(device: Device, layout: Layout<R>, numeric: bool) -> Result<Self> {
+        #[cfg(any(tensil_cuda, tensil_metal))]
+        let native = || {
+            #[cfg(tensil_cuda)]
+            use crate::cuda::CopyPlan;
+            #[cfg(tensil_metal)]
+            use crate::metal::CopyPlan;
+            if layout.numel() == 0 {
+                return Ok(None);
+            }
+            if layout.numel() > u32::MAX as usize || R > u32::MAX as usize {
+                return Err(Error::Unsupported("copy exceeds device index range"));
+            }
+            CopyPlan::new(
+                &layout.shape().map(|x| x as u32),
+                &layout.strides.map(|x| x as i64),
+                layout.offset as u64,
+                T::CODE,
+                U::CODE,
+                numeric.into(),
+            )
+            .map(Some)
+        };
+        let kernel = match device {
+            Device::Scalar => Kernel::Scalar,
+            #[cfg(tensil_metal)]
+            Device::Metal => Kernel::Metal(native()?),
+            #[cfg(tensil_cuda)]
+            Device::Cuda => Kernel::Cuda(native()?),
+        };
+        Ok(Self {
+            layout,
+            kernel,
+            convert: if numeric {
+                U::cast
+            } else {
+                |x| U::raw(x.bits())
+            },
+        })
+    }
+
+    /// Finish the device work before releasing either borrow. No host read is implied.
+    /// Validation errors preserve the destination; a failed dispatch leaves it empty.
+    ///
+    /// ```compile_fail,E0499
+    /// # use tensil::{IoBuffer, Materialize, Workspace};
+    /// # fn copy(plan: &Materialize<1, u8>, ws: &mut Workspace, src: &IoBuffer<u8>, out: &mut IoBuffer<u8>) {
+    /// let previous = out.read().unwrap();
+    /// plan.run_into(ws, src, out).unwrap();
+    /// println!("{previous:?}");
+    /// # }
+    /// ```
+    pub fn run_into(
+        &self,
+        ws: &mut Workspace,
+        src: &IoBuffer<T>,
+        dst: &mut IoBuffer<U>,
+    ) -> Result<()> {
+        if src.active < self.layout.data {
+            return Err(Error::Capacity {
+                needed: self.layout.data,
+                available: src.active,
+            });
+        }
+        self.run(ws, src, dst, self.layout)
+    }
+
+    /// Materialize only the filled leading rows. Reserve the input at the layout's
+    /// maximum size. Axis zero must step by one whole storage row; inner axes may be strided.
+    pub fn run_active_rows_into(
+        &self,
+        ws: &mut Workspace,
+        src: &IoBuffer<T>,
+        dst: &mut IoBuffer<U>,
+    ) -> Result<()> {
+        let mut shape = self.layout.shape();
+        let width = self.layout.strides.first().copied().unwrap_or(0);
+        if width <= 0 || (width as usize).checked_mul(shape[0]) != Some(self.layout.data) {
+            return Err(Error::Invalid("layout has no leading storage row"));
+        }
+        if src.capacity < self.layout.data {
+            return Err(Error::Capacity {
+                needed: self.layout.data,
+                available: src.capacity,
+            });
+        }
+        if !src.active.is_multiple_of(width as usize) || src.active > self.layout.data {
+            return Err(Error::Invalid(
+                "active input does not fit whole prepared rows",
+            ));
+        }
+        shape[0] = src.active / width as usize;
+        let offset = if shape.contains(&0) {
+            0
+        } else {
+            self.layout.offset
+        };
+        let layout = Layout::strided(src.active, shape, self.layout.strides, offset)?;
+        self.run(ws, src, dst, layout)
+    }
+
+    fn run(
+        &self,
+        ws: &mut Workspace,
+        src: &IoBuffer<T>,
+        dst: &mut IoBuffer<U>,
+        layout: Layout<R>,
+    ) -> Result<()> {
+        let n = layout.numel();
+        if n > dst.capacity {
+            return Err(Error::Capacity {
+                needed: n,
+                available: dst.capacity,
+            });
+        }
+        match (&self.kernel, &mut ws.0, &src.memory, &mut dst.memory) {
+            (Kernel::Scalar, Queue::Scalar, Memory::Scalar(x), Memory::Scalar(out)) => {
+                layout
+                    .bind(&x[..layout.data])?
+                    .map_into(out, self.convert)?;
+            }
+            #[cfg(tensil_metal)]
+            (Kernel::Metal(plan), Queue::Metal(ws), Memory::Metal(x), Memory::Metal(out)) => {
+                if let Some(plan) = plan.as_ref().filter(|_| n != 0) {
+                    dst.active = 0;
+                    plan.run(ws, x, out, n as u32)?;
+                }
+            }
+            #[cfg(tensil_cuda)]
+            (
+                Kernel::Cuda(plan),
+                Queue::Cuda(ws),
+                Memory::Cuda { .. },
+                Memory::Cuda {
+                    allocation: out,
+                    current: written,
+                    ..
+                },
+            ) => {
+                if let Some(plan) = plan.as_ref().filter(|_| n != 0) {
+                    let x = src.cuda_input(layout.data)?;
+                    dst.active = 0;
+                    plan.run(ws, x, out, n as u32)?;
+                    written.set(Current::Device);
+                }
+            }
+            #[cfg(any(tensil_cuda, tensil_metal))]
+            _ => return Err(Error::Invalid("plan, workspace and I/O backends differ")),
+        }
+        dst.active = n;
+        Ok(())
+    }
+}

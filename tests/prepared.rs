@@ -362,67 +362,54 @@ fn interleaved_expert() -> Result<(), Error> {
 }
 
 #[test]
-fn shared_expert_workspace() -> Result<(), Error> {
-    let up = Linear::from_rows(vec![[1.], [0.]])?;
-    let down = Linear::from_rows(vec![[1.]])?;
-    let x = up.input(1..=3);
-    let other = up.input(1..=3);
-    let small = up.input(1..=1);
-    let wide_up = Linear::from_rows(vec![[1.], [0.], [1.], [1.]])?;
-    let wide_down = Linear::from_rows(vec![[1., 1.]])?;
+fn expert_plans_reuse_workspace_across_batches_and_workers() -> Result<(), Error> {
     for &device in DEVICES {
-        let mut a =
-            device.prepare_gpt_oss_expert_shared(&up.forward(&x), &[0., 0.], &down, &[0.])?;
-        let mut b =
-            device.prepare_gpt_oss_expert_shared(&up.forward(&other), &[0., 2.], &down, &[5.])?;
-        let mut workspace = a.expert_workspace()?;
-        let mut short = device
-            .prepare_gpt_oss_expert_shared(&up.forward(&small), &[0., 0.], &down, &[0.])?
-            .expert_workspace()?;
-        let mut wide = device
-            .prepare_gpt_oss_expert_shared(&wide_up.forward(&x), &[0.; 4], &wide_down, &[0.])?
-            .expert_workspace()?;
-        let mut input = device.buffer_for(&x)?;
-        let mut output = a.output_buffer()?;
-        output.fill_rows(..3, |_, row| row.fill(-99.))?;
-        let rows = input.fill_rows(..3, |i, row| row[0] = i as f32 + 1.)?;
-        let before = ALLOCS.get();
-        assert!(matches!(
-            a.run_into(x.bind(&rows), &mut output),
-            Err(Error::Invalid(_))
-        ));
-        assert_eq!(
-            a.run_into_with_workspace(x.bind(&rows), &mut output, &mut short)
-                .err(),
-            Some(Error::Capacity {
-                needed: 3,
-                available: 1
-            })
-        );
-        assert!(matches!(
-            a.run_into_with_workspace(x.bind(&rows), &mut output, &mut wide),
-            Err(Error::Invalid(_))
-        ));
-        assert_eq!(output.view(..3)?.as_flat(), &[-99.; 3]);
-
-        let glu = |x: f64| x / (1. + (-1.702 * x).exp());
-        for (second, n, scale, bias) in [(false, 3, 1., 0.), (true, 1, 3., 5.), (false, 2, 1., 0.)]
-        {
-            let (block, slot) = if second {
-                (&mut b, &other)
-            } else {
-                (&mut a, &x)
-            };
-            output.fill_rows(..3, |_, row| row.fill(-99.))?;
-            let rows = input.view(..n)?;
-            let y = block.run_into_with_workspace(slot.bind(&rows), &mut output, &mut workspace)?;
-            assert_eq!(y.len(), n);
-            for (i, &value) in y.as_flat().iter().enumerate() {
-                assert!((f64::from(value) - (scale * glu(i as f64 + 1.) + bias)).abs() < 2e-5);
+        let run = |bias: f32| -> Result<(), Error> {
+            let up = Linear::from_rows(vec![[1.], [0.]])?;
+            let down = Linear::from_rows(vec![[1.]])?;
+            let a = up.input(1..=2);
+            let b = up.input(1..=2);
+            let mut first =
+                device.prepare_gpt_oss_expert_plan(&up.forward(&a), &[0., 0.], &down, &[bias])?;
+            let mut second =
+                device.prepare_gpt_oss_expert_plan(&up.forward(&b), &[0., 2.], &down, &[-bias])?;
+            let mut ws = device.workspace()?;
+            let mut x = device.reserve_io(2)?;
+            let mut y = device.reserve_io(2)?;
+            x.fill(2, |i| i as f32 + 1.)?;
+            y.fill(2, |_| -99.)?;
+            assert!(matches!(
+                first.run_into(&mut ws, a.bind_io(&x)?, &mut y),
+                Err(Error::Invalid(_))
+            ));
+            assert_eq!(y.read()?, &[-99.; 2]);
+            first.reserve_workspace(&mut ws)?;
+            let before = ALLOCS.get();
+            for (other, rows) in [(false, 2), (true, 1), (false, 2)] {
+                x.fill(rows, |i| i as f32 + 1.)?;
+                let (plan, slot, scale, offset) = if other {
+                    (&mut second, &b, 3., -bias)
+                } else {
+                    (&mut first, &a, 1., bias)
+                };
+                plan.run_into(&mut ws, slot.bind_io(&x)?, &mut y)?;
+                let out = y.read()?;
+                assert_eq!(out.len(), rows);
+                for (i, &value) in out.iter().enumerate() {
+                    let t = i as f64 + 1.;
+                    let expected = scale * t / (1. + (-1.702 * t).exp()) + f64::from(offset);
+                    assert!((f64::from(value) - expected).abs() < 2e-5);
+                }
             }
-            assert!(output.view(..3)?.as_flat()[n..].iter().all(|&v| v == -99.));
-        }
-        assert_eq!(ALLOCS.get(), before);
+            assert_eq!(ALLOCS.get(), before);
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| run(5.));
+            let b = scope.spawn(|| run(-11.));
+            a.join().unwrap()?;
+            b.join().unwrap()
+        })?;
     }
     Ok(())
 }

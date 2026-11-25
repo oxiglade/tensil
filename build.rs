@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/metal.mm");
+    println!("cargo:rerun-if-changed=src/metal/backend.mm");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
@@ -36,7 +36,7 @@ fn main() {
             "-fobjc-arc",
             "-O2",
             "-c",
-            "src/metal.mm",
+            "src/metal/backend.mm",
             "-o"
         ])
         .arg(&obj)

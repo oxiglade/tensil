@@ -2,8 +2,8 @@ use super::*;
 
 pub(crate) struct Allocation {
     context: Context,
-    ptr: DevPtr,
-    bytes: usize,
+    pub(super) ptr: DevPtr,
+    pub(super) bytes: usize,
 }
 
 // SAFETY: The primary context is retained and pushed on each calling thread.
@@ -27,7 +27,7 @@ impl Allocation {
         })
     }
 
-    pub(crate) fn upload(&mut self, data: &[u8]) -> Result<()> {
+    pub(crate) fn upload(&self, data: &[u8]) -> Result<()> {
         if data.len() > self.bytes {
             return Err(Error::Invalid("CUDA upload exceeds allocation"));
         }
@@ -36,15 +36,16 @@ impl Allocation {
         }
         let _current = self.context.push()?;
         let api = self.context.api;
-        check(
+        let upload = check(
             unsafe { (api.upload_bytes)(self.ptr, data.as_ptr().cast(), data.len()) },
             "cuMemcpyHtoD",
-        )?;
+        );
         // Pageable upload can return after staging, before device completion.
-        check(
+        require(
             unsafe { (api.synchronize)(null_mut()) },
             "cuStreamSynchronize upload",
-        )
+        );
+        upload
     }
 
     pub(crate) fn download(&self, dst: &mut [u8]) -> Result<()> {
@@ -78,30 +79,86 @@ impl Drop for Allocation {
 
 const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 
+pub(crate) struct Workspace {
+    pub(super) context: Context,
+    pub(super) stream: Handle,
+}
+
+// SAFETY: The workspace owns the stream and retains its primary context.
+unsafe impl Send for Workspace {}
+
+impl Workspace {
+    pub(crate) fn new() -> Result<Self> {
+        let context = Context::retain()?;
+        let _current = context.push()?;
+        let mut stream = null_mut();
+        check(
+            unsafe { (context.api.stream_create)(&mut stream, 1) },
+            "cuStreamCreate copy",
+        )?;
+        Ok(Self { context, stream })
+    }
+
+    pub(super) fn drain(&self) {
+        require(
+            unsafe { (self.context.api.synchronize)(self.stream) },
+            "cuStreamSynchronize workspace",
+        );
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _current = self
+            .context
+            .push()
+            .unwrap_or_else(|_| std::process::abort());
+        require(
+            unsafe { (self.context.api.stream_destroy)(self.stream) },
+            "cuStreamDestroy copy",
+        );
+    }
+}
+
 pub(crate) struct CopyPlan {
     metadata: Allocation,
-    stream: Handle,
     module: Handle,
     kernel: Handle,
     rank: u32,
     offset: u64,
-    element_bytes: u32,
+    input_width: u32,
+    output_width: u32,
+    input_dtype: u32,
+    output_dtype: u32,
+    numeric_cast: u32,
     count: u32,
     input_bytes: usize,
 }
 
-// SAFETY: The plan owns its stream and module; run requires exclusive access and fences that stream.
+// SAFETY: The plan owns immutable metadata and its module. Each run fences its workspace stream.
 unsafe impl Send for CopyPlan {}
+
+// SAFETY: cuLaunchKernel supports concurrent launches of the same function. The plan only
+// reads metadata, and each run borrows its own workspace and output until the fence completes.
+unsafe impl Sync for CopyPlan {}
 
 impl CopyPlan {
     pub(crate) fn new(
         shape: &[u32],
         strides: &[i64],
         offset: u64,
-        element_bytes: u32,
+        input_dtype: u32,
+        output_dtype: u32,
+        numeric_cast: u32,
     ) -> Result<Self> {
         let invalid = Error::Invalid("invalid CUDA copy layout");
-        if shape.len() != strides.len() || !matches!(element_bytes, 1 | 4) {
+        let widths = [4u32, 4, 4, 2, 1];
+        let input_width = *widths.get(input_dtype as usize).ok_or(invalid)?;
+        let output_width = *widths.get(output_dtype as usize).ok_or(invalid)?;
+        if shape.len() != strides.len()
+            || numeric_cast > 1
+            || (numeric_cast == 0 && input_width != output_width)
+        {
             return Err(invalid);
         }
         let rank = u32::try_from(shape.len()).map_err(|_| invalid)?;
@@ -120,27 +177,30 @@ impl CopyPlan {
             return Err(invalid);
         }
         let input_bytes =
-            usize::try_from((high + 1) * i128::from(element_bytes)).map_err(|_| invalid)?;
-        let mut metadata = Allocation::new(bytes.len())?;
+            usize::try_from((high + 1) * i128::from(input_width)).map_err(|_| invalid)?;
+        let metadata = Allocation::new(bytes.len())?;
         metadata.upload(&bytes)?;
         let mut plan = Self {
             metadata,
-            stream: null_mut(),
             module: null_mut(),
             kernel: null_mut(),
             rank,
             offset,
-            element_bytes,
+            input_width,
+            output_width,
+            input_dtype,
+            output_dtype,
+            numeric_cast: if input_dtype == output_dtype {
+                0
+            } else {
+                numeric_cast
+            },
             count,
             input_bytes,
         };
         let _current = plan.metadata.context.push()?;
         let api = plan.metadata.context.api;
         unsafe {
-            check(
-                (api.stream_create)(&mut plan.stream, 1),
-                "cuStreamCreate copy",
-            )?;
             check(
                 (api.module_load)(&mut plan.module, COPY_PTX.as_ptr().cast()),
                 "cuModuleLoadData copy",
@@ -154,27 +214,49 @@ impl CopyPlan {
     }
 
     pub(crate) fn run(
-        &mut self,
+        &self,
+        ws: &mut Workspace,
         input: &Allocation,
         output: &mut Allocation,
         count: u32,
     ) -> Result<()> {
-        let needed = count as usize * self.element_bytes as usize;
+        let needed = count as usize * self.output_width as usize;
         if count > self.count || input.bytes < self.input_bytes || output.bytes < needed {
             return Err(Error::Invalid("CUDA copy exceeds layout or allocation"));
         }
         if count == 0 {
             return Ok(());
         }
-        let _current = self.metadata.context.push()?;
-        let api = self.metadata.context.api;
+        let _current = ws.context.push()?;
+        let api = ws.context.api;
         let mut pointers = [input.ptr, output.ptr, self.metadata.ptr, self.offset];
-        let mut dims = [self.rank, self.element_bytes, count];
+        let mut dims = [
+            self.rank,
+            self.input_width,
+            self.output_width,
+            count,
+            self.input_dtype,
+            self.output_dtype,
+            self.numeric_cast,
+        ];
         let [input, output, metadata, offset] =
             pointers.each_mut().map(|p| ptr::from_mut(p).cast());
-        let [rank, width, count_arg] = dims.each_mut().map(|p| ptr::from_mut(p).cast());
-        let mut params = [input, output, metadata, offset, rank, width, count_arg];
-        check(
+        let [rank, input_width, output_width, count_arg, input_dtype, output_dtype, numeric_cast] =
+            dims.each_mut().map(|p| ptr::from_mut(p).cast());
+        let mut params = [
+            input,
+            output,
+            metadata,
+            offset,
+            rank,
+            input_width,
+            output_width,
+            count_arg,
+            input_dtype,
+            output_dtype,
+            numeric_cast,
+        ];
+        let launch = check(
             unsafe {
                 (api.launch)(
                     self.kernel,
@@ -185,17 +267,15 @@ impl CopyPlan {
                     1,
                     1,
                     0,
-                    self.stream,
+                    ws.stream,
                     params.as_mut_ptr(),
                     null_mut(),
                 )
             },
             "cuLaunchKernel copy",
-        )?;
-        check(
-            unsafe { (api.synchronize)(self.stream) },
-            "cuStreamSynchronize copy",
-        )
+        );
+        ws.drain();
+        launch
     }
 }
 
@@ -210,9 +290,6 @@ impl Drop for CopyPlan {
         unsafe {
             if !self.module.is_null() {
                 require((api.module_unload)(self.module), "cuModuleUnload copy");
-            }
-            if !self.stream.is_null() {
-                require((api.stream_destroy)(self.stream), "cuStreamDestroy copy");
             }
         }
     }

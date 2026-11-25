@@ -12,13 +12,30 @@ assert_eq!(y[[0, 0]], -2.);
 
 `Tensor::view(slice, shape)` checks the slice length. `reshape`, `permute`, `narrow` and `broadcast_to` borrow the original storage; a reshape that would need a copy returns an error. `take_into` gathers indices along one axis. `add_into`, `mul_into`, `swiglu_into` (`silu(gate) * up`) and `sum_axis_into` write row-major results into the caller’s output prefix. Matrix `transpose` swaps strides. `dot(a, b)` takes equal-length slices and returns a scalar. None of these CPU operations allocates.
 
-`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared GPU buffers remain FP32.
+`Tensor::from_slice` preserves the element type for host views, including `u32` indices and `bool` masks. Shape operations and `take_into` work on any `Copy` element. `compare_into` compares FP32 views and writes a boolean mask; `mask.select_into` selects between two views of the same type without converting values. Broadcast operands to the same shape first. The default `Tensor::view` constructor and prepared projection buffers use FP32.
+
+`Layout` holds shape, strides and offset without borrowing storage. Compose `slice`, `diagonal`, `reshape`, `permute` and `broadcast_to` before preparing a copy. `prepare_copy` preserves the element type, `prepare_bitcopy` preserves equal-width bits and `prepare_cast` uses Rust numeric `as` semantics. All three materialize into a dense row-major prefix. I/O elements are `f32`, `u32`, `i32`, `u16` or `u8`.
+
+```rust
+let mut input = device.reserve_io::<f32>(12)?;
+let mut output = device.reserve_io::<u16>(12)?;
+let mut workspace = device.workspace()?;
+let cast = device.prepare_cast(Layout::contiguous([3, 4])?.transpose())?;
+input.fill(12, |i| i as f32 + 0.5)?;
+cast.run_into(&mut workspace, &input, &mut output)?;
+assert_eq!(output.read()?, &[0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
+```
+
+A completed output can be another plan’s input without a `read()`. On Metal the host borrows the same shared bytes. On discrete CUDA the first host read of a device-written output uses staging reserved with that I/O buffer. Calling `fill` replaces the active prefix and does not fetch the previous contents.
+
+Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
 
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
 | Grouped Conv2d (NCHW/OIHW), affine GroupNorm | FP32 views | No public device operation | No public device operation |
-| Strided copy, axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
+| Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
+| Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise subtract, exp, sin, cos, SiLU, erf-form GELU | FP32 views | No public device operation | No public device operation |
 | RMSNorm, affine LayerNorm, split-half RoPE, top-k, softmax | FP32 slices | No public device operation | No public device operation |
 | Batched matmul with equal-rank operands and broadcast batch axes | FP32 views | No public device operation | No public device operation |
@@ -91,7 +108,7 @@ On eligible shapes, raw FP32 uses the tile from 1 active row and raw MXFP4 from 
 
 ## CUDA buffers keep a host mirror
 
-The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Each buffer owns pinned host memory and device memory. `run_into` downloads the active output before returning, so `Rows::as_flat()` remains infallible. Chaining uses the device copy directly. Filling rows on the host invalidates the device copy; a later binding uploads any prefix elements that are no longer current.
+The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. `Block::run_into` downloads its active output so `Rows::as_flat()` remains infallible. `ProjectionPlan::run_into` leaves its output on the device until `read()`. Host fills invalidate the device copy.
 
 CUDA keeps the packed codes and scales on the device and decodes weights during the dot product. For signed INT4 it loads each byte once, accumulating the low nibble before the high nibble and skipping the padding on odd-width rows. An NVFP4 plan also stores a 512-byte table of block scales multiplied by the tensor scale. Neither path expands the matrix into FP32 weights.
 
@@ -117,7 +134,7 @@ An independent Python decoder uses integer sums to check the 2,880 → 5,760 pro
 
 Scalar uses one row of scratch. Metal reserves `12 * max_rows * hidden_width` bytes for private FP32 intermediates. It submits the whole expert once and returns only after the command buffer completes successfully. The Metal result can differ from Scalar in the last bits because projection sums and `exp` round differently. CUDA returns `Error::Unsupported` for this operation; the two-projection caller still works there.
 
-For serial execution, use `prepare_gpt_oss_expert_shared` to prepare experts without intermediates. Allocate once with `Block::expert_workspace` and pass the workspace by mutable reference to `run_into_with_workspace`. Experts can reuse it if they use the same device and hidden width and the workspace can hold the active rows.
+For serial reuse, `prepare_gpt_oss_expert_plan` returns a `ProjectionPlan` without a queue or scratch. Call `plan.reserve_workspace(&mut workspace)` at setup for the plans that will share it, then pass that workspace as the first argument to `plan.run_into`. Reservation grows capacity without shrinking it. Runs reuse that capacity without allocating scratch.
 
 If both M5 expert projections have four-column vector and 32-column tile pipelines, they use the vector path through seven active rows and tile from eight. This cutoff does not apply to standalone projections. On a 2,880-wide expert at seven rows, the vector path reduced median GPU time by 24% and wall time by 15–16% across four M5 Max runs. At eight rows it missed the 10% wall-time threshold in three runs.
 
@@ -163,11 +180,11 @@ Peak process footprint across all three sizes was 1.234 GB for the workers, 1.19
 
 With the original four-row tile cutoff, the serial M5 Max baseline took 0.587, 7.299 and 19.772 ms at 1, 32 and 512 tokens; TF32-off MLX took 0.255, 2.225 and 10.383 ms. At 32 and 512, summed GPU spans alone were 3.665 and 12.661 ms. Eliminating host waits while keeping that GPU work serial would not close the prefill gap.
 
-`EXPERT_CHUNK=128` caps the serial workspace at 128 rows. A 512-token input still runs: any expert assigned more than 128 rows takes multiple calls. In the four-row-cutoff baseline with per-expert scratch, this reduced process footprint after prefill from 1.197 GB to 0.764 GB. The caller made 35 submissions instead of 32 and took 20.17 ms. At `EXPERT_CHUNK=64` it used 0.691 GB, made 49 submissions and took 21.81–21.84 ms. These limits belong to the caller, not the library.
+For a smaller memory footprint, set `EXPERT_CHUNK=128` on the serial caller. A 512-token input still runs: any expert assigned more than 128 rows takes multiple calls. In the four-row-cutoff baseline this reduced process footprint after prefill from 1.197 GB to 0.764 GB. The caller made 35 submissions instead of 32 and took 20.17 ms. At `EXPERT_CHUNK=64` it used 0.691 GB, made 49 submissions and took 21.81–21.84 ms. These limits belong to the caller, not the library.
 
-Each reserved row costs 34,560 bytes of Metal scratch for one 2,880-wide expert. At cap 128, the serial model requests one 4.42 MB workspace for all 24 layers, compared with 3.40 GB for 768 independently prepared experts. These are buffer lengths, not measured resident memory. Changing the row count can change the selected kernel and the last FP32 bits.
+Each reserved row costs 34,560 bytes of Metal scratch for one 2,880-wide expert. The serial 24-layer model requests one 4.42 MB scratch pair at cap 128, compared with 3.40 GB for 768 independently prepared blocks. These figures count buffer lengths, not resident memory. Changing the row count can change the selected kernel and the last FP32 bits.
 
-`workers` and `workers-reverse` run four persistent workers sharing one bank of 32 experts; `workers-check` checks all four worker assignments per input size. The workers use 512-row plans regardless of `EXPERT_CHUNK`. Each owns its input and output buffers and locks the expert it runs. The caller assigns each active expert to just one worker per call. The timer includes grouping, waking the workers, waiting for their results and combining in captured rank order.
+`workers` and `workers-reverse` run four persistent workers sharing one bank of 32 experts; `workers-check` checks all four worker assignments per input size. The workers use 512-row plans regardless of `EXPERT_CHUNK`. Each owns its workspace and input and output buffers, and locks the expert it runs. The caller assigns each active expert to just one worker per call. The timer includes grouping, waking the workers, waiting for their results and combining in captured rank order.
 
 ## MXFP4 weight reuse on M1
 

@@ -5,6 +5,7 @@ use tensil::Error;
 type Result<T> = std::result::Result<T, Error>;
 include!("../../../src/cuda/api.rs");
 cuda_api! {
+    download = "cuMemcpyDtoHAsync_v2"(Handle, DevPtr, usize, Handle);
     device_attribute = "cuDeviceGetAttribute"(*mut c_int, c_int, Device);
     get_current = "cuCtxGetCurrent"(*mut Handle);
     create_context = "cuCtxCreate_v2"(*mut Handle, c_uint, Device);

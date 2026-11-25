@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, ExpertWorkspace, Input};
+use tensil::{Block, Buffer, Device, Input, IoBuffer, ProjectionPlan, Workspace};
 
 pub(super) mod transformer;
 mod workers;
@@ -85,35 +85,23 @@ fn combine(dst: &mut [f32], parts: &[f32], gates: &[f32]) {
 }
 
 struct Layer {
-    blocks: Vec<(Input, Block)>,
+    blocks: Vec<(Input, ProjectionPlan)>,
     xs: Buffer,
-    ys: Buffer,
+    ys: IoBuffer<f32>,
     chunk: usize,
     positions: Vec<usize>,
     parts: Vec<f32>,
 }
 
 impl Layer {
-    fn prepare(
-        device: Device,
-        dir: &Path,
-        capacity: usize,
-        chunk: usize,
-        shared: bool,
-    ) -> Result<Self> {
-        let prepare = if shared {
-            Device::prepare_gpt_oss_expert_shared
-        } else {
-            Device::prepare_gpt_oss_expert
-        };
+    fn prepare(device: Device, dir: &Path, capacity: usize, chunk: usize) -> Result<Self> {
         let mut blocks = Vec::with_capacity(EXPERTS);
         for e in 0..EXPERTS {
             let path = dir.join(format!("expert-{e}"));
             let up = layer(&path, "mlp1.bin", 2 * K)?;
             let down = layer(&path, "mlp2.bin", K)?;
             let slot = up.input(1..=chunk);
-            let block = prepare(
-                device,
+            let block = device.prepare_gpt_oss_expert_plan(
                 &up.forward(&slot),
                 &floats(&path, "b1.bin", 2 * K)?,
                 &down,
@@ -123,7 +111,7 @@ impl Layer {
         }
         Ok(Self {
             xs: device.buffer_for(&blocks[0].0)?,
-            ys: blocks[0].1.output_buffer()?,
+            ys: device.reserve_io(chunk * K)?,
             blocks,
             chunk,
             positions: vec![0; capacity * TOP],
@@ -131,17 +119,13 @@ impl Layer {
         })
     }
 
-    fn expert_workspace(&self) -> Result<ExpertWorkspace> {
-        Ok(self.blocks[0].1.expert_workspace()?)
-    }
-
     fn run<const PROFILE: bool>(
         &mut self,
+        ws: &mut Workspace,
         x: &[f32],
         ids: &[u32],
         gates: &[f32],
         dst: &mut [f32],
-        workspace: &mut ExpertWorkspace,
     ) -> Result<[Duration; 4]> {
         let stamp = || PROFILE.then(Instant::now);
         let mut phases = [Duration::ZERO; 4];
@@ -162,12 +146,13 @@ impl Layer {
                     phases[1] += t.elapsed();
                 }
                 let start = stamp();
-                let y = block.run_into_with_workspace(slot.bind(&x), &mut self.ys, workspace)?;
+                block.run_into(ws, slot.bind(&x), &mut self.ys)?;
+                let y = self.ys.read()?;
                 if let Some(t) = start {
                     phases[2] += t.elapsed();
                 }
                 let start = stamp();
-                for (&p, row) in positions.iter().zip(y.iter()) {
+                for (&p, row) in positions.iter().zip(y.chunks_exact(K)) {
                     self.parts[p * K..][..K].copy_from_slice(row);
                 }
                 if let Some(t) = start {
@@ -200,8 +185,9 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         return Err("EXPERT_CHUNK must be within the batch capacity".into());
     }
     let start = Instant::now();
-    let mut layer = Layer::prepare(device, dir, cap, chunk, true)?;
-    let mut workspace = layer.expert_workspace()?;
+    let mut layer = Layer::prepare(device, dir, cap, chunk)?;
+    let mut ws = device.workspace()?;
+    layer.blocks[0].1.reserve_workspace(&mut ws)?;
     println!(
         "prepare_including_io_ms={:.3} capacity={cap} expert_chunk={chunk}",
         start.elapsed().as_secs_f64() * 1e3
@@ -225,19 +211,19 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
             let start = Instant::now();
             let phases = if order == "profile" {
                 layer.run::<true>(
+                    &mut ws,
                     &batch.x,
                     &batch.ids,
                     &batch.gates,
                     &mut output[..n * K],
-                    &mut workspace,
                 )?
             } else {
                 layer.run::<false>(
+                    &mut ws,
                     &batch.x,
                     &batch.ids,
                     &batch.gates,
                     &mut output[..n * K],
-                    &mut workspace,
                 )?
             };
             black_box(&output[..n * K]);

@@ -58,6 +58,8 @@ fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> 
     assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 1).is_err());
     assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 11).is_err());
     assert!(Tensor::from_strides(&data, [3], [isize::MIN], 0).is_err());
+    assert!(reversed.slice(1, 1, 3, -1).is_err());
+    assert!(reversed.slice(1, 0, 3, isize::MIN).is_err());
     let empty = Tensor::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
     assert!(empty.as_slice().unwrap().is_empty());
     assert!(Tensor::from_strides(&data, [0], [0], 13).is_err());
@@ -97,6 +99,213 @@ fn elementwise_permuted_and_broadcast_views() -> Result<(), Error> {
     assert_eq!(reduced, [30., -6., 30., -6., 24., 32., -99.]);
     assert_eq!(ALLOCS.get(), before);
     Ok(())
+}
+
+fn materializations(device: tensil::Device) -> Result<(), Error> {
+    use tensil::Layout;
+    let view = Layout::contiguous([3, 4])?
+        .slice(1, 3, 4, -1)?
+        .diagonal::<1>(0, 1, 1)?
+        .broadcast_to([2, 3])?;
+    let mut ws = device.workspace()?;
+    let first = device.prepare_bitcopy(view)?;
+    let transpose = device.prepare_copy(Layout::contiguous([2, 3])?.transpose())?;
+    let empty = device.prepare_copy(Layout::contiguous([0, usize::MAX])?)?;
+    let vacant = device.reserve_io(0)?;
+    let cast = device.prepare_cast(Layout::contiguous([3, 4])?)?;
+    let mut input = device.reserve_io::<f32>(16)?;
+    let mut mid = device.reserve_io::<u32>(10)?;
+    let mut out = device.reserve_io::<u32>(8)?;
+    let mut integers = device.reserve_io::<u16>(12)?;
+    let values = [
+        0.,
+        1.5,
+        -0.,
+        -1.,
+        65536.,
+        f32::from_bits(0x7fa1_4567),
+        -0.5,
+        f32::INFINITY,
+        2.75,
+        65535.,
+        f32::NEG_INFINITY,
+        32768.,
+    ];
+    let before = ALLOCS.get();
+    input.fill(12, |i| values[i])?;
+    first.run_into(&mut ws, &input, &mut mid)?;
+    transpose.run_into(&mut ws, &mid, &mut out)?;
+    let expected = [
+        0x8000_0000,
+        0x8000_0000,
+        0x7fa1_4567,
+        0x7fa1_4567,
+        2.75f32.to_bits(),
+        2.75f32.to_bits(),
+    ];
+    let ptr = out.read()?.as_ptr();
+    assert_eq!(out.read()?, expected);
+    cast.run_into(&mut ws, &input, &mut integers)?;
+    assert_eq!(
+        integers.read()?,
+        [0, 1, 0, 0, 65535, 0, 0, 65535, 2, 65535, 0, 32768]
+    );
+    mid.fill(6, |i| 31 - i as u32)?;
+    transpose.run_into(&mut ws, &mid, &mut out)?;
+    assert_eq!(out.read()?, [31, 28, 30, 27, 29, 26]);
+    assert_eq!(ptr, out.read()?.as_ptr());
+    mid.fill(5, |_| 7)?;
+    assert_eq!(
+        transpose.run_into(&mut ws, &mid, &mut out),
+        Err(Error::Capacity {
+            needed: 6,
+            available: 5
+        })
+    );
+    assert_eq!(out.read()?, [31, 28, 30, 27, 29, 26]);
+    empty.run_into(&mut ws, &vacant, &mut out)?;
+    assert!(out.read()?.is_empty());
+    assert_eq!(ALLOCS.get(), before);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mid.fill(6, |i| if i == 2 { panic!("producer failed") } else { 1 })
+    }));
+    assert!(panic.is_err());
+    assert!(mid.read()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn prepared_materializations() -> Result<(), Error> {
+    materializations(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    materializations(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_materializations() -> Result<(), Error> {
+    materializations(tensil::Device::Cuda)
+}
+
+fn projection_chain(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Layout, Linear};
+    let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
+    let slot = weights.input(1..=5);
+    let mut ws = device.workspace()?;
+    let mut project = device.prepare_projection(&weights.forward(&slot))?;
+    let reverse = device.prepare_copy(Layout::contiguous([5, 3])?.slice(1, 2, 3, -1)?)?;
+    let cast = device.prepare_cast(Layout::contiguous([5, 2])?)?;
+    let transposed = device.prepare_copy(Layout::contiguous([5, 3])?.transpose())?;
+    let no_columns = device.prepare_copy(Layout::strided(15, [5, 0], [3, 1], 15)?)?;
+    let mut host = device.reserve_io::<f32>(15)?;
+    let mut input = device.reserve_io(15)?;
+    let mut result = device.reserve_io(10)?;
+    let mut output = device.reserve_io::<i32>(10)?;
+    let before = ALLOCS.get();
+    for n in [3, 1, 5, 2] {
+        host.fill_with(3 * n, |dst| {
+            for (i, row) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *row = [i as f32 + 1., 2., n as f32];
+            }
+            Ok(())
+        })?;
+        reverse.run_active_rows_into(&mut ws, &host, &mut input)?;
+        project.run_into(&mut ws, slot.bind_io(&input)?, &mut result)?;
+        cast.run_active_rows_into(&mut ws, &result, &mut output)?;
+        let values = output.read()?;
+        assert_eq!(values.len(), n * 2);
+        for (i, &row) in values.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(
+                row,
+                [2 * n as i32 - 5 + i as i32, n as i32 + 7 + 3 * i as i32]
+            );
+        }
+    }
+    host.fill(4, |_| 0.)?;
+    assert!(slot.bind_io(&host).is_err());
+    assert!(reverse
+        .run_active_rows_into(&mut ws, &host, &mut input)
+        .is_err());
+    assert!(transposed
+        .run_active_rows_into(&mut ws, &host, &mut input)
+        .is_err());
+    assert_eq!(input.read()?, [2., 2., 1., 2., 2., 2.]);
+    host.fill(3, |_| 1.)?;
+    no_columns.run_active_rows_into(&mut ws, &host, &mut input)?;
+    assert!(input.read()?.is_empty());
+    assert!(host
+        .fill_with(3, |dst| {
+            dst[1] = 17.;
+            Err(Error::Invalid("producer"))
+        })
+        .is_err());
+    reverse.run_active_rows_into(&mut ws, &host, &mut input)?;
+    assert!(input.read()?.is_empty());
+    assert_eq!(ALLOCS.get(), before);
+    cast_matrix(device)
+}
+
+fn cast_matrix(device: tensil::Device) -> Result<(), Error> {
+    let mut ws = device.workspace()?;
+    macro_rules! check_source {
+        ($values:expr) => {{
+            let values = $values;
+            let mut src = device.reserve_io(values.len())?;
+            src.fill(values.len(), |i| values[i])?;
+            macro_rules! check_dest {
+                ($ty:ty) => {{
+                    let mut dst = device.reserve_io::<$ty>(values.len())?;
+                    let plan = device.prepare_cast(tensil::Layout::contiguous([values.len()])?)?;
+                    let before = ALLOCS.get();
+                    plan.run_into(&mut ws, &src, &mut dst)?;
+                    let output = dst.read()?;
+                    assert_eq!(output.len(), values.len());
+                    for (&got, value) in output.iter().zip(values) {
+                        assert_eq!(got.to_ne_bytes(), (value as $ty).to_ne_bytes());
+                    }
+                    assert_eq!(ALLOCS.get(), before);
+                }};
+            }
+            check_dest!(f32);
+            check_dest!(u32);
+            check_dest!(i32);
+            check_dest!(u16);
+            check_dest!(u8);
+        }};
+    }
+    check_source!([
+        f32::from_bits(0x7fa1_1234),
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        -0.,
+        -1.75,
+        1.75,
+        65536.,
+        2147483648.,
+        4294967296.
+    ]);
+    check_source!([0u32, 255, 256, 65535, 65536, 16777217, 1 << 31, u32::MAX]);
+    check_source!([i32::MIN, -16777217, -257, -1, 0, 65536, i32::MAX]);
+    check_source!([0u16, 255, 256, 32769, 65535]);
+    check_source!([0u8, 1, 127, 128, 255]);
+    Ok(())
+}
+
+#[test]
+fn resident_projections_and_casts() -> Result<(), Error> {
+    projection_chain(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    projection_chain(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_resident_projections_and_casts() -> Result<(), Error> {
+    projection_chain(tensil::Device::Cuda)
 }
 
 #[test]

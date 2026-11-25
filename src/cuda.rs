@@ -1,6 +1,5 @@
 use super::{Error, Linear, Result, Weights};
-use std::cell::Cell;
-use std::{ptr, slice};
+use std::ptr;
 
 include!("cuda/api.rs");
 cuda_api! {
@@ -9,7 +8,7 @@ cuda_api! {
 }
 
 mod storage;
-pub(super) use storage::{Allocation, CopyPlan};
+pub(super) use storage::{Allocation, CopyPlan, Workspace};
 
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
 const PACKED_INT_PTX: &CStr = ptx(concat!(include_str!("cuda/packed_int.ptx"), "\0"));
@@ -52,94 +51,8 @@ impl Drop for Context {
     }
 }
 
-pub(super) struct Buffer {
-    context: Context,
-    host: *mut f32,
-    device: DevPtr,
-    len: usize,
-    // In elements: only this prefix is known to match the host mirror.
-    current: Cell<usize>,
-}
-
-// SAFETY: Ownership includes a primary-context retain. Host writes are exclusive,
-// shared input bindings only read host memory, and every DMA group blocks before
-// releasing its borrows. The Cell prevents sharing a buffer between threads.
-unsafe impl Send for Buffer {}
-
-impl Buffer {
-    pub(super) fn new(len: usize) -> Result<Self> {
-        let mut buffer = Self {
-            context: Context::retain()?,
-            host: null_mut(),
-            device: 0,
-            len,
-            current: Cell::new(0),
-        };
-        let _current = buffer.context.push()?;
-        let api = buffer.context.api;
-        let bytes = len * size_of::<f32>();
-        let mut host = null_mut();
-        unsafe {
-            check((api.alloc_host)(&mut host, bytes), "cuMemAllocHost")?;
-            buffer.host = host.cast();
-            buffer.host.write_bytes(0, len);
-            let mut device = 0;
-            check((api.alloc)(&mut device, bytes), "cuMemAlloc")?;
-            buffer.device = device;
-        }
-        Ok(buffer)
-    }
-
-    pub(super) fn as_slice(&self) -> &[f32] {
-        unsafe { slice::from_raw_parts(self.host, self.len) }
-    }
-
-    pub(super) fn as_mut_slice(&mut self) -> &mut [f32] {
-        self.current.set(0);
-        unsafe { slice::from_raw_parts_mut(self.host, self.len) }
-    }
-
-    unsafe fn upload_suffix(&self, api: &Api, stream: Handle, needed: usize) -> Result<()> {
-        let start = self.current.get();
-        if start < needed {
-            check(
-                unsafe {
-                    (api.upload)(
-                        self.device + (start * size_of::<f32>()) as u64,
-                        self.host.add(start).cast(),
-                        (needed - start) * size_of::<f32>(),
-                        stream,
-                    )
-                },
-                "cuMemcpyHtoDAsync input",
-            )?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if self.host.is_null() {
-            return;
-        }
-        let _current = self
-            .context
-            .push()
-            .unwrap_or_else(|_| std::process::abort());
-        let api = self.context.api;
-        unsafe {
-            if self.device != 0 {
-                require((api.free)(self.device), "cuMemFree");
-            }
-            require((api.free_host)(self.host.cast()), "cuMemFreeHost");
-        }
-    }
-}
-
 pub(super) struct Plan {
     context: Context,
-    stream: Handle,
     module: Handle,
     kernel: Handle,
     weights: DevPtr,
@@ -148,8 +61,7 @@ pub(super) struct Plan {
     flags: u32,
 }
 
-// SAFETY: The owning thread pushes the retained context on each operation and
-// drains the plan's private stream before returning. No raw handles escape.
+// SAFETY: The plan retains its primary context, and run drains its borrowed workspace.
 unsafe impl Send for Plan {}
 
 impl Plan {
@@ -204,7 +116,6 @@ impl Plan {
             .ok_or(Error::Unsupported("CUDA weight payload too large"))?;
         let mut plan = Self {
             context: Context::retain()?,
-            stream: null_mut(),
             module: null_mut(),
             kernel: null_mut(),
             weights: 0,
@@ -215,13 +126,6 @@ impl Plan {
         let _current = plan.context.push()?;
         let api = plan.context.api;
         unsafe {
-            const NON_BLOCKING: c_uint = 1;
-            let mut stream = null_mut();
-            check(
-                (api.stream_create)(&mut stream, NON_BLOCKING),
-                "cuStreamCreate",
-            )?;
-            plan.stream = stream;
             let mut module = null_mut();
             check(
                 (api.module_load)(&mut module, ptx.as_ptr().cast()),
@@ -250,8 +154,8 @@ impl Plan {
                 );
                 offset += part.len();
             }
-            let status = (api.upload)(device, staging, bytes, stream);
-            plan.drain();
+            let status = (api.upload)(device, staging, bytes, null_mut());
+            require((api.synchronize)(null_mut()), "cuStreamSynchronize weights");
             require((api.free_host)(staging), "cuMemFreeHost weights");
             check(status, "cuMemcpyHtoDAsync weights")?;
         }
@@ -260,83 +164,54 @@ impl Plan {
 
     pub(super) fn run(
         &mut self,
-        x: &Buffer,
-        r: Option<&Buffer>,
-        out: &mut Buffer,
+        ws: &mut Workspace,
+        x: &Allocation,
+        r: Option<&Allocation>,
+        out: &mut Allocation,
         rows: usize,
     ) -> Result<()> {
-        let ctx = self.context.handle;
-        if x.context.handle != ctx
-            || out.context.handle != ctx
-            || r.is_some_and(|r| r.context.handle != ctx)
-        {
-            return Err(Error::Invalid("CUDA context mismatch"));
-        }
-        let x_len = rows * self.inputs;
-        let y_len = rows * self.outputs;
-        out.current.set(0);
-        let _current = self.context.push()?;
-        let api = self.context.api;
-        let result = (|| unsafe {
-            x.upload_suffix(api, self.stream, x_len)?;
-            if let Some(r) = r {
-                if !ptr::eq(x, r) {
-                    r.upload_suffix(api, self.stream, y_len)?;
+        let shape = Error::Invalid("unsupported CUDA projection shape");
+        let x_len = rows.checked_mul(self.inputs).ok_or(shape)?;
+        let y_len = rows.checked_mul(self.outputs).ok_or(shape)?;
+        let active = u32::try_from(y_len).map_err(|_| shape)?;
+        for (allocation, needed) in [(Some(x), x_len), (r, y_len), (Some(&*out), y_len)] {
+            if let Some(allocation) = allocation {
+                let available = allocation.bytes / size_of::<f32>();
+                if available < needed {
+                    return Err(Error::Capacity { needed, available });
                 }
             }
-            let active = y_len as u32;
-            check(
+        }
+        if active == 0 {
+            return Ok(());
+        }
+        let _current = ws.context.push()?;
+        let api = ws.context.api;
+        let result = check(
+            unsafe {
                 api.launch_projection(
-                    self.stream,
+                    ws.stream,
                     self.kernel,
                     active.div_ceil(128),
-                    [
-                        self.weights,
-                        x.device,
-                        r.map_or(0, |r| r.device),
-                        out.device,
-                    ],
+                    [self.weights, x.ptr, r.map_or(0, |r| r.ptr), out.ptr],
                     [
                         self.inputs as u32,
                         self.outputs as u32,
                         active,
                         self.flags | u32::from(r.is_some()),
                     ],
-                ),
-                "cuLaunchKernel",
-            )?;
-            check(
-                (api.download)(
-                    out.host.cast(),
-                    out.device,
-                    y_len * size_of::<f32>(),
-                    self.stream,
-                ),
-                "cuMemcpyDtoHAsync output",
-            )
-        })();
-        self.drain();
-        result?;
-        x.current.set(x.current.get().max(x_len));
-        if let Some(r) = r {
-            r.current.set(r.current.get().max(y_len));
-        }
-        out.current.set(y_len);
-        Ok(())
-    }
-
-    fn drain(&self) {
-        // A failed fence cannot establish that the pinned host borrows are safe to release.
-        require(
-            unsafe { (self.context.api.synchronize)(self.stream) },
-            "cuStreamSynchronize",
+                )
+            },
+            "cuLaunchKernel",
         );
+        ws.drain();
+        result
     }
 }
 
 impl Drop for Plan {
     fn drop(&mut self) {
-        if self.stream.is_null() {
+        if self.module.is_null() {
             return;
         }
         let _current = self
@@ -348,10 +223,7 @@ impl Drop for Plan {
             if self.weights != 0 {
                 require((api.free)(self.weights), "cuMemFree weights");
             }
-            if !self.module.is_null() {
-                require((api.module_unload)(self.module), "cuModuleUnload");
-            }
-            require((api.stream_destroy)(self.stream), "cuStreamDestroy");
+            require((api.module_unload)(self.module), "cuModuleUnload");
         }
     }
 }
