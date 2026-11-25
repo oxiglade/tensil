@@ -1,0 +1,327 @@
+use super::{Error, Linear, Result, Weights};
+use std::{ffi::c_void, ptr::NonNull, slice};
+
+unsafe extern "C" {
+    fn tensil_metal_buffer(bytes: usize, contents: *mut *mut f32) -> *mut c_void;
+    fn tensil_metal_drop_buffer(buffer: *mut c_void);
+    fn tensil_metal_prepare(
+        weights: *const c_void,
+        scales: *const c_void,
+        nv_table: *const f32,
+        bits: u32,
+        inputs: u32,
+        width: u32,
+        min_rows: u32,
+        max_rows: u32,
+        fused: bool,
+        bf16: bool,
+    ) -> *mut c_void;
+    fn tensil_metal_drop_plan(plan: *mut c_void);
+    fn tensil_metal_run(
+        plan: *mut c_void,
+        x: *mut c_void,
+        r: *mut c_void,
+        out: *mut c_void,
+        n: u32,
+    ) -> bool;
+    fn tensil_metal_expert_steps(
+        b1: *const f32,
+        b2: *const f32,
+        up: *mut c_void,
+        down: *mut c_void,
+        rows: u32,
+    ) -> *mut c_void;
+    fn tensil_metal_drop_steps(steps: *mut c_void);
+    fn tensil_metal_run_expert(
+        up: *mut c_void,
+        down: *mut c_void,
+        steps: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        n: u32,
+    ) -> bool;
+}
+
+pub(super) struct Buffer {
+    handle: NonNull<c_void>,
+    rows: *mut f32,
+    cap: usize,
+}
+
+// SAFETY: This owns a unique retain on the buffer. CPU writes require an exclusive
+// borrow, and each dispatch waits for GPU access to finish before releasing its borrows.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    pub(super) fn new(cap: usize) -> Result<Self> {
+        let mut rows = std::ptr::null_mut();
+        let handle = unsafe { tensil_metal_buffer(cap * size_of::<f32>(), &mut rows) };
+        let handle =
+            NonNull::new(handle).ok_or(Error::Device("could not allocate shared Metal buffer"))?;
+        Ok(Self { handle, rows, cap })
+    }
+    pub(super) fn as_slice(&self) -> &[f32] {
+        unsafe { slice::from_raw_parts(self.rows, self.cap) }
+    }
+    pub(super) fn as_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { slice::from_raw_parts_mut(self.rows, self.cap) }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_drop_buffer(self.handle.as_ptr()) }
+    }
+}
+
+pub(super) struct Plan(NonNull<c_void>);
+
+// SAFETY: This uniquely owns the native plan and its retained Metal resources.
+// Encoders are local to each run, which waits for all committed work before returning.
+unsafe impl Send for Plan {}
+
+impl Plan {
+    pub(super) fn new(
+        layer: &Linear,
+        rows: &std::ops::RangeInclusive<usize>,
+        fused: bool,
+    ) -> Result<Self> {
+        let (inputs, width) = layer.widths();
+        let table: [f32; 128];
+        let mut nv_table = std::ptr::null();
+        let mut bits = 0;
+        let bf16 = matches!(layer.0.as_ref(), Weights::DenseBf16 { .. });
+        let (weights, len, scales) = match layer.0.as_ref() {
+            Weights::Dense { data, .. } => (data.as_ptr().cast(), data.len(), std::ptr::null()),
+            Weights::DenseBf16 { data, .. } => (data.as_ptr().cast(), data.len(), std::ptr::null()),
+            Weights::Mx(w) => {
+                let (codes, scales) = (&w.0.codes, &w.0.scales);
+                if !scales.iter().all(|s| (2..=252).contains(s)) {
+                    return Err(Error::Unsupported("Metal requires MXFP4 scales in 2..=252"));
+                }
+                (codes.as_ptr().cast(), codes.len(), scales.as_ptr().cast())
+            }
+            Weights::Int(w) => {
+                let (codes, scales) = w.parts();
+                bits = u32::from(w.bits);
+                let bound = (1u32 << (bits - 1)) as f32;
+                if !scales
+                    .iter()
+                    .all(|&s| s.is_normal() && (s * bound).is_finite())
+                {
+                    return Err(Error::Unsupported(
+                        "Metal requires normal finite integer weight magnitudes",
+                    ));
+                }
+                (codes.as_ptr().cast(), codes.len(), scales.as_ptr().cast())
+            }
+            Weights::Nv(w) => {
+                table = w.scale_table();
+                let supported =
+                    table.map(|s| s == 0. || ((0.5 * s).is_normal() && (6. * s).is_finite()));
+                if !w.blocks.scales.iter().all(|&s| supported[usize::from(s)]) {
+                    return Err(Error::Unsupported(
+                        "Metal requires zero or normal finite NVFP4 weights",
+                    ));
+                }
+                nv_table = table.as_ptr();
+                (
+                    w.blocks.codes.as_ptr().cast(),
+                    w.blocks.codes.len(),
+                    w.blocks.scales.as_ptr().cast(),
+                )
+            }
+        };
+        if len > u32::MAX as usize {
+            return Err(Error::Unsupported("Metal weight indices exceed 32 bits"));
+        }
+        NonNull::new(unsafe {
+            tensil_metal_prepare(
+                weights,
+                scales,
+                nv_table,
+                bits,
+                inputs as u32,
+                width as u32,
+                *rows.start() as u32,
+                *rows.end() as u32,
+                fused,
+                bf16,
+            )
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal residual"))
+    }
+    pub(super) fn run(
+        &mut self,
+        x: &Buffer,
+        r: Option<&Buffer>,
+        out: &mut Buffer,
+        n: u32,
+    ) -> Result<()> {
+        let done = unsafe {
+            tensil_metal_run(
+                self.0.as_ptr(),
+                x.handle.as_ptr(),
+                r.map_or(std::ptr::null_mut(), |r| r.handle.as_ptr()),
+                out.handle.as_ptr(),
+                n,
+            )
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Device("Metal dispatch failed"))
+        }
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_drop_plan(self.0.as_ptr()) }
+    }
+}
+
+pub(super) struct Expert {
+    up: Plan,
+    down: Plan,
+    steps: NonNull<c_void>,
+}
+
+// SAFETY: The steps and their private buffers belong to this plan; run waits before returning.
+unsafe impl Send for Expert {}
+
+impl Expert {
+    pub(super) fn new(
+        up: &Linear,
+        down: &Linear,
+        b1: &[f32],
+        b2: &[f32],
+        rows: &std::ops::RangeInclusive<usize>,
+    ) -> Result<Self> {
+        let up = Plan::new(up, rows, false)?;
+        let down = Plan::new(down, rows, false)?;
+        let steps = NonNull::new(unsafe {
+            tensil_metal_expert_steps(
+                b1.as_ptr(),
+                b2.as_ptr(),
+                up.0.as_ptr(),
+                down.0.as_ptr(),
+                *rows.end() as u32,
+            )
+        })
+        .ok_or(Error::Device("could not prepare Metal expert"))?;
+        Ok(Self { up, down, steps })
+    }
+    pub(super) fn run(&mut self, x: &Buffer, out: &mut Buffer, n: u32) -> Result<()> {
+        let done = unsafe {
+            tensil_metal_run_expert(
+                self.up.0.as_ptr(),
+                self.down.0.as_ptr(),
+                self.steps.as_ptr(),
+                x.handle.as_ptr(),
+                out.handle.as_ptr(),
+                n,
+            )
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Device("Metal expert dispatch failed"))
+        }
+    }
+}
+
+impl Drop for Expert {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_drop_steps(self.steps.as_ptr()) }
+    }
+}
+
+unsafe extern "C" {
+    fn tensil_metal_attention_prepare(
+        q_heads: u32,
+        kv_heads: u32,
+        dim: u32,
+        window: u32,
+        max_rows: u32,
+        scale: f32,
+        sinks: *const f32,
+    ) -> *mut c_void;
+    fn tensil_metal_attention_run(
+        plan: *mut c_void,
+        rows: u32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+    ) -> bool;
+    fn tensil_metal_attention_reset(plan: *mut c_void);
+    fn tensil_metal_attention_drop(plan: *mut c_void);
+}
+
+pub(super) struct Attention(NonNull<c_void>);
+
+// SAFETY: The plan is uniquely owned, and each run waits for all GPU access before returning.
+unsafe impl Send for Attention {}
+// SAFETY: Shared references cannot access the native plan.
+unsafe impl Sync for Attention {}
+
+impl Attention {
+    pub(super) fn new(shape: [usize; 5], sinks: &[f32]) -> Result<Self> {
+        let [Ok(q_heads), Ok(kv_heads), Ok(dim), Ok(window), Ok(max_rows)] =
+            shape.map(u32::try_from)
+        else {
+            return Err(Error::Invalid("attention shape exceeds Metal limits"));
+        };
+        let scale = (dim as f32).sqrt().recip();
+        let sinks = if sinks.is_empty() {
+            std::ptr::null()
+        } else {
+            sinks.as_ptr()
+        };
+        let plan = unsafe {
+            tensil_metal_attention_prepare(q_heads, kv_heads, dim, window, max_rows, scale, sinks)
+        };
+        NonNull::new(plan)
+            .map(Self)
+            .ok_or(Error::Device("could not prepare Metal attention"))
+    }
+
+    pub(super) fn run(
+        &mut self,
+        rows: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let done = unsafe {
+            tensil_metal_attention_run(
+                self.0.as_ptr(),
+                rows as u32,
+                q.as_ptr(),
+                k.as_ptr(),
+                v.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(Error::Device(
+                "Metal attention dispatch failed; reset before reuse",
+            ))
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        unsafe { tensil_metal_attention_reset(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for Attention {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_attention_drop(self.0.as_ptr()) }
+    }
+}

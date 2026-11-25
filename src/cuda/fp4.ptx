@@ -1,0 +1,118 @@
+.version 5.0
+.target sm_61
+.address_size 64
+
+.visible .entry fp4(
+    .param .u64 weights,
+    .param .u64 input,
+    .param .u64 residual,
+    .param .u64 output,
+    .param .u32 inputs,
+    .param .u32 outputs,
+    .param .u32 count,
+    .param .u32 flags
+) {
+    .reg .pred more, negative, nv;
+    .reg .u32 i, width, channels, active, mode, batch, channel, tid, block, threads;
+    .reg .u32 stride, groups, group_shift, block_bytes, pairs, lanes, e, pair, nibble, mag, shift;
+    .reg .u64 w, s, x, r, y, scale_table, offset;
+    .reg .f32 sum, scale, a, b, product;
+
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 threads, %ntid.x;
+    mad.lo.u32 i, block, threads, tid;
+    ld.param.u32 active, [count];
+    setp.ge.u32 more, i, active;
+    @more bra DONE;
+
+    ld.param.u32 width, [inputs];
+    ld.param.u32 channels, [outputs];
+    ld.param.u32 mode, [flags];
+    and.b32 mode, mode, 2;
+    setp.ne.u32 nv, mode, 0;
+    div.u32 batch, i, channels;
+    rem.u32 channel, i, channels;
+    ld.param.u64 w, [weights];
+    ld.param.u64 x, [input];
+    // NV starts with 128 aligned FP32 scales; both formats keep the packed payload unchanged.
+    mov.u64 scale_table, w;
+    @nv add.u64 w, w, 512;
+    selp.u32 group_shift, 4, 5, nv;
+    selp.u32 block_bytes, 8, 16, nv;
+    shr.u32 stride, width, 1;
+    shr.u32 groups, width, group_shift;
+    // All row-major code bytes precede all row-major scale bytes.
+    mul.wide.u32 offset, channels, stride;
+    add.u64 s, w, offset;
+    mul.wide.u32 offset, channel, groups;
+    add.u64 s, s, offset;
+    mul.wide.u32 offset, channel, stride;
+    add.u64 w, w, offset;
+    mul.wide.u32 offset, batch, width;
+    shl.b64 offset, offset, 2;
+    add.u64 x, x, offset;
+
+    mov.f32 sum, 0f00000000;
+GROUP:
+    ld.global.u8 e, [s];
+    @nv bra.uni NV_SCALE;
+    shl.b32 e, e, 23;
+    mov.b32 scale, e;
+    bra.uni SCALE_READY;
+NV_SCALE:
+    mul.wide.u32 offset, e, 4;
+    add.u64 offset, scale_table, offset;
+    ld.global.f32 scale, [offset];
+SCALE_READY:
+    mov.u32 pairs, block_bytes;
+PAIR:
+    ld.global.u8 pair, [w];
+    mov.u32 lanes, 2;
+LANE:
+    // Decode low then high nibble. The lookup holds magnitudes in half units.
+    and.b32 nibble, pair, 15;
+    and.b32 mag, nibble, 7;
+    shl.b32 shift, mag, 2;
+    shr.u32 mag, 0xc8643210, shift;
+    and.b32 mag, mag, 15;
+    setp.ge.u32 negative, nibble, 8;
+    cvt.rn.f32.u32 a, mag;
+    // Halve the magnitude, not the combined scale, to keep Scalar's rounding order.
+    mul.rn.f32 a, a, 0f3F000000;
+    @negative neg.f32 a, a;
+    mul.rn.f32 a, a, scale;
+    ld.global.f32 b, [x];
+    mul.rn.f32 product, a, b;
+    add.rn.f32 sum, sum, product;
+    add.u64 x, x, 4;
+    shr.u32 pair, pair, 4;
+    sub.u32 lanes, lanes, 1;
+    setp.ne.u32 more, lanes, 0;
+    @more bra LANE;
+    add.u64 w, w, 1;
+    sub.u32 pairs, pairs, 1;
+    setp.ne.u32 more, pairs, 0;
+    @more bra PAIR;
+    add.u64 s, s, 1;
+    sub.u32 groups, groups, 1;
+    setp.ne.u32 more, groups, 0;
+    @more bra GROUP;
+
+    mul.wide.u32 offset, i, 4;
+    ld.param.u32 mode, [flags];
+    and.b32 mode, mode, 1;
+    setp.eq.u32 more, mode, 0;
+    @more bra STORE;
+    ld.param.u64 r, [residual];
+    add.u64 r, r, offset;
+    ld.global.f32 a, [r];
+    add.rn.f32 sum, sum, a;
+    max.f32 sum, sum, 0f00000000;
+STORE:
+    ld.param.u64 y, [output];
+    add.u64 y, y, offset;
+    st.global.f32 [y], sum;
+DONE:
+    ret;
+}

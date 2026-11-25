@@ -1,0 +1,11 @@
+[package]
+name = "tensil"
+version = "0.0.1"
+edition = "2021"
+description = "Borrowed FP32 matrices and prepared dense and quantized projections"
+exclude = ["/experiments"]
+publish = false
+
+[features]
+metal = []
+cuda = []

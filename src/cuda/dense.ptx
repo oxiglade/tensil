@@ -1,0 +1,70 @@
+.version 5.0
+.target sm_61
+.address_size 64
+
+.visible .entry dense(
+    .param .u64 weights,
+    .param .u64 input,
+    .param .u64 residual,
+    .param .u64 output,
+    .param .u32 inputs,
+    .param .u32 outputs,
+    .param .u32 count,
+    .param .u32 fused
+) {
+    .reg .pred more;
+    .reg .u32 i, k, width, channels, active, relu, batch, channel, tid, block, threads;
+    .reg .u64 w, x, r, y, offset;
+    .reg .f32 sum, a, b, product;
+
+    // One thread per output element, row-major across the active prefix.
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 threads, %ntid.x;
+    mad.lo.u32 i, block, threads, tid;
+    ld.param.u32 active, [count];
+    setp.ge.u32 more, i, active;
+    @more bra DONE;
+
+    ld.param.u32 width, [inputs];
+    ld.param.u32 channels, [outputs];
+    div.u32 batch, i, channels;
+    rem.u32 channel, i, channels;
+    ld.param.u64 w, [weights];
+    ld.param.u64 x, [input];
+    mul.wide.u32 offset, channel, width;
+    shl.b64 offset, offset, 2;
+    add.u64 w, w, offset;
+    mul.wide.u32 offset, batch, width;
+    shl.b64 offset, offset, 2;
+    add.u64 x, x, offset;
+
+    mov.f32 sum, 0f00000000;
+    mov.u32 k, 0;
+DOT:
+    ld.global.f32 a, [w];
+    ld.global.f32 b, [x];
+    mul.rn.f32 product, a, b;
+    add.rn.f32 sum, sum, product;
+    add.u64 w, w, 4;
+    add.u64 x, x, 4;
+    add.u32 k, k, 1;
+    setp.lt.u32 more, k, width;
+    @more bra DOT;
+
+    mul.wide.u32 offset, i, 4;
+    ld.param.u32 relu, [fused];
+    setp.eq.u32 more, relu, 0;
+    @more bra STORE;
+    ld.param.u64 r, [residual];
+    add.u64 r, r, offset;
+    ld.global.f32 a, [r];
+    add.rn.f32 sum, sum, a;
+    max.f32 sum, sum, 0f00000000;
+STORE:
+    ld.param.u64 y, [output];
+    add.u64 y, y, offset;
+    st.global.f32 [y], sum;
+DONE:
+    ret;
+}

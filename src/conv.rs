@@ -1,0 +1,115 @@
+use crate::tensor::output_prefix;
+use crate::{Error, Result, Tensor};
+
+/// Spatial parameters for [`conv2d_into`]. Pairs are in height, width order.
+#[derive(Clone, Copy, Debug)]
+pub struct Conv2d {
+    pub stride: [usize; 2],
+    /// Zero padding applied on both sides of each spatial axis.
+    pub padding: [usize; 2],
+    pub dilation: [usize; 2],
+    pub groups: usize,
+}
+
+impl Default for Conv2d {
+    fn default() -> Self {
+        Self {
+            stride: [1, 1],
+            padding: [0, 0],
+            dilation: [1, 1],
+            groups: 1,
+        }
+    }
+}
+
+/// Compute FP32 cross-correlation of strided `[N, C, H, W]` input and
+/// `[O, C/groups, Kh, Kw]` weights, without flipping the filter. Groups must
+/// divide both channel counts and each group uses consecutive channels.
+///
+/// The row-major output has shape `[N, O, Oh, Ow]`. On each spatial axis the
+/// output length is `(input + 2 * padding - (1 + (kernel - 1) * dilation)) / stride + 1`,
+/// rounding down. The kernel and all channel counts, strides, dilations, and
+/// group counts must be positive. The effective kernel must fit the padded input.
+/// Out-of-bounds taps are skipped. Accumulation starts at +0 in input channel,
+/// filter row, filter column order.
+///
+/// Only the active prefix of `out` is written, and errors leave it unchanged.
+/// To add bias, broadcast a `[1, O, 1, 1]` tensor to the output shape and use
+/// [`Tensor::add_into`] with a separate output buffer.
+pub fn conv2d_into<'out>(
+    input: &Tensor<'_, 4>,
+    weights: &Tensor<'_, 4>,
+    params: Conv2d,
+    out: &'out mut [f32],
+) -> Result<Tensor<'out, 4>> {
+    let [batches, channels, height, width] = input.shape();
+    let [outputs, group_channels, kh, kw] = weights.shape();
+    if params.groups == 0
+        || group_channels == 0
+        || outputs == 0
+        || group_channels.checked_mul(params.groups) != Some(channels)
+        || outputs % params.groups != 0
+    {
+        return Err(Error::Invalid("invalid conv2d channel groups"));
+    }
+    let [sh, sw] = params.stride;
+    let [ph, pw] = params.padding;
+    let [dh, dw] = params.dilation;
+    let oh = output_len(height, kh, sh, ph, dh)?;
+    let ow = output_len(width, kw, sw, pw, dw)?;
+    let shape = [batches, outputs, oh, ow];
+    let active = output_prefix(out, &shape)?;
+    let group_outputs = outputs / params.groups;
+    let input_y = ph..ph + height;
+    let input_x = pw..pw + width;
+    for (i, dst) in active.iter_mut().enumerate() {
+        let plane = i / ow / oh;
+        let (n, o) = (plane / outputs, plane % outputs);
+        let (y, x) = (i / ow % oh * sh, i % ow * sw);
+        let first_channel = o / group_outputs * group_channels;
+        let mut sum = 0.;
+        for c in 0..group_channels {
+            for ky in 0..kh {
+                let iy = y + ky * dh;
+                if !input_y.contains(&iy) {
+                    continue;
+                }
+                for kx in 0..kw {
+                    let ix = x + kx * dw;
+                    if input_x.contains(&ix) {
+                        sum += input[[n, first_channel + c, iy - ph, ix - pw]]
+                            * weights[[o, c, ky, kx]];
+                    }
+                }
+            }
+        }
+        *dst = sum;
+    }
+    Ok(Tensor::row_major(active, shape))
+}
+
+fn output_len(
+    input: usize,
+    kernel: usize,
+    stride: usize,
+    pad: usize,
+    dilation: usize,
+) -> Result<usize> {
+    if kernel == 0 || stride == 0 || dilation == 0 {
+        return Err(Error::Invalid(
+            "conv2d kernel, stride and dilation must be positive",
+        ));
+    }
+    pad.checked_mul(2)
+        .and_then(|p| input.checked_add(p))
+        .zip(
+            (kernel - 1)
+                .checked_mul(dilation)
+                .and_then(|k| k.checked_add(1)),
+        )
+        .and_then(|(padded, effective)| padded.checked_sub(effective))
+        .map(|remaining| remaining / stride + 1)
+        .ok_or(Error::Invalid(
+            "invalid or overflowing conv2d spatial dimensions",
+        ))
+}

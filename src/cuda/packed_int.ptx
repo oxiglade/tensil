@@ -1,0 +1,123 @@
+.version 5.0
+.target sm_61
+.address_size 64
+
+.visible .entry packed_int(
+    .param .u64 weights,
+    .param .u64 input,
+    .param .u64 residual,
+    .param .u64 output,
+    .param .u32 inputs,
+    .param .u32 outputs,
+    .param .u32 count,
+    .param .u32 flags
+) {
+    .reg .pred more, crosses;
+    .reg .u32 i, width, channels, active, mode, batch, channel, tid, block, threads;
+    .reg .u32 bits, stride, shift, end, advance, pair, hi, k;
+    .reg .s32 code;
+    .reg .u64 w, s, x, r, y, offset, step;
+    .reg .f32 sum, scale, a, b, product;
+
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 threads, %ntid.x;
+    mad.lo.u32 i, block, threads, tid;
+    ld.param.u32 active, [count];
+    setp.ge.u32 more, i, active;
+    @more bra DONE;
+
+    ld.param.u32 width, [inputs];
+    ld.param.u32 channels, [outputs];
+    ld.param.u32 mode, [flags];
+    shr.u32 bits, mode, 1;
+    div.u32 batch, i, channels;
+    rem.u32 channel, i, channels;
+    ld.param.u64 w, [weights];
+    ld.param.u64 x, [input];
+    // Aligned FP32 scales precede the byte-aligned packed rows.
+    mul.wide.u32 offset, channel, 4;
+    add.u64 s, w, offset;
+    ld.global.f32 scale, [s];
+    mul.wide.u32 offset, channels, 4;
+    add.u64 w, w, offset;
+    mul.wide.u32 offset, width, bits;
+    add.u64 offset, offset, 7;
+    shr.u64 offset, offset, 3;
+    cvt.u32.u64 stride, offset;
+    mul.wide.u32 offset, channel, stride;
+    add.u64 w, w, offset;
+    mul.wide.u32 offset, batch, width;
+    shl.b64 offset, offset, 2;
+    add.u64 x, x, offset;
+
+    mov.f32 sum, 0f00000000;
+    mov.u32 shift, 0;
+    mov.u32 k, 0;
+    setp.ne.u32 more, bits, 4;
+    @more bra.uni DOT;
+    shr.u32 end, width, 1;
+    setp.eq.u32 more, end, 0;
+    @more bra.uni DOT;
+INT4_PAIR:
+    ld.global.u8 pair, [w];
+    bfe.s32 code, pair, 0, 4;
+    cvt.rn.f32.s32 a, code;
+    mul.rn.f32 a, a, scale;
+    ld.global.f32 b, [x];
+    mul.rn.f32 product, a, b;
+    add.rn.f32 sum, sum, product;
+    bfe.s32 code, pair, 4, 4;
+    cvt.rn.f32.s32 a, code;
+    mul.rn.f32 a, a, scale;
+    ld.global.f32 b, [x+4];
+    mul.rn.f32 product, a, b;
+    add.rn.f32 sum, sum, product;
+    add.u64 x, x, 8;
+    add.u64 w, w, 1;
+    sub.u32 end, end, 1;
+    setp.ne.u32 more, end, 0;
+    @more bra.uni INT4_PAIR;
+    and.b32 k, width, 0xfffffffe;
+    setp.eq.u32 more, k, width;
+    @more bra.uni OUTPUT;
+DOT:
+    ld.global.u8 pair, [w];
+    add.u32 end, shift, bits;
+    // A crossing code needs a second byte, which is inside this row by construction.
+    setp.gt.u32 crosses, end, 8;
+    @crosses ld.global.u8 hi, [w+1];
+    @crosses shl.b32 hi, hi, 8;
+    @crosses or.b32 pair, pair, hi;
+    bfe.s32 code, pair, shift, bits;
+    cvt.rn.f32.s32 a, code;
+    mul.rn.f32 a, a, scale;
+    ld.global.f32 b, [x];
+    mul.rn.f32 product, a, b;
+    add.rn.f32 sum, sum, product;
+    shr.u32 advance, end, 3;
+    cvt.u64.u32 step, advance;
+    add.u64 w, w, step;
+    and.b32 shift, end, 7;
+    add.u64 x, x, 4;
+    add.u32 k, k, 1;
+    setp.lt.u32 more, k, width;
+    @more bra DOT;
+
+OUTPUT:
+    mul.wide.u32 offset, i, 4;
+    and.b32 mode, mode, 1;
+    setp.eq.u32 more, mode, 0;
+    @more bra STORE;
+    ld.param.u64 r, [residual];
+    add.u64 r, r, offset;
+    ld.global.f32 a, [r];
+    add.rn.f32 sum, sum, a;
+    max.f32 sum, sum, 0f00000000;
+STORE:
+    ld.param.u64 y, [output];
+    add.u64 y, y, offset;
+    st.global.f32 [y], sum;
+DONE:
+    ret;
+}

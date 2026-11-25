@@ -1,0 +1,63 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/metal.mm");
+    println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
+    if env::var_os("CARGO_FEATURE_CUDA").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        println!("cargo:rustc-cfg=tensil_cuda");
+    }
+    if env::var_os("CARGO_FEATURE_METAL").is_none()
+        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+    {
+        return;
+    }
+    println!("cargo:rustc-cfg=tensil_metal");
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj = dir.join("metal.o");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let arch = if arch == "aarch64" { "arm64" } else { &arch };
+    let mut clang = Command::new("xcrun");
+    clang.args(["--sdk", "macosx", "clang++"]);
+    println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
+    if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
+        clang.arg("-DTENSIL_METAL_COUNTERS");
+        println!("cargo:rustc-cfg=tensil_metal_counters");
+    }
+    assert!(clang
+        .args([
+            "-arch",
+            arch,
+            "-std=c++17",
+            "-fobjc-arc",
+            "-O2",
+            "-c",
+            "src/metal.mm",
+            "-o"
+        ])
+        .arg(&obj)
+        .status()
+        .expect("Xcode command-line tools required")
+        .success());
+    assert!(Command::new("xcrun")
+        .args(["ar", "rcs"])
+        .arg(dir.join("libtensil_metal.a"))
+        .arg(obj)
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    for lib in [
+        "static=tensil_metal",
+        "objc",
+        "c++",
+        "framework=Foundation",
+        "framework=Metal",
+    ] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+}
