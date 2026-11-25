@@ -24,7 +24,7 @@ pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into,
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
-use storage::{Memory, Queue, Scratch};
+use storage::{Memory, Queue};
 pub use tensor::{dot, Comparison, Layout, Tensor};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
