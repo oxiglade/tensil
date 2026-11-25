@@ -174,10 +174,13 @@ impl Value {
             };
             ids.insert(key, id);
         }
-        let roots = outputs.iter().map(|v| match ids[&Arc::as_ptr(&v.node)] {
-            Source::Stage(i) => Ok(i),
-            Source::Leaf(_) => Err(Error::Invalid("empty row program")),
-        }).collect::<Result<Vec<_>>>()?;
+        let roots = outputs
+            .iter()
+            .map(|v| match ids[&Arc::as_ptr(&v.node)] {
+                Source::Stage(i) => Ok(i),
+                Source::Leaf(_) => Err(Error::Invalid("empty row program")),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let leaves = n + constants.len();
         if leaves
             .checked_add(stages.len())
