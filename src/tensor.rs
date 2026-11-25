@@ -557,6 +557,12 @@ impl<'a, const R: usize> Tensor<'a, R> {
             return Err(Error::Invalid("elementwise shapes differ"));
         }
         let active = output_prefix(out, &self.shape)?;
+        if let (Some(left), Some(right)) = (self.as_slice(), rhs.as_slice()) {
+            for ((y, &x), &z) in active.iter_mut().zip(left).zip(right) {
+                *y = op(x, z);
+            }
+            return Ok(Tensor::row_major(active, self.shape));
+        }
         let mut index = [0; R];
         for y in active.iter_mut() {
             *y = op(self[index], rhs[index]);
