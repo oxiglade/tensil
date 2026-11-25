@@ -51,6 +51,7 @@ pub struct IoBuffer<const R: usize = 1, T: Element = f32> {
     pub(super) memory: Memory<T>,
     pub(super) capacity: usize,
     pub(super) active: usize,
+    pub(super) invalidated: bool,
     pub(super) axes: [usize; R],
     exclusive: PhantomData<Cell<()>>,
 }
@@ -94,6 +95,12 @@ impl BufferShape<1> for usize {
 impl<T: Element, const R: usize> IoBuffer<R, T> {
     pub fn shape(&self) -> Option<[usize; R]> {
         (self.active != 0).then(|| self.logical_axes().try_into().unwrap())
+    }
+
+    /// Discard the active prefix without moving or freeing storage.
+    pub fn clear(&mut self) {
+        self.active = 0;
+        self.invalidated = false;
     }
 
     /// Borrow the active prefix in its recorded shape. An empty buffer has no view.
@@ -161,6 +168,7 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
                         unsafe { slice::from_raw_parts(dirty.as_ptr().cast(), size_of_val(dirty)) };
                     if let Err(error) = allocation.upload_at(offset, bytes) {
                         self.active = 0;
+                        self.invalidated = true;
                         return Err(error);
                     }
                     if start == 0 && end >= self.active {
@@ -172,6 +180,7 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         shape[0] = end_row.max(old_rows);
         self.axes = shape;
         self.active = end.max(self.active);
+        self.invalidated = false;
         Ok(())
     }
 
@@ -228,9 +237,11 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
             });
         }
         self.active = 0;
+        self.invalidated = true;
         write(&mut self.host_mut()[..len])?;
         self.axes = axes;
         self.active = len;
+        self.invalidated = false;
         Ok(())
     }
 
@@ -500,6 +511,7 @@ impl Device {
             memory,
             capacity,
             active: 0,
+            invalidated: false,
             axes: [0; R],
             exclusive: PhantomData,
         })

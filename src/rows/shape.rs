@@ -131,6 +131,13 @@ impl<const R: usize, T: Element> Input<R, T> {
 
 type ViewAxes = (Arc<[Dim]>, Arc<[usize]>);
 
+#[derive(Clone, Copy)]
+pub(super) struct Append {
+    pub chunk: Dim,
+    pub prefix: Dim,
+    pub columns: usize,
+}
+
 pub(super) enum Layouts {
     View(ViewAxes),
     Matmul(ViewAxes, ViewAxes),
@@ -173,6 +180,44 @@ pub struct Tensor<const R: usize, T: Element = f32> {
     pub(super) value: Value,
     pub(super) dims: [Dim; R],
     element: PhantomData<fn() -> T>,
+}
+
+impl Tensor<2> {
+    /// Append these rows to a bound destination and use its new active prefix in this plan.
+    /// Bind a fresh or cleared buffer to begin a sequence or its previous result to continue it.
+    pub fn append_rows(
+        &self,
+        prefix: Dim,
+        outputs: &mut RowOutputs,
+    ) -> Result<(Self, RowOutput<2>)> {
+        let [chunk, columns] = self.dims;
+        if chunk.is_dynamic() && chunk == prefix {
+            return Err(Error::Invalid(
+                "append prefix must be independent of chunk length",
+            ));
+        }
+        if columns.is_dynamic() || chunk.min() > prefix.max() {
+            return Err(Error::Invalid(
+                "append needs a fixed row width and a fitting prefix",
+            ));
+        }
+        let dims = [prefix, columns];
+        max_elements(&dims)?;
+        let stage = self.stage(
+            Stage::Append(
+                Append {
+                    chunk,
+                    prefix,
+                    columns: columns.max(),
+                },
+                outputs.id.clone(),
+            ),
+            dims,
+            Geometry::flat(&dims),
+        );
+        let destination = outputs.request(&stage);
+        Ok((stage, destination))
+    }
 }
 
 impl<const R: usize, T: Element> Tensor<R, T> {

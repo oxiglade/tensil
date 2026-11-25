@@ -60,6 +60,7 @@ unsafe extern "C" {
     ) -> bool;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
+    fn tensil_metal_append_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
@@ -421,6 +422,7 @@ struct StageDesc {
 
 pub(super) enum Stage {
     Copy(CopyPlan, u32),
+    Append,
     Projection(Plan),
     Point(PointPlan),
     Scan(ScanPlan),
@@ -638,16 +640,22 @@ impl Batch {
                     Stage::Indexed(plan) => (plan.0, 5, 0),
                     Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
                     Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
+                    Stage::Append => (
+                        NonNull::new(unsafe { tensil_metal_append_pipeline() })
+                            .ok_or(Error::Device("could not prepare Metal append"))?,
+                        8,
+                        0,
+                    ),
                 };
-                StageDesc {
+                Ok(StageDesc {
                     plan,
                     kind,
                     param,
                     src: *src,
                     dst: *dst,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             descriptors,
             _stages: stages,
@@ -701,7 +709,7 @@ impl Batch {
             )
         } {
             if error_word.is_some_and(|word| word.as_slice()[0] != 0) {
-                return Err(Error::Invalid("row index out of bounds"));
+                return Err(crate::rows::CHECKED_INDEX_ERROR);
             }
             Ok(())
         } else {

@@ -6,6 +6,7 @@ include!("cuda/api.rs");
 cuda_api! {
     upload_bytes = "cuMemcpyHtoD_v2"(DevPtr, *const c_void, usize);
     download_bytes = "cuMemcpyDtoH_v2"(Handle, DevPtr, usize);
+    copy_async = "cuMemcpyDtoDAsync_v2"(DevPtr, DevPtr, usize, Handle);
     clear_word = "cuMemsetD32Async"(DevPtr, c_uint, usize, Handle);
     download_async = "cuMemcpyDtoHAsync_v2"(Handle, DevPtr, usize, Handle);
 }
@@ -141,6 +142,7 @@ unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
+    Append,
     View(ViewPlan),
     Projection(Plan),
     Matmul(MatmulPlan, u32),
@@ -260,6 +262,25 @@ pub(super) fn run_batch(
                             .ok_or(Error::Invalid("CUDA batch copy count overflow"))?;
                         plan.enqueue(ws, src, dst, count)?;
                     }
+                    BatchStep::Append => {
+                        if rows == 0 {
+                            continue;
+                        }
+                        let bytes = rows as usize * size_of::<f32>();
+                        let offset = size.width as usize * size_of::<f32>();
+                        if bytes > src.bytes || offset + bytes > dst.bytes {
+                            return Err(Error::Invalid("CUDA append exceeds allocation"));
+                        }
+                        check(
+                            (ws.context.api.copy_async)(
+                                dst.ptr + offset as u64,
+                                src.ptr,
+                                bytes,
+                                ws.stream,
+                            ),
+                            "cuMemcpyDtoDAsync append",
+                        )?;
+                    }
                     BatchStep::View(plan) => plan.enqueue(ws, src, dst, size)?,
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
@@ -298,7 +319,7 @@ pub(super) fn run_batch(
     result?;
     if let Some(status) = status {
         if unsafe { *status.host.cast::<u32>() } != 0 {
-            return Err(Error::Invalid("row index out of bounds"));
+            return Err(crate::rows::CHECKED_INDEX_ERROR);
         }
     }
     Ok(())

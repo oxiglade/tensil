@@ -19,7 +19,13 @@ assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 
 Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum` keeps the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen MLP](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
 
-`IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or failed dispatch has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
+`IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
+
+A prepared plan is immutable and shareable. `run` borrows a workspace exclusively and returns after computation completes. Host accessors never wait for unfinished computation. On a discrete device the first `read` or `view` can still block on a download, and `write_rows` can synchronize an upload. The number of runs counts caller-visible computation waits, not internal command buffers.
+
+`let (prefix, dest) = rows.append_rows(keys, &mut outputs)?;` appends FP32 rows of fixed width to a caller-owned buffer. `keys` describes the row count **after** the append. Use `prefix` later in the expression and pass `dest.bind(&mut cache)` to `run`. Registering the destination here makes the write part of the plan even if nothing reads `prefix`.
+
+A fresh or cleared buffer starts a sequence. On a checked index error, `run` drains the batch and keeps each append destination's previous prefix. Retrying overwrites the uncommitted tail. Other dispatch errors invalidate the bound destinations. On a healthy device, clear or refill an invalidated buffer before appending again; `clear()` keeps its storage. Do not retry on a lost device or context. Separate runs do not roll back together.
 
 `Tensor::constant([hidden], &scale)?` copies a fixed-shape value. The plan places it on the device at prepare time, outside the scratch limit. Use constants for scales, biases and small tables; use an `Input` for values that change between runs. Use `Linear` for weight matrices that need packed storage or tuned projection kernels.
 
@@ -109,7 +115,7 @@ plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
                     [ids.bind(&mut routes), weights.bind(&mut gates)])?;
 ```
 
-The plan sorts once. Independent branches may request results with different row ranges. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output. If a dispatch fails, all outputs are empty.
+The plan sorts once. Independent branches may request results with different row ranges. At run time, pass an array of bindings in any order; its length is known at the call site. Each handle accepts only a buffer of its element type. The outputs can feed later plans without a host read. A validation error preserves every output.
 
 Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` computes `floor(x / y)` after FP32 division; `Remainder` computes a separate sign-adjusted remainder. Comparisons and classifications return `u8` masks; logical operations treat every nonzero byte as true. Use `.is_close(...)?.all()` or `.compare(Comparison::Equal, rhs)?.all()` for a result per row. Bitwise operations use `u32`.
 
@@ -117,7 +123,7 @@ Arithmetic and comparisons take FP32 without implicit promotion. `FloorDiv` comp
 
 `argsort` orders FP32 values and produces stable `u32` indices, with NaNs last in both directions. `partition` and `topk_indices` currently sort the whole row. `take_along` takes `u32` indices and gathers any supported element type without changing its bits. To sort or deduplicate integer values via an FP32 cast, every integer from −16,777,216 through 16,777,216 is exact; larger adjacent IDs can collapse to the same value.
 
-FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves its outputs empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion. A gather from `argsort` or `topk_indices` in the same plan needs no status word when the sorted row is no wider than the source of the gather. Slicing those indices preserves their bound; passing them as an external input does not.
+FP32 `scatter` applies duplicate updates in column order, so replacement keeps the last and addition includes every update. An out-of-range active index fails the batch and leaves ordinary outputs empty. CUDA reads back one four-byte status word for a checked batch; Metal reads a shared word after completion. A gather from `argsort` or `topk_indices` in the same plan needs no status word when the sorted row is no wider than the source of the gather. Slicing those indices preserves their bound; passing them as an external input does not.
 
 `unique(capacity, fill)` returns sorted FP32 values and a `u32` count for each row. It pads short results with `fill` and keeps the smallest `capacity` values on overflow; the count is never truncated. Signed zeros form one group, retaining the first sign, and each NaN counts separately. Preparing the two outputs separately sorts twice. `masked_scatter` consumes one update per nonzero mask byte within each row. Unused updates are ignored; when updates run out, the remaining destination values stay unchanged. A width-one update is consumed once, not broadcast.
 
