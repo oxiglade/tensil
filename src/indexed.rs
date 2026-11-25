@@ -1,4 +1,4 @@
-use crate::{tensor::output_prefix, Error, Linear, Result, Tensor};
+use crate::{tensor::output_prefix, Error, Linear, Result, TensorView};
 use std::sync::Arc;
 
 /// Equal-shaped projections selected by a per-token, per-route index.
@@ -30,10 +30,10 @@ impl IndexedLinear {
     /// Repeated indices are valid. All index and capacity checks precede writes.
     pub fn run_into<'out>(
         &mut self,
-        x: &Tensor<'_, 3>,
-        ids: &Tensor<'_, 2, u32>,
+        x: &TensorView<'_, 3>,
+        ids: &TensorView<'_, 2, u32>,
         out: &'out mut [f32],
-    ) -> Result<Tensor<'out, 3>> {
+    ) -> Result<TensorView<'out, 3>> {
         let [tokens, routes] = ids.shape();
         let inputs = self.row.len();
         if x.shape() != [tokens, routes, inputs] {
@@ -59,6 +59,6 @@ impl IndexedLinear {
             };
             self.weights[id(i)].project(input, y);
         }
-        Ok(Tensor::row_major(dst, shape))
+        Ok(TensorView::row_major(dst, shape))
     }
 }

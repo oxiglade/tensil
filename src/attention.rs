@@ -1,18 +1,18 @@
-use crate::{tensor::output_prefix, Device, Error, Result, Tensor};
+use crate::{tensor::output_prefix, Device, Error, Result, TensorView};
 
 /// Stateless FP32 attention on host views `[batch, heads, sequence, features]`.
 /// Consecutive query heads share a KV head. `scale` multiplies each Q·K dot.
 /// A true mask entry includes the key; broadcast masks to `[B, Hq, Q, K]` first.
 /// No visible keys gives a zero row. Scratch holds one FP32 value per key.
 pub fn scaled_dot_product_attention_into<'out>(
-    q: &Tensor<'_, 4>,
-    k: &Tensor<'_, 4>,
-    v: &Tensor<'_, 4>,
+    q: &TensorView<'_, 4>,
+    k: &TensorView<'_, 4>,
+    v: &TensorView<'_, 4>,
     scale: f32,
-    mask: Option<&Tensor<'_, 4, bool>>,
+    mask: Option<&TensorView<'_, 4, bool>>,
     scratch: &mut [f32],
     out: &'out mut [f32],
-) -> Result<Tensor<'out, 4>> {
+) -> Result<TensorView<'out, 4>> {
     let [batches, heads, queries, dim] = q.shape();
     let [kb, kv_heads, keys, kd] = k.shape();
     let width = v.shape()[3];
@@ -56,7 +56,7 @@ pub fn scaled_dot_product_attention_into<'out>(
             }
         }
     }
-    Ok(Tensor::row_major(dst, shape))
+    Ok(TensorView::row_major(dst, shape))
 }
 
 /// Causal grouped-query attention over the most recent `window` tokens, including the query.

@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use tensil::{dot, Device, Error, Input, Linear, NvFp4, PackedInt, Tensor};
+use tensil::{dot, Device, Error, Input, Linear, NvFp4, PackedInt, TensorView};
 
 #[path = "prepared/expert_check.rs"]
 mod expert_check;
@@ -421,8 +421,8 @@ fn borrowed_matrix_product() -> Result<(), Error> {
     let y = {
         let rows = [[1., 4.], [2., -1.], [3., 0.5]];
         let cols = [[2., -1., 4.], [0., 3., 2.], [-2., 1., 5.], [1., 0., -1.]];
-        let a = Tensor::view_rows(&rows).transpose();
-        let b = Tensor::view(cols.as_flattened(), [4, 3])?.transpose();
+        let a = TensorView::view_rows(&rows).transpose();
+        let b = TensorView::view(cols.as_flattened(), [4, 3])?.transpose();
         assert_eq!(dot(&[1., 2., 3.], &cols[0])?, 12.);
         a.matmul_into(&b, &mut out)?
     };
@@ -430,7 +430,7 @@ fn borrowed_matrix_product() -> Result<(), Error> {
     assert_eq!(y[[1, 0]], 11.);
     assert_eq!(ALLOCS.get(), before);
     assert_eq!(out, [12., 12., 15., -2., 11., -2., -6.5, 3.5, -99.]);
-    let a = Tensor::view(&[1., 2.], [1, 2])?;
+    let a = TensorView::view(&[1., 2.], [1, 2])?;
     let before = out;
     assert!(matches!(
         a.matmul_into(&a, &mut out),
@@ -445,12 +445,12 @@ fn borrowed_matrix_product() -> Result<(), Error> {
     );
     assert_eq!(out, before);
     assert!(dot(&[], &[1.]).is_err());
-    assert!(Tensor::view(&[], [usize::MAX, 2]).is_err());
-    let empty = Tensor::view(&[], [2, 0])?;
+    assert!(TensorView::view(&[], [usize::MAX, 2]).is_err());
+    let empty = TensorView::view(&[], [2, 0])?;
     empty.matmul_into(&empty.transpose(), &mut out)?;
     assert_eq!(out[..4], [0.; 4]);
     assert_eq!(
-        Tensor::view(&[], [0, 2])?
+        TensorView::view(&[], [0, 2])?
             .matmul_into(&a.transpose(), &mut [])?
             .shape(),
         [0, 1]
@@ -472,8 +472,8 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
     let mut storage = [-99.; 23];
     let before = ALLOCS.get();
     let prepared = plan.run_into(x.bind(&rows), &mut out)?;
-    let eager = Tensor::view_rows(&inputs)
-        .matmul_into(&Tensor::view_rows(&weights).transpose(), &mut storage)?;
+    let eager = TensorView::view_rows(&inputs)
+        .matmul_into(&TensorView::view_rows(&weights).transpose(), &mut storage)?;
     assert_eq!(ALLOCS.get(), before);
     for (i, row) in prepared.iter().enumerate() {
         for (j, v) in row.iter().enumerate() {
@@ -899,8 +899,9 @@ fn indexed_projection_preserves_route_order_and_packed_weights() -> Result<(), E
         vec![1., 0.5],
     )?);
     let mut bank = IndexedLinear::prepare(vec![a, b])?;
-    let ids = Tensor::from_slice(&[1, 0, 0, 1, 1, 0], [3, 2])?.transpose();
-    let tokens = Tensor::view(&[2., 3., 4., -1., 2., 3.], [2, 1, 3])?.broadcast_to([2, 3, 3])?;
+    let ids = TensorView::from_slice(&[1, 0, 0, 1, 1, 0], [3, 2])?.transpose();
+    let tokens =
+        TensorView::view(&[2., 3., 4., -1., 2., 3.], [2, 1, 3])?.broadcast_to([2, 3, 3])?;
     let mut out = [-99.; 13];
     let before = ALLOCS.get();
     let y = bank.run_into(&tokens, &ids, &mut out)?;
@@ -909,12 +910,12 @@ fn indexed_projection_preserves_route_order_and_packed_weights() -> Result<(), E
         out,
         [0., 3., 7., 1., 0., 3., 3., 0., -5., 4.5, 3., 0., -99.]
     );
-    let routes = Tensor::view(&[1., 2., 0., 3., -2., 4.], [1, 3, 2])?.permute([0, 2, 1])?;
-    let ids = Tensor::from_slice(&[1, 0], [1, 2])?;
+    let routes = TensorView::view(&[1., 2., 0., 3., -2., 4.], [1, 3, 2])?.permute([0, 2, 1])?;
+    let ids = TensorView::from_slice(&[1, 0], [1, 2])?;
     bank.run_into(&routes, &ids, &mut out)?;
     assert_eq!(out[..4], [4., -2., 7., 1.]);
     let saved = out;
-    let invalid = Tensor::from_slice(&[1, 2], [1, 2])?;
+    let invalid = TensorView::from_slice(&[1, 2], [1, 2])?;
     assert!(bank.run_into(&routes, &invalid, &mut out).is_err());
     assert!(bank.run_into(&routes, &ids, &mut out[..3]).is_err());
     assert_eq!(out, saved);

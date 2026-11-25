@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use tensil::{conv2d_into, Conv2d, Error, Tensor};
+use tensil::{conv2d_into, Conv2d, Error, TensorView};
 
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
@@ -20,11 +20,11 @@ unsafe impl GlobalAlloc for Count {
 fn grouped_correlation_matches_scatter_reference() -> Result<(), Error> {
     let x: [f32; 240] = std::array::from_fn(|i| (i % 19) as f32 - 8.);
     let w: [f32; 108] = std::array::from_fn(|i| (i % 13) as f32 - 7.);
-    let input = Tensor::view(&x, [2, 5, 4, 6])?
+    let input = TensorView::view(&x, [2, 5, 4, 6])?
         .permute([0, 2, 1, 3])?
         .narrow(2, 1, 4)?
         .narrow(3, 1, 5)?;
-    let weights = Tensor::view(&w, [6, 3, 2, 3])?
+    let weights = TensorView::view(&w, [6, 3, 2, 3])?
         .narrow(3, 1, 2)?
         .permute([0, 3, 2, 1])?;
     let params = Conv2d {
@@ -39,7 +39,7 @@ fn grouped_correlation_matches_scatter_reference() -> Result<(), Error> {
     let before = ALLOCS.get();
     let y = conv2d_into(&input, &weights, params, &mut storage[1..])?;
     assert_eq!(y.shape(), [2, 6, 2, 3]);
-    let channel_bias = Tensor::view(&bias, [1, 6, 1, 1])?.broadcast_to(y.shape())?;
+    let channel_bias = TensorView::view(&bias, [1, 6, 1, 1])?.broadcast_to(y.shape())?;
     y.add_into(&channel_bias, &mut biased)?;
     assert_eq!(ALLOCS.get(), before);
 
@@ -82,8 +82,8 @@ fn grouped_correlation_matches_scatter_reference() -> Result<(), Error> {
 
 #[test]
 fn convolution_validates_before_touching_output() -> Result<(), Error> {
-    let x = Tensor::view(&[1.; 16], [1, 2, 2, 4])?;
-    let w = Tensor::view(&[2.; 8], [2, 1, 2, 2])?;
+    let x = TensorView::view(&[1.; 16], [1, 2, 2, 4])?;
+    let w = TensorView::view(&[2.; 8], [2, 1, 2, 2])?;
     let mut out = [-999.; 5];
     let params = Conv2d {
         groups: 2,
@@ -134,8 +134,8 @@ fn convolution_validates_before_touching_output() -> Result<(), Error> {
     }
     let odd_outputs = w.narrow(0, 0, 1)?;
     let empty_kernel = w.narrow(3, 0, 0)?;
-    let huge = Tensor::view(&[1.], [1, 1, 1, 1])?.broadcast_to([usize::MAX / 2, 2, 1, 1])?;
-    let pointwise = Tensor::view(&[1.], [1, 1, 1, 1])?.broadcast_to([4, 1, 1, 1])?;
+    let huge = TensorView::view(&[1.], [1, 1, 1, 1])?.broadcast_to([usize::MAX / 2, 2, 1, 1])?;
+    let pointwise = TensorView::view(&[1.], [1, 1, 1, 1])?.broadcast_to([4, 1, 1, 1])?;
     for (input, weights) in [(x, odd_outputs), (x, empty_kernel), (huge, pointwise)] {
         assert!(matches!(
             conv2d_into(&input, &weights, params, &mut out),

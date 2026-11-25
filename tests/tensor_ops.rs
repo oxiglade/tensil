@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr;
-use tensil::{Error, Tensor};
+use tensil::{Error, TensorView};
 
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
@@ -21,7 +21,7 @@ unsafe impl GlobalAlloc for Count {
 fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
     let data: [f32; 24] = std::array::from_fn(|i| i as f32);
     let before = ALLOCS.get();
-    let matrix = Tensor::view(&data, [6, 4])?;
+    let matrix = TensorView::view(&data, [6, 4])?;
     let rows = matrix.narrow(0, 1, 4)?.reshape([2, 2, 2, 2])?;
     assert!(ptr::eq(&rows[[1, 0, 1, 1]], &data[15]));
     let column = matrix.transpose().narrow(0, 1, 1)?.reshape([2, 3])?;
@@ -33,7 +33,7 @@ fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
     let pairs = gaps.reshape([3, 2, 1, 2])?;
     assert!(ptr::eq(&pairs[[2, 1, 0, 1]], &data[22]));
     assert!(matrix.transpose().reshape([24]).is_err());
-    let repeats = Tensor::view(&data[..2], [2])?.broadcast_to([3, 4, 2])?;
+    let repeats = TensorView::view(&data[..2], [2])?.broadcast_to([3, 4, 2])?;
     assert!(repeats.reshape([2, 12]).is_err());
     assert!(ptr::eq(&repeats.reshape([12, 2])?[[10, 1]], &data[1]));
     assert_eq!(ALLOCS.get(), before);
@@ -44,7 +44,7 @@ fn reshapes_follow_stride_breaks_without_copying() -> Result<(), Error> {
 fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> {
     let data: [u32; 12] = std::array::from_fn(|i| i as u32);
     let before = ALLOCS.get();
-    let reversed = Tensor::from_strides(&data, [2, 3], [-3, -1], 8)?;
+    let reversed = TensorView::from_strides(&data, [2, 3], [-3, -1], 8)?;
     assert!(reversed.as_slice().is_none());
     let mut out = [99; 7];
     reversed.reshape([6])?.copy_into(&mut out)?;
@@ -52,17 +52,17 @@ fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> 
     let column = reversed.transpose().narrow(0, 1, 1)?;
     column.broadcast_to([3, 2])?.copy_into(&mut out)?;
     assert_eq!(out, [7, 4, 7, 4, 7, 4, 99]);
-    let overlapping = Tensor::from_strides(&data, [2, 3], [1, -1], 4)?;
+    let overlapping = TensorView::from_strides(&data, [2, 3], [1, -1], 4)?;
     overlapping.copy_into(&mut out)?;
     assert_eq!(out, [4, 3, 2, 5, 4, 3, 99]);
-    assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 1).is_err());
-    assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 11).is_err());
-    assert!(Tensor::from_strides(&data, [3], [isize::MIN], 0).is_err());
+    assert!(TensorView::from_strides(&data, [2, 3], [1, -1], 1).is_err());
+    assert!(TensorView::from_strides(&data, [2, 3], [1, -1], 11).is_err());
+    assert!(TensorView::from_strides(&data, [3], [isize::MIN], 0).is_err());
     assert!(reversed.slice(1, 1, 3, -1).is_err());
     assert!(reversed.slice(1, 0, 3, isize::MIN).is_err());
-    let empty = Tensor::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
+    let empty = TensorView::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
     assert!(empty.as_slice().unwrap().is_empty());
-    assert!(Tensor::from_strides(&data, [0], [0], 13).is_err());
+    assert!(TensorView::from_strides(&data, [0], [0], 13).is_err());
     assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
@@ -74,10 +74,10 @@ fn elementwise_permuted_and_broadcast_views() -> Result<(), Error> {
     let mut sums = [-99.; 13];
     let mut products = [-99.; 13];
     let before = ALLOCS.get();
-    let x = Tensor::view(&data, [2, 3, 4])?
+    let x = TensorView::view(&data, [2, 3, 4])?
         .narrow(2, 1, 2)?
         .permute([2, 0, 1])?;
-    let y = Tensor::view(&factors, [2, 1])?.broadcast_to([2, 2, 3])?;
+    let y = TensorView::view(&factors, [2, 1])?.broadcast_to([2, 2, 3])?;
     let s = x.add_into(&y, &mut sums)?;
     let p = y.mul_into(&x, &mut products)?;
     assert_eq!(s.shape(), [2, 2, 3]);
@@ -1491,8 +1491,8 @@ fn cuda_row_scans() -> Result<(), Error> {
 fn compare_and_select_strided_rows() -> Result<(), Error> {
     use tensil::Comparison::*;
     let before = ALLOCS.get();
-    let x = Tensor::view_rows(&[[-0., f32::NAN], [-2., 3.]]).transpose();
-    let zero = Tensor::view(&[0.], [])?.broadcast_to([2, 2])?;
+    let x = TensorView::view_rows(&[[-0., f32::NAN], [-2., 3.]]).transpose();
+    let zero = TensorView::view(&[0.], [])?.broadcast_to([2, 2])?;
     let mut mask = [true; 5];
     for (op, bits) in [
         (Equal, [true, false, false, false]),
@@ -1505,9 +1505,9 @@ fn compare_and_select_strided_rows() -> Result<(), Error> {
         x.compare_into(&zero, op, &mut mask)?;
         assert_eq!(mask[..4], bits);
     }
-    let yes = Tensor::from_slice(&[7u32, 11], [2, 1])?.broadcast_to([2, 2])?;
-    let no = Tensor::from_slice(&[3u32, 5], [2])?.broadcast_to([2, 2])?;
-    let pick = Tensor::from_slice(&mask[..4], [2, 2])?;
+    let yes = TensorView::from_slice(&[7u32, 11], [2, 1])?.broadcast_to([2, 2])?;
+    let no = TensorView::from_slice(&[3u32, 5], [2])?.broadcast_to([2, 2])?;
+    let pick = TensorView::from_slice(&mask[..4], [2, 2])?;
     let mut out = [99; 5];
     pick.select_into(&yes, &no, &mut out)?;
     assert_eq!(out, [7, 5, 3, 11, 99]);
@@ -1526,7 +1526,7 @@ fn swiglu_preserves_the_negative_tail() -> Result<(), Error> {
     let gates = [-95., -2., -0., 3., 98.];
     let up = [-3., 7., 0.25, -2., 1.5];
     let mut out = [42.; 6];
-    Tensor::view(&gates, [5])?.swiglu_into(&Tensor::view(&up, [5])?, &mut out)?;
+    TensorView::view(&gates, [5])?.swiglu_into(&TensorView::view(&up, [5])?, &mut out)?;
     for ((&y, gate), u) in out.iter().zip(gates).zip(up) {
         let x = f64::from(gate);
         let expected = (x / (1.0 + (-x).exp()) * f64::from(u)) as f32;
@@ -1540,7 +1540,7 @@ fn swiglu_preserves_the_negative_tail() -> Result<(), Error> {
 #[test]
 fn channel_groups_normalize_each_strided_sample_separately() -> Result<(), Error> {
     use tensil::group_norm_into;
-    let x = Tensor::view(
+    let x = TensorView::view(
         &[
             1., 5., 90., 90., 3., 7., 90., 90., 31., 27., 5., 1., 29., 25., 3., -1.,
         ],
@@ -1563,14 +1563,14 @@ fn channel_groups_normalize_each_strided_sample_separately() -> Result<(), Error
 
 #[test]
 fn concat_joins_inner_axes_without_assuming_contiguity() -> Result<(), Error> {
-    let x = Tensor::from_slice(&[11u32, 21, 12, 22, 13, 23], [3, 2])?.transpose();
-    let y = Tensor::from_slice(&[7u32, 9], [2, 1])?;
+    let x = TensorView::from_slice(&[11u32, 21, 12, 22, 13, 23], [3, 2])?.transpose();
+    let y = TensorView::from_slice(&[7u32, 9], [2, 1])?;
     let empty = x.narrow(1, 3, 0)?;
     let mut out = [99; 11];
     let before = ALLOCS.get();
-    assert!(Tensor::concat_into(&[x, x.transpose()], 1, &mut out).is_err());
+    assert!(TensorView::concat_into(&[x, x.transpose()], 1, &mut out).is_err());
     assert_eq!(out, [99; 11]);
-    let result = Tensor::concat_into(&[empty, y, x, y], 1, &mut out)?;
+    let result = TensorView::concat_into(&[empty, y, x, y], 1, &mut out)?;
     assert_eq!(result.shape(), [2, 5]);
     assert_eq!(out, [7, 11, 12, 13, 7, 9, 21, 22, 23, 9, 99]);
     assert_eq!(ALLOCS.get(), before);
@@ -1579,7 +1579,7 @@ fn concat_joins_inner_axes_without_assuming_contiguity() -> Result<(), Error> {
 
 #[test]
 fn resize_samples_floor_coordinates_in_each_strided_plane() -> Result<(), Error> {
-    let x = Tensor::from_slice(&[1u32, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16], [1, 2, 3, 2])?
+    let x = TensorView::from_slice(&[1u32, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16], [1, 2, 3, 2])?
         .permute([0, 1, 3, 2])?;
     let mut out = [99; 13];
     let before = ALLOCS.get();
@@ -1596,7 +1596,7 @@ fn resize_samples_floor_coordinates_in_each_strided_plane() -> Result<(), Error>
 
 #[test]
 fn gelu_tracks_the_gaussian_cdf() -> Result<(), Error> {
-    let x = Tensor::view(&[-8., -4., -2., -0.5, -0., 0.75, 1.5, 3.2], [8])?;
+    let x = TensorView::view(&[-8., -4., -2., -0.5, -0., 0.75, 1.5, 3.2], [8])?;
     let mut out = [9.; 9];
     x.unary_into(tensil::Unary::Gelu, &mut out)?;
     let expected = [
@@ -1621,9 +1621,9 @@ fn gelu_tracks_the_gaussian_cdf() -> Result<(), Error> {
 #[test]
 fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
     use tensil::scaled_dot_product_attention_into as attend;
-    let q = Tensor::view(&[1., 2., -2., 0.5], [1, 4, 1, 1])?.broadcast_to([1, 4, 2, 1])?;
-    let k = Tensor::view(&[1000., f32::NAN, 1002., -4., f32::NAN, -8.], [1, 2, 3, 1])?;
-    let v = Tensor::view(
+    let q = TensorView::view(&[1., 2., -2., 0.5], [1, 4, 1, 1])?.broadcast_to([1, 4, 2, 1])?;
+    let k = TensorView::view(&[1000., f32::NAN, 1002., -4., f32::NAN, -8.], [1, 2, 3, 1])?;
+    let v = TensorView::view(
         &[
             1.,
             f32::NAN,
@@ -1641,7 +1641,7 @@ fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
         [1, 2, 2, 3],
     )?
     .permute([0, 1, 3, 2])?;
-    let mask = Tensor::from_slice(&[true, false, true, false, false, false], [2, 3])?
+    let mask = TensorView::from_slice(&[true, false, true, false, false, false], [2, 3])?
         .broadcast_to([1, 4, 2, 3])?;
     let mut out = [88.; 17];
     let mut scratch = [-99.; 4];
@@ -1695,7 +1695,7 @@ fn cross_attention_uses_visible_keys_and_grouped_heads() -> Result<(), Error> {
 
 #[test]
 fn take_preserves_index_order_on_strided_axes() -> Result<(), Error> {
-    let x = Tensor::view_rows(&[[1., 2., 3.], [4., 5., 6.]]).transpose();
+    let x = TensorView::view_rows(&[[1., 2., 3.], [4., 5., 6.]]).transpose();
     let mut out = [-9.; 7];
     let before = ALLOCS.get();
     assert_eq!(x.take_into(0, &[2, 0, 2], &mut out)?.shape(), [3, 2]);
@@ -1715,12 +1715,12 @@ fn take_preserves_index_order_on_strided_axes() -> Result<(), Error> {
 #[test]
 fn sums_in_axis_order_and_handles_scalars() -> Result<(), Error> {
     let values = [1e8, 1., -1e8, 3.];
-    let x = Tensor::view(&values, [4, 1])?.broadcast_to([4, 2])?;
+    let x = TensorView::view(&values, [4, 1])?.broadcast_to([4, 2])?;
     let mut out = [-99.; 3];
     x.sum_axis_into(0, &mut out)?;
     assert_eq!(out, [3., 3., -99.]);
 
-    let scalar = Tensor::view(&values[3..], [])?;
+    let scalar = TensorView::view(&values[3..], [])?;
     let repeated = scalar
         .broadcast_to([usize::MAX])?
         .reshape([usize::MAX, 1])?;
@@ -1736,7 +1736,7 @@ fn sums_in_axis_order_and_handles_scalars() -> Result<(), Error> {
 #[test]
 fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
     use tensil::Scan::*;
-    let x = Tensor::view_rows(&[[-0., 2., 5.], [4., -3., 1.]])
+    let x = TensorView::view_rows(&[[-0., 2., 5.], [4., -3., 1.]])
         .transpose()
         .slice(1, 1, 2, -1)?;
     let mut out = [88.; 7];
@@ -1770,7 +1770,7 @@ fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
     assert!(x
         .scan_axis_into(0, Sum, false, true, &mut out[..5])
         .is_err());
-    let empty = Tensor::view(&[], [0, usize::MAX, 2])?;
+    let empty = TensorView::view(&[], [0, usize::MAX, 2])?;
     assert_eq!(
         empty.scan_axis_into(0, Sum, true, true, &mut out)?.shape(),
         empty.shape()
@@ -1783,7 +1783,7 @@ fn scans_follow_each_strided_line_in_order() -> Result<(), Error> {
 #[test]
 fn empty_dimensions() -> Result<(), Error> {
     let mut out = [-99.; 7];
-    let x = Tensor::view(&[], [0, usize::MAX, 2])?.reshape([2, 0, 3])?;
+    let x = TensorView::view(&[], [0, usize::MAX, 2])?.reshape([2, 0, 3])?;
     assert_eq!(x.add_into(&x, &mut out)?.shape(), [2, 0, 3]);
     assert_eq!(x.sum_axis_into(2, &mut out)?.shape(), [2, 0, 1]);
     assert_eq!(out, [-99.; 7]);
@@ -1793,11 +1793,11 @@ fn empty_dimensions() -> Result<(), Error> {
         [0, 0, 0, 0, 0, 0, (-99f32).to_bits()]
     );
 
-    let matrix = Tensor::view_rows(&[[1., 2.], [3., 4.]]);
+    let matrix = TensorView::view_rows(&[[1., 2.], [3., 4.]]);
     let empty = matrix.transpose().narrow(1, 2, 0)?.narrow(0, 1, 1)?;
     assert_eq!(empty.shape(), [1, 0]);
     assert_eq!(empty.broadcast_to([5, 0])?.shape(), [5, 0]);
-    let no_cols = Tensor::view_rows(&[[1.], [2.]]).broadcast_to([2, 0])?;
+    let no_cols = TensorView::view_rows(&[[1.], [2.]]).broadcast_to([2, 0])?;
     assert_eq!(matrix.matmul_into(&no_cols, &mut out)?.shape(), [2, 0]);
     assert_eq!(out, [0., 0., 0., 0., 0., 0., -99.]);
     Ok(())
@@ -1806,10 +1806,10 @@ fn empty_dimensions() -> Result<(), Error> {
 #[test]
 fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
     let before = ALLOCS.get();
-    let x = Tensor::view_rows(&[[1., 2., 3.], [4., 5., 6.]]);
-    assert!(Tensor::view(&[], []).is_err());
-    assert!(Tensor::view(&[0.; 5], [2, 3, 1]).is_err());
-    assert!(Tensor::view(&[], [usize::MAX, 2, 1]).is_err());
+    let x = TensorView::view_rows(&[[1., 2., 3.], [4., 5., 6.]]);
+    assert!(TensorView::view(&[], []).is_err());
+    assert!(TensorView::view(&[0.; 5], [2, 3, 1]).is_err());
+    assert!(TensorView::view(&[], [usize::MAX, 2, 1]).is_err());
     assert!(x.reshape([3]).is_err());
     assert!(x.reshape([usize::MAX, 2]).is_err());
     assert!(x.permute([1, 1]).is_err());
@@ -1819,7 +1819,7 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
     }
     assert!(x.broadcast_to([6]).is_err());
     assert!(x.broadcast_to([2, 0]).is_err());
-    assert!(Tensor::view(&[], [0])?.broadcast_to([1]).is_err());
+    assert!(TensorView::view(&[], [0])?.broadcast_to([1]).is_err());
     assert!(x.broadcast_to([usize::MAX, 2, 3]).is_err());
     let mut out = [-99.; 3];
     assert!(matches!(
@@ -1841,7 +1841,7 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
             available: 2
         })
     );
-    let huge = Tensor::view(&[], [usize::MAX, 2, 0])?;
+    let huge = TensorView::view(&[], [usize::MAX, 2, 0])?;
     assert!(matches!(
         huge.sum_axis_into(2, &mut out),
         Err(Error::Invalid(_))
@@ -1854,7 +1854,9 @@ fn invalid_inputs_leave_outputs_unchanged() -> Result<(), Error> {
 #[test]
 #[should_panic(expected = "tensor index out of bounds")]
 fn indexing_cannot_read_past_a_subview() {
-    let x = Tensor::view_rows(&[[1., 2., 3.]]).narrow(1, 0, 2).unwrap();
+    let x = TensorView::view_rows(&[[1., 2., 3.]])
+        .narrow(1, 0, 2)
+        .unwrap();
     let _ = x[[0, 2]];
 }
 
@@ -1864,8 +1866,10 @@ fn matmul_dense_subviews_and_broadcast_fallback() -> Result<(), Error> {
     let inputs = [[-12.; 5], [1.; 5], [-2.; 5], [41.; 5]];
     let mut out = [-99.; 21];
     let before = ALLOCS.get();
-    let rhs = Tensor::view_rows(&weights).narrow(0, 2, 10)?.transpose();
-    let lhs = Tensor::view_rows(&inputs).narrow(0, 1, 2)?;
+    let rhs = TensorView::view_rows(&weights)
+        .narrow(0, 2, 10)?
+        .transpose();
+    let lhs = TensorView::view_rows(&inputs).narrow(0, 1, 2)?;
     let y = lhs.matmul_into(&rhs, &mut out)?;
     for i in 0..2 {
         for j in 0..10 {
@@ -1874,13 +1878,13 @@ fn matmul_dense_subviews_and_broadcast_fallback() -> Result<(), Error> {
         }
     }
     assert_eq!(out[20], -99.);
-    let lhs = Tensor::view(&[1., -2.], [2, 1])?.broadcast_to([2, 5])?;
+    let lhs = TensorView::view(&[1., -2.], [2, 1])?.broadcast_to([2, 5])?;
     let short = rhs.narrow(1, 4, 1)?.broadcast_to([5, 2])?;
     lhs.matmul_into(&short, &mut out)?;
     assert_eq!(out[..5], [9., 9., -18., -18., 9.]);
 
-    let lhs = Tensor::view(inputs.as_flattened(), [2, 2, 5])?.narrow(1, 1, 1)?;
-    let rhs = Tensor::view(weights.as_flattened(), [2, 10, 5])?.permute([0, 2, 1])?;
+    let lhs = TensorView::view(inputs.as_flattened(), [2, 2, 5])?.narrow(1, 1, 1)?;
+    let rhs = TensorView::view(weights.as_flattened(), [2, 10, 5])?.permute([0, 2, 1])?;
     let y = lhs.matmul_into(&rhs, &mut out)?;
     assert_eq!(y.shape(), [2, 1, 10]);
     for b in 0..2 {
@@ -1900,11 +1904,11 @@ fn matmul_broadcasts_strided_batches_in_axis_order() -> Result<(), Error> {
     let right: [f32; 75] = std::array::from_fn(|i| 7. - (i % 23) as f32);
     let mut out = [-99.; 49];
     let before = ALLOCS.get();
-    let lhs = Tensor::view(&left, [3, 1, 3, 5])?
+    let lhs = TensorView::view(&left, [3, 1, 3, 5])?
         .narrow(2, 1, 2)?
         .narrow(3, 1, 3)?
         .permute([1, 0, 2, 3])?;
-    let rhs = Tensor::view(&right, [3, 1, 5, 5])?
+    let rhs = TensorView::view(&right, [3, 1, 5, 5])?
         .narrow(0, 1, 2)?
         .narrow(2, 1, 3)?
         .narrow(3, 1, 4)?;
@@ -1926,14 +1930,14 @@ fn matmul_broadcasts_strided_batches_in_axis_order() -> Result<(), Error> {
 fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
     let mut out = [-99.; 9];
     let before = ALLOCS.get();
-    let one = Tensor::view(&[2.], [1, 1, 1, 1])?;
-    let empty = Tensor::view(&[], [0, 1, 1, 1])?;
+    let one = TensorView::view(&[2.], [1, 1, 1, 1])?;
+    let empty = TensorView::view(&[], [0, 1, 1, 1])?;
     for (lhs, rhs) in [(empty, one), (one, empty), (empty, empty)] {
         assert_eq!(lhs.matmul_into(&rhs, &mut out)?.shape(), [0, 1, 1, 1]);
     }
     let wide = one.broadcast_to([1, 2, 1, 1])?;
     let huge = one.broadcast_to([usize::MAX, 1, 1, 1])?;
-    let no_rows = Tensor::view(&[], [usize::MAX, 1, 0, 1])?;
+    let no_rows = TensorView::view(&[], [usize::MAX, 1, 0, 1])?;
     assert_eq!(
         no_rows.matmul_into(&wide, &mut out)?.shape(),
         [usize::MAX, 2, 0, 1]
@@ -1947,7 +1951,7 @@ fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
         empty.matmul_into(&two, &mut out),
         Err(Error::Invalid(_))
     ));
-    let vector = Tensor::view(&[1., 2.], [2])?;
+    let vector = TensorView::view(&[1., 2.], [2])?;
     assert!(matches!(
         vector.matmul_into(&vector, &mut out),
         Err(Error::Invalid(_))
@@ -1966,8 +1970,8 @@ fn matmul_batched_empty_axes_and_errors() -> Result<(), Error> {
     );
     assert_eq!(out, [-99.; 9]);
 
-    let lhs = Tensor::view(&[1.; 4], [2, 2, 1])?.narrow(2, 0, 0)?;
-    let rhs = Tensor::view(&[3.; 2], [1, 1, 2])?.narrow(1, 0, 0)?;
+    let lhs = TensorView::view(&[1.; 4], [2, 2, 1])?.narrow(2, 0, 0)?;
+    let rhs = TensorView::view(&[3.; 2], [1, 1, 2])?.narrow(1, 0, 0)?;
     assert_eq!(lhs.matmul_into(&rhs, &mut out)?.shape(), [2, 2, 2]);
     assert_eq!(
         out.map(f32::to_bits),

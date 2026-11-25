@@ -1,5 +1,5 @@
 use crate::tensor::output_prefix;
-use crate::{Error, Result, Tensor};
+use crate::{Error, Result, TensorView};
 
 /// Spatial parameters for [`conv2d_into`]. Pairs are in height, width order.
 #[derive(Clone, Copy, Debug)]
@@ -35,13 +35,13 @@ impl Default for Conv2d {
 ///
 /// Only the active prefix of `out` is written, and errors leave it unchanged.
 /// To add bias, broadcast a `[1, O, 1, 1]` tensor to the output shape and use
-/// [`Tensor::add_into`] with a separate output buffer.
+/// [`TensorView::add_into`] with a separate output buffer.
 pub fn conv2d_into<'out>(
-    input: &Tensor<'_, 4>,
-    weights: &Tensor<'_, 4>,
+    input: &TensorView<'_, 4>,
+    weights: &TensorView<'_, 4>,
     params: Conv2d,
     out: &'out mut [f32],
-) -> Result<Tensor<'out, 4>> {
+) -> Result<TensorView<'out, 4>> {
     let [batches, channels, height, width] = input.shape();
     let [outputs, group_channels, kh, kw] = weights.shape();
     if params.groups == 0
@@ -85,7 +85,7 @@ pub fn conv2d_into<'out>(
         }
         *dst = sum;
     }
-    Ok(Tensor::row_major(active, shape))
+    Ok(TensorView::row_major(active, shape))
 }
 
 fn output_len(

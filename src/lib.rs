@@ -34,7 +34,7 @@ pub use rows::{
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
-pub use tensor::{dot, Comparison, Layout, Scan, Tensor};
+pub use tensor::{dot, Comparison, Layout, Scan, TensorView};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -184,7 +184,11 @@ impl Linear {
 
     /// Decode selected weight rows into a caller-owned FP32 matrix on the CPU.
     /// Indices may repeat. Validate all indices and capacity before writing.
-    pub fn gather_rows_into<'a>(&self, indices: &[u32], out: &'a mut [f32]) -> Result<Tensor<'a>> {
+    pub fn gather_rows_into<'a>(
+        &self,
+        indices: &[u32],
+        out: &'a mut [f32],
+    ) -> Result<TensorView<'a>> {
         let (width, rows) = self.widths();
         if indices.iter().any(|&i| i as usize >= rows) {
             return Err(Error::Invalid("weight row out of range"));
@@ -205,7 +209,7 @@ impl Linear {
                 Weights::Int(w) => w.decode_row(row, dst),
             }
         }
-        Ok(Tensor::row_major(active, shape))
+        Ok(TensorView::row_major(active, shape))
     }
 
     fn widths(&self) -> (usize, usize) {
@@ -440,8 +444,8 @@ impl<'a> Rows<'a> {
         &self.buffer.storage.host()[..self.n * self.buffer.width]
     }
     /// Borrow the active rows for eager CPU arithmetic, including completed device output.
-    pub fn as_tensor(&self) -> Tensor<'a> {
-        Tensor::row_major(self.as_flat(), [self.n, self.buffer.width])
+    pub fn as_tensor(&self) -> TensorView<'a> {
+        TensorView::row_major(self.as_flat(), [self.n, self.buffer.width])
     }
     pub fn iter(&self) -> std::slice::ChunksExact<'_, f32> {
         self.as_flat().chunks_exact(self.buffer.width)

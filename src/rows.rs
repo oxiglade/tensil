@@ -1,7 +1,7 @@
 use crate::pointwise::{Arg, Op, Point};
 use crate::{
     Binary, Bitwise, Classify, Comparison, Element, Error, Input, IoBuffer, Layout, Linear,
-    Logical, Memory, Queue, Result, Scan, Tensor, Unary, Workspace,
+    Logical, Memory, Queue, Result, Scan, TensorView, Unary, Workspace,
 };
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -136,7 +136,7 @@ impl<I: Element> RowProgram<f32, I> {
         self.point(Op::Unary(op))
     }
 
-    /// Scan each row across its columns, with the same semantics as `Tensor::scan_axis_into`.
+    /// Scan each row across its columns, with the same semantics as `TensorView::scan_axis_into`.
     pub fn scan(&self, op: Scan, reverse: bool, inclusive: bool) -> Self {
         self.stage(Stage::Scan {
             width: self.value.width,
@@ -1145,7 +1145,7 @@ impl Stage {
                 inclusive,
             } => {
                 let x = elements::<f32>(&input[..out.len()]);
-                Tensor::row_major(x, [x.len() / width, *width])
+                TensorView::row_major(x, [x.len() / width, *width])
                     .scan_axis_into(1, *op, *reverse, *inclusive, elements_mut::<f32>(out))
                     .unwrap();
             }

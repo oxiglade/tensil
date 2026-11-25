@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
-use tensil::{rms_norm_into, rope_in_place, topk_into, CausalAttention, Device, Tensor};
+use tensil::{rms_norm_into, rope_in_place, topk_into, CausalAttention, Device, TensorView};
 
 const D: usize = 64;
 const H: usize = 9 * D;
@@ -35,11 +35,11 @@ fn weights(dir: &Path, name: &str, len: usize) -> Result<Vec<f32>> {
         .collect())
 }
 
-fn matrix(data: &[f32], width: usize) -> Tensor<'_> {
-    Tensor::view(data, [data.len() / width, width]).unwrap()
+fn matrix(data: &[f32], width: usize) -> TensorView<'_> {
+    TensorView::view(data, [data.len() / width, width]).unwrap()
 }
 
-fn project(x: Tensor<'_>, w: &[f32], out: &mut [f32]) -> Result<()> {
+fn project(x: TensorView<'_>, w: &[f32], out: &mut [f32]) -> Result<()> {
     x.matmul_into(&matrix(w, x.shape()[1]).transpose(), out)?;
     Ok(())
 }
