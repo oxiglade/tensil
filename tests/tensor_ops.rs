@@ -58,6 +58,8 @@ fn signed_views_keep_their_origin_through_layout_changes() -> Result<(), Error> 
     assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 1).is_err());
     assert!(Tensor::from_strides(&data, [2, 3], [1, -1], 11).is_err());
     assert!(Tensor::from_strides(&data, [3], [isize::MIN], 0).is_err());
+    assert!(reversed.slice(1, 1, 3, -1).is_err());
+    assert!(reversed.slice(1, 0, 3, isize::MIN).is_err());
     let empty = Tensor::from_strides(&data, [0, usize::MAX], [isize::MIN, -1], 12)?;
     assert!(empty.as_slice().unwrap().is_empty());
     assert!(Tensor::from_strides(&data, [0], [0], 13).is_err());

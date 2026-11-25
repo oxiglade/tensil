@@ -255,6 +255,7 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     }
 
     /// Finish the device work before releasing either borrow. No host read is implied.
+    /// Validation errors preserve the destination; a failed dispatch leaves it empty.
     pub fn run_into(
         &self,
         ws: &mut Workspace,

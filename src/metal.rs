@@ -119,9 +119,9 @@ pub(super) struct CopyPlan(NonNull<c_void>);
 unsafe impl Send for CopyPlan {}
 
 impl CopyPlan {
-    pub(super) fn new(
-        shape: &[u32],
-        strides: &[i64],
+    pub(super) fn new<const R: usize>(
+        shape: &[u32; R],
+        strides: &[i64; R],
         offset: u64,
         input: u32,
         output: u32,
