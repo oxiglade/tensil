@@ -464,16 +464,21 @@ pub struct RowPlan<T: Element, I: Element = f32> {
 impl<T: Element, I: Element> RowPlan<T, I> {
     /// Reserve this plan's scratch in another workspace on the same backend.
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
-        let [first, second] = self.scratch;
         match (&self.backend, &ws.0) {
-            (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(first, second),
+            (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(self.sizes()),
             #[cfg(tensil_metal)]
-            (Batch::Metal(_), Queue::Metal(_)) => ws.1.reserve_metal(first, second),
+            (Batch::Metal(_), Queue::Metal(_)) => {
+                ws.1.reserve_metal(self.scratch[0], self.scratch[1])
+            }
             #[cfg(tensil_cuda)]
             (Batch::Cuda(_), Queue::Cuda(_)) => ws.1.reserve_cuda(self.scratch),
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => Err(Error::Invalid("row plan and workspace backends differ")),
         }
+    }
+
+    fn sizes(&self) -> &[usize] {
+        &self.scratch[..self.scratch.partition_point(|&n| n != 0)]
     }
 
     /// Reserve the input at the declared maximum batch and fill only active rows.
@@ -552,7 +557,13 @@ impl<T: Element, I: Element> RowPlan<T, I> {
         }
         match (&self.backend, &mut ws.0, &mut out.memory) {
             (Batch::Scalar(stages), Queue::Scalar, Memory::Scalar(y)) => {
-                let (a, b) = ws.1.scalar_slices(self.scratch[0], self.scratch[1])?;
+                let scratch = ws.1.scalar_slots(self.sizes())?;
+                let (a, b): (&mut [f32], &mut [f32]) = match scratch {
+                    [] => (&mut [], &mut []),
+                    [a] => (a, &mut []),
+                    [a, b] => (a, b),
+                    _ => unreachable!(),
+                };
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Scalar(x) => x,
                     #[cfg(any(tensil_cuda, tensil_metal))]
@@ -563,8 +574,7 @@ impl<T: Element, I: Element> RowPlan<T, I> {
             }
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue), Memory::Metal(y)) => {
-                let slots = self.scratch.partition_point(|&size| size != 0);
-                let scratch = ws.1.metal_handles(&self.scratch[..slots])?;
+                let scratch = ws.1.metal_handles(self.sizes())?;
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Metal(x) => x,
                     _ => unreachable!(),

@@ -527,7 +527,7 @@ impl ProjectionPlan {
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         match (&self.kernel, &ws.0, &mut ws.1) {
             (Kernel::ScalarExpert(plan), Queue::Scalar, scratch) => {
-                scratch.reserve_scalar(plan.b1.len(), 0)?;
+                scratch.reserve_scalar(&[plan.b1.len()])?;
             }
             #[cfg(tensil_metal)]
             (Kernel::MetalExpert(_, width), Queue::Metal(_), scratch) => {
@@ -646,7 +646,8 @@ impl ProjectionPlan {
                 Memory::Scalar(dst),
             ) => {
                 capacity?;
-                let (z, _) = ws.1.scalar_slices(plan.b1.len(), 0)?;
+                let hidden = plan.b1.len();
+                let z = &mut ws.1.scalar_slots(&[hidden])?[0][..hidden];
                 for (input, y) in xs
                     .chunks_exact(x.width)
                     .zip(dst.chunks_exact_mut(width))
