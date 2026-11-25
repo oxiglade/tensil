@@ -71,9 +71,7 @@ impl BankSpec {
         for (i, dst) in out.chunks_exact_mut(self.outputs as usize).enumerate() {
             let (token, route) = (i / routes, i % routes);
             let id = ids[token * self.id_stride as usize + route] as usize;
-            let w = weights
-                .get(id)
-                .ok_or(Error::Invalid("row index out of bounds"))?;
+            let w = weights.get(id).ok_or(CHECKED_INDEX_ERROR)?;
             let start = token * width + route * stride;
             w.project(&x[start..][..k], dst);
         }

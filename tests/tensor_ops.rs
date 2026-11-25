@@ -1376,6 +1376,115 @@ fn cuda_causal_mask_preserves_dense_value_product() -> Result<(), Error> {
     causal_attention(tensil::Device::Cuda)
 }
 
+fn append_rows(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, RowInput, RowProgram, Tensor};
+    let prefix = Dim::dynamic(1..=4)?;
+    let chunk = Input::new((Dim::dynamic(1..=2)?, 2))?;
+    let rows = Tensor::input(&chunk);
+    let mut outputs = Outputs::new();
+    let (k, key) = rows.append_rows(prefix, &mut outputs)?;
+    let source = RowInput::matrix(1..=2, 2)?;
+    let indices = RowInput::matrix(1..=1, 1)?;
+    let check = outputs.request(&RowProgram::new(&source)?.take_along(&indices)?);
+    let (v, value) = (&rows * 2.).append_rows(prefix, &mut outputs)?;
+    let observed = outputs.request(&(&k + &v)?);
+    let mut ws = device.workspace()?;
+    let mut other = Outputs::new();
+    let _ = other.request(&k);
+    assert!(other.prepare(&mut ws).is_err());
+    let plan = outputs.prepare(&mut ws)?;
+    let mut worker = device.workspace()?;
+    plan.reserve_workspace(&mut worker)?;
+    let mut direct = Outputs::new();
+    let (_, dest) = rows.append_rows(prefix, &mut direct)?;
+    let append = direct.prepare_with_limit(&mut ws, 0)?;
+    let mut x = chunk.reserve(device)?;
+    let mut j = device.reserve_io::<u32>(1)?;
+    let mut selected = device.reserve_io::<f32>(2)?;
+    let mut y = observed.reserve(device)?;
+    let mut a = (key.reserve(device)?, value.reserve(device)?);
+    let mut b = (key.reserve(device)?, value.reserve(device)?);
+    let mut short = Input::<2>::new([2, 2])?.reserve(device)?;
+    b.0.fill([1, 2], |i| 31. + i as f32)?;
+    b.1.fill([1, 2], |i| -1. - i as f32)?;
+    let before = ALLOCS.get();
+    macro_rules! step {
+        ($seq:ident, $n:expr, $start:expr, $index:expr) => {{
+            x.fill([$n, 2], |i| $start + i as f32)?;
+            j.fill(1, |_| $index)?;
+            plan.run(
+                &mut ws,
+                [chunk.bind(&x), source.bind_arg(&x), indices.bind_arg(&j)],
+                [
+                    observed.bind(&mut y),
+                    check.bind(&mut selected),
+                    value.bind(&mut $seq.1),
+                    key.bind(&mut $seq.0),
+                ],
+            )
+        }};
+    }
+    step!(a, 2, 1., 0)?;
+    assert_eq!(y.read()?, &[3., 6., 9., 12.]);
+    std::mem::swap(&mut ws, &mut worker);
+    step!(b, 1, -4., 0)?;
+    assert_eq!(y.read()?, &[30., 30., -12., -9.]);
+    assert_eq!(
+        step!(a, 1, 99., 2),
+        Err(Error::Invalid("row index out of bounds"))
+    );
+    assert_eq!(a.0.shape(), Some([2, 2]));
+    assert_eq!(a.0.read()?, &[1., 2., 3., 4.]);
+    assert_eq!(a.1.read()?, &[2., 4., 6., 8.]);
+    assert_eq!(selected.shape(), None);
+    assert_eq!(
+        append.run(&mut ws, [chunk.bind(&x)], [dest.bind(&mut y)]),
+        Err(Error::Invalid(
+            "clear or refill invalidated append destination"
+        ))
+    );
+    y.clear();
+    append.run(&mut ws, [chunk.bind(&x)], [dest.bind(&mut y)])?;
+    assert_eq!(y.read()?, &[99., 100.]);
+    step!(a, 1, 5., 1)?;
+    assert_eq!(y.read()?, &[3., 6., 9., 12., 15., 18.]);
+    assert!(step!(a, 2, 50., 0).is_err());
+    assert_eq!(y.shape(), Some([3, 2]));
+    assert_eq!(a.0.read()?, &[1., 2., 3., 4., 5., 6.]);
+    short.fill([2, 2], |_| -7.)?;
+    std::mem::swap(&mut short, &mut b.1);
+    assert_eq!(
+        step!(b, 1, 10., 0),
+        Err(Error::Capacity {
+            needed: 6,
+            available: 4
+        })
+    );
+    assert_eq!(b.1.read()?, &[-7.; 4]);
+    assert_eq!(y.read()?, &[3., 6., 9., 12., 15., 18.]);
+    b.1.clear();
+    assert!(step!(b, 1, 10., 0).is_err());
+    assert_eq!(b.0.read()?, &[31., 32., -4., -3.]);
+    assert_eq!(b.1.shape(), None);
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn prepared_append_rows() -> Result<(), Error> {
+    append_rows(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    append_rows(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_prepared_append_rows() -> Result<(), Error> {
+    append_rows(tensil::Device::Cuda)
+}
+
 fn cache_rows(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Dim, Input, Outputs, Tensor};
     let slot = Input::new((Dim::dynamic(1..=4)?, 2))?;

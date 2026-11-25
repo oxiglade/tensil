@@ -237,7 +237,7 @@ impl IndexSpec {
                     .zip(y.chunks_exact_mut(size))
                 {
                     if id >= self.width {
-                        return Err(Error::Invalid("row index out of bounds"));
+                        return Err(CHECKED_INDEX_ERROR);
                     }
                     let start = id as usize * size;
                     dst.copy_from_slice(&x[start..start + size]);
@@ -282,9 +282,7 @@ impl IndexSpec {
                     } else {
                         elements::<u32>(read(self.b))[r * self.br as usize + i]
                     } as usize;
-                    let x = row
-                        .get_mut(id)
-                        .ok_or(Error::Invalid("row index out of bounds"))?;
+                    let x = row.get_mut(id).ok_or(CHECKED_INDEX_ERROR)?;
                     *x = match self.op & 7 {
                         1 => v,
                         2 => *x + v,

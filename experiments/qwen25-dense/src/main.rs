@@ -78,12 +78,25 @@ impl Config {
 }
 
 struct Layer {
-    qkv: PreparedRows,
-    projected: [RowOutput<2>; 3],
     block: PreparedRows,
+    key: RowOutput<2>,
+    value: RowOutput<2>,
     output: RowOutput<2>,
-    keys: IoBuffer<2>,
-    values: IoBuffer<2>,
+}
+
+struct Sequence {
+    cache: Vec<(IoBuffer<2>, IoBuffer<2>)>,
+    position: Option<usize>,
+}
+
+impl Sequence {
+    fn reset(&mut self) {
+        self.position = Some(0);
+        for (k, v) in &mut self.cache {
+            k.clear();
+            v.clear();
+        }
+    }
 }
 
 fn rotate(
@@ -115,20 +128,13 @@ struct Model {
     head_out: RowOutput<2>,
     workspace: Workspace,
     hidden_slot: Input<2>,
-    query: Input<2>,
-    key: Input<2>,
-    value: Input<2>,
     rotation_slot: Input<5>,
     last_slot: Input<2>,
     hidden: IoBuffer<2>,
     next: IoBuffer<2>,
-    q: IoBuffer<2>,
-    k: IoBuffer<2>,
-    v: IoBuffer<2>,
     rotation: IoBuffer<5>,
     last: IoBuffer<2>,
     logits: IoBuffer<2>,
-    position: usize,
 }
 
 impl Model {
@@ -152,27 +158,9 @@ impl Model {
         let heads = cfg.num_key_value_heads;
         let groups = cfg.num_attention_heads / heads;
         let hidden_slot = Input::new((tokens, h))?;
-        let query = Input::new((tokens, h))?;
-        let key = Input::new((keys, kv))?;
-        let value = Input::new((keys, kv))?;
         let rotation_slot = Input::new((tokens, 1, d / 2, 2, 2))?;
         let rotation = Tensor::input(&rotation_slot);
         let x = Tensor::input(&hidden_slot);
-        let q = Tensor::input(&query)
-            .reshape((tokens, heads, groups, d))?
-            .permute([1, 2, 0, 3])?;
-        let k = Tensor::input(&key)
-            .reshape((keys, heads, 1, d))?
-            .permute([1, 2, 3, 0])?;
-        let v = Tensor::input(&value)
-            .reshape((keys, heads, 1, d))?
-            .permute([1, 2, 0, 3])?;
-        let scores = &q.matmul(&k)? * (d as f32).sqrt().recip();
-        let probabilities = scores.mask_causal()?.softmax(3)?;
-        let attention = probabilities
-            .matmul(&v)?
-            .permute([2, 0, 1, 3])?
-            .reshape((tokens, h))?;
         let last_slot = Input::new([1, h])?;
         let scaled_norm = |x: &Tensor<2>, name: &str| -> Result<Tensor<2>> {
             let weight = Tensor::constant([h], &w.vector(name, h)?)?;
@@ -200,32 +188,32 @@ impl Model {
                     )?)?)
             };
             let mut outputs = Outputs::new();
-            let projected = [
-                outputs.request(&rotate(
-                    &project("q", h)?,
-                    cfg.num_attention_heads,
-                    d,
-                    &rotation,
-                )?),
-                outputs.request(&rotate(&project("k", kv)?, heads, d, &rotation)?),
-                outputs.request(&project("v", kv)?),
-            ];
-            let qkv = outputs.prepare(&mut workspace)?;
+            let q = rotate(&project("q", h)?, cfg.num_attention_heads, d, &rotation)?
+                .reshape((tokens, heads, groups, d))?
+                .permute([1, 2, 0, 3])?;
+            let (k, key) =
+                rotate(&project("k", kv)?, heads, d, &rotation)?.append_rows(keys, &mut outputs)?;
+            let (v, value) = project("v", kv)?.append_rows(keys, &mut outputs)?;
+            let k = k.reshape((keys, heads, 1, d))?.permute([1, 2, 3, 0])?;
+            let v = v.reshape((keys, heads, 1, d))?.permute([1, 2, 0, 3])?;
+            let scores = &q.matmul(&k)? * (d as f32).sqrt().recip();
+            let probabilities = scores.mask_causal()?.softmax(3)?;
+            let attention = probabilities
+                .matmul(&v)?
+                .permute([2, 0, 1, 3])?
+                .reshape((tokens, h))?;
             let residual =
                 (&x + &attention.project(&linear("self_attn.o_proj.weight", [h, h])?)?)?;
             let normalized = scaled_norm(&residual, &name("post_attention_layernorm.weight"))?;
             let gate = normalized.project(&linear("mlp.gate_proj.weight", [m, h])?)?;
             let up = normalized.project(&linear("mlp.up_proj.weight", [m, h])?)?;
             let down = (&gate.silu() * &up)?.project(&linear("mlp.down_proj.weight", [h, m])?)?;
-            let mut outputs = Outputs::new();
             let output = outputs.request(&(&residual + &down)?);
             layers.push(Layer {
-                qkv,
-                projected,
                 block: outputs.prepare(&mut workspace)?,
                 output,
-                keys: key.reserve(device)?,
-                values: value.reserve(device)?,
+                key,
+                value,
             });
         }
         let rotary = (0..context)
@@ -249,72 +237,65 @@ impl Model {
             rotary,
             hidden: hidden_slot.reserve(device)?,
             next: hidden_slot.reserve(device)?,
-            q: query.reserve(device)?,
-            k: layers[0].projected[1].reserve(device)?,
-            v: layers[0].projected[2].reserve(device)?,
             rotation: rotation_slot.reserve(device)?,
             last: last_slot.reserve(device)?,
-            position: 0,
             layers,
             head,
             head_out,
             workspace,
             hidden_slot,
-            query,
-            key,
-            value,
             rotation_slot,
             last_slot,
         })
     }
 
-    fn run(&mut self, ids: &[u32]) -> Result<&[f32]> {
+    fn sequence(&self, device: Device) -> Result<Sequence> {
+        let cache = self
+            .layers
+            .iter()
+            .map(|l| Ok((l.key.reserve(device)?, l.value.reserve(device)?)))
+            .collect::<Result<_>>()?;
+        Ok(Sequence {
+            cache,
+            position: Some(0),
+        })
+    }
+
+    fn run(&mut self, seq: &mut Sequence, ids: &[u32]) -> Result<&[f32]> {
+        let mut pos = seq.position.ok_or("reset sequence after a failed step")?;
         if ids.is_empty()
-            || ids.len() > self.context - self.position
+            || ids.len() > self.context - pos
             || ids.iter().any(|&id| id as usize >= self.cfg.vocab_size)
         {
             return Err("token batch outside model context or vocabulary".into());
         }
         let h = self.cfg.hidden_size;
         let half = self.cfg.head_dim() / 2;
+        seq.position = None;
         for chunk in ids.chunks(self.cap) {
             let n = chunk.len();
-            let pos = self.position;
-            let end = pos + n;
             self.rotation.fill([n, 1, half, 2, 2], |i| {
                 self.rotary[pos * half + i / 4][i % 4]
             })?;
             self.hidden.fill_with([n, h], |dst| {
                 self.embedding.gather_rows_into(chunk, dst).map(|_| ())
             })?;
-            for b in &mut self.layers {
-                b.qkv.run(
+            for (b, (k, v)) in self.layers.iter().zip(&mut seq.cache) {
+                b.block.run(
                     &mut self.workspace,
                     [
                         self.hidden_slot.bind(&self.hidden),
                         self.rotation_slot.bind(&self.rotation),
                     ],
                     [
-                        b.projected[0].bind(&mut self.q),
-                        b.projected[1].bind(&mut self.k),
-                        b.projected[2].bind(&mut self.v),
+                        b.key.bind(k),
+                        b.value.bind(v),
+                        b.output.bind(&mut self.next),
                     ],
-                )?;
-                b.keys.write_rows(pos, &self.k.view()?)?;
-                b.values.write_rows(pos, &self.v.view()?)?;
-                b.block.run(
-                    &mut self.workspace,
-                    [
-                        self.hidden_slot.bind(&self.hidden),
-                        self.query.bind(&self.q),
-                        self.key.bind(&b.keys),
-                        self.value.bind(&b.values),
-                    ],
-                    [b.output.bind(&mut self.next)],
                 )?;
                 std::mem::swap(&mut self.hidden, &mut self.next);
             }
-            self.position = end;
+            pos += n;
         }
         let hidden = self.hidden.read()?;
         self.last.fill([1, h], |i| hidden[hidden.len() - h + i])?;
@@ -323,25 +304,14 @@ impl Model {
             [self.last_slot.bind(&self.last)],
             [self.head_out.bind(&mut self.logits)],
         )?;
-        Ok(self.logits.read()?)
+        let logits = self.logits.read()?;
+        seq.position = Some(pos);
+        Ok(logits)
     }
 
-    fn reset(&mut self) -> Result<()> {
-        self.position = 0;
-        for layer in &mut self.layers {
-            layer
-                .keys
-                .fill([0, self.cfg.kv_width()], |_| unreachable!())?;
-            layer
-                .values
-                .fill([0, self.cfg.kv_width()], |_| unreachable!())?;
-        }
-        Ok(())
-    }
-
-    fn host_logits(&mut self, ids: &[u32], logits: &mut [f32]) -> Result<f64> {
+    fn host_logits(&mut self, seq: &mut Sequence, ids: &[u32], logits: &mut [f32]) -> Result<f64> {
         let start = Instant::now();
-        logits.copy_from_slice(self.run(ids)?);
+        logits.copy_from_slice(self.run(seq, ids)?);
         Ok(start.elapsed().as_secs_f64() * 1e3)
     }
 }
@@ -361,16 +331,21 @@ enum Requests {
     Many(Vec<Request>),
 }
 
-fn time_pairs(model: &mut Model, req: &Request, logits: &mut [f32]) -> Result<()> {
+fn time_pairs(
+    model: &mut Model,
+    seq: &mut Sequence,
+    req: &Request,
+    logits: &mut [f32],
+) -> Result<()> {
     if req.decode_steps != 1 || req.continuation.len() != 1 {
         return Err("timing requires one forced continuation token per prompt".into());
     }
     let mut pair = |check: bool| -> Result<([f64; 2], [u32; 2])> {
-        model.reset()?;
+        seq.reset();
         let mut ms = [0.; 2];
         let mut top = [0; 2];
         for (i, ids) in [&req.prompt, &req.continuation].into_iter().enumerate() {
-            ms[i] = model.host_logits(ids, logits)?;
+            ms[i] = model.host_logits(seq, ids, logits)?;
             if check {
                 if !logits.iter().all(|x| x.is_finite()) {
                     return Err("nonfinite timing logits".into());
@@ -489,6 +464,7 @@ fn main() -> Result<()> {
     let before = (args.len() == 5).then(footprint).flatten();
     let started = Instant::now();
     let mut model = Model::load(dir, cfg, device, cap, context)?;
+    let mut seq = model.sequence(device)?;
     let load_s = started.elapsed().as_secs_f64();
     println!(
         "{}",
@@ -503,14 +479,14 @@ fn main() -> Result<()> {
     let mut logits = vec![0.; model.cfg.vocab_size];
     if timed {
         for req in &reqs {
-            time_pairs(&mut model, req, &mut logits)?;
+            time_pairs(&mut model, &mut seq, req, &mut logits)?;
         }
         return Ok(());
     }
     let mut capture = args.get(4).map(File::create).transpose()?;
     for (case, req) in reqs.iter().enumerate() {
         if case != 0 {
-            model.reset()?;
+            seq.reset();
         }
         let mut next = [0];
         for step in 0..=req.decode_steps {
@@ -522,13 +498,13 @@ fn main() -> Result<()> {
                 &req.continuation[step - 1..step]
             };
             let n = ids.len();
-            let seconds = model.host_logits(ids, &mut logits)? / 1e3;
+            let seconds = model.host_logits(&mut seq, ids, &mut logits)? / 1e3;
             let phase = capture.is_some().then(footprint).flatten();
             topk_into(&logits, &mut next, &mut [0.])?;
             println!(
                 "{}",
                 json!({"case": case, "step": step, "input_rows": n, "chunks": n.div_ceil(cap),
-                    "position": model.position, "phase_footprint_bytes": phase,
+                    "position": seq.position, "phase_footprint_bytes": phase,
                     "seconds": seconds, "argmax": next[0]})
             );
             if let Some(file) = capture.as_mut() {

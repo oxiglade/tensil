@@ -14,7 +14,9 @@ pub(crate) use bank::BankSpec;
 use graph::{ConstantData, Extent, Step, Value};
 pub(crate) use index::IndexSpec;
 pub use index::Scatter;
-use shape::{Dim, Geometry, Layouts};
+use shape::{Append, Dim, Geometry, Layouts};
+
+pub(crate) const CHECKED_INDEX_ERROR: Error = Error::Invalid("row index out of bounds");
 
 pub struct RowProgram<T: Element = f32, I: Element = f32> {
     value: Value,
@@ -73,6 +75,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 
 #[derive(Clone)]
 enum Stage {
+    Append(Append, Arc<()>),
     View(usize),
     Matmul(u32),
     Copy(CopyRow),
@@ -522,12 +525,25 @@ impl PreparedRows {
             outputs,
             equal_rows,
         } = Value::schedule(outputs, &inputs, limit)?;
-        let bound = |d: &Dim| {
+        let input_dim = |d: &Dim| {
             !d.is_dynamic()
                 || inputs
                     .iter()
                     .any(|(slot, _)| slot.dims.as_ref().is_some_and(|dims| dims.contains(d)))
         };
+        let mut appends = Vec::new();
+        let first_output = inputs.len() + constants.len();
+        for (i, (stage, _, dst)) in steps.iter().enumerate() {
+            if let Stage::Append(a, owner) = stage {
+                if !Arc::ptr_eq(owner, &id) || !input_dim(&a.chunk) {
+                    return Err(Error::Invalid(
+                        "append needs its bound destination and input chunk length",
+                    ));
+                }
+                appends.push((i, *dst as usize - first_output, *a));
+            }
+        }
+        let bound = |d: &Dim| input_dim(d) || appends.iter().any(|(_, _, a)| a.prefix == *d);
         for extent in &geometry {
             if matches!(extent, Extent::Shaped(g) if !g.out.iter().chain(&g.width).all(bound)) {
                 return Err(Error::Invalid("dynamic dimension has no input binding"));
@@ -553,6 +569,7 @@ impl PreparedRows {
                         let range = extent.rows(&inputs);
                         Ok((
                             match s {
+                                Stage::Append(..) => metal::Stage::Append,
                                 Stage::Matmul(rhs) => {
                                     metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
                                 }
@@ -631,6 +648,7 @@ impl PreparedRows {
                     .map(|((s, src, dst), extent)| {
                         Ok((
                             match s {
+                                Stage::Append(..) => cuda::BatchStep::Append,
                                 Stage::Matmul(rhs) => {
                                     cuda::BatchStep::Matmul(cuda::MatmulPlan::new()?, *rhs)
                                 }
@@ -703,6 +721,7 @@ impl PreparedRows {
         };
         let plan = Self {
             backend,
+            appends,
             inputs,
             geometry,
             id,
@@ -834,6 +853,7 @@ pub(crate) struct RunSize {
 /// Bind one destination per requested result in a stack array at the run call site.
 pub struct PreparedRows {
     backend: Batch,
+    appends: Vec<(usize, usize, Append)>,
     inputs: Arc<Vec<(Input, u32)>>,
     id: Arc<()>,
     outputs: Vec<(usize, Extent<Arc<[Dim]>>)>,
@@ -902,8 +922,8 @@ impl<T: Element, I: Element> RowPlan<T, I> {
 }
 
 impl PreparedRows {
-    /// Bind every input and output once, in any order. Validation preserves every output;
-    /// a failed dispatch leaves all outputs empty.
+    /// Bind every input and output once, in any order. Validation preserves every output.
+    /// On a checked index failure only append destinations retain their prior prefix.
     pub fn run_bound_into<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
@@ -937,6 +957,7 @@ struct Output<'a> {
     axes: &'a mut [usize],
     capacity: usize,
     active: &'a mut usize,
+    invalidated: &'a mut bool,
 }
 
 enum OutputMemory<'a> {
@@ -947,6 +968,7 @@ enum OutputMemory<'a> {
     Cuda(
         &'a mut crate::cuda::Allocation,
         &'a std::cell::Cell<crate::storage::Current>,
+        &'a [u8],
     ),
 }
 
@@ -960,13 +982,14 @@ impl<'a, T: Element, const R: usize> From<&'a mut IoBuffer<R, T>> for Output<'a>
             Memory::Cuda {
                 allocation,
                 current,
-                ..
-            } => OutputMemory::Cuda(allocation, current),
+                staging,
+            } => OutputMemory::Cuda(allocation, current, bytes(&staging[..out.active])),
         };
         Self {
             memory,
             capacity: out.capacity,
             active: &mut out.active,
+            invalidated: &mut out.invalidated,
             axes: &mut out.axes,
         }
     }
@@ -1046,22 +1069,56 @@ impl PreparedRows {
         {
             return Err(Error::Invalid("active input rows differ"));
         }
-        let resolve = |dim: Dim| -> Result<usize> {
+        let input_extent = |dim: Dim| -> Option<usize> {
             if !dim.is_dynamic() {
-                return Ok(dim.max());
+                return Some(dim.max());
             }
-            self.inputs
-                .iter()
-                .zip(&args)
-                .find_map(|((slot, _), arg)| {
-                    slot.dims
-                        .as_ref()?
+            self.inputs.iter().zip(&args).find_map(|((slot, _), arg)| {
+                slot.dims
+                    .as_ref()?
+                    .iter()
+                    .position(|&d| d == dim)
+                    .map(|axis| arg.axes[axis])
+            })
+        };
+        let mut ends = [0; O];
+        for &(_, slot, a) in &self.appends {
+            let out = &outputs[slot];
+            if *out.invalidated {
+                return Err(Error::Invalid(
+                    "clear or refill invalidated append destination",
+                ));
+            }
+            if *out.active != 0 && out.axes[1] != a.columns {
+                return Err(Error::Invalid("append changes row width"));
+            }
+            let end = (*out.active / a.columns)
+                .checked_add(input_extent(a.chunk).unwrap())
+                .ok_or(Error::Invalid("append length overflow"))?;
+            if end < a.prefix.min() || end > a.prefix.max() {
+                return Err(Error::Rows {
+                    rows: end,
+                    min: a.prefix.min(),
+                    max: a.prefix.max(),
+                });
+            }
+            ends[slot] = end;
+        }
+        let resolve = |dim: Dim| -> Result<usize> {
+            input_extent(dim)
+                .or_else(|| {
+                    self.appends
                         .iter()
-                        .position(|&d| d == dim)
-                        .map(|axis| arg.axes[axis])
+                        .find(|(_, _, a)| a.prefix == dim)
+                        .map(|&(_, slot, _)| ends[slot])
                 })
                 .ok_or(Error::Invalid("dynamic dimension has no input binding"))
         };
+        for &(_, slot, a) in &self.appends {
+            if resolve(a.prefix)? != ends[slot] {
+                return Err(Error::Invalid("append prefix lengths differ"));
+            }
+        }
         for (input, ((slot, _), arg)) in self.inputs.iter().zip(&args).enumerate() {
             if let Some(dims) = &slot.dims {
                 for (axis, (&d, &actual)) in dims.iter().zip(arg.axes).enumerate() {
@@ -1134,6 +1191,11 @@ impl PreparedRows {
                 Extent::InputRows(source) => size.rows = rows[*source as usize],
             }
         }
+        for &(stage, slot, a) in &self.appends {
+            let size = &mut sizes[stage];
+            size.width = *outputs[slot].active as u32;
+            size.rows = (ends[slot] * a.columns) as u32 - size.width;
+        }
         let mut lengths = [0; O];
         for ((width, extent), len) in self.outputs.iter().zip(&mut lengths) {
             *len = match extent {
@@ -1162,7 +1224,7 @@ impl PreparedRows {
                 }
             }
         }
-        match (&self.backend, &mut ws.0) {
+        let result = match (&self.backend, &mut ws.0) {
             (Batch::Scalar(stages, constants), Queue::Scalar) => {
                 let scratch = ws.1.scalar_slots(&self.scratch)?;
                 let args = args.map(|a| match a.memory {
@@ -1178,7 +1240,7 @@ impl PreparedRows {
                         _ => unreachable!(),
                     }
                 });
-                run_scalar(stages, sizes, &args, constants, &mut dests, scratch)?;
+                run_scalar(stages, sizes, &args, constants, &mut dests, scratch)
             }
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue)) => {
@@ -1196,7 +1258,7 @@ impl PreparedRows {
                     y
                 });
                 // Preparation checked every stage at max_rows; scratch and I/O stay borrowed through completion.
-                unsafe { batch.run(parts, &dests, scratch, sizes, &args) }?;
+                unsafe { batch.run(parts, &dests, scratch, sizes, &args) }
             }
             #[cfg(tensil_cuda)]
             (Batch::Cuda(batch), Queue::Cuda(queue)) => {
@@ -1209,9 +1271,17 @@ impl PreparedRows {
                     };
                     *buffer = Some(x.allocation()?);
                 }
+                for &(_, slot, _) in &self.appends {
+                    let out = &outputs[slot];
+                    if let OutputMemory::Cuda(y, current, host) = &out.memory {
+                        if current.get() == crate::storage::Current::Host {
+                            y.upload(host)?;
+                        }
+                    }
+                }
                 let mut dests = outputs.each_mut().map(|out| {
                     *out.active = 0;
-                    let OutputMemory::Cuda(y, current) = &mut out.memory else {
+                    let OutputMemory::Cuda(y, current, _) = &mut out.memory else {
                         unreachable!()
                     };
                     current.set(crate::storage::Current::Device);
@@ -1225,7 +1295,7 @@ impl PreparedRows {
                     sizes,
                     &buffers.map(Option::unwrap),
                     status,
-                )?;
+                )
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => {
@@ -1233,6 +1303,19 @@ impl PreparedRows {
                     "row plan, workspace and I/O backends differ",
                 ))
             }
+        };
+        if let Err(error) = result {
+            for out in &mut outputs {
+                *out.invalidated = true;
+            }
+            // A checked index failure is reported after the backend drained; only append tails were written.
+            if error == CHECKED_INDEX_ERROR {
+                for &(stage, slot, _) in &self.appends {
+                    *outputs[slot].active = sizes[stage].width as usize;
+                    *outputs[slot].invalidated = false;
+                }
+            }
+            return Err(error);
         }
         for (i, (out, len)) in outputs.into_iter().zip(lengths).enumerate() {
             if let Extent::Shaped(dims) = &self.outputs[i].1 {
@@ -1241,6 +1324,7 @@ impl PreparedRows {
                 }
             }
             *out.active = len;
+            *out.invalidated = false;
         }
         Ok(())
     }
@@ -1308,7 +1392,12 @@ fn run_scalar(
         } else {
             width
         };
-        let dest = &mut dest[..run.rows as usize * width * size];
+        let start = if matches!(stage, Stage::Append(..)) {
+            run.width as usize * size
+        } else {
+            0
+        };
+        let dest = &mut dest[start..][..run.rows as usize * width * size];
         stage.scalar(run, read(*src), dest, read)?;
     }
     Ok(())
@@ -1350,6 +1439,7 @@ pub(crate) fn elements_mut<T: Element>(bytes: &mut [u8]) -> &mut [T] {
 impl Stage {
     fn output_spec(&self) -> (usize, usize) {
         match self {
+            Self::Append(..) => (1, size_of::<f32>()),
             Self::View(bytes) => (1, *bytes),
             Self::Matmul(_) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
@@ -1381,6 +1471,7 @@ impl Stage {
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
         match self {
+            Self::Append(..) => out.copy_from_slice(&input[..out.len()]),
             Self::Matmul(rhs) => {
                 let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));
                 let r = run.rank as usize;
