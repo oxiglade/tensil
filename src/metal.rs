@@ -44,6 +44,15 @@ unsafe extern "C" {
         out: *mut c_void,
         n: u32,
     ) -> bool;
+    fn tensil_metal_run_stages(
+        workspace: *mut c_void,
+        stages: *const StageDesc,
+        len: usize,
+        input: *mut c_void,
+        output: *mut c_void,
+        scratch: *const NonNull<c_void>,
+        rows: u32,
+    ) -> bool;
     fn tensil_metal_expert_steps(
         b1: *const f32,
         b2: *const f32,
@@ -287,7 +296,7 @@ impl Drop for Plan {
 }
 
 pub(super) struct Scratch {
-    handles: [NonNull<c_void>; 2],
+    handles: Vec<NonNull<c_void>>,
     pub(super) z: usize,
     pub(super) h: usize,
 }
@@ -297,20 +306,21 @@ unsafe impl Send for Scratch {}
 
 impl Scratch {
     pub(super) fn new(z: usize, h: usize) -> Result<Self> {
-        let alloc = |len: usize| {
+        let mut pair = Self {
+            handles: Vec::with_capacity(2),
+            z,
+            h,
+        };
+        for len in [z, h].into_iter().take_while(|&n| n != 0) {
             if len > isize::MAX as usize / size_of::<f32>() {
                 return Err(Error::Invalid("Metal scratch too large"));
             }
-            NonNull::new(unsafe { tensil_metal_scratch(len.max(1)) })
-                .ok_or(Error::Device("could not allocate Metal scratch"))
-        };
-        let a = alloc(z)?;
-        let b = alloc(h).inspect_err(|_| unsafe { tensil_metal_drop_buffer(a.as_ptr()) })?;
-        Ok(Self {
-            handles: [a, b],
-            z,
-            h,
-        })
+            pair.handles.push(
+                NonNull::new(unsafe { tensil_metal_scratch(len) })
+                    .ok_or(Error::Device("could not allocate Metal scratch"))?,
+            );
+        }
+        Ok(pair)
     }
 
     pub(super) fn fits(&self, z: usize, h: usize) -> bool {
@@ -324,8 +334,85 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for handle in self.handles {
+        for handle in &self.handles {
             unsafe { tensil_metal_drop_buffer(handle.as_ptr()) }
+        }
+    }
+}
+
+#[repr(C)]
+struct StageDesc {
+    plan: NonNull<c_void>,
+    kind: u32,
+    width: u32,
+}
+
+pub(super) enum Stage {
+    Copy(CopyPlan, u32),
+    Projection(Plan),
+}
+
+pub(super) struct Batch {
+    descriptors: Vec<StageDesc>,
+    _stages: Vec<Stage>,
+}
+
+// SAFETY: Descriptors point into the owned native plans. Batch exposes only
+// read-only encoding; every run exclusively borrows its writable resources and fences.
+unsafe impl Send for Batch {}
+unsafe impl Sync for Batch {}
+
+impl Batch {
+    pub(super) fn new(stages: Vec<Stage>) -> Self {
+        let descriptors = stages
+            .iter()
+            .map(|stage| match stage {
+                Stage::Copy(plan, width) => StageDesc {
+                    plan: plan.0,
+                    kind: 0,
+                    width: *width,
+                },
+                Stage::Projection(plan) => StageDesc {
+                    plan: plan.0,
+                    kind: 1,
+                    width: 0,
+                },
+            })
+            .collect();
+        Self {
+            descriptors,
+            _stages: stages,
+        }
+    }
+
+    // SAFETY: Stage formats and counts must fit their buffers; copy counts must
+    // be nonzero and fit u32. Pass the required (0/1/2) live, exclusive scratch
+    // handles in workspace order, distinct from each other and input/output.
+    pub(super) unsafe fn run<T, U>(
+        &self,
+        ws: &mut Workspace,
+        input: &Buffer<T>,
+        output: &mut Buffer<U>,
+        scratch: &[NonNull<c_void>],
+        rows: u32,
+    ) -> Result<()> {
+        if rows == 0 || self.descriptors.is_empty() {
+            return Ok(());
+        }
+        if unsafe {
+            tensil_metal_run_stages(
+                ws.0.as_ptr(),
+                self.descriptors.as_ptr(),
+                self.descriptors.len(),
+                input.handle.as_ptr(),
+                output.handle.as_ptr(),
+                scratch.as_ptr(),
+                rows,
+            )
+        } {
+            Ok(())
+        } else {
+            Err(Error::Device("Metal stage dispatch failed"))
         }
     }
 }

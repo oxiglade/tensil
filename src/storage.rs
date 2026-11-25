@@ -191,6 +191,8 @@ pub(super) enum Scratch {
     },
     #[cfg(tensil_metal)]
     Metal(crate::metal::Scratch),
+    #[cfg(tensil_cuda)]
+    Cuda(Vec<crate::cuda::Allocation>),
 }
 
 impl Scratch {
@@ -236,6 +238,48 @@ impl Scratch {
             }
         }
         Err(Error::Invalid("Scalar scratch not reserved for this plan"))
+    }
+}
+
+#[cfg(tensil_cuda)]
+impl Scratch {
+    pub(super) fn reserve_cuda(&mut self, sizes: [usize; 2]) -> Result<()> {
+        for (i, words) in sizes.into_iter().enumerate().take_while(|&(_, n)| n != 0) {
+            let bytes = words * size_of::<f32>();
+            if !matches!(self, Self::Cuda(_)) {
+                *self = Self::Cuda(Vec::new());
+            }
+            let Self::Cuda(buffers) = self else {
+                unreachable!()
+            };
+            match buffers.get_mut(i) {
+                Some(buf) if buf.bytes < bytes => *buf = crate::cuda::Allocation::new(bytes)?,
+                None => buffers.push(crate::cuda::Allocation::new(bytes)?),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cuda_scratch(
+        &mut self,
+        sizes: [usize; 2],
+    ) -> Result<&mut [crate::cuda::Allocation]> {
+        let n = sizes.partition_point(|&s| s != 0);
+        if n == 0 {
+            return Ok(&mut []);
+        }
+        if let Self::Cuda(buffers) = self {
+            if buffers.len() >= n
+                && buffers
+                    .iter()
+                    .zip(sizes)
+                    .all(|(b, words)| b.bytes / 4 >= words)
+            {
+                return Ok(&mut buffers[..n]);
+            }
+        }
+        Err(Error::Invalid("CUDA scratch not reserved for this plan"))
     }
 }
 

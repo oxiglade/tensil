@@ -30,6 +30,23 @@ A completed output can be another plan’s input without a `read()`. On Metal th
 
 Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
 
+`RowProgram` runs a sequence of row copies, projections and numeric casts with one device completion. Its input is FP32. A copy layout describes one row, so the same view applies to every active row. Here the projection consumes reversed rows and the caller requests only the integer result:
+
+```rust
+let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
+let reverse = Layout::contiguous([3])?.slice(0, 2, 3, -1)?;
+let plan = RowProgram::new(&weights.input(1..=5))?
+    .copy(reverse)?.project(&weights)?.cast::<i32>()
+    .prepare(&mut workspace, 100)?;
+let mut x = device.reserve_io(15)?;
+let mut y = device.reserve_io(10)?;
+x.fill(3, |i| [0.5, 1.75, 2.25][i])?;
+plan.run_into(&mut workspace, &x, &mut y)?;
+assert_eq!(y.read()?, &[0, 7]);
+```
+
+At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows need 40. A 99-byte limit fails at preparation. Serial plans reuse the workspace's two scratch slots; each slot retains its largest reservation. The limit covers this plan's scratch, not I/O, weights, earlier reservations or driver memory. A second worker can share the plan after calling `plan.reserve_workspace(&mut other_workspace)?` during setup.
+
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `IndexedLinear`: select one projection per token and route | Prepared, all `Linear` weight formats | No public device operation | No public device operation |
