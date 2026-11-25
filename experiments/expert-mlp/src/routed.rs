@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, Input};
+use tensil::{Block, Buffer, Device, ExpertWorkspace, Input};
 
 pub(super) mod transformer;
 mod workers;
@@ -94,14 +94,26 @@ struct Layer {
 }
 
 impl Layer {
-    fn prepare(device: Device, dir: &Path, capacity: usize, chunk: usize) -> Result<Self> {
+    fn prepare(
+        device: Device,
+        dir: &Path,
+        capacity: usize,
+        chunk: usize,
+        shared: bool,
+    ) -> Result<Self> {
+        let prepare = if shared {
+            Device::prepare_gpt_oss_expert_shared
+        } else {
+            Device::prepare_gpt_oss_expert
+        };
         let mut blocks = Vec::with_capacity(EXPERTS);
         for e in 0..EXPERTS {
             let path = dir.join(format!("expert-{e}"));
             let up = layer(&path, "mlp1.bin", 2 * K)?;
             let down = layer(&path, "mlp2.bin", K)?;
             let slot = up.input(1..=chunk);
-            let block = device.prepare_gpt_oss_expert(
+            let block = prepare(
+                device,
                 &up.forward(&slot),
                 &floats(&path, "b1.bin", 2 * K)?,
                 &down,
@@ -119,12 +131,17 @@ impl Layer {
         })
     }
 
+    fn expert_workspace(&self) -> Result<ExpertWorkspace> {
+        Ok(self.blocks[0].1.expert_workspace()?)
+    }
+
     fn run<const PROFILE: bool>(
         &mut self,
         x: &[f32],
         ids: &[u32],
         gates: &[f32],
         dst: &mut [f32],
+        workspace: &mut ExpertWorkspace,
     ) -> Result<[Duration; 4]> {
         let stamp = || PROFILE.then(Instant::now);
         let mut phases = [Duration::ZERO; 4];
@@ -145,7 +162,7 @@ impl Layer {
                     phases[1] += t.elapsed();
                 }
                 let start = stamp();
-                let y = block.run_into(slot.bind(&x), &mut self.ys)?;
+                let y = block.run_into_with_workspace(slot.bind(&x), &mut self.ys, workspace)?;
                 if let Some(t) = start {
                     phases[2] += t.elapsed();
                 }
@@ -183,7 +200,8 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         return Err("EXPERT_CHUNK must be within the batch capacity".into());
     }
     let start = Instant::now();
-    let mut layer = Layer::prepare(device, dir, cap, chunk)?;
+    let mut layer = Layer::prepare(device, dir, cap, chunk, true)?;
+    let mut workspace = layer.expert_workspace()?;
     println!(
         "prepare_including_io_ms={:.3} capacity={cap} expert_chunk={chunk}",
         start.elapsed().as_secs_f64() * 1e3
@@ -206,9 +224,21 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
             let before = ALLOCS.get();
             let start = Instant::now();
             let phases = if order == "profile" {
-                layer.run::<true>(&batch.x, &batch.ids, &batch.gates, &mut output[..n * K])?
+                layer.run::<true>(
+                    &batch.x,
+                    &batch.ids,
+                    &batch.gates,
+                    &mut output[..n * K],
+                    &mut workspace,
+                )?
             } else {
-                layer.run::<false>(&batch.x, &batch.ids, &batch.gates, &mut output[..n * K])?
+                layer.run::<false>(
+                    &batch.x,
+                    &batch.ids,
+                    &batch.gates,
+                    &mut output[..n * K],
+                    &mut workspace,
+                )?
             };
             black_box(&output[..n * K]);
             let ms = start.elapsed().as_secs_f64() * 1e3;

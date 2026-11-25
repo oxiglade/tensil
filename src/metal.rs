@@ -32,10 +32,13 @@ unsafe extern "C" {
         rows: u32,
     ) -> *mut c_void;
     fn tensil_metal_drop_steps(steps: *mut c_void);
+    fn tensil_metal_expert_workspace(pairs: usize, rows: usize) -> *mut c_void;
+    fn tensil_metal_drop_expert_workspace(workspace: *mut c_void);
     fn tensil_metal_run_expert(
         up: *mut c_void,
         down: *mut c_void,
         steps: *mut c_void,
+        workspace: *mut c_void,
         x: *mut c_void,
         out: *mut c_void,
         n: u32,
@@ -182,13 +185,32 @@ impl Drop for Plan {
     }
 }
 
+pub(super) struct ExpertWorkspace(NonNull<c_void>);
+
+// SAFETY: The buffers are uniquely owned and dispatch completes before they can move.
+unsafe impl Send for ExpertWorkspace {}
+
+impl ExpertWorkspace {
+    pub(super) fn new(pairs: usize, rows: usize) -> Result<Self> {
+        NonNull::new(unsafe { tensil_metal_expert_workspace(pairs, rows) })
+            .map(Self)
+            .ok_or(Error::Device("could not allocate Metal expert workspace"))
+    }
+}
+
+impl Drop for ExpertWorkspace {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_drop_expert_workspace(self.0.as_ptr()) }
+    }
+}
+
 pub(super) struct Expert {
     up: Plan,
     down: Plan,
     steps: NonNull<c_void>,
 }
 
-// SAFETY: The steps and their private buffers belong to this plan; run waits before returning.
+// SAFETY: The steps belong to this plan; run waits before returning.
 unsafe impl Send for Expert {}
 
 impl Expert {
@@ -213,12 +235,19 @@ impl Expert {
         .ok_or(Error::Device("could not prepare Metal expert"))?;
         Ok(Self { up, down, steps })
     }
-    pub(super) fn run(&mut self, x: &Buffer, out: &mut Buffer, n: u32) -> Result<()> {
+    pub(super) fn run(
+        &mut self,
+        x: &Buffer,
+        out: &mut Buffer,
+        n: u32,
+        workspace: &mut ExpertWorkspace,
+    ) -> Result<()> {
         let done = unsafe {
             tensil_metal_run_expert(
                 self.up.0.as_ptr(),
                 self.down.0.as_ptr(),
                 self.steps.as_ptr(),
+                workspace.0.as_ptr(),
                 x.handle.as_ptr(),
                 out.handle.as_ptr(),
                 n,

@@ -42,7 +42,7 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
         positions,
         parts,
         ..
-    } = Layer::prepare(device, dir, MAX_TOKENS, MAX_TOKENS)?;
+    } = Layer::prepare(device, dir, MAX_TOKENS, MAX_TOKENS, false)?;
     let mut buffers = vec![(xs, ys)];
     for _ in 1..TOP {
         buffers.push((

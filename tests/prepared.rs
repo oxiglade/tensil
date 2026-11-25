@@ -362,6 +362,72 @@ fn interleaved_expert() -> Result<(), Error> {
 }
 
 #[test]
+fn shared_expert_workspace() -> Result<(), Error> {
+    let up = Linear::from_rows(vec![[1.], [0.]])?;
+    let down = Linear::from_rows(vec![[1.]])?;
+    let x = up.input(1..=3);
+    let other = up.input(1..=3);
+    let small = up.input(1..=1);
+    let wide_up = Linear::from_rows(vec![[1.], [0.], [1.], [1.]])?;
+    let wide_down = Linear::from_rows(vec![[1., 1.]])?;
+    for &device in DEVICES {
+        let mut a =
+            device.prepare_gpt_oss_expert_shared(&up.forward(&x), &[0., 0.], &down, &[0.])?;
+        let mut b =
+            device.prepare_gpt_oss_expert_shared(&up.forward(&other), &[0., 2.], &down, &[5.])?;
+        let mut workspace = a.expert_workspace()?;
+        let mut short = device
+            .prepare_gpt_oss_expert_shared(&up.forward(&small), &[0., 0.], &down, &[0.])?
+            .expert_workspace()?;
+        let mut wide = device
+            .prepare_gpt_oss_expert_shared(&wide_up.forward(&x), &[0.; 4], &wide_down, &[0.])?
+            .expert_workspace()?;
+        let mut input = device.buffer_for(&x)?;
+        let mut output = a.output_buffer()?;
+        output.fill_rows(..3, |_, row| row.fill(-99.))?;
+        let rows = input.fill_rows(..3, |i, row| row[0] = i as f32 + 1.)?;
+        let before = ALLOCS.get();
+        assert!(matches!(
+            a.run_into(x.bind(&rows), &mut output),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            a.run_into_with_workspace(x.bind(&rows), &mut output, &mut short)
+                .err(),
+            Some(Error::Capacity {
+                needed: 3,
+                available: 1
+            })
+        );
+        assert!(matches!(
+            a.run_into_with_workspace(x.bind(&rows), &mut output, &mut wide),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(output.view(..3)?.as_flat(), &[-99.; 3]);
+
+        let glu = |x: f64| x / (1. + (-1.702 * x).exp());
+        for (second, n, scale, bias) in [(false, 3, 1., 0.), (true, 1, 3., 5.), (false, 2, 1., 0.)]
+        {
+            let (block, slot) = if second {
+                (&mut b, &other)
+            } else {
+                (&mut a, &x)
+            };
+            output.fill_rows(..3, |_, row| row.fill(-99.))?;
+            let rows = input.view(..n)?;
+            let y = block.run_into_with_workspace(slot.bind(&rows), &mut output, &mut workspace)?;
+            assert_eq!(y.len(), n);
+            for (i, &value) in y.as_flat().iter().enumerate() {
+                assert!((f64::from(value) - (scale * glu(i as f64 + 1.) + bias)).abs() < 2e-5);
+            }
+            assert!(output.view(..3)?.as_flat()[n..].iter().all(|&v| v == -99.));
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    Ok(())
+}
+
+#[test]
 fn borrowed_matrix_product() -> Result<(), Error> {
     let mut out = [-99.; 9];
     let before = ALLOCS.get();

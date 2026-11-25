@@ -1,6 +1,6 @@
 use super::{
-    floats, rms_norm_into, Block, Buffer, Device, Input, Linear, Result, Transformer, ALLOCS, EPS,
-    GUARD, K, MAX_TOKENS,
+    floats, rms_norm_into, Block, Buffer, Device, ExpertWorkspace, Input, Linear, Result,
+    Transformer, ALLOCS, EPS, GUARD, K, MAX_TOKENS,
 };
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -36,6 +36,7 @@ struct Model {
     embeddings: Linear,
     vocab: usize,
     layers: Vec<Transformer>,
+    expert_workspace: ExpertWorkspace,
     norm: Vec<f32>,
     head: Block,
     slot: Input,
@@ -78,6 +79,7 @@ impl Model {
             embeddings: bf16(&dir.join("embed_tokens.bf16"), [vocab, K])?,
             vocab,
             norm: floats(dir, "norm.weight.bin", K)?,
+            expert_workspace: layers[0].experts.expert_workspace()?,
             layers,
             last: device.buffer_for(&slot)?,
             scores: plan.output_buffer()?,
@@ -107,7 +109,11 @@ impl Model {
         }
         self.embeddings.gather_rows_into(tokens, &mut self.hidden)?;
         for b in &mut self.layers {
-            b.run(&self.hidden[..n * K], &mut self.next[..n * K])?;
+            b.run(
+                &self.hidden[..n * K],
+                &mut self.next[..n * K],
+                &mut self.expert_workspace,
+            )?;
             std::mem::swap(&mut self.hidden, &mut self.next);
         }
         rms_norm_into(
