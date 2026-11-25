@@ -21,6 +21,18 @@ jobs:
       - run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
       - run: cargo test --locked --offline --release --all-features
 
+  macos:
+    name: macOS Metal
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify tensor constants on Metal
+        shell: bash
+        run: |
+          cargo test --release --locked --offline --features metal --test tensor_ops metal_tensor_constants -- --exact | tee "$RUNNER_TEMP/metal.log"
+          grep -Fx 'test metal_tensor_constants ... ok' "$RUNNER_TEMP/metal.log"
+
   arm64:
     name: ARM64 tensor tests
     runs-on: ubuntu-24.04
