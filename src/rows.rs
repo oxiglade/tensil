@@ -521,12 +521,16 @@ impl PreparedRows {
             constants,
             #[cfg(tensil_metal)]
             prefill,
+            #[cfg(tensil_metal)]
+            gate_up,
             geometry,
             steps,
             scratch,
             outputs,
             equal_rows,
         } = Value::schedule(outputs, &inputs, limit, &ws.0)?;
+        #[cfg(tensil_metal)]
+        let mut scratch = scratch;
         let input_dim = |d: &Dim| {
             !d.is_dynamic()
                 || inputs
@@ -564,10 +568,29 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             Queue::Metal(_) => {
                 use crate::metal;
+                let mut split = None;
+                let joined = if let Some((first, words, joined)) =
+                    gate_up.and_then(|(first, words)| {
+                        metal::GateUp::new(first, scratch.len()).map(|plan| (first, words, plan))
+                    }) {
+                    let (Stage::Project(g), Stage::Project(u)) =
+                        (&steps[first].0, &steps[first + 2].0)
+                    else {
+                        unreachable!()
+                    };
+                    metal::Plan::gate_up(g, u, &geometry[first].rows(&inputs))?.map(|[g, u]| {
+                        split = Some((first, Some(g), Some(u)));
+                        scratch.push(words);
+                        joined
+                    })
+                } else {
+                    None
+                };
                 let stages: Result<Vec<_>> = steps
                     .iter()
                     .zip(&geometry)
-                    .map(|((s, src, dst), extent)| {
+                    .enumerate()
+                    .map(|(i, ((s, src, dst), extent))| {
                         let range = extent.rows(&inputs);
                         Ok((
                             match s {
@@ -583,7 +606,15 @@ impl PreparedRows {
                                     c.row.numel() as u32,
                                 ),
                                 Stage::Project(w) => {
-                                    metal::Stage::Projection(metal::Plan::new(w, &range, false)?)
+                                    metal::Stage::Projection(match split.as_mut() {
+                                        Some((first, gate, _)) if i == *first => {
+                                            gate.take().unwrap()
+                                        }
+                                        Some((first, _, up)) if i == *first + 2 => {
+                                            up.take().unwrap()
+                                        }
+                                        _ => metal::Plan::new(w, &range, false)?,
+                                    })
                                 }
                                 Stage::Indexed(w, s) => {
                                     metal::Stage::Indexed(metal::BankPlan::new(w, *s)?)
@@ -639,7 +670,7 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Metal(metal::Batch::new(stages?, payloads, prefill)?)
+                Batch::Metal(metal::Batch::new(stages?, payloads, prefill, joined)?)
             }
             #[cfg(tensil_cuda)]
             Queue::Cuda(_) => {

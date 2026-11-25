@@ -258,6 +258,7 @@ struct ResidualPlan {
     unsigned groups, width, minTileRows, tileCols, vecCols;
     id<MTLComputePipelineState> expansion;
     id<MTLComputePipelineState> singleDown;
+    size_t weightOffset;
 };
 
 static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
@@ -458,7 +459,7 @@ extern "C" void tensil_metal_copy_drop(void *plan) {
     @autoreleasepool { delete static_cast<CopyPlan *>(plan); }
 }
 
-extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *scales, const float *nvTable, unsigned bits, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, bool bf16) {
+extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *scales, const float *nvTable, unsigned bits, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, bool bf16, void *shared, size_t weightOffset) {
     @autoreleasepool {
         auto device = sharedDevice();
         NSError *err = nil;
@@ -519,7 +520,9 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         }
         size_t stride = bits ? (size_t(inputs)*bits+7)/8 : scales ? inputs/2 : size_t(inputs)*(bf16 ? sizeof(uint16_t) : sizeof(float));
         id<MTLBuffer> w;
-        if (bits == 4) {
+        if (shared) {
+            w = (__bridge id<MTLBuffer>)shared;
+        } else if (bits == 4) {
             w = [device newBufferWithLength:width*stride options:MTLResourceStorageModeShared];
             if (!w) return nullptr;
             auto *dst = static_cast<uint8_t *>(w.contents);
@@ -535,7 +538,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         }
         auto s = scales ? [device newBufferWithBytes:scales length:size_t(width)*(bits ? sizeof(float) : groups) options:MTLResourceStorageModeShared] : nil;
         auto table = nvTable ? [device newBufferWithBytes:nvTable length:128*sizeof(float) options:MTLResourceStorageModeShared] : nil;
-        if (w) count(0);
+        if (w && !shared) count(0);
         if (s) count(0);
         if (table) count(0);
         if (!w || (scales && !s) || (nvTable && !table)) return nullptr;
@@ -554,7 +557,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
             if (singleDown.threadExecutionWidth != 32 || singleDown.maxTotalThreadsPerThreadgroup < 32) singleDown = nil;
             if (singleDown) count(1);
         }
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown};
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset};
     }
 }
 
@@ -564,7 +567,7 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
     }
 }
 
-static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil) {
+static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0) {
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     bool expansion = plan->expansion && n>=32 && n%32==0 && !partial && !r &&
@@ -575,9 +578,10 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
-    [enc setBuffer:plan->weights offset:0 atIndex:2];
+    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
     [enc setBuffer:out offset:0 atIndex:3];
-    unsigned dims[] = {n, plan->groups, plan->width, r != nullptr};
+    const unsigned width = joinedWidth ? joinedWidth : plan->width;
+    unsigned dims[] = {n, plan->groups, width, r != nullptr};
     [enc setBytes:dims length:sizeof(dims) atIndex:4];
     if (plan->scales) [enc setBuffer:plan->scales offset:0 atIndex:5];
     if (plan->nvTable) [enc setBuffer:plan->nvTable offset:0 atIndex:6];
@@ -586,11 +590,11 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     } else if (expansion) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
-        [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake(width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->vecCols,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else {
-        [enc dispatchThreadgroups:MTLSizeMake((size_t(plan->width)+31)/32,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake((size_t(width)+31)/32,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     }
 }
 
@@ -772,6 +776,12 @@ float multiply(float a, float b) {
     }
     uint magnitude = uint(rounded);
     return as_type<float>(sign|magnitude);
+}
+
+kernel void gate_up_direct(device const float *joined [[buffer(0)]], device float *dst [[buffer(1)]],
+                           constant uint &width [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float g = joined[i];
+    dst[i] = multiply(gated(g,g), joined[width+i]);
 }
 
 float power(float a, float b) {
@@ -1339,7 +1349,7 @@ struct PointPlan {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[12];
+    static id<MTLComputePipelineState> pipelines[13];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1355,7 +1365,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1365,6 +1375,10 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 
 extern "C" void *tensil_metal_view_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(8); }
+}
+
+extern "C" void *tensil_metal_gate_up_pipeline() {
+    @autoreleasepool { return (__bridge void *)rowPipeline(12); }
 }
 
 extern "C" void *tensil_metal_matmul_pipeline() {
@@ -1549,13 +1563,33 @@ struct Prefill {
     float scale;
 };
 
+struct GateUp {
+    void *pipeline;
+    size_t first, scratch;
+};
+
+static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, const Stage *s,
+                         const Slots &slots, id<MTLBuffer> joined) {
+    const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
+    const uint32_t width = gate->width;
+    auto pipeline = (__bridge id<MTLComputePipelineState>)plan.pipeline;
+    encodeProjection(enc, gate, slots[s[0].src], nil, joined, 1, nil, 2*width);
+    // The product slot can reuse the projection input; fence its last read first.
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:joined offset:0 atIndex:0];
+    [enc setBuffer:slots[s[3].dst] offset:0 atIndex:1];
+    [enc setBytes:&width length:sizeof(width) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+}
+
 #include "prefill.inc"
 
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline) {
+                                       void *prefillPipeline, const GateUp *gateUp) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1576,6 +1610,13 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     continue;
                 }
+            }
+            if (gateUp && i == gateUp->first && sizes[i].rows == 1) {
+                encodeGateUp(enc, *gateUp, stages+i, slots,
+                             (__bridge id<MTLBuffer>)scratch[gateUp->scratch]);
+                i += 3;
+                if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                continue;
             }
             const auto &stage = stages[i];
             const auto &size = sizes[i];

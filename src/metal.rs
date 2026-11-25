@@ -34,6 +34,8 @@ unsafe extern "C" {
         max_rows: u32,
         fused: bool,
         bf16: bool,
+        shared: *mut c_void,
+        offset: usize,
     ) -> *mut c_void;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
@@ -60,7 +62,9 @@ unsafe extern "C" {
         prefill: *const Prefill,
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
+        gate_up: *const GateUp,
     ) -> bool;
+    fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
@@ -258,7 +262,19 @@ impl Plan {
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
     ) -> Result<Self> {
+        Self::with_storage(layer, rows, fused, None)
+    }
+
+    fn with_storage(
+        layer: &Linear,
+        rows: &std::ops::RangeInclusive<usize>,
+        fused: bool,
+        storage: Option<(&Buffer<u16>, usize)>,
+    ) -> Result<Self> {
         let (inputs, width) = layer.widths();
+        let (shared, offset) = storage.map_or((std::ptr::null_mut(), 0), |(buf, offset)| {
+            (buf.handle().as_ptr(), offset)
+        });
         let table: [f32; 128];
         let mut nv_table = std::ptr::null();
         let mut bits = 0;
@@ -319,10 +335,34 @@ impl Plan {
                 *rows.end() as u32,
                 fused,
                 bf16,
+                shared,
+                offset,
             )
         })
         .map(Self)
         .ok_or(Error::Device("could not prepare Metal residual"))
+    }
+
+    pub(super) fn gate_up(
+        gate: &Linear,
+        up: &Linear,
+        rows: &std::ops::RangeInclusive<usize>,
+    ) -> Result<Option<[Self; 2]>> {
+        let (Weights::DenseBf16 { data: g, .. }, Weights::DenseBf16 { data: u, .. }) =
+            (gate.0.as_ref(), up.0.as_ref())
+        else {
+            unreachable!()
+        };
+        let Ok(mut weights) = Buffer::<u16>::new(g.len() + u.len()) else {
+            return Ok(None);
+        };
+        let (first, second) = weights.as_mut_slice().split_at_mut(g.len());
+        first.copy_from_slice(g);
+        second.copy_from_slice(u);
+        Ok(Some([
+            Self::with_storage(gate, rows, false, Some((&weights, 0)))?,
+            Self::with_storage(up, rows, false, Some((&weights, size_of_val(g.as_slice()))))?,
+        ]))
     }
     pub(super) fn run(
         &mut self,
@@ -434,6 +474,23 @@ pub(super) struct Prefill {
     pub heads: u32,
     pub groups: u32,
     pub scale: f32,
+}
+
+#[repr(C)]
+pub(super) struct GateUp {
+    pipeline: NonNull<c_void>,
+    first: usize,
+    scratch: usize,
+}
+
+impl GateUp {
+    pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
+        NonNull::new(unsafe { tensil_metal_gate_up_pipeline() }).map(|pipeline| Self {
+            pipeline,
+            first,
+            scratch,
+        })
+    }
 }
 
 pub(super) enum Stage {
@@ -627,6 +684,7 @@ pub(super) struct Batch {
     _constants: Vec<Buffer<u8>>,
     prefill: Vec<Prefill>,
     prefill_pipeline: Option<NonNull<c_void>>,
+    gate_up: Option<GateUp>,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -639,6 +697,7 @@ impl Batch {
         stages: Vec<(Stage, u32, u32)>,
         data: impl Iterator<Item = &'a [u8]>,
         prefill: Vec<Prefill>,
+        gate_up: Option<GateUp>,
     ) -> Result<Self> {
         let prefill_pipeline = if prefill.is_empty() {
             None
@@ -687,6 +746,7 @@ impl Batch {
             _constants: constants,
             prefill,
             prefill_pipeline,
+            gate_up,
         })
     }
 
@@ -736,6 +796,9 @@ impl Batch {
                 self.prefill.len(),
                 self.prefill_pipeline
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.gate_up
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
             )
         } {
             if error_word.is_some_and(|word| word.as_slice()[0] != 0) {

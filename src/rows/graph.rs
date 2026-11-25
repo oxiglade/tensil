@@ -76,6 +76,8 @@ pub(super) struct Schedule {
     pub steps: Vec<Step>,
     #[cfg(tensil_metal)]
     pub prefill: Vec<crate::metal::Prefill>,
+    #[cfg(tensil_metal)]
+    pub gate_up: Option<(usize, usize)>,
     pub constants: Vec<Arc<dyn ConstantData>>,
     pub geometry: Vec<Extent<Arc<Geometry>>>,
     pub scratch: Vec<usize>,
@@ -289,6 +291,36 @@ impl Value {
             }
             prefill.push((first, end, q, k, v, heads_count, groups_count, scale));
         }
+        #[cfg(tensil_metal)]
+        let mut gate_up = None;
+        #[cfg(tensil_metal)]
+        if matches!(_queue, super::Queue::Metal(_)) {
+            use crate::{pointwise::Op, Binary, Unary, Weights};
+            use Source::Stage as S;
+            for (i, group) in stages.windows(4).enumerate() {
+                let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
+                    group
+                else {
+                    continue;
+                };
+                if x == y
+                    && [*a, *b, *c] == [i, i + 1, i + 2]
+                    && matches!(silu.op, Op::Unary(Unary::Silu))
+                    && matches!(mul.op, Op::Binary(Binary::Mul))
+                    && matches!((mul.width, mul.b.row, mul.b.col), (1, 1, 0) | (8960, 0, 1))
+                    && [gate, up].into_iter().all(|w| {
+                        w.widths() == (1536, 8960)
+                            && matches!(w.0.as_ref(), Weights::DenseBf16 { .. })
+                    })
+                    && matches!(&*g.rows, [row] if row.min() == 1)
+                    && [s, u, m].into_iter().all(|p| p.out == g.out)
+                    && (i..i + 3).all(|j| last[j] <= i + 3 && !roots.contains(&j))
+                {
+                    gate_up = Some((i, 2 * gate.widths().1));
+                    break;
+                }
+            }
+        }
         let leaves = n + constants.len();
         if leaves
             .checked_add(stages.len())
@@ -385,6 +417,8 @@ impl Value {
                 available: limit,
             });
         }
+        #[cfg(tensil_metal)]
+        let gate_up = gate_up.filter(|&(_, words)| words <= (limit - bytes) / size_of::<f32>());
         equal_rows.sort_unstable();
         equal_rows.dedup();
         let output_extents = outputs
@@ -416,6 +450,8 @@ impl Value {
                     },
                 )
                 .collect(),
+            #[cfg(tensil_metal)]
+            gate_up,
             constants,
             geometry,
             scratch,

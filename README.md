@@ -216,6 +216,8 @@ For signed INT4, Metal interleaves the packed bytes of up to 32 output rows duri
 
 On eligible shapes, raw FP32 uses the tile from 1 active row and raw MXFP4 from 4. Fused projections keep the 32-row cutoff. On a base M1, the dense tile beat direct from one row on 2,880 → 5,760 and 1,536 → 2,048 projections, but neither kernel consistently won on 64 → 64 wall time. These are dispatch defaults, not performance guarantees. The MXFP4 tile decodes four weights at a time from the original bytes and reuses them across up to 32 rows. Crossing a dispatch boundary can change the last bits of the same FP32 row. No checkpoint or Python installation is needed for `cargo test --offline`.
 
+For prepared rank-two Metal tensors, one live row can join two 1,536 → 8,960 BF16 projections of the same input when their only use is `silu(gate) * up`. The projections share one weight allocation. One FP32 kernel reads both projection results directly and writes the product. Multiple live rows still execute the two original projections separately. The plan stays materialized if an intermediate is requested, if the scratch limit cannot fit the extra 71,680 bytes, or if the activation pipeline or combined weight allocation is unavailable.
+
 ## CUDA buffers keep a host mirror
 
 The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. `Block::run_into` downloads its active output so `Rows::as_flat()` remains infallible. `ProjectionPlan::run_into` leaves its output on the device until `read()`. Host fills invalidate the device copy.
