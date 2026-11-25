@@ -1286,10 +1286,16 @@ fn causal_attention(device: tensil::Device) -> Result<(), Error> {
         let mut result = y.reserve(device)?;
         let mut probs = prob.as_ref().map(|p| p.reserve(device)).transpose()?;
         let before = ALLOCS.get();
-        for (rows, last_key) in [(2, 0.), (1, 0.), (2, f32::NAN), (2, f32::INFINITY)] {
+        for (rows, keys, last_key) in [
+            (2, 3, 0.),
+            (2, 2, 0.),
+            (1, 3, 0.),
+            (2, 3, f32::NAN),
+            (2, 3, f32::INFINITY),
+        ] {
             qb.fill([rows, 1, 2, 128], |i| if i % 128 == 0 { 1. } else { 0. })?;
-            kb.fill([3, 1, 1, 128], |i| if i == 256 { last_key } else { 0. })?;
-            vb.fill([3, 1, 1, 128], |i| match i / 128 {
+            kb.fill([keys, 1, 1, 128], |i| if i == 256 { last_key } else { 0. })?;
+            vb.fill([keys, 1, 1, 128], |i| match i / 128 {
                 0 => 3.,
                 1 => 9.,
                 _ => [24., f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 4],
@@ -1297,7 +1303,9 @@ fn causal_attention(device: tensil::Device) -> Result<(), Error> {
             let args = [query.bind(&qb), key.bind(&kb), value.bind(&vb)];
             if let (Some(prob), Some(buf)) = (&prob, &mut probs) {
                 plan.run(&mut ws, args, [y.bind(&mut result), prob.bind(buf)])?;
-                if rows == 2 {
+                if keys == 2 {
+                    assert_eq!(buf.read()?, &[1., 0., 0.5, 0.5, 1., 0., 0.5, 0.5]);
+                } else if rows == 2 {
                     for head in buf.read()?.as_chunks::<6>().0 {
                         assert_eq!(&head[..3], &[0.5, 0.5, 0.]);
                     }
@@ -1307,6 +1315,11 @@ fn causal_attention(device: tensil::Device) -> Result<(), Error> {
             }
             assert_eq!(result.shape(), Some([1, 2, rows, 128]));
             for head in result.read()?.chunks_exact(rows * 128) {
+                if keys == 2 {
+                    assert!(head[..128].iter().all(|&v| v == 3.));
+                    assert!(head[128..].iter().all(|&v| v == 6.));
+                    continue;
+                }
                 if rows == 2 {
                     assert_eq!(head[0], 6.);
                     assert!(head[1..4].iter().all(|v| v.is_nan()));
