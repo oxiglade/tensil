@@ -26,13 +26,20 @@ pub struct RowOperand<T: Element>(Value, bool, PhantomData<T>);
 impl<T: Element> RowOperand<T> {
     fn bind(&self, inputs: &mut Arc<Vec<(Input, u32)>>) -> Result<u32> {
         let Self(v, shared, _) = self;
-        if !shared && v.inputs[0].0.rows != inputs[0].0.rows {
+        v.merge_inputs(inputs, *shared)?;
+        Ok(if *shared { 0 } else { v.width as u32 })
+    }
+}
+
+impl Value {
+    fn merge_inputs(&self, inputs: &mut Arc<Vec<(Input, u32)>>, shared: bool) -> Result<()> {
+        if !shared && self.inputs[0].0.rows != inputs[0].0.rows {
             return Err(Error::Invalid(
                 "row operand cannot broadcast to stage shape",
             ));
         }
-        if !Arc::ptr_eq(inputs, &v.inputs) {
-            for (slot, dtype) in v.inputs.iter() {
+        if !Arc::ptr_eq(inputs, &self.inputs) {
+            for (slot, dtype) in self.inputs.iter() {
                 if let Some((_, old)) = inputs.iter().find(|(s, _)| s.id == slot.id) {
                     if dtype != old {
                         return Err(Error::Invalid("row operand has conflicting element types"));
@@ -43,7 +50,7 @@ impl<T: Element> RowOperand<T> {
                 }
             }
         }
-        Ok(if *shared { 0 } else { v.width as u32 })
+        Ok(())
     }
 }
 
@@ -404,34 +411,47 @@ impl<T: Element, I: Element> RowProgram<T, I> {
     /// `limit` is the maximum scratch size in bytes for this program, excluding I/O and weights.
     pub fn prepare(&self, ws: &mut Workspace, limit: usize) -> Result<RowPlan<T, I>> {
         Ok(RowPlan(
-            PreparedRows::new([&self.value], self.value.inputs.clone(), ws, limit)?,
-            PhantomData,
-        ))
-    }
-
-    /// Prepare two distinct computed outputs over the same row range. Shared producers run once.
-    pub fn prepare_pair<U: Element, J: Element>(
-        &self,
-        other: &RowProgram<U, J>,
-        ws: &mut Workspace,
-        limit: usize,
-    ) -> Result<RowPairPlan<T, U>> {
-        let mut inputs = self.value.inputs.clone();
-        RowOperand::from(other).bind(&mut inputs)?;
-        Ok(RowPairPlan(
-            PreparedRows::new([&self.value, &other.value], inputs, ws, limit)?,
+            PreparedRows::new(std::slice::from_ref(&self.value), Arc::new(()), ws, limit)?,
             PhantomData,
         ))
     }
 }
 
-impl<const O: usize> PreparedRows<O> {
-    fn new(
-        outputs: [&Value; O],
-        inputs: Arc<Vec<(Input, u32)>>,
-        ws: &mut Workspace,
-        limit: usize,
-    ) -> Result<Self> {
+/// The computed rows a caller wants from one evaluation. Shared producers run once.
+#[derive(Default)]
+pub struct RowOutputs {
+    values: Vec<Value>,
+    id: Arc<()>,
+}
+
+impl RowOutputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request a result and keep its typed handle for binding destination buffers.
+    #[must_use = "keep the handle to bind this output"]
+    pub fn add<T: Element, I: Element>(&mut self, row: &RowProgram<T, I>) -> RowOutput<T> {
+        let index = self.values.len();
+        self.values.push(row.value.clone());
+        RowOutput(self.id.clone(), index, PhantomData)
+    }
+
+    /// Reserve scratch for distinct computed results with the same row range.
+    pub fn prepare(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
+        PreparedRows::new(&self.values, self.id, ws, limit)
+    }
+}
+
+impl PreparedRows {
+    fn new(outputs: &[Value], id: Arc<()>, ws: &mut Workspace, limit: usize) -> Result<Self> {
+        let (first, rest) = outputs
+            .split_first()
+            .ok_or(Error::Invalid("no row outputs"))?;
+        let mut inputs = first.inputs.clone();
+        for row in rest {
+            row.merge_inputs(&mut inputs, false)?;
+        }
         let (steps, scratch) = Value::schedule(outputs, &inputs, limit)?;
         #[cfg(any(tensil_cuda, tensil_metal))]
         let checked_index = steps.iter().any(|(s, _, _)| match s {
@@ -589,7 +609,8 @@ impl<const O: usize> PreparedRows<O> {
         let plan = Self {
             backend,
             inputs,
-            widths: outputs.map(|v| v.width),
+            id,
+            widths: outputs.iter().map(|v| v.width).collect(),
             scratch,
             #[cfg(any(tensil_cuda, tensil_metal))]
             checked_index,
@@ -682,21 +703,32 @@ impl Input {
     }
 }
 
-pub struct RowPlan<T: Element, I: Element = f32>(PreparedRows<1>, PhantomData<fn(I) -> T>);
+pub struct RowPlan<T: Element, I: Element = f32>(PreparedRows, PhantomData<fn(I) -> T>);
 
-pub struct RowPairPlan<T: Element, U: Element>(PreparedRows<2>, PhantomData<(T, U)>);
+/// A typed result handle. It does not retain the expression or its weights.
+pub struct RowOutput<T: Element>(Arc<()>, usize, PhantomData<fn() -> T>);
 
-struct PreparedRows<const O: usize> {
+impl<T: Element> RowOutput<T> {
+    pub fn bind<'a>(&'a self, out: &'a mut IoBuffer<T>) -> RowDestination<'a> {
+        RowDestination(&self.0, self.1, out.into())
+    }
+}
+
+pub struct RowDestination<'a>(&'a Arc<()>, usize, Output<'a>);
+
+/// Bind one destination per requested result in a stack array at the run call site.
+pub struct PreparedRows {
     backend: Batch,
     inputs: Arc<Vec<(Input, u32)>>,
-    widths: [usize; O],
+    id: Arc<()>,
+    widths: Box<[usize]>,
     scratch: Vec<usize>,
     #[cfg(any(tensil_cuda, tensil_metal))]
     checked_index: bool,
 }
 
-impl<const O: usize> PreparedRows<O> {
-    fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
+impl PreparedRows {
+    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         match (&self.backend, &mut ws.0) {
             (Batch::Scalar(_), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
@@ -749,20 +781,25 @@ impl<T: Element, I: Element> RowPlan<T, I> {
     }
 }
 
-impl<T: Element, U: Element> RowPairPlan<T, U> {
-    pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
-        self.0.reserve_workspace(ws)
-    }
-
-    /// Fill both outputs in prepare order. Validation preserves both, and a failed dispatch empties both.
-    pub fn run_bound_into<const N: usize>(
+impl PreparedRows {
+    /// Bind every input and output once, in any order. Validation preserves every output;
+    /// a failed dispatch leaves all outputs empty.
+    pub fn run_into<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
         args: [RowBinding<'_>; N],
-        first: &mut IoBuffer<T>,
-        second: &mut IoBuffer<U>,
+        outputs: [RowDestination<'_>; O],
     ) -> Result<()> {
-        self.0.run(ws, args, [first.into(), second.into()])
+        if O != self.widths.len() {
+            return Err(Error::Invalid("wrong row output count"));
+        }
+        let mut slots: [_; O] = std::array::from_fn(|_| None);
+        for RowDestination(owner, i, out) in outputs {
+            if !Arc::ptr_eq(owner, &self.id) || slots[i].replace(out).is_some() {
+                return Err(Error::Invalid("invalid row output binding"));
+            }
+        }
+        self.run(ws, args, slots.map(Option::unwrap))
     }
 }
 
@@ -804,8 +841,8 @@ impl<'a, T: Element> From<&'a mut IoBuffer<T>> for Output<'a> {
     }
 }
 
-impl<const O: usize> PreparedRows<O> {
-    fn run<const N: usize>(
+impl PreparedRows {
+    fn run<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
         mut args: [RowBinding<'_>; N],
@@ -858,7 +895,7 @@ impl<const O: usize> PreparedRows<O> {
                 _ => return Err(Error::Invalid("row input and workspace backends differ")),
             }
         }
-        let lengths = self.widths.map(|width| rows * width);
+        let lengths: [_; O] = std::array::from_fn(|i| rows * self.widths[i]);
         for (out, len) in outputs.iter().zip(lengths) {
             if len > out.capacity {
                 return Err(Error::Capacity {

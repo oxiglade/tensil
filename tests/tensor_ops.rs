@@ -856,8 +856,8 @@ fn cuda_row_indexing() -> Result<(), Error> {
     row_indexing(tensil::Device::Cuda)
 }
 
-fn row_pair(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Binary, Input, Layout, Reduce, RowProgram};
+fn row_outputs(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Binary, Input, Layout, Reduce, RowOutputs, RowProgram};
     let mut ws = device.workspace()?;
     let slot = Input::matrix(1..=3, 3)?;
     let bias = Input::matrix(1..=1, 3)?;
@@ -865,24 +865,36 @@ fn row_pair(device: tensil::Device) -> Result<(), Error> {
     let ids = scores.binary(Binary::Add, &bias)?.topk_indices(2)?;
     let selected = scores.take_along(&ids)?;
     let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
-    let plan = ids.prepare_pair(&weights, &mut ws, usize::MAX)?;
+    let mut outputs = RowOutputs::new();
+    let indices = outputs.add(&ids);
+    let raw = outputs.add(&selected);
+    let normalized = outputs.add(&weights);
+    let plan = outputs.prepare(&mut ws, usize::MAX)?;
     let mut x = device.reserve_io(9)?;
     let mut b = device.reserve_io(3)?;
     let mut routes = device.reserve_io(6)?;
     let mut gates = device.reserve_io(6)?;
+    let mut unscaled = device.reserve_io(6)?;
     b.fill(3, |i| [-0.45, 0., 0.20][i])?;
     let before = ALLOCS.get();
     for rows in [2, 1, 3] {
         x.fill(3 * rows, |i| {
             [0.50, 0.30, 0.20, 0.90, 0.05, 0.05, 0.10, 0.70, 0.20][i]
         })?;
-        plan.run_bound_into(
+        plan.run_into(
             &mut ws,
             [bias.bind_arg(&b), slot.bind_arg(&x)],
-            &mut routes,
-            &mut gates,
+            [
+                normalized.bind(&mut gates),
+                indices.bind(&mut routes),
+                raw.bind(&mut unscaled),
+            ],
         )?;
         assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2][..2 * rows]);
+        assert_eq!(
+            unscaled.read()?,
+            &[0.2, 0.3, 0.9, 0.05, 0.7, 0.2][..2 * rows]
+        );
         let got = gates.read()?;
         assert_eq!(got.len(), 2 * rows);
         for (&g, expected) in got
@@ -896,11 +908,14 @@ fn row_pair(device: tensil::Device) -> Result<(), Error> {
     let mut short = device.reserve_io(1)?;
     short.fill(1, |_| 73.)?;
     assert_eq!(
-        plan.run_bound_into(
+        plan.run_into(
             &mut ws,
             [bias.bind_arg(&b), slot.bind_arg(&x)],
-            &mut routes,
-            &mut short
+            [
+                indices.bind(&mut routes),
+                raw.bind(&mut unscaled),
+                normalized.bind(&mut short)
+            ]
         ),
         Err(Error::Capacity {
             needed: 6,
@@ -912,69 +927,127 @@ fn row_pair(device: tensil::Device) -> Result<(), Error> {
 
     let narrow = scores.copy(Layout::contiguous([3])?.narrow(0, 0, 2)?)?;
     let gathered = narrow.take_along(&ids)?;
-    let checked = gathered.prepare_pair(&ids, &mut ws, usize::MAX)?;
+    let mut outputs = RowOutputs::new();
+    let gathered = outputs.add(&gathered);
+    let ids = outputs.add(&ids);
+    let scores_out = outputs.add(&selected);
+    let checked = outputs.prepare(&mut ws, usize::MAX)?;
+    let args = [slot.bind_arg(&x), bias.bind_arg(&b)];
+    assert_eq!(
+        checked.run_into(
+            &mut ws,
+            args,
+            [gathered.bind(&mut unscaled), ids.bind(&mut routes)]
+        ),
+        Err(Error::Invalid("wrong row output count"))
+    );
+    assert_eq!(unscaled.read()?, &[0.2, 0.3, 0.9, 0.05, 0.7, 0.2]);
+    assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2]);
+    for wrong in [&normalized, &gathered] {
+        assert_eq!(
+            checked.run_into(
+                &mut ws,
+                args,
+                [
+                    ids.bind(&mut routes),
+                    gathered.bind(&mut gates),
+                    wrong.bind(&mut unscaled)
+                ]
+            ),
+            Err(Error::Invalid("invalid row output binding"))
+        );
+        assert_eq!(unscaled.read()?, &[0.2, 0.3, 0.9, 0.05, 0.7, 0.2]);
+        assert_eq!(routes.read()?, &[2, 1, 0, 2, 1, 2]);
+        assert_eq!(gates.read()?.len(), 6);
+    }
     for (values, ok) in [([0., 0., 1.], false), ([3., 2., 0.], true)] {
         x.fill(3, |i| values[i])?;
-        let result = checked.run_bound_into(
+        let result = checked.run_into(
             &mut ws,
             [slot.bind_arg(&x), bias.bind_arg(&b)],
-            &mut gates,
-            &mut routes,
+            [
+                gathered.bind(&mut gates),
+                scores_out.bind(&mut unscaled),
+                ids.bind(&mut routes),
+            ],
         );
         if ok {
             result?;
             assert_eq!(gates.read()?, &[3., 2.]);
             assert_eq!(routes.read()?, &[0, 1]);
+            assert_eq!(unscaled.read()?, &[3., 2.]);
         } else {
             assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
-            assert!(gates.read()?.is_empty() && routes.read()?.is_empty());
+            assert!(
+                gates.read()?.is_empty()
+                    && routes.read()?.is_empty()
+                    && unscaled.read()?.is_empty()
+            );
         }
     }
 
     let sorted = scores.argsort(false);
     let reverse = sorted.copy(Layout::contiguous([3])?.slice(0, 2, 3, -1)?)?;
-    let reversed = sorted.prepare_pair(&reverse, &mut ws, 0)?;
+    let mut outputs = RowOutputs::new();
+    let forward = outputs.add(&sorted);
+    let backward = outputs.add(&reverse);
+    let reversed = outputs.prepare(&mut ws, 0)?;
     let mut first = device.reserve_io(3)?;
     let mut second = device.reserve_io(3)?;
-    reversed.run_bound_into(&mut ws, [slot.bind_arg(&x)], &mut first, &mut second)?;
+    reversed.run_into(
+        &mut ws,
+        [slot.bind_arg(&x)],
+        [backward.bind(&mut second), forward.bind(&mut first)],
+    )?;
     assert_eq!(first.read()?, &[2, 1, 0]);
     assert_eq!(second.read()?, &[0, 1, 2]);
 
     let external = Input::matrix(1..=1, 3)?;
-    let pair = sorted.prepare_pair(&scores.take_along(&external)?, &mut ws, 0)?;
+    let mut outputs = RowOutputs::new();
+    let ids = outputs.add(&sorted);
+    let values = outputs.add(&scores.take_along(&external)?);
+    let pair = outputs.prepare(&mut ws, 0)?;
     let mut other = device.workspace()?;
     let args = [slot.bind_arg(&x), external.bind_arg(&second)];
     if device != tensil::Device::Scalar {
         assert!(pair
-            .run_bound_into(&mut other, args, &mut first, &mut gates)
+            .run_into(
+                &mut other,
+                args,
+                [ids.bind(&mut first), values.bind(&mut gates)]
+            )
             .is_err());
         assert_eq!(first.read()?, &[2, 1, 0]);
         assert_eq!(gates.read()?, &[3., 2.]);
     }
     pair.reserve_workspace(&mut other)?;
-    pair.run_bound_into(&mut other, args, &mut first, &mut gates)?;
+    pair.run_into(
+        &mut other,
+        args,
+        [ids.bind(&mut first), values.bind(&mut gates)],
+    )?;
     assert_eq!(first.read()?, &[2, 1, 0]);
     assert_eq!(gates.read()?, &[3., 2., 0.]);
     Ok(())
 }
 
 #[test]
-fn prepared_row_pair() -> Result<(), Error> {
-    row_pair(tensil::Device::Scalar)?;
+fn prepared_row_outputs() -> Result<(), Error> {
+    row_outputs(tensil::Device::Scalar)?;
     #[cfg(tensil_metal)]
-    row_pair(tensil::Device::Metal)?;
+    row_outputs(tensil::Device::Metal)?;
     Ok(())
 }
 
 #[cfg(tensil_cuda)]
 #[test]
 #[ignore = "requires a physical CUDA device"]
-fn cuda_row_pair() -> Result<(), Error> {
-    row_pair(tensil::Device::Cuda)
+fn cuda_row_outputs() -> Result<(), Error> {
+    row_outputs(tensil::Device::Cuda)
 }
 
 fn row_bank(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{IndexedLinear, Input, Linear, MxFp4, RowProgram};
+    use tensil::{IndexedLinear, Input, Linear, MxFp4, RowOutputs, RowProgram};
     let mut ws = device.workspace()?;
     let dense = IndexedLinear::prepare(vec![
         Linear::from_rows(vec![[2., 1.], [1., -1.]])?,
@@ -985,7 +1058,10 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let xrow = RowProgram::new(&xslot)?;
     let up = xrow.indexed_project(&dense, &ids)?;
     let down = up.indexed_project(&dense, &ids)?;
-    let plan = up.prepare_pair(&down, &mut ws, 0)?;
+    let mut outputs = RowOutputs::new();
+    let up = outputs.add(&up);
+    let down = outputs.add(&down);
+    let plan = outputs.prepare(&mut ws, 0)?;
     let mut x = device.reserve_io(4)?;
     let mut j = device.reserve_io(3)?;
     let mut a = device.reserve_io(12)?;
@@ -994,11 +1070,10 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let before = ALLOCS.get();
     for bad in [false, true, false] {
         j.fill(3, |i| [1u32, 0, if bad { 2 } else { 1 }][i])?;
-        let result = plan.run_bound_into(
+        let result = plan.run_into(
             &mut ws,
             [ids.bind_arg(&j), xslot.bind_arg(&x)],
-            &mut a,
-            &mut b,
+            [up.bind(&mut a), down.bind(&mut b)],
         );
         if bad {
             assert_eq!(result, Err(Error::Invalid("row index out of bounds")));
@@ -1027,7 +1102,10 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let hslot = Input::matrix(1..=2, 128)?;
     let routes = xrow.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
-    let pair = routes.prepare_pair(&h, &mut ws, 0)?;
+    let mut outputs = RowOutputs::new();
+    let routes = outputs.add(&routes);
+    let h = outputs.add(&h);
+    let pair = outputs.prepare(&mut ws, 0)?;
     let mut hidden = device.reserve_io(256)?;
     let mut order = device.reserve_io(4)?;
     hidden.fill(256, |i| match i % 64 {
@@ -1037,11 +1115,10 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         _ => 0.,
     })?;
     let before = ALLOCS.get();
-    pair.run_bound_into(
+    pair.run_into(
         &mut ws,
         [hslot.bind_arg(&hidden), xslot.bind_arg(&x)],
-        &mut order,
-        &mut b,
+        [routes.bind(&mut order), h.bind(&mut b)],
     )?;
     assert_eq!(order.read()?, &[0, 1, 1, 0]);
     assert_eq!(b.read()?, &[11., 3., 4., 14.]);
@@ -1050,19 +1127,21 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let columns = Input::matrix(1..=1, 2)?;
     let routes = xrow.take_along(&columns)?.argsort(true);
     let h = RowProgram::new(&hslot)?.indexed_project(&mx, &routes)?;
-    let pair = routes.prepare_pair(&h, &mut ws, usize::MAX)?;
+    let mut outputs = RowOutputs::new();
+    let routes = outputs.add(&routes);
+    let h = outputs.add(&h);
+    let pair = outputs.prepare(&mut ws, usize::MAX)?;
     let before = ALLOCS.get();
     for first in [2, 1] {
         j.fill(2, |i| [first, 0][i])?;
-        let result = pair.run_bound_into(
+        let result = pair.run_into(
             &mut ws,
             [
                 columns.bind_arg(&j),
                 xslot.bind_arg(&x),
                 hslot.bind_arg(&hidden),
             ],
-            &mut order,
-            &mut b,
+            [routes.bind(&mut order), h.bind(&mut b)],
         );
         if first == 2 {
             assert_eq!(result, Err(Error::Invalid("row index out of bounds")));

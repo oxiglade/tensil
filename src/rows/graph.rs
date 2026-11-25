@@ -63,8 +63,8 @@ impl Value {
         }
     }
 
-    pub fn schedule<const O: usize>(
-        outputs: [&Self; O],
+    pub fn schedule(
+        outputs: &[Self],
         inputs: &[(Input, u32)],
         limit: usize,
     ) -> Result<(Vec<Step>, Vec<usize>)> {
@@ -109,7 +109,7 @@ impl Value {
             };
             ids.insert(key, id);
         }
-        let roots = outputs.map(|v| ids[&Arc::as_ptr(&v.node)]);
+        let roots: Vec<_> = outputs.iter().map(|v| ids[&Arc::as_ptr(&v.node)]).collect();
         if roots.iter().any(|&id| id < n) {
             return Err(Error::Invalid("empty row program"));
         }
@@ -154,7 +154,7 @@ impl Value {
                 });
                 ends[slot] = last[i];
                 scratch[slot] = scratch[slot].max(words);
-                (n + O + slot) as u32
+                (n + roots.len() + slot) as u32
             };
             let [src, b, c] = reads.map(|r| r.map_or(u32::MAX, |id| locations[id]));
             let mut stage = stage.clone();
