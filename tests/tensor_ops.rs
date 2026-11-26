@@ -2087,6 +2087,51 @@ fn prepared_row_norms() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+#[cfg(tensil_metal)]
+fn multirow_rms_matches_independent_groups() -> Result<(), Error> {
+    use tensil::{Device, Norm, RowInput, RowProgram};
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let width = 1536;
+    let eps = f32::from_bits(1);
+    let plan = |rows, cols, ws: &mut _| {
+        RowProgram::new(&RowInput::matrix(rows..=rows, cols)?)?
+            .normalize(Norm::Rms, width, eps)?
+            .prepare(ws, 0)
+    };
+    let two = plan(2, width, &mut ws)?;
+    let grouped = plan(1, 2 * width, &mut ws)?;
+    let mut x = device.reserve_io(2 * width)?;
+    let mut y = device.reserve_io(2 * width)?;
+    let mut reference = device.reserve_io(2 * width)?;
+    for special in [0., f32::INFINITY, f32::NAN, f32::MAX] {
+        x.fill(2 * width, |i| match i {
+            _ if i >= width => {
+                if i % 2 == 0 {
+                    1e-22
+                } else {
+                    -2e-22
+                }
+            }
+            1535 => special,
+            1 if special == f32::MAX => -1.,
+            _ if i % 2 == 0 => 0.,
+            _ => -0.,
+        })?;
+        two.run_into(&mut ws, &x, &mut y)?;
+        grouped.run_into(&mut ws, &x, &mut reference)?;
+        for (&actual, &expected) in y.read()?.iter().zip(reference.read()?) {
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(tensil_cuda)]
 #[test]
 #[ignore = "requires a physical CUDA device"]

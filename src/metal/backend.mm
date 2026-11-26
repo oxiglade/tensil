@@ -1339,6 +1339,43 @@ kernel void normalize_rows(device const float *src [[buffer(0)]], device float *
     }
 }
 
+#if TENSIL_ORDERED_RMS
+kernel void rms_ordered(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                        constant uint4 &d [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    src += ulong(row)*1536; dst += ulong(row)*1536;
+    uint largest = 0;
+    for (uint i=lane; i<1536; i+=32) largest = max(largest,as_type<uint>(src[i])&0x7fffffffu);
+    largest = simd_max(largest);
+    if (largest == 0 || largest >= 0x7f800000u) {
+        for (uint i=lane; i<1536; i+=32) dst[i] = largest == 0 ? src[i] :
+            largest > 0x7f800000u ? NAN : src[i]/INFINITY;
+        return;
+    }
+    float eps = as_type<float>(d.w);
+    float floorValue = d.w < 0x00800000u ? sqrt(scale_small(eps))*0x1p-12f : sqrt(eps);
+    int shift = norm_shift(max(largest,as_type<uint>(floorValue)));
+    threadgroup float squares[1536];
+    for (uint i=lane; i<1536; i+=32) {
+        float x = norm_scale(src[i],shift);
+        squares[i] = x*x;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float den = 0.f;
+    if (!lane) {
+        float sum = 0.f, correction = 0.f;
+        for (uint i=0; i<1536; ++i) accumulate(squares[i],sum,correction);
+        float limit = norm_scale(floorValue,shift);
+        den = sqrt(sum/1536.f+limit*limit);
+    }
+    den = simd_broadcast_first(den);
+    for (uint i=lane; i<1536; i+=32) {
+        float x = norm_scale(src[i],shift);
+        dst[i] = den == 0.f ? x : x/den;
+    }
+}
+#endif
+
 #if TENSIL_SIMD_RMS
 kernel void rms_single(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
                        constant uint4 &d [[buffer(2)]], uint lane [[thread_index_in_simdgroup]],
@@ -1407,6 +1444,15 @@ struct PointPlan {
     PointSpec spec;
 };
 
+static MTLCompileOptions *rowMathOptions() {
+    auto options = [MTLCompileOptions new];
+    if (@available(macOS 15.0, *)) {
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    } else options.fastMathEnabled = NO;
+    return options;
+}
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
@@ -1417,11 +1463,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
         auto device = sharedDevice();
         NSError *error = nil;
         if (!lib) {
-            auto options = [MTLCompileOptions new];
-            if (@available(macOS 15.0, *)) {
-                options.mathMode = MTLMathModeSafe;
-                options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-            } else options.fastMathEnabled = NO;
+            auto options = rowMathOptions();
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @([device supportsFamily:MTLGPUFamilyApple7])};
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
@@ -1494,6 +1536,7 @@ struct ScanPlan {
     uint32_t dims[4];
     bool norm = false;
     id<MTLComputePipelineState> single;
+    id<MTLComputePipelineState> ordered;
 };
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
@@ -1524,7 +1567,31 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         auto pipeline = rowPipeline(5);
         auto single = kind == 0 && width == 1536 && groupWidth == width &&
             [pipeline.device supportsFamily:MTLGPUFamilyApple7] ? rowPipeline(11) : nil;
-        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single} : nullptr;
+        id<MTLComputePipelineState> ordered = nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0, *)) {
+            auto device = pipeline.device;
+            if (kind == 0 && width == 1536 && groupWidth == width && [device supportsFamily:MTLGPUFamilyApple7] &&
+                [device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) {
+                static id<MTLComputePipelineState> p = [&]() -> id<MTLComputePipelineState> {
+                    NSError *error = nil;
+                    auto options = rowMathOptions();
+                    options.preprocessorMacros = @{@"TENSIL_ORDERED_RMS": @1};
+                    auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
+                    auto fn = [lib newFunctionWithName:@"rms_ordered"];
+                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 32) {
+                        NSLog(@"rms_ordered unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return candidate;
+                }();
+                ordered = p;
+            }
+        }
+#endif
+        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered} : nullptr;
     }
 }
 
@@ -1551,13 +1618,14 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     }
     uint32_t groups = plan->norm ? dims[0]/dims[1] : 1;
     const bool parallel = plan->single && size.rows == 1 && groups == 1 && dims[1] == 1536;
-    auto pipeline = parallel ? plan->single : plan->pipeline;
+    const bool ordered = plan->ordered && size.rows > 1 && groups == 1 && dims[1] == 1536;
+    auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
     auto lanes = MTLSizeMake(pipeline.threadExecutionWidth,1,1);
-    if (parallel) [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:lanes];
+    if (ordered || parallel) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
     else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
 }
 
