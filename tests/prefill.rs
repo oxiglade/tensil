@@ -179,3 +179,54 @@ fn appended_prefill_and_requested_probabilities() -> Result<(), tensil::Error> {
     }
     Ok(())
 }
+
+#[test]
+fn appended_grouped_decode_matches_requested_probabilities() -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let rows = Dim::dynamic(1..=8)?;
+    let keys = Dim::dynamic(1..=9)?;
+    let x = Input::new((rows, 1536))?;
+    let k = Input::new((rows, 256))?;
+    let v = Input::new((rows, 256))?;
+    let run = |observe: bool| -> Result<Vec<u32>, tensil::Error> {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+        let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+        let q = (&Tensor::input(&x) * 1.)
+            .reshape((rows, 2, 6, 128))?
+            .permute([1, 2, 0, 3])?;
+        let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+        let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+        let p = (&q.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+        let y = outputs.request(
+            &p.matmul(&vt)?
+                .permute([2, 0, 1, 3])?
+                .reshape((rows, 1536))?,
+        );
+        let po = observe.then(|| outputs.request(&p));
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut xb, mut kb, mut vb) = (x.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+        let (mut kc, mut vc, mut out) =
+            (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+        let mut pb = po.as_ref().map(|p| p.reserve(device)).transpose()?;
+        for (offset, n) in [(0, 8), (8, 1)] {
+            let sample = |i: usize, salt| ((i * 37 + salt) % 251) as f32 / 257. - 0.48;
+            xb.fill([n, 1536], |i| sample(offset * 1536 + i, 21))?;
+            kb.fill([n, 256], |i| sample(offset * 256 + i, 17))?;
+            vb.fill([n, 256], |i| sample(offset * 256 + i, 93))?;
+            let args = [x.bind(&xb), k.bind(&kb), v.bind(&vb)];
+            let [k, v, y] = [ko.bind(&mut kc), vo.bind(&mut vc), y.bind(&mut out)];
+            if let (Some(po), Some(pb)) = (&po, &mut pb) {
+                plan.run(&mut ws, args, [k, v, y, po.bind(pb)])?;
+            } else {
+                plan.run(&mut ws, args, [k, v, y])?;
+            }
+        }
+        let row = out.read()?;
+        assert_eq!(row.len(), 1536);
+        Ok(row.iter().map(|x| x.to_bits()).collect())
+    };
+    assert_eq!(run(false)?, run(true)?);
+    Ok(())
+}

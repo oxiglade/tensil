@@ -1734,7 +1734,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, const GateUp *gateUp, void **submitted) {
+                                       void *prefillPipeline, void *decodeAttention, const GateUp *gateUp, void **submitted) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1749,7 +1749,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto &p = prefill[nextPrefill++];
                 const auto &mask = sizes[i+2];
                 const bool fused = encodePrefill(enc, (__bridge id<MTLComputePipelineState>)prefillPipeline,
-                                                 p, mask.shape[0], mask.width, slots, stages[p.end].dst);
+                                                 (__bridge id<MTLComputePipelineState>)decodeAttention, p,
+                                                 mask.shape[0], mask.width, slots, stages[p.end].dst);
                 if (fused) {
                     i = p.end;
                     if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
