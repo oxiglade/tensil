@@ -1,5 +1,13 @@
 use super::{Element, Error, Linear, Result, Weights};
-use std::{ffi::c_void, ptr::NonNull, slice};
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    slice,
+    sync::{Arc, Mutex},
+};
+mod pending;
+use pending::Pending;
+pub(crate) use pending::Usage;
 
 unsafe extern "C" {
     fn tensil_metal_buffer(bytes: usize, contents: *mut *mut c_void) -> *mut c_void;
@@ -63,6 +71,7 @@ unsafe extern "C" {
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
         gate_up: *const GateUp,
+        submitted: *mut *mut c_void,
     ) -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
@@ -112,10 +121,10 @@ pub(super) struct Buffer<T = f32> {
     handle: NonNull<c_void>,
     rows: *mut T,
     cap: usize,
+    pub(crate) usage: Usage,
 }
 
-// SAFETY: This owns a unique retain on the buffer. CPU writes require an exclusive
-// borrow, and each dispatch waits for GPU access to finish before releasing its borrows.
+// SAFETY: The handle owns its retain. Usage fences pending device access across moves.
 unsafe impl<T: Element> Send for Buffer<T> {}
 
 impl<T: Element> Buffer<T> {
@@ -128,6 +137,7 @@ impl<T: Element> Buffer<T> {
             handle,
             rows: rows.cast(),
             cap,
+            usage: Usage::default(),
         })
     }
     pub(super) fn as_slice(&self) -> &[T] {
@@ -138,7 +148,12 @@ impl<T: Element> Buffer<T> {
     }
 }
 
+pub(crate) type Binding<'a> = (NonNull<c_void>, &'a Usage);
+
 impl<T> Buffer<T> {
+    pub(crate) fn binding(&self) -> Binding<'_> {
+        (self.handle, &self.usage)
+    }
     pub(super) fn handle(&self) -> NonNull<c_void> {
         self.handle
     }
@@ -146,18 +161,22 @@ impl<T> Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
+        let _ = self.usage.host(false);
         unsafe { tensil_metal_drop_buffer(self.handle.as_ptr()) }
     }
 }
 
-pub(super) struct Workspace(NonNull<c_void>, Option<Buffer<u32>>);
-// SAFETY: Exclusive ownership of the queue moves with the workspace; runs fence before return.
+pub(super) struct Workspace(NonNull<c_void>, Option<Buffer<u32>>, Arc<Mutex<Pending>>);
+// SAFETY: Only the workspace submits. Other threads can drain its locked pending list.
 unsafe impl Send for Workspace {}
 
 impl Workspace {
     pub(super) fn new() -> Result<Self> {
+        let pending: Arc<Mutex<Pending>> = Arc::default();
+        // Darwin initializes the native mutex on its first lock.
+        drop(pending.lock().unwrap());
         NonNull::new(unsafe { tensil_metal_workspace_new() })
-            .map(|queue| Self(queue, None))
+            .map(|queue| Self(queue, None, pending))
             .ok_or(Error::Device("could not create Metal queue"))
     }
 
@@ -166,6 +185,19 @@ impl Workspace {
             self.1 = Some(Buffer::new(1)?);
         }
         Ok(())
+    }
+
+    pub(super) fn reserve_outputs(&self, outputs: usize) -> Result<()> {
+        self.2.lock().unwrap().reserve(outputs)
+    }
+
+    pub(super) fn drain(&self) -> Result<()> {
+        self.2.lock().unwrap().check(true, 0)
+    }
+
+    pub(super) fn run_guard(&self) -> Result<pending::Drain> {
+        self.2.lock().unwrap().check(false, 0)?;
+        Ok(pending::Drain(Some(self.2.clone())))
     }
 
     pub(super) fn batch_parts(
@@ -184,6 +216,7 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.2.lock().unwrap_or_else(|p| p.into_inner()).finish();
         unsafe { tensil_metal_workspace_drop(self.0.as_ptr()) }
     }
 }
@@ -372,6 +405,12 @@ impl Plan {
         out: &mut Buffer,
         n: u32,
     ) -> Result<()> {
+        ws.2.lock().unwrap().check(true, 0)?;
+        x.usage.host(true)?;
+        if let Some(r) = r {
+            r.usage.host(true)?;
+        }
+        out.usage.host(false)?;
         let done = unsafe {
             tensil_metal_run(
                 self.0.as_ptr(),
@@ -383,6 +422,7 @@ impl Plan {
             )
         };
         if done {
+            out.usage.reset();
             Ok(())
         } else {
             Err(Error::Device("Metal dispatch failed"))
@@ -688,7 +728,7 @@ pub(super) struct Batch {
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
-// read-only encoding; every run exclusively borrows its writable resources and fences.
+// read-only encoding. Command buffers retain their resources until completion.
 unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
@@ -758,14 +798,28 @@ impl Batch {
     // map its live output elements to in-bounds source elements.
     // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists
     // must address valid FP32 inputs for every output coordinate and contraction index.
-    pub(super) unsafe fn run(
+    pub(super) unsafe fn run<const N: usize, const O: usize>(
         &self,
-        (queue, mut error_word): (NonNull<c_void>, Option<&mut Buffer<u32>>),
-        outputs: &[NonNull<c_void>],
+        ws: &mut Workspace,
+        checked: bool,
+        submit: bool,
+        outputs: &[Binding<'_>; O],
+        appends: [bool; O],
         scratch: &[NonNull<c_void>],
         sizes: &[crate::rows::RunSize],
-        args: &[NonNull<c_void>],
+        args: &[Binding<'_>; N],
     ) -> Result<()> {
+        let submit = submit && !checked;
+        let shared = ws.2.clone();
+        for &(_, usage) in args {
+            usage.bind(Some(&shared), true)?;
+        }
+        for ((_, usage), reads) in outputs.iter().zip(appends) {
+            usage.bind(Some(&shared), reads)?;
+        }
+        let mut pending = shared.lock().unwrap();
+        pending.check(!submit, O)?;
+        let (queue, mut error_word) = ws.batch_parts(checked)?;
         if sizes.len() != self.descriptors.len() {
             return Err(Error::Invalid("wrong Metal stage size count"));
         }
@@ -778,16 +832,17 @@ impl Batch {
         let index_error = error_word
             .as_ref()
             .map_or(std::ptr::null_mut(), |word| word.handle().as_ptr());
+        let mut command = std::ptr::null_mut();
         if unsafe {
             tensil_metal_run_stages(
                 queue.as_ptr(),
                 self.descriptors.as_ptr(),
                 self.descriptors.len(),
-                outputs.as_ptr(),
+                outputs.map(|b| b.0).as_ptr(),
                 outputs.len(),
                 scratch.as_ptr(),
                 sizes.as_ptr(),
-                args.as_ptr(),
+                args.map(|b| b.0).as_ptr(),
                 args.len(),
                 self.constant_handles.as_ptr(),
                 self.constant_handles.len(),
@@ -799,8 +854,20 @@ impl Batch {
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
+                if submit {
+                    &mut command
+                } else {
+                    std::ptr::null_mut()
+                },
             )
         } {
+            if submit {
+                pending.record(&shared, command, &args.map(|b| b.1), &outputs.map(|b| b.1));
+            } else {
+                for (_, usage) in outputs {
+                    usage.reset();
+                }
+            }
             if error_word.is_some_and(|word| word.as_slice()[0] != 0) {
                 return Err(crate::rows::CHECKED_INDEX_ERROR);
             }
@@ -850,6 +917,9 @@ impl Expert {
         out: &mut Buffer,
         n: u32,
     ) -> Result<()> {
+        ws.2.lock().unwrap().check(true, 0)?;
+        x.usage.host(true)?;
+        out.usage.host(false)?;
         let done = unsafe {
             tensil_metal_run_expert(
                 self.up.0.as_ptr(),
@@ -864,6 +934,7 @@ impl Expert {
             )
         };
         if done {
+            out.usage.reset();
             Ok(())
         } else {
             Err(Error::Device("Metal expert dispatch failed"))

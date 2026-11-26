@@ -1,0 +1,374 @@
+use crate::{Error, Result};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+
+unsafe extern "C" {
+    fn tensil_metal_finish_rows(
+        commands: *mut *mut c_void,
+        origins: *const u64,
+        count: usize,
+    ) -> usize;
+}
+
+const WINDOW: usize = 64;
+static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Drain(pub(super) Option<Arc<Mutex<Pending>>>);
+
+impl Drain {
+    pub(crate) fn complete(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.0 {
+            queue.lock().unwrap_or_else(|p| p.into_inner()).finish();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Usage {
+    last: RefCell<Option<(Arc<Mutex<Pending>>, u64)>>,
+    invalid: Arc<AtomicU64>,
+}
+
+impl Usage {
+    pub(super) fn bind(&self, workspace: Option<&Arc<Mutex<Pending>>>, reads: bool) -> Result<()> {
+        if let Some((queue, seq)) = self.last.borrow().as_ref() {
+            if !workspace.is_some_and(|ws| Arc::ptr_eq(ws, queue)) {
+                let mut pending = queue.lock().unwrap_or_else(|p| p.into_inner());
+                if *seq > pending.completed {
+                    pending.finish();
+                }
+            }
+        }
+        let origin = self.invalid.load(Ordering::Acquire);
+        if reads && origin != 0 {
+            Err(Error::Submission(origin))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn host(&self, reads: bool) -> Result<()> {
+        self.bind(None, reads)
+    }
+    pub(crate) fn reset(&self) {
+        self.invalid.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) struct Pending {
+    commands: Vec<*mut c_void>,
+    origins: [u64; WINDOW],
+    writes: Vec<(u64, Arc<AtomicU64>)>,
+    completed: u64,
+    error: Option<Error>,
+    #[cfg(test)]
+    fail_at: Option<usize>,
+}
+
+// Each retained command is owned by this list and inspected only while locked.
+unsafe impl Send for Pending {}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            commands: Vec::with_capacity(WINDOW),
+            origins: [0; WINDOW],
+            writes: Vec::new(),
+            completed: 0,
+            error: None,
+            #[cfg(test)]
+            fail_at: None,
+        }
+    }
+}
+
+impl Pending {
+    pub(super) fn reserve(&mut self, outputs: usize) -> Result<()> {
+        self.finish();
+        self.writes
+            .try_reserve(
+                outputs
+                    .checked_mul(WINDOW)
+                    .ok_or(Error::Invalid("submission window overflow"))?,
+            )
+            .map_err(|_| Error::Device("could not reserve submission window"))
+    }
+
+    pub(super) fn check(&mut self, synchronous: bool, outputs: usize) -> Result<()> {
+        if synchronous
+            || self.commands.len() == WINDOW
+            || self.writes.capacity() - self.writes.len() < outputs
+        {
+            self.finish();
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if !synchronous
+            && (self.writes.capacity() < outputs || self.completed > u64::MAX - WINDOW as u64)
+        {
+            return Err(Error::Invalid("submission exceeds reserved window"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(
+        &mut self,
+        queue: &Arc<Mutex<Self>>,
+        command: *mut c_void,
+        args: &[&Usage],
+        outputs: &[&Usage],
+    ) {
+        self.origins[self.commands.len()] = NEXT_ORIGIN.fetch_add(1, Ordering::Relaxed);
+        self.commands.push(command);
+        let seq = self.completed + self.commands.len() as u64;
+        for usage in args.iter().chain(outputs) {
+            usage.last.replace(Some((queue.clone(), seq)));
+        }
+        for usage in outputs {
+            usage.reset();
+            self.writes.push((seq, usage.invalid.clone()));
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        if self.commands.is_empty() {
+            return;
+        }
+        let n = self.commands.len();
+        let first = unsafe {
+            tensil_metal_finish_rows(self.commands.as_mut_ptr(), self.origins.as_ptr(), n)
+        };
+        #[cfg(test)]
+        let first = first.min(self.fail_at.take().unwrap_or(n));
+        if first < n {
+            let origin = self.origins[first];
+            self.error.get_or_insert(Error::Submission(origin));
+            for (seq, invalid) in &self.writes {
+                if *seq > self.completed + first as u64 {
+                    invalid.store(origin, Ordering::Release);
+                }
+            }
+        }
+        self.completed += n as u64;
+        self.commands.clear();
+        self.writes.clear();
+    }
+}
+
+#[test]
+fn failed_submission_poisons_only_the_suffix() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let d = Device::Metal;
+    let mut ws = d.workspace()?;
+    let input = Input::<2>::new([1, 2])?;
+    let mut outputs = Outputs::new();
+    let (_, appended) = Tensor::input(&input).append_rows(Dim::dynamic(1..=4)?, &mut outputs)?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut x = input.reserve(d)?;
+    x.fill([1, 2], |i| (3 + i) as f32)?;
+    let [mut a, mut b, mut c] = [(); 3].map(|_| appended.reserve(d).unwrap());
+    let up = crate::Linear::from_rows(vec![[1.], [0.]])?;
+    let down = crate::Linear::from_rows(vec![[1.]])?;
+    let slot = up.input(1..=2);
+    let mut expert = d.prepare_gpt_oss_expert_plan(&up.forward(&slot), &[0.; 2], &down, &[0.])?;
+    expert.reserve_workspace(&mut ws)?;
+    let mut source = d.reserve_io(2)?;
+    source.fill(2, |_| 1.)?;
+    let mut untouched = d.reserve_io(2)?;
+    untouched.fill(2, |_| 99.)?;
+    for out in [&mut a, &mut b, &mut c] {
+        plan.run(&mut ws, [input.bind(&x)], [appended.bind(out)])?;
+    }
+    let crate::storage::Queue::Metal(ref queue) = ws.0 else {
+        unreachable!()
+    };
+    let error = {
+        let mut window = queue.2.lock().unwrap();
+        window.fail_at = Some(1);
+        Error::Submission(window.origins[1])
+    };
+    std::thread::scope(|s| s.spawn(|| assert_eq!(c.read(), Err(error))).join().unwrap());
+    assert_eq!(a.read()?, &[3., 4.]);
+    assert_eq!(b.read(), Err(error));
+    let mut other = d.workspace()?;
+    plan.reserve_workspace(&mut other)?;
+    assert_eq!(
+        plan.run(&mut other, [input.bind(&x)], [appended.bind(&mut b)]),
+        Err(error)
+    );
+    drop(c);
+    b.clear();
+    assert_eq!(
+        expert.run_into(&mut ws, slot.bind_io(&source)?, &mut untouched),
+        Err(error)
+    );
+    assert_eq!(untouched.read()?, &[99., 99.]);
+    plan.run(&mut ws, [input.bind(&x)], [appended.bind(&mut b)])?;
+    assert_eq!(b.read()?, &[3., 4.]);
+    Ok(())
+}
+
+#[test]
+fn empty_materializations_report_failed_submissions_before_resizing() -> Result<()> {
+    use crate::{Device, Input, Layout, Outputs, Tensor};
+    let d = Device::Metal;
+    let mut ws = d.workspace()?;
+    let input = Input::<1>::new([1])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&input) * 2.));
+    let plan = outputs.prepare(&mut ws)?;
+    let mut x = input.reserve(d)?;
+    x.fill(1, |_| 1.)?;
+    let mut y = dst.reserve(d)?;
+    let source = d.reserve_io(1)?;
+    let mut out = d.reserve_io(1)?;
+    let mut other = d.workspace()?;
+    let empty = d.prepare_copy(Layout::contiguous([0])?)?;
+    let rows = d.prepare_copy(Layout::contiguous([1])?)?;
+    let no_columns = d.prepare_copy(Layout::strided(1, [1, 0], [1, 1], 0)?)?;
+    for active_rows in [false, true] {
+        for (read_first, replace_failed, foreign) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            out.fill(1, |_| 99f32)?;
+            plan.run(&mut ws, [input.bind(&x)], [dst.bind(&mut y)])?;
+            let crate::storage::Queue::Metal(ref queue) = ws.0 else {
+                unreachable!()
+            };
+            let error = {
+                let mut pending = queue.2.lock().unwrap();
+                pending.fail_at = Some(0);
+                Error::Submission(pending.origins[0])
+            };
+            if read_first {
+                assert_eq!(y.read(), Err(error));
+            }
+            let copy = |ws: &mut _, out: &mut _| {
+                if active_rows {
+                    rows.run_active_rows_into(ws, &source, out)
+                } else {
+                    empty.run_into(ws, &source, out)
+                }
+            };
+            if foreign {
+                copy(&mut other, &mut y)?;
+                assert_eq!(y.read()?, &[]);
+                assert_eq!(copy(&mut ws, &mut out), Err(error));
+                assert_eq!(out.read()?, &[99.]);
+            } else {
+                let target = if replace_failed { &mut y } else { &mut out };
+                assert_eq!(copy(&mut ws, target), Err(error));
+                if replace_failed {
+                    assert_eq!(target.read(), Err(error));
+                } else {
+                    assert_eq!(target.read()?, &[99.]);
+                }
+                copy(&mut ws, target)?;
+                assert!(target.read()?.is_empty());
+            }
+        }
+        out.fill(1, |_| 99.)?;
+        plan.run(&mut ws, [input.bind(&x)], [dst.bind(&mut y)])?;
+        let crate::storage::Queue::Metal(ref queue) = ws.0 else {
+            unreachable!()
+        };
+        let error = {
+            let mut pending = queue.2.lock().unwrap();
+            pending.fail_at = Some(0);
+            Error::Submission(pending.origins[0])
+        };
+        let result = if active_rows {
+            no_columns.run_active_rows_into(&mut other, &y, &mut out)
+        } else {
+            no_columns.run_into(&mut other, &y, &mut out)
+        };
+        assert_eq!(result, Err(error));
+        assert_eq!(out.read()?, &[99.]);
+        assert_eq!(rows.run_into(&mut ws, &x, &mut out), Err(error));
+        assert_eq!(out.read()?, &[99.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let d = Device::Metal;
+    let slot = Input::<1>::new([2])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&slot) * 2.));
+    let mut a = d.workspace()?;
+    let plan = outputs.prepare(&mut a)?;
+    let mut b = d.workspace()?;
+    plan.reserve_workspace(&mut b)?;
+    let mut x = slot.reserve(d)?;
+    let mut y = dst.reserve(d)?;
+    let mut z = dst.reserve(d)?;
+    x.fill(2, |i| (i + 2) as f32)?;
+    plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut y)])?;
+    std::thread::scope(|s| {
+        let (b, y, z, plan, slot, dst) = (&mut b, &mut y, &mut z, &plan, &slot, &dst);
+        s.spawn(move || plan.run(b, [slot.bind(y)], [dst.bind(z)]))
+            .join()
+            .unwrap()
+    })?;
+    y.fill(2, |_| -1.)?;
+    assert_eq!(z.read()?, &[8., 12.]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ws = a;
+        plan.run(&mut ws, [slot.bind(&y)], [dst.bind(&mut z)])
+            .unwrap();
+        panic!("after submit");
+    }));
+    assert!(result.is_err());
+    assert_eq!(z.read()?, &[-2., -2.]);
+    Ok(())
+}
+
+#[test]
+fn sixty_fifth_submission_drains_and_dropping_its_input_fences_it() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let mut ws = Device::Metal.workspace()?;
+    let input = Input::<1>::new([2])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&input) * 2.));
+    let plan = outputs.prepare(&mut ws)?;
+    let mut x = input.reserve(Device::Metal)?;
+    let mut y = dst.reserve(Device::Metal)?;
+    x.fill(2, |i| i as f32 + 1.)?;
+    let crate::storage::Queue::Metal(ref workspace) = ws.0 else {
+        unreachable!()
+    };
+    let queue = workspace.2.clone();
+    for _ in 0..WINDOW + 1 {
+        plan.run(&mut ws, [input.bind(&x)], [dst.bind(&mut y)])?;
+    }
+    assert_eq!(queue.lock().unwrap().completed, WINDOW as u64);
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = queue.lock().unwrap();
+        panic!("poison queue before drop");
+    });
+    drop(x);
+    assert_eq!(
+        queue.lock().unwrap_or_else(|p| p.into_inner()).completed,
+        WINDOW as u64 + 1
+    );
+    assert_eq!(y.read()?, &[2., 4.]);
+    Ok(())
+}

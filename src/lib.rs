@@ -66,6 +66,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// A device API operation failed.
     Device(&'static str),
+    /// A submitted operation on this workspace failed.
+    Submission(u64),
     /// The caller supplied invalid input or used the API incorrectly.
     Invalid(&'static str),
 }
@@ -98,6 +100,7 @@ impl fmt::Display for Error {
             Self::Unsupported(message) | Self::Device(message) | Self::Invalid(message) => {
                 f.write_str(message)
             }
+            Self::Submission(sequence) => write!(f, "Metal submission {sequence} failed"),
         }
     }
 }
@@ -742,8 +745,12 @@ impl ProjectionPlan {
                 capacity?;
                 let z = n * *hidden2;
                 let scratch = ws.1.metal_handles(&[z, z / 2])?;
-                out.active = 0;
-                plan.run(queue, scratch, x, dst, n as u32)?;
+                if let Err(e) = plan.run(queue, scratch, x, dst, n as u32) {
+                    if !matches!(e, Error::Submission(_)) {
+                        out.active = 0;
+                    }
+                    return Err(e);
+                }
             }
             #[cfg(tensil_metal)]
             (
@@ -759,8 +766,12 @@ impl ProjectionPlan {
                     _ => return Err(Error::Invalid("device mismatch")),
                 };
                 capacity?;
-                out.active = 0;
-                plan.run(ws, x, r, dst, n as u32)?;
+                if let Err(e) = plan.run(ws, x, r, dst, n as u32) {
+                    if !matches!(e, Error::Submission(_)) {
+                        out.active = 0;
+                    }
+                    return Err(e);
+                }
             }
             #[cfg(tensil_cuda)]
             (

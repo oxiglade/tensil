@@ -99,6 +99,11 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
 
     /// Discard the active prefix without moving or freeing storage.
     pub fn clear(&mut self) {
+        #[cfg(tensil_metal)]
+        if let Memory::Metal(b) = &self.memory {
+            let _ = b.usage.host(false);
+            b.usage.reset();
+        }
         self.active = 0;
         self.invalidated = false;
     }
@@ -151,7 +156,11 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         match &mut self.memory {
             Memory::Scalar(storage) => copy(storage)?,
             #[cfg(tensil_metal)]
-            Memory::Metal(buffer) => copy(buffer.as_mut_slice())?,
+            Memory::Metal(buffer) => {
+                buffer.usage.host(self.active != 0)?;
+                copy(buffer.as_mut_slice())?;
+                buffer.usage.reset();
+            }
             #[cfg(tensil_cuda)]
             Memory::Cuda {
                 allocation,
@@ -238,6 +247,11 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         }
         self.active = 0;
         self.invalidated = true;
+        #[cfg(tensil_metal)]
+        if let Memory::Metal(b) = &self.memory {
+            b.usage.host(false)?;
+            b.usage.reset();
+        }
         write(&mut self.host_mut()[..len])?;
         self.axes = axes;
         self.active = len;
@@ -245,6 +259,7 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         Ok(())
     }
 
+    // The caller has fenced all device users before taking this host slice.
     pub(super) fn host_mut(&mut self) -> &mut [T] {
         match &mut self.memory {
             Memory::Scalar(s) => s,
@@ -260,6 +275,7 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         }
     }
 
+    // The caller has checked completion before borrowing a synchronous result.
     pub(super) fn host(&self) -> &[T] {
         match &self.memory {
             Memory::Scalar(s) => s,
@@ -273,6 +289,10 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
     /// Borrow completed values. Shared storage is borrowed in place; a discrete
     /// backend stages the active prefix only on its first read after a run.
     pub fn read(&mut self) -> Result<&[T]> {
+        #[cfg(tensil_metal)]
+        if let Memory::Metal(b) = &self.memory {
+            b.usage.host(true)?;
+        }
         #[cfg(tensil_cuda)]
         if let Memory::Cuda {
             allocation,
@@ -602,7 +622,9 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
     }
 
     /// Finish the device work before releasing either borrow. No host read is implied.
-    /// Validation errors preserve the destination; a failed dispatch leaves it empty.
+    /// Validation errors and errors from earlier submissions leave the destination unchanged.
+    /// If the copy dispatch itself fails, the destination has no active elements. On Metal,
+    /// a successful copy replaces even an invalidated destination, including with an empty prefix.
     ///
     /// ```compile_fail,E0499
     /// # use tensil::{IoBuffer, Materialize, Workspace};
@@ -683,10 +705,15 @@ impl<const R: usize, T: Element, U: Element> Materialize<R, T, U> {
             }
             #[cfg(tensil_metal)]
             (Kernel::Metal(plan), Queue::Metal(ws), Memory::Metal(x), Memory::Metal(out)) => {
+                ws.drain()?;
+                x.usage.host(true)?;
+                out.usage.host(false)?;
                 if let Some(plan) = plan.as_ref().filter(|_| n != 0) {
                     dst.active = 0;
                     plan.run(ws, x, out, n as u32)?;
                 }
+                out.usage.reset();
+                dst.invalidated = false;
             }
             #[cfg(tensil_cuda)]
             (

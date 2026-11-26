@@ -23,7 +23,9 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
 
-A prepared plan is immutable and shareable. `run` borrows a workspace exclusively and returns after computation completes. Host accessors never wait for unfinished computation. On a discrete device the first `read` or `view` can still block on a download, and `write_rows` can synchronize an upload. The number of runs counts caller-visible computation waits, not internal command buffers.
+A prepared plan is immutable and shareable. `PreparedRows::run` validates the bindings and submits work. Success does not guarantee that the device has finished. Tensil orders dependent work and waits before it exposes or overwrites host data. Calls that return host views or model logits return completed values. A shape describes the submitted extent, not proof that its contents are valid. On a discrete device the first `read` or `view` can block on a download, and `write_rows` can synchronize an upload.
+
+On Metal, the first access that needs pending work to finish drains the workspace's pending submissions (up to 64) and checks them in order. A failure invalidates outputs written by that submission and by later submissions in the batch. Reading an invalidated output returns `Error::Submission(id)`. The ID is an opaque process-local token; the Metal log records the same ID with the device error. The workspace reports the failure once on its next run even if a buffer access already reported it.
 
 `let (prefix, dest) = rows.append_rows(keys, &mut outputs)?;` appends FP32 rows of fixed width to a caller-owned buffer. `keys` describes the row count **after** the append. Use `prefix` later in the expression and pass `dest.bind(&mut cache)` to `run`. Registering the destination here makes the write part of the plan even if nothing reads `prefix`.
 
@@ -64,6 +66,8 @@ assert_eq!(output.read()?, &[0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]);
 ```
 
 A completed output can be another plan’s input without a `read()`. On Metal the host borrows the same shared bytes. On discrete CUDA the first host read of a device-written output uses staging reserved with that I/O buffer. Calling `fill` replaces the active prefix and does not fetch the previous contents.
+
+On Metal, a materialization checks its workspace and source even if the layout has zero elements. If either reports an earlier submission failure, the copy leaves the destination unchanged. If the copy's own dispatch fails, the destination has no active elements. On a healthy device, `clear()`, a successful refill, or a successful full copy makes an invalidated output usable again. An empty copy also replaces the output, without dispatching a kernel.
 
 Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
 

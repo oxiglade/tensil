@@ -1585,11 +1585,27 @@ static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, c
 
 #include "prefill.inc"
 
+extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *origins, size_t count) {
+    @autoreleasepool {
+        [(__bridge id<MTLCommandBuffer>)commands[count-1] waitUntilCompleted];
+        size_t first = count;
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)commands[i];
+            if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted && first == count) {
+                first = i;
+                NSLog(@"Metal submission %llu failed: %@", origins[i], cb.error);
+            }
+        }
+        return first;
+    }
+}
+
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, const GateUp *gateUp) {
+                                       void *prefillPipeline, const GateUp *gateUp, void **submitted) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1663,7 +1679,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             }
             if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (submitted) { *submitted = (__bridge_retained void *)cb; return true; }
+        [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
         return true;
     }
