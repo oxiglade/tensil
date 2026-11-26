@@ -248,6 +248,8 @@ kernel void project_tile(device const float4 *x [[buffer(0)]],
 }
 )";
 
+#include "mlp_geometry.inc"
+
 struct ResidualPlan {
     id<MTLComputePipelineState> project;
     id<MTLComputePipelineState> vec;
@@ -259,6 +261,7 @@ struct ResidualPlan {
     id<MTLComputePipelineState> expansion;
     id<MTLComputePipelineState> singleDown;
     size_t weightOffset;
+    id<MTLComputePipelineState> mlpP512;
 };
 
 static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
@@ -557,7 +560,35 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
             if (singleDown.threadExecutionWidth != 32 || singleDown.maxTotalThreadsPerThreadgroup < 32) singleDown = nil;
             if (singleDown) count(1);
         }
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset};
+        id<MTLComputePipelineState> mlpP512 = nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0, *)) {
+            if (bf16 && !fused && !scales && !nvTable && !bits && tile && ((minRows <= 32 && maxRows >= 32) || (minRows <= 512 && maxRows >= 512)) &&
+                ((inputs == 1536 && width == 8960) || (inputs == 8960 && width == 1536)) &&
+                apple7 && [device.name isEqualToString:@"Apple M1 Max"] &&
+                [device.architecture.name isEqualToString:@"applegpu_g13s"]) {
+                static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+                    NSError *error = nil;
+                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShaderGeometry] options:options error:&error];
+                    auto fn = [library newFunctionWithName:@"mlp_k64"];
+                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (!candidate) {
+                        NSLog(@"mlp_k64 unavailable: %@", error.localizedDescription ?: @"missing function or pipeline");
+                        return nil;
+                    }
+                    if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 128) {
+                        NSLog(@"mlp_k64 unavailable: execution width %lu, maximum threads %lu",
+                              (unsigned long)candidate.threadExecutionWidth, (unsigned long)candidate.maxTotalThreadsPerThreadgroup);
+                        return nil;
+                    }
+                    count(1);
+                    return candidate;
+                }();
+                mlpP512 = pipeline;
+            }
+        }
+#endif
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512};
     }
 }
 
@@ -575,7 +606,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
          projectionRows(plan->groups,plan->width,n,n)) &&
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
-    [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512;
+    expansion = expansion && !mlpP512;
+    [enc setComputePipelineState:down ? plan->singleDown : expansion ? plan->expansion : mlpP512 ? plan->mlpP512 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -589,6 +622,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         [enc dispatchThreadgroups:MTLSizeMake(plan->width,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else if (expansion) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    } else if (mlpP512) {
+        [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
         [enc dispatchThreadgroups:MTLSizeMake(width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
