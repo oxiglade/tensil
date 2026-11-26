@@ -1572,7 +1572,8 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         if (@available(macOS 14.0, *)) {
             auto device = pipeline.device;
             if (kind == 0 && width == 1536 && groupWidth == width && [device supportsFamily:MTLGPUFamilyApple7] &&
-                [device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) {
+                (([device.name isEqualToString:@"Apple M5 Max"] && [device.architecture.name isEqualToString:@"applegpu_g17s"]) ||
+                 ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]))) {
                 static id<MTLComputePipelineState> p = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto options = rowMathOptions();
