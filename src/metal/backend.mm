@@ -568,10 +568,19 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
                 apple7 && [device.name isEqualToString:@"Apple M1 Max"] &&
                 [device.architecture.name isEqualToString:@"applegpu_g13s"]) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
-                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShaderGeometry] options:options error:nil];
+                    NSError *error = nil;
+                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShaderGeometry] options:options error:&error];
                     auto fn = [library newFunctionWithName:@"mlp_k64"];
-                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 128) return nil;
+                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (!candidate) {
+                        NSLog(@"mlp_k64 unavailable: %@", error.localizedDescription ?: @"missing function or pipeline");
+                        return nil;
+                    }
+                    if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 128) {
+                        NSLog(@"mlp_k64 unavailable: execution width %lu, maximum threads %lu",
+                              (unsigned long)candidate.threadExecutionWidth, (unsigned long)candidate.maxTotalThreadsPerThreadgroup);
+                        return nil;
+                    }
                     count(1);
                     return candidate;
                 }();
