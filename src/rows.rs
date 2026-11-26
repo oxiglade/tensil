@@ -800,7 +800,7 @@ enum Batch {
 enum BoundMemory<'a> {
     Scalar(&'a [u8]),
     #[cfg(tensil_metal)]
-    Metal(std::ptr::NonNull<std::ffi::c_void>),
+    Metal(crate::metal::Binding<'a>),
     #[cfg(tensil_cuda)]
     Cuda(&'a dyn CudaArg),
 }
@@ -836,7 +836,7 @@ impl Input {
         let memory = match &data.memory {
             Memory::Scalar(x) => BoundMemory::Scalar(bytes(&x[..data.active])),
             #[cfg(tensil_metal)]
-            Memory::Metal(x) => BoundMemory::Metal(x.handle()),
+            Memory::Metal(x) => BoundMemory::Metal(x.binding()),
             #[cfg(tensil_cuda)]
             Memory::Cuda { .. } => BoundMemory::Cuda(data),
         };
@@ -906,6 +906,7 @@ impl PreparedRows {
             (Batch::Scalar(..), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
             (Batch::Metal(_), Queue::Metal(queue)) => {
+                queue.reserve_outputs(self.outputs.len())?;
                 if self.checked_index {
                     queue.reserve_index_error()?;
                 }
@@ -950,7 +951,7 @@ impl<T: Element, I: Element> RowPlan<T, I> {
         args: [RowBinding<'_>; N],
         out: &mut IoBuffer<1, T>,
     ) -> Result<()> {
-        self.0.execute(ws, args, [out.into()])
+        self.0.execute(ws, args, [out.into()], false)
     }
 }
 
@@ -963,7 +964,7 @@ impl PreparedRows {
         args: [RowBinding<'_>; N],
         outputs: [RowDestination<'_>; O],
     ) -> Result<()> {
-        self.run(ws, args, outputs)
+        self.run_outputs(ws, args, outputs, false)
     }
 
     pub fn run<const N: usize, const O: usize>(
@@ -972,6 +973,21 @@ impl PreparedRows {
         args: [RowBinding<'_>; N],
         outputs: [RowDestination<'_>; O],
     ) -> Result<()> {
+        self.run_outputs(ws, args, outputs, true)
+    }
+
+    fn run_outputs<const N: usize, const O: usize>(
+        &self,
+        ws: &mut Workspace,
+        args: [RowBinding<'_>; N],
+        outputs: [RowDestination<'_>; O],
+        submit: bool,
+    ) -> Result<()> {
+        #[cfg(tensil_metal)]
+        let guard = match &ws.0 {
+            Queue::Metal(q) => Some(q.run_guard()?),
+            _ => None,
+        };
         if O != self.outputs.len() {
             return Err(Error::Invalid("wrong row output count"));
         }
@@ -981,7 +997,12 @@ impl PreparedRows {
                 return Err(Error::Invalid("invalid row output binding"));
             }
         }
-        self.execute(ws, args, slots.map(Option::unwrap))
+        self.execute(ws, args, slots.map(Option::unwrap), submit)?;
+        #[cfg(tensil_metal)]
+        if let Some(guard) = guard {
+            guard.complete();
+        }
+        Ok(())
     }
 }
 
@@ -996,7 +1017,7 @@ struct Output<'a> {
 enum OutputMemory<'a> {
     Scalar(&'a mut [u8]),
     #[cfg(tensil_metal)]
-    Metal(std::ptr::NonNull<std::ffi::c_void>),
+    Metal(crate::metal::Binding<'a>),
     #[cfg(tensil_cuda)]
     Cuda(
         &'a mut crate::cuda::Allocation,
@@ -1010,7 +1031,7 @@ impl<'a, T: Element, const R: usize> From<&'a mut IoBuffer<R, T>> for Output<'a>
         let memory = match &mut out.memory {
             Memory::Scalar(y) => OutputMemory::Scalar(bytes_mut(y)),
             #[cfg(tensil_metal)]
-            Memory::Metal(y) => OutputMemory::Metal(y.handle()),
+            Memory::Metal(y) => OutputMemory::Metal(y.binding()),
             #[cfg(tensil_cuda)]
             Memory::Cuda {
                 allocation,
@@ -1034,6 +1055,7 @@ impl PreparedRows {
         ws: &mut Workspace,
         mut args: [RowBinding<'_>; N],
         mut outputs: [Output<'_>; O],
+        _submit: bool,
     ) -> Result<()> {
         if N != self.inputs.len() {
             return Err(Error::Invalid("wrong row input count"));
@@ -1284,20 +1306,29 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             (Batch::Metal(batch), Queue::Metal(queue)) => {
                 let scratch = ws.1.metal_handles(&self.scratch)?;
-                let parts = queue.batch_parts(self.checked_index)?;
                 let args = args.map(|a| match a.memory {
                     BoundMemory::Metal(x) => x,
                     _ => unreachable!(),
                 });
                 let dests = outputs.each_mut().map(|out| {
-                    *out.active = 0;
                     let OutputMemory::Metal(y) = out.memory else {
                         unreachable!()
                     };
                     y
                 });
-                // Preparation checked every stage at max_rows; scratch and I/O stay borrowed through completion.
-                unsafe { batch.run(parts, &dests, scratch, sizes, &args) }
+                let appends = std::array::from_fn(|i| self.appends.iter().any(|a| a.1 == i));
+                unsafe {
+                    batch.run(
+                        queue,
+                        self.checked_index,
+                        _submit,
+                        &dests,
+                        appends,
+                        scratch,
+                        sizes,
+                        &args,
+                    )
+                }
             }
             #[cfg(tensil_cuda)]
             (Batch::Cuda(batch), Queue::Cuda(queue)) => {
@@ -1344,7 +1375,11 @@ impl PreparedRows {
             }
         };
         if let Err(error) = result {
+            if matches!(error, Error::Submission(_)) {
+                return Err(error);
+            }
             for out in &mut outputs {
+                *out.active = 0;
                 *out.invalidated = true;
             }
             // A checked index failure is reported after the backend drained; only append tails were written.
