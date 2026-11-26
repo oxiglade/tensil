@@ -70,11 +70,13 @@ unsafe extern "C" {
         prefill: *const Prefill,
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
+        decode_attention: *mut c_void,
         gate_up: *const GateUp,
         submitted: *mut *mut c_void,
     ) -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
+    fn tensil_metal_decode_attention() -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
@@ -724,6 +726,7 @@ pub(super) struct Batch {
     _constants: Vec<Buffer<u8>>,
     prefill: Vec<Prefill>,
     prefill_pipeline: Option<NonNull<c_void>>,
+    decode_attention: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
 }
 
@@ -743,6 +746,11 @@ impl Batch {
             None
         } else {
             NonNull::new(unsafe { tensil_metal_prefill_pipeline() })
+        };
+        let decode_attention = if prefill.iter().any(|p| p.heads == 2 && p.groups == 6) {
+            NonNull::new(unsafe { tensil_metal_decode_attention() })
+        } else {
+            None
         };
         let constants = data
             .map(|bytes| {
@@ -786,6 +794,7 @@ impl Batch {
             _constants: constants,
             prefill,
             prefill_pipeline,
+            decode_attention,
             gate_up,
         })
     }
@@ -850,6 +859,8 @@ impl Batch {
                 self.prefill.as_ptr(),
                 self.prefill.len(),
                 self.prefill_pipeline
+                    .map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.gate_up
                     .as_ref()
