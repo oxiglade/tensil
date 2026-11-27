@@ -29,3 +29,36 @@ kernel void mlp_k64(device const float *x [[buffer(0)]], device const Dense4 *w 
     else mlp_tile<64>(x,w,y,d,g,tid,sg,ws);
 }
 )";
+
+static NSString *const expand16Shader = @R"(
+#include <metal_simdgroup_matrix>
+kernel void expand16(device const float *x [[buffer(0)]], device const Dense4 *w [[buffer(2)]],
+                    device float *y [[buffer(3)]], constant uint4 &d [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+        threadgroup float4 ws[64*5];
+        threadgroup float4 xs[64*5];
+        uint lane=tid%32, r=((lane>>2)&4)+((lane>>1)&3), p=((lane>>2)&2)*2+(lane&1)*2;
+        uint row=g.y*64, col=g.x*64, tm=(sg/2)*8, tn=(sg%2)*8;
+        simdgroup_float8x8 sums[4][4];
+#define EACH(X) X(0,0) X(0,1) X(0,2) X(0,3) X(1,3) X(1,2) X(1,1) X(1,0) X(2,0) X(2,1) X(2,2) X(2,3) X(3,3) X(3,2) X(3,1) X(3,0)
+#define INIT(i,j) sums[i][j]=simdgroup_float8x8(0.f);
+        EACH(INIT)
+        for(uint k=0;k<d.y;k+=16){
+            for(uint t=tid;t<256;t+=128){
+                xs[(t/4)*5+t%4]=reinterpret_cast<device const float4 *>(x)[(row+t/4)*(d.y/4)+k/4+t%4];
+                ws[(t/4)*5+t%4]=widen(w[(col+t/4)*(d.y/4)+k/4+t%4]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for(uint z=0;z<16;z+=8){
+                simdgroup_float8x8 a[4],b[4];
+#define LOAD(i) simdgroup_load(a[i],reinterpret_cast<threadgroup float *>(xs)+(tm+16*i)*20+z,20); b[i].thread_elements()[0]=reinterpret_cast<threadgroup float *>(ws)[(tn+16*i+p)*20+z+r]; b[i].thread_elements()[1]=reinterpret_cast<threadgroup float *>(ws)[(tn+16*i+p+1)*20+z+r];
+                LOAD(0) LOAD(1) LOAD(2) LOAD(3)
+#define MMA(i,j) simdgroup_multiply_accumulate(sums[i][j],a[i],b[j],sums[i][j]);
+                EACH(MMA)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#define STORE(i,j) simdgroup_store(sums[i][j],y+(row+tm+16*i)*d.z+col+tn+16*j,d.z);
+        EACH(STORE)
+}
+)";

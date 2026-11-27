@@ -230,3 +230,64 @@ fn appended_grouped_decode_matches_requested_probabilities() -> Result<(), tensi
     assert_eq!(run(false)?, run(true)?);
     Ok(())
 }
+
+#[test]
+fn masked_values_across_four_key_groups() -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let q = Input::new((24, 1536))?;
+    let k = Input::new((24, 256))?;
+    let v = Input::new((24, 256))?;
+    let mut outputs = Outputs::new();
+    let (kc, ko) = Tensor::input(&k).append_rows(24.into(), &mut outputs)?;
+    let (vc, vo) = Tensor::input(&v).append_rows(24.into(), &mut outputs)?;
+    let qt = (&Tensor::input(&q) * 1.)
+        .reshape((24, 2, 6, 128))?
+        .permute([1, 2, 0, 3])?;
+    let kt = kc.reshape((24, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+    let vt = vc.reshape((24, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+    let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+    let y = outputs.request(&p.matmul(&vt)?.permute([2, 0, 1, 3])?.reshape((24, 1536))?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+    let (mut kb_out, mut vb_out, mut out) =
+        (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+    qb.fill([24, 1536], |_| 0.)?;
+    kb.fill([24, 256], |_| 0.)?;
+    let fault = |col: usize| match col % 4 {
+        0 => f32::INFINITY,
+        1 => f32::NEG_INFINITY,
+        2 => f32::NAN,
+        _ => 1.,
+    };
+    vb.fill([24, 256], |i| {
+        let (key, col) = (i / 256, i % 256);
+        let last = col / 4 % 24;
+        if key == last || key == last / 2 || key + 1 == last {
+            fault(col)
+        } else {
+            1.
+        }
+    })?;
+    plan.run(
+        &mut ws,
+        [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+        [ko.bind(&mut kb_out), vo.bind(&mut vb_out), y.bind(&mut out)],
+    )?;
+    let values = out.read()?;
+    assert_eq!(values.len(), 24 * 1536);
+    for (i, &value) in values.iter().enumerate() {
+        let row = i / 1536;
+        let col = (i % 1536 / 768) * 128 + i % 128;
+        let last = col / 4 % 24;
+        let f = fault(col);
+        if f.is_finite() {
+            assert!((value - 1.).abs() < 1e-5);
+        } else if row < last || f.is_nan() {
+            assert!(value.is_nan(), "{row} {col}: {value}");
+        } else {
+            assert_eq!(value, f, "{row} {col}");
+        }
+    }
+    Ok(())
+}
