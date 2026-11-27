@@ -159,6 +159,60 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(tensil_metal)]
+#[test]
+fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+
+    const H: usize = 1536;
+    const M: usize = 8960;
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let slot = Input::new((Dim::dynamic(1..=512)?, H))?;
+    let x = Tensor::input(&slot);
+    let weights = |offset: usize| {
+        let mut data = vec![0; M * H];
+        for (c, row) in data.chunks_exact_mut(H).enumerate() {
+            row[(c + offset) % H] = (((1 + c / H) as f32).to_bits() >> 16) as u16;
+        }
+        Linear::dense_bf16([M, H], data)
+    };
+    let gate = x.project(&weights(0)?)?;
+    let up = x.project(&weights(37)?)?;
+    let product = (&gate.silu() * &up)?;
+    let sample = |i: usize| ((i * 13 % 8191) as f32 - 4095.) / 4096.;
+    let mut input = slot.reserve(device)?;
+    input.fill([512, H], sample)?;
+
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&product);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut fused = y.reserve(device)?;
+    plan.run(&mut ws, [slot.bind(&input)], [y.bind(&mut fused)])?;
+
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&product);
+    let g = outputs.request(&gate);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut split, mut raw) = (y.reserve(device)?, g.reserve(device)?);
+    plan.run(
+        &mut ws,
+        [slot.bind(&input)],
+        [y.bind(&mut split), g.bind(&mut raw)],
+    )?;
+    let (fused, split, raw) = (fused.read()?, split.read()?, raw.read()?);
+    assert_eq!(
+        (fused.len(), split.len(), raw.len()),
+        (512 * M, 512 * M, 512 * M)
+    );
+    for i in 0..512 * M {
+        let c = i % M;
+        assert_eq!(raw[i], sample(i / M * H + c % H) * (1 + c / H) as f32);
+        assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
+    }
+    Ok(())
+}
+
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[global_allocator]
@@ -752,6 +806,37 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
 #[test]
 fn dense_bf16_contraction_replays_live_rows() -> Result<(), Error> {
     check_bf16_live_rows(8960, 1536, 3, &[32, 33, 512, 1])
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn dense_bf16_expansion_replays_512_rows() -> Result<(), Error> {
+    const INPUTS: usize = 1536;
+    const OUTPUTS: usize = 8960;
+    let mut weights = vec![0; OUTPUTS * INPUTS];
+    for (c, row) in weights.chunks_exact_mut(INPUTS).enumerate() {
+        row[c % (INPUTS - 1)] = 0x3f80;
+        row[INPUTS - 1] = (((c / (INPUTS - 1)) as f32).to_bits() >> 16) as u16;
+    }
+    let layer = Linear::dense_bf16([OUTPUTS, INPUTS], weights)?;
+    let x = layer.input(1..=512);
+    let mut plan = Device::Metal.prepare(&layer.forward(&x))?;
+    let mut input = Device::Metal.buffer_for(&x)?;
+    let mut output = plan.output_buffer()?;
+    let rows = input.fill_rows(..512, |r, row| {
+        for (k, v) in row.iter_mut().enumerate() {
+            *v = (r * OUTPUTS + k + 1) as f32;
+        }
+        row[INPUTS - 1] = (INPUTS - 1) as f32;
+    })?;
+    let before = ALLOCS.get();
+    let y = plan.run_into(x.bind(&rows), &mut output)?;
+    assert_eq!(ALLOCS.get(), before);
+    assert_eq!(y.as_flat().len(), 512 * OUTPUTS);
+    for (i, &v) in y.as_flat().iter().enumerate() {
+        assert_eq!(v, (i + 1) as f32, "output {i}");
+    }
+    Ok(())
 }
 
 #[cfg(tensil_metal)]

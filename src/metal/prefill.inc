@@ -72,7 +72,17 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
     threadgroup_barrier(mem_flags::mem_device);
     uint d=sg*32+lane;
     uint latestPlusOne=0;
+#ifdef TENSIL_SCAN_FOUR
+    uint lower=min(s.keys,s.causalOffset+row+1), t=s.keys;
+    for (; t-lower>=4; t-=4) {
+        bool4 finite=isfinite(float4(v[size_t(t-1)*s.v.row+d],v[size_t(t-2)*s.v.row+d],
+                                     v[size_t(t-3)*s.v.row+d],v[size_t(t-4)*s.v.row+d]));
+        if (!all(finite)) { latestPlusOne=!finite.x?t:!finite.y?t-1:!finite.z?t-2:t-3; break; }
+    }
+    for (; !latestPlusOne && t>lower; --t) {
+#else
     for (uint t=s.keys; t>min(s.keys,s.causalOffset+row+1); --t) {
+#endif
         if (!isfinite(v[size_t(t-1)*s.v.row+d])) { latestPlusOne=t; break; }
     }
     for (uint r=0; r<8; ++r) {
@@ -93,6 +103,13 @@ extern "C" void *tensil_metal_prefill_pipeline() {
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
             else options.fastMathEnabled = NO;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+            if (@available(macOS 14.0, *)) {
+                if (([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) ||
+                    ([device.name isEqualToString:@"Apple M5 Max"] && [device.architecture.name isEqualToString:@"applegpu_g17s"]))
+                    options.preprocessorMacros = @{@"TENSIL_SCAN_FOUR": @1};
+            }
+#endif
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:prefillSource options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];

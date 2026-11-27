@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 
@@ -264,7 +265,11 @@ struct ResidualPlan {
     size_t weightOffset;
     id<MTLComputePipelineState> mlpP512;
     id<MTLComputePipelineState> decode;
+    id<MTLComputePipelineState> expand16;
+    id<MTLComputePipelineState> gateUpPrefill;
 };
+
+static id<MTLComputePipelineState> rowPipeline(unsigned kind);
 
 static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
     if (inputs != 1536) return false;
@@ -323,6 +328,41 @@ static void count(unsigned) {}
 static id<MTLDevice> sharedDevice() {
     static id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     return device.hasUnifiedMemory ? device : nil;
+}
+
+static bool checkExpand16Layout(id<MTLComputePipelineState> pipeline) {
+    // The fragment's two elements per lane have no portable row/column mapping.
+    struct Tile { float x[64][16]; uint16_t w[64][16]; float y[64][64]; };
+    auto buffer = [pipeline.device newBufferWithLength:sizeof(Tile) options:MTLResourceStorageModeShared];
+    if (!buffer) return false;
+    count(0);
+    auto tile = static_cast<Tile *>(buffer.contents);
+    std::memset(tile, 0, sizeof(Tile));
+    for (unsigned i = 0; i < 64; ++i) {
+        tile->x[i][i%16] = 1.f;
+        for (unsigned k = 0; k < 16; ++k) tile->w[i][k] = 0x3f80 + 16*i + k;
+    }
+    auto queue = [pipeline.device newCommandQueue];
+    auto cb = [queue commandBuffer];
+    if (!cb) return false;
+    count(2);
+    auto enc = [cb computeCommandEncoder];
+    if (!enc) return false;
+    count(3);
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:buffer offset:0 atIndex:0];
+    [enc setBuffer:buffer offset:offsetof(Tile, w) atIndex:2];
+    [enc setBuffer:buffer offset:offsetof(Tile, y) atIndex:3];
+    const unsigned dims[] = {64,16,64,0};
+    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    for (unsigned r = 0; r < 64; ++r) for (unsigned c = 0; c < 64; ++c) {
+        const uint32_t bits = (0x3f80u + 16*c + r%16) << 16;
+        if (std::memcmp(&tile->y[r][c], &bits, sizeof(bits))) return false;
+    }
+    return true;
 }
 
 extern "C" void *tensil_metal_buffer(size_t bytes, void **contents) {
@@ -564,6 +604,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         }
         id<MTLComputePipelineState> mlpP512 = nil;
         id<MTLComputePipelineState> decode = nil;
+        id<MTLComputePipelineState> expand16 = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             const bool maxBf16 = bf16 && !fused && !scales && !nvTable && !bits && tile && apple7 &&
@@ -609,9 +650,34 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
                 }();
                 mlpP512 = pipeline;
             }
+            if (mlpP512 && inputs == 1536 && width == 8960 && minRows <= 512 && maxRows >= 512) {
+                static id<MTLComputePipelineState> wide = [&]() -> id<MTLComputePipelineState> {
+                    NSError *error = nil;
+                    auto lib = [device newLibraryWithSource:[shader stringByAppendingString:expand16Shader] options:options error:&error];
+                    auto fn = [lib newFunctionWithName:@"expand16"];
+                    auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128 ||
+                        pso.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                        NSLog(@"expand16 unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    if (!checkExpand16Layout(pso)) {
+                        NSLog(@"expand16 unavailable: lane-layout probe failed");
+                        return nil;
+                    }
+                    return pso;
+                }();
+                expand16 = wide;
+            }
         }
 #endif
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode};
+        id<MTLComputePipelineState> gateUpPrefill = nil;
+        if (mlpP512 && width == 8960 && minRows <= 512 && maxRows >= 512) {
+            static auto pipeline = rowPipeline(13);
+            if (pipeline.maxTotalThreadsPerThreadgroup >= 256) gateUpPrefill = pipeline;
+        }
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill};
     }
 }
 
@@ -630,9 +696,10 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
     bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512;
+    bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
     bool decode = plan->decode && n == 1 && !partial && !r;
-    [enc setComputePipelineState:decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : mlpP512 ? plan->mlpP512 : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    [enc setComputePipelineState:decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -649,7 +716,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     } else if (expansion) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (mlpP512) {
-        [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake(plan->width/(wide ? 64 : 32),n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
         [enc dispatchThreadgroups:MTLSizeMake(width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
@@ -843,6 +910,12 @@ kernel void gate_up_direct(device const float *joined [[buffer(0)]], device floa
                            constant uint &width [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     float g = joined[i];
     dst[i] = multiply(gated(g,g), joined[width+i]);
+}
+
+kernel void gate_up_prefill(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                            device float *dst [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float g = gate[i];
+    dst[i] = multiply(gated(g,g), up[i]);
 }
 
 float power(float a, float b) {
@@ -1456,7 +1529,7 @@ static MTLCompileOptions *rowMathOptions() {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[13];
+    static id<MTLComputePipelineState> pipelines[14];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1468,7 +1541,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1754,6 +1827,24 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                                  mask.shape[0], mask.width, slots, stages[p.end].dst);
                 if (fused) {
                     i = p.end;
+                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    continue;
+                }
+            }
+            if (gateUp && i == gateUp->first && sizes[i].rows == 512) {
+                const Stage *s = stages+i;
+                auto gate = static_cast<const ResidualPlan *>(s[0].plan);
+                auto up = static_cast<const ResidualPlan *>(s[2].plan);
+                auto x = slots[s[0].src], g = slots[s[1].dst], u = slots[s[2].dst];
+                if (gate->gateUpPrefill && up->gateUpPrefill && g != x && g != u && u != x) {
+                    encodeProjection(enc, gate, x, nil, g, 512);
+                    encodeProjection(enc, up, x, nil, u, 512);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:gate->gateUpPrefill];
+                    [enc setBuffer:g offset:0 atIndex:0]; [enc setBuffer:u offset:0 atIndex:1];
+                    [enc setBuffer:slots[s[3].dst] offset:0 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(512*gate->width,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                    i += 3;
                     if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     continue;
                 }
