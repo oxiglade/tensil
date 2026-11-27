@@ -3,6 +3,73 @@
 use tensil::{Device, Dim, Input, Outputs, Tensor};
 
 #[test]
+fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let n = Dim::dynamic(1..=32)?;
+    let x = Input::new((n, 1))?;
+    let r = Input::new((n, 1, 64, 2, 2))?;
+    let weights: Vec<_> = (0..256).map(|i| (i % 11) as f32 - 4.).collect();
+    let bias: Vec<_> = (0..256).map(|i| (i % 13) as f32 - 3.).collect();
+    let p = Tensor::input(&x).project(&tensil::Linear::dense([256, 1], weights.clone())?)?;
+    let b = (&p + &Tensor::constant([256], &bias)?)?;
+    let pairs = b.reshape((n, 2, 2, 64, 1))?.permute([0, 1, 3, 2, 4])?;
+    let rotated = Tensor::input(&r)
+        .matmul(&pairs)?
+        .permute([0, 1, 3, 2, 4])?
+        .reshape((n, 256))?;
+    for observe_bias in [false, true] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let (_, cache) = rotated.append_rows(Dim::dynamic(1..=33)?, &mut outputs)?;
+        let observed = observe_bias.then(|| outputs.request(&b));
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut xb, mut rb, mut kb) = (
+            x.reserve(device)?,
+            r.reserve(device)?,
+            cache.reserve(device)?,
+        );
+        for (start, count) in [(0, 1), (1, 32)] {
+            xb.fill([count, 1], |i| (start + i + 1) as f32)?;
+            rb.fill([count, 1, 64, 2, 2], |i| [2., -3., 1., 4.][i % 4])?;
+            let args = [x.bind(&xb), r.bind(&rb)];
+            if let Some(observed) = &observed {
+                let mut data = observed.reserve(device)?;
+                plan.run(
+                    &mut ws,
+                    args,
+                    [cache.bind(&mut kb), observed.bind(&mut data)],
+                )?;
+                for (i, &actual) in data.read()?.iter().enumerate() {
+                    assert_eq!(
+                        actual,
+                        (start + i / 256 + 1) as f32 * weights[i % 256] + bias[i % 256]
+                    );
+                }
+            } else {
+                plan.run(&mut ws, args, [cache.bind(&mut kb)])?;
+            }
+        }
+        assert_eq!(kb.read()?.len(), 33 * 256);
+        for (i, &actual) in kb.read()?.iter().enumerate() {
+            let j = i % 256;
+            let col = j / 128 * 128 + j % 64;
+            let token = (i / 256 + 1) as f32;
+            let a = token * weights[col] + bias[col];
+            let b = token * weights[col + 64] + bias[col + 64];
+            assert_eq!(
+                actual,
+                if j % 128 < 64 {
+                    2. * a - 3. * b
+                } else {
+                    a + 4. * b
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn softmax_partition() -> Result<(), tensil::Error> {
     for device in [Device::Scalar, Device::Metal] {
         let mut ws = device.workspace()?;

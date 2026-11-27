@@ -71,9 +71,11 @@ unsafe extern "C" {
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
         decode_attention: *mut c_void,
+        post_qkv: *mut c_void,
         gate_up: *const GateUp,
         submitted: *mut *mut c_void,
     ) -> bool;
+    fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
@@ -727,6 +729,7 @@ pub(super) struct Batch {
     prefill: Vec<Prefill>,
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
+    post_qkv: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
 }
 
@@ -741,6 +744,7 @@ impl Batch {
         data: impl Iterator<Item = &'a [u8]>,
         prefill: Vec<Prefill>,
         gate_up: Option<GateUp>,
+        post_bias: Vec<(usize, u32)>,
     ) -> Result<Self> {
         let prefill_pipeline = if prefill.is_empty() {
             None
@@ -759,7 +763,7 @@ impl Batch {
                 Ok(buffer)
             })
             .collect::<Result<Vec<_>>>()?;
-        let descriptors = stages
+        let mut descriptors = stages
             .iter()
             .map(|(stage, src, dst)| {
                 let (plan, kind, param) = match stage {
@@ -786,7 +790,15 @@ impl Batch {
                     dst: *dst,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        let post_qkv = if post_bias.is_empty() {
+            None
+        } else {
+            NonNull::new(unsafe { tensil_metal_post_qkv_pipeline() })
+        };
+        for (first, skip) in post_bias {
+            descriptors[first].param = skip;
+        }
         Ok(Self {
             descriptors,
             _stages: stages,
@@ -795,6 +807,7 @@ impl Batch {
             prefill,
             prefill_pipeline,
             decode_attention,
+            post_qkv,
             gate_up,
         })
     }
@@ -862,6 +875,7 @@ impl Batch {
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.post_qkv.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),

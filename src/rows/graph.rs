@@ -77,6 +77,8 @@ pub(super) struct Schedule {
     #[cfg(tensil_metal)]
     pub prefill: Vec<crate::metal::Prefill>,
     #[cfg(tensil_metal)]
+    pub post_bias: Vec<(usize, u32)>,
+    #[cfg(tensil_metal)]
     pub gate_up: Option<(usize, usize)>,
     pub constants: Vec<Arc<dyn ConstantData>>,
     pub geometry: Vec<Extent<Arc<Geometry>>>,
@@ -294,9 +296,50 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut gate_up = None;
         #[cfg(tensil_metal)]
+        let mut post_bias = Vec::new();
+        #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
             use Source::Stage as S;
+            if cfg!(tensil_post_qkv) {
+                for i in 0..stages.len() {
+                    let (Stage::Point(add), [Some(S(producer)), Some(_), None], Some(_)) =
+                        stages[i]
+                    else {
+                        continue;
+                    };
+                    if !matches!(stages[producer].0, Stage::Project(_))
+                        || !matches!(add.op, Op::Binary(Binary::Add))
+                        || (add.b.row, add.b.col) != (0, 1)
+                        || roots.contains(&i)
+                        || last[i] != i + 1
+                    {
+                        continue;
+                    }
+                    let suffix = &stages[i + 1..];
+                    let skip = match suffix {
+                        [(Stage::Append(..), [Some(S(a)), None, None], _), ..] if *a == i => 1,
+                        [(Stage::Matmul(_), [Some(rotation), Some(S(a)), None], _), (Stage::View(4), [Some(S(b)), None, None], _), rest @ ..]
+                            if *a == i
+                                && *rotation != S(i)
+                                && *b == i + 1
+                                && !roots.contains(&(i + 1))
+                                && last[i + 1] == i + 2 =>
+                        {
+                            if matches!(rest.first(), Some((Stage::Append(..), [Some(S(c)), None,None], _)) if *c==i+2)
+                                && !roots.contains(&(i + 2))
+                                && last[i + 2] == i + 3
+                            {
+                                3
+                            } else {
+                                2
+                            }
+                        }
+                        _ => continue,
+                    };
+                    post_bias.push((i, skip));
+                }
+            }
             for (i, group) in stages.windows(4).enumerate() {
                 let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
                     group
@@ -434,6 +477,8 @@ impl Value {
             .collect();
         Ok(Schedule {
             steps,
+            #[cfg(tensil_metal)]
+            post_bias,
             #[cfg(tensil_metal)]
             prefill: prefill
                 .into_iter()
