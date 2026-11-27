@@ -299,13 +299,9 @@ impl Linear {
 
     fn project(&self, x: &[f32], y: &mut [f32]) {
         match self.0.as_ref() {
-            Weights::Dense { data, .. } => tensor::project_dense(data, x, y),
+            Weights::Dense { data, .. } => tensor::project_dense(data, x, y, |w| w),
             Weights::DenseBf16 { data, .. } => {
-                for (row, dst) in data.chunks_exact(x.len()).zip(y) {
-                    *dst = row.iter().zip(x).fold(0., |sum, (&w, &x)| {
-                        sum + f32::from_bits(u32::from(w) << 16) * x
-                    });
-                }
+                tensor::project_dense(data, x, y, |w| f32::from_bits(u32::from(w) << 16))
             }
             Weights::Mx(w) => w.project(x, y),
             Weights::Nv(w) => w.project(x, y),

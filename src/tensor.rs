@@ -809,7 +809,7 @@ impl<'a> TensorView<'a> {
                 .chunks_exact(inner)
                 .zip(active.chunks_exact_mut(cols))
             {
-                project_dense(weights, x, y);
+                project_dense(weights, x, y, |w| w);
             }
         } else {
             for (i, v) in active.iter_mut().enumerate() {
@@ -840,28 +840,32 @@ pub fn dot(a: &[f32], b: &[f32]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(Error::Invalid("dot lengths differ"));
     }
-    Ok(dot_equal(a, b))
+    Ok(a.iter().zip(b).fold(0., |s, (x, y)| s + x * y))
 }
 
-fn dot_equal(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).fold(0., |s, (x, y)| s + x * y)
-}
-
-pub(super) fn project_dense(weights: &[f32], input: &[f32], out: &mut [f32]) {
+pub(super) fn project_dense<T: Copy>(
+    weights: &[T],
+    input: &[f32],
+    out: &mut [f32],
+    widen: impl Fn(T) -> f32,
+) {
     let k = input.len();
     let mut blocks = weights.chunks_exact(8 * k);
     let (outputs, tail) = out.as_chunks_mut::<8>();
     for (block, y) in blocks.by_ref().zip(outputs) {
-        let rows: [&[f32]; 8] = std::array::from_fn(|r| &block[r * k..(r + 1) * k]);
+        let rows: [&[T]; 8] = std::array::from_fn(|r| &block[r * k..(r + 1) * k]);
         let mut sums = [0.; 8];
         for (i, &x) in input.iter().enumerate() {
             for r in 0..8 {
-                sums[r] += rows[r][i] * x;
+                sums[r] += widen(rows[r][i]) * x;
             }
         }
         *y = sums;
     }
     for (row, y) in blocks.remainder().chunks_exact(k).zip(tail) {
-        *y = dot_equal(row, input);
+        *y = row
+            .iter()
+            .zip(input)
+            .fold(0., |s, (&w, &x)| s + widen(w) * x);
     }
 }
