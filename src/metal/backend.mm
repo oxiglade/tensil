@@ -784,6 +784,19 @@ kernel void append_f32(device const uint *src [[buffer(0)]], device uint *dst [[
     dst[ulong(s.width)+i] = src[i];
 }
 
+kernel void post_qkv(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                     device const float *bias [[buffer(2)]], device const float *rot [[buffer(3)]],
+                     constant uint2 &shape [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint w=shape.x, offset=shape.y;
+    if (!w) { dst[offset+i]=src[i]+bias[i%256]; return; }
+    uint row=i/(w/2), pair=i%64, col=(i/64%(w/128))*128+pair;
+    uint j=row*w+col;
+    float a=src[j]+bias[col], b=src[j+64]+bias[col+64];
+    device const float *m=rot+row*256+pair*4;
+    dst[offset+j]=(0.f+m[0]*a)+(0.f+m[1]*b);
+    dst[offset+j+64]=(0.f+m[2]*a)+(0.f+m[3]*b);
+}
+
 kernel void copy_view(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
                       constant RunSize &s [[buffer(2)]], constant uint &bytes [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
@@ -1559,7 +1572,7 @@ static MTLCompileOptions *rowMathOptions() {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[14];
+    static id<MTLComputePipelineState> pipelines[15];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1571,7 +1584,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv"};
         pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
         if (!pipeline) { NSLog(@"%@", error); return nil; }
         count(1);
@@ -1585,6 +1598,18 @@ extern "C" void *tensil_metal_view_pipeline() {
 
 extern "C" void *tensil_metal_gate_up_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(12); }
+}
+
+extern "C" void *tensil_metal_post_qkv_pipeline() {
+    @autoreleasepool {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0,*)) {
+            auto device=sharedDevice();
+            if ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) return (__bridge void *)rowPipeline(14);
+        }
+#endif
+        return nullptr;
+    }
 }
 
 extern "C" void *tensil_metal_matmul_pipeline() {
@@ -1838,7 +1863,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, const GateUp *gateUp, void **submitted) {
+                                       void *prefillPipeline, void *decodeAttention, void *postQkv, const GateUp *gateUp, void **submitted) {
     @autoreleasepool {
         auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
         if (!cb) return false;
@@ -1849,6 +1874,35 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         size_t nextPrefill = 0;
         for (size_t i = 0; i < len; ++i) {
+            if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512)) {
+                const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
+                const auto skip=stages[i].param, width=sizes[i].width, n=sizes[i].rows;
+                const bool rotate=skip!=1, append=skip!=2;
+                const auto end=i+skip;
+                auto src=slots[stages[i].src], dst=slots[stages[end].dst], b=slots[bias.b];
+                auto rot=rotate ? slots[stages[i+1].src] : src;
+                uint32_t shape[]={rotate ? width : 0u, append ? sizes[end].width : 0u};
+                bool matches=(width==256 || (rotate && width==1536)) && dst!=src && dst!=b && dst!=rot &&
+                    (!append || sizes[end].rows==n*width) && uint64_t(shape[1])+n*width<=dst.length/4;
+                if (matches && rotate) {
+                    const auto &m=sizes[i+1], &v=sizes[i+2];
+                    uint32_t dims[]={n,width/128,64,2,1}, left[]={256,0,4,2,1}, right[]={width,128,1,64,1};
+                    uint32_t out[]={n,width/128,2,64,1}, strides[]={width,128,1,2,1};
+                    matches=m.rank==5 && m.width==2 && m.rows==n*width && v.rank==5 && !v.width && v.rows==m.rows &&
+                        !memcmp(m.shape,dims,sizeof(dims)) && !memcmp(m.strides,left,sizeof(left)) &&
+                        !memcmp(m.rhs_strides,right,sizeof(right)) && !memcmp(v.shape,out,sizeof(out)) && !memcmp(v.strides,strides,sizeof(strides));
+                }
+                if (matches) {
+                    auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
+                    [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
+                    [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2]; [enc setBuffer:rot offset:0 atIndex:3];
+                    [enc setBytes:shape length:sizeof(shape) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+                    i=end;
+                    if (i!=len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    continue;
+                }
+            }
             if (nextPrefill < prefillLen && i == prefill[nextPrefill].first) {
                 const auto &p = prefill[nextPrefill++];
                 const auto &mask = sizes[i+2];

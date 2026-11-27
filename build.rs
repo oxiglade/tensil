@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/metal/mlp_geometry.inc");
     println!("cargo:rerun-if-changed=src/metal/prefill.inc");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
     if env::var_os("CARGO_FEATURE_CUDA").is_some()

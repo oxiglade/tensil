@@ -522,6 +522,8 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             prefill,
             #[cfg(tensil_metal)]
+            post_bias,
+            #[cfg(tensil_metal)]
             gate_up,
             geometry,
             steps,
@@ -670,7 +672,9 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Metal(metal::Batch::new(stages?, payloads, prefill, joined)?)
+                Batch::Metal(metal::Batch::new(
+                    stages?, payloads, prefill, joined, post_bias,
+                )?)
             }
             #[cfg(tensil_cuda)]
             Queue::Cuda(_) => {
