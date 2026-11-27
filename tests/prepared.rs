@@ -666,14 +666,22 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
         std::array::from_fn(|j| [1e8, 1., -1e8, j as f32, 0., 0., 0., 0., 2.]);
     let inputs = [[1.; 9], [-2.; 9]];
     let layer = Linear::from_rows(weights.to_vec())?;
+    let bits = weights
+        .as_flattened()
+        .iter()
+        .map(|w| (w.to_bits() >> 16) as u16);
+    let compact = Linear::dense_bf16([11, 9], bits.collect())?;
     let x = layer.input(1..=2);
     let mut plan = Device::Scalar.prepare(&layer.forward(&x))?;
+    let mut bf16 = Device::Scalar.prepare(&compact.forward(&x))?;
     let mut input = Device::Scalar.buffer_for(&x)?;
     let rows = input.fill_rows(..2, |i, row| row.copy_from_slice(&inputs[i]))?;
     let mut out = plan.output_buffer()?;
+    let mut compact_out = bf16.output_buffer()?;
     let mut storage = [-99.; 23];
     let before = ALLOCS.get();
     let prepared = plan.run_into(x.bind(&rows), &mut out)?;
+    let projected = bf16.run_into(x.bind(&rows), &mut compact_out)?.as_tensor();
     let eager = TensorView::view_rows(&inputs)
         .matmul_into(&TensorView::view_rows(&weights).transpose(), &mut storage)?;
     assert_eq!(ALLOCS.get(), before);
@@ -681,6 +689,7 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
         for (j, v) in row.iter().enumerate() {
             let expected = (j as f32 + 2.) * inputs[i][0];
             assert_eq!(v.to_bits(), expected.to_bits());
+            assert_eq!(projected[[i, j]].to_bits(), expected.to_bits());
             assert_eq!(eager[[i, j]].to_bits(), expected.to_bits());
         }
     }
