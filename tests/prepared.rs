@@ -160,8 +160,11 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
 }
 
 #[cfg(tensil_metal)]
-#[test]
-fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
+fn check_gate_up_prefill(
+    weight_row: impl Fn(bool, usize, &mut [u16]),
+    sample: impl Fn(usize, usize) -> f32,
+    expected_gate: impl Fn(usize, usize) -> f32,
+) -> Result<(), Error> {
     use tensil::{Dim, Input, Outputs, Tensor};
 
     const H: usize = 1536;
@@ -170,19 +173,18 @@ fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
     let mut ws = device.workspace()?;
     let slot = Input::new((Dim::dynamic(1..=512)?, H))?;
     let x = Tensor::input(&slot);
-    let weights = |offset: usize| {
+    let weights = |up| {
         let mut data = vec![0; M * H];
         for (c, row) in data.chunks_exact_mut(H).enumerate() {
-            row[(c + offset) % H] = (((1 + c / H) as f32).to_bits() >> 16) as u16;
+            weight_row(up, c, row);
         }
         Linear::dense_bf16([M, H], data)
     };
-    let gate = x.project(&weights(0)?)?;
-    let up = x.project(&weights(37)?)?;
+    let gate = x.project(&weights(false)?)?;
+    let up = x.project(&weights(true)?)?;
     let product = (&gate.silu() * &up)?;
-    let sample = |i: usize| ((i * 13 % 8191) as f32 - 4095.) / 4096.;
     let mut input = slot.reserve(device)?;
-    input.fill([512, H], sample)?;
+    input.fill([512, H], |i| sample(i / H, i % H))?;
 
     let mut outputs = Outputs::new();
     let y = outputs.request(&product);
@@ -206,11 +208,63 @@ fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
         (512 * M, 512 * M, 512 * M)
     );
     for i in 0..512 * M {
-        let c = i % M;
-        assert_eq!(raw[i], sample(i / M * H + c % H) * (1 + c / H) as f32);
+        assert_eq!(raw[i].to_bits(), expected_gate(i / M, i % M).to_bits());
         assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
     }
     Ok(())
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
+    const H: usize = 1536;
+    let sample = |r: usize, c: usize| (((r * H + c) * 13 % 8191) as f32 - 4095.) / 4096.;
+    check_gate_up_prefill(
+        |up, c, row| {
+            row[(c + if up { 37 } else { 0 }) % H] = (((1 + c / H) as f32).to_bits() >> 16) as u16;
+        },
+        sample,
+        |r, c| sample(r, c % H) * (1 + c / H) as f32,
+    )
+}
+
+#[cfg(tensil_metal)]
+fn check_gate_up_pair(values: [f32; 4]) -> Result<(), Error> {
+    check_gate_up_prefill(
+        |up, c, row| {
+            let start = if up { row.len() - 2 } else { 0 };
+            row[start..start + 2].copy_from_slice(if c % 2 == 0 {
+                &[0x3f80, 0xbf80]
+            } else {
+                &[0xbf80, 0x3f80]
+            });
+        },
+        |_, c| match c {
+            0 | 1 => values[c],
+            1534 | 1535 => values[c - 1532],
+            _ => 0.,
+        },
+        |_, c| {
+            if c % 2 == 0 {
+                values[0] - values[1]
+            } else {
+                values[1] - values[0]
+            }
+        },
+    )
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn gate_up_prefill_preserves_third_limb() -> Result<(), Error> {
+    let (a, b) = (f32::from_bits(0x3f812345), f32::from_bits(0x3f81234b));
+    check_gate_up_pair([a, b, b, a])
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn gate_up_prefill_rejects_inexact_input() -> Result<(), Error> {
+    check_gate_up_pair([f32::from_bits(0x087fffff), 0., 4., 1.])
 }
 
 struct Count;

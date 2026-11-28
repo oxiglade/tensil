@@ -80,6 +80,8 @@ pub(super) struct Schedule {
     pub post_bias: Vec<(usize, u32)>,
     #[cfg(tensil_metal)]
     pub gate_up: Option<(usize, usize)>,
+    #[cfg(tensil_metal)]
+    pub p512_swiglu: Vec<usize>,
     pub constants: Vec<Arc<dyn ConstantData>>,
     pub geometry: Vec<Extent<Arc<Geometry>>>,
     pub scratch: Vec<usize>,
@@ -298,6 +300,8 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut post_bias = Vec::new();
         #[cfg(tensil_metal)]
+        let mut p512_swiglu = Vec::new();
+        #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
             use Source::Stage as S;
@@ -340,6 +344,7 @@ impl Value {
                     post_bias.push((i, skip));
                 }
             }
+            let try_p512 = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             for (i, group) in stages.windows(4).enumerate() {
                 let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
                     group
@@ -355,12 +360,19 @@ impl Value {
                         w.widths() == (1536, 8960)
                             && matches!(w.0.as_ref(), Weights::DenseBf16 { .. })
                     })
-                    && matches!(&*g.rows, [row] if row.min() == 1)
+                    && matches!(&*g.rows, [_])
                     && [s, u, m].into_iter().all(|p| p.out == g.out)
                     && (i..i + 3).all(|j| last[j] <= i + 3 && !roots.contains(&j))
                 {
-                    gate_up = Some((i, 2 * gate.widths().1));
-                    break;
+                    let row = g.rows[0];
+                    if gate_up.is_none() && row.min() == 1 {
+                        gate_up = Some((i, 2 * gate.widths().1));
+                    }
+                    if try_p512 && row.min() <= 512 && row.max() >= 512 {
+                        p512_swiglu.push(i);
+                    } else if !try_p512 && gate_up.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -497,6 +509,8 @@ impl Value {
                 .collect(),
             #[cfg(tensil_metal)]
             gate_up,
+            #[cfg(tensil_metal)]
+            p512_swiglu,
             constants,
             geometry,
             scratch,

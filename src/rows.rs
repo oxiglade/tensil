@@ -525,6 +525,8 @@ impl PreparedRows {
             post_bias,
             #[cfg(tensil_metal)]
             gate_up,
+            #[cfg(tensil_metal)]
+            p512_swiglu,
             geometry,
             steps,
             scratch,
@@ -588,6 +590,13 @@ impl PreparedRows {
                 } else {
                     None
                 };
+                let mut p512_swiglu = p512_swiglu;
+                if !p512_swiglu.is_empty() {
+                    let available = limit - scratch.iter().sum::<usize>() * size_of::<f32>();
+                    if available < 3 * 512 * 1536 * size_of::<u16>() + size_of::<u32>() {
+                        p512_swiglu.clear();
+                    }
+                }
                 let stages: Result<Vec<_>> = steps
                     .iter()
                     .zip(&geometry)
@@ -673,7 +682,12 @@ impl PreparedRows {
                     })
                     .collect();
                 Batch::Metal(metal::Batch::new(
-                    stages?, payloads, prefill, joined, post_bias,
+                    stages?,
+                    payloads,
+                    prefill,
+                    joined,
+                    post_bias,
+                    p512_swiglu,
                 )?)
             }
             #[cfg(tensil_cuda)]
@@ -909,12 +923,14 @@ impl PreparedRows {
         match (&self.backend, &mut ws.0) {
             (Batch::Scalar(..), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
             #[cfg(tensil_metal)]
-            (Batch::Metal(_), Queue::Metal(queue)) => {
+            (Batch::Metal(batch), Queue::Metal(queue)) => {
                 queue.reserve_outputs(self.outputs.len())?;
                 if self.checked_index {
                     queue.reserve_index_error()?;
                 }
-                ws.1.reserve_metal(&self.scratch)
+                ws.1.reserve_metal(&self.scratch)?;
+                queue.reserve_mlp(batch);
+                Ok(())
             }
             #[cfg(tensil_cuda)]
             (Batch::Cuda(_), Queue::Cuda(queue)) => {
