@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn tensil_metal_buffer(bytes: usize, contents: *mut *mut c_void) -> *mut c_void;
     fn tensil_metal_drop_buffer(buffer: *mut c_void);
     fn tensil_metal_workspace_new() -> *mut c_void;
+    fn tensil_metal_reserve_mlp(workspace: *mut c_void);
     fn tensil_metal_workspace_drop(workspace: *mut c_void);
     fn tensil_metal_copy_prepare(
         rank: u32,
@@ -73,6 +74,8 @@ unsafe extern "C" {
         decode_attention: *mut c_void,
         post_qkv: *mut c_void,
         gate_up: *const GateUp,
+        p512_swiglu: *const usize,
+        p512_swiglu_len: usize,
         submitted: *mut *mut c_void,
     ) -> bool;
     fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
@@ -189,6 +192,12 @@ impl Workspace {
             self.1 = Some(Buffer::new(1)?);
         }
         Ok(())
+    }
+
+    pub(super) fn reserve_mlp(&mut self, batch: &Batch) {
+        if !batch.p512_swiglu.is_empty() {
+            unsafe { tensil_metal_reserve_mlp(self.0.as_ptr()) }
+        }
     }
 
     pub(super) fn reserve_outputs(&self, outputs: usize) -> Result<()> {
@@ -731,6 +740,7 @@ pub(super) struct Batch {
     decode_attention: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
+    p512_swiglu: Vec<usize>,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -745,6 +755,7 @@ impl Batch {
         prefill: Vec<Prefill>,
         gate_up: Option<GateUp>,
         post_bias: Vec<(usize, u32)>,
+        p512_swiglu: Vec<usize>,
     ) -> Result<Self> {
         let prefill_pipeline = if prefill.is_empty() {
             None
@@ -809,6 +820,7 @@ impl Batch {
             decode_attention,
             post_qkv,
             gate_up,
+            p512_swiglu,
         })
     }
 
@@ -879,6 +891,8 @@ impl Batch {
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
+                self.p512_swiglu.as_ptr(),
+                self.p512_swiglu.len(),
                 if submit {
                     &mut command
                 } else {

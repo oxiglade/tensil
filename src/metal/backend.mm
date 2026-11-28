@@ -436,12 +436,150 @@ struct CopyPlan {
     id<MTLBuffer> layout;
 };
 
+struct MlpPipelines {
+    id<MTLComputePipelineState> reset, decompose, multiply, fallback, point;
+};
+
+struct Workspace {
+    id<MTLCommandQueue> queue;
+    id<MTLBuffer> limbs, limbGuard;
+    const MlpPipelines *mlp;
+};
+
+static MlpPipelines makeMlpPipelines(id<MTLDevice> device) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        if (![device supportsFamily:MTLGPUFamilyApple10] ||
+            ![device.name isEqualToString:@"Apple M5 Max"] ||
+            ![device.architecture.name isEqualToString:@"applegpu_g17s"]) return {};
+        auto options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion4_0;
+        options.mathMode = MTLMathModeSafe;
+        NSError *error = nil;
+        auto library = [device newLibraryWithSource:@R"msl(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+kernel void mlp_decompose(device const uint *input [[buffer(0)]], device bfloat *planes [[buffer(1)]],
+                          constant uint4 &dims [[buffer(2)]],
+                          device atomic_uint *bad [[buffer(3)]],
+                          uint index [[thread_position_in_grid]]) {
+    const uint plane = dims.x*dims.y;
+    const uint bits = input[index];
+    uint magnitude = bits & 0x7fffffffu;
+    uint exponent = magnitude >> 23;
+    // Keep all nonzero residuals normal and the rounded high limb finite.
+    if (magnitude && (exponent < 32 || exponent > 245)) {
+        atomic_store_explicit(bad,1u,memory_order_relaxed);
+        return;
+    }
+    float remaining = as_type<float>(bits);
+    for (uint i = 0; i < dims.w; ++i) {
+        const bfloat rounded = bfloat(remaining);
+        planes[index+i*plane] = rounded;
+        remaining -= float(rounded);
+    }
+    if (as_type<uint>(remaining)&0x7fffffffu) atomic_store_explicit(bad,1u,memory_order_relaxed);
+}
+
+kernel void mlp_local_three(device bfloat *planes [[buffer(0)]], device bfloat *weights [[buffer(1)]],
+                               device float *output [[buffer(2)]], constant uint4 &dims [[buffer(3)]],
+                               device atomic_uint *bad [[buffer(4)]],
+                               uint2 group [[threadgroup_position_in_grid]]) {
+    if (atomic_load_explicit(bad,memory_order_relaxed)) return;
+    const int rows = dims.x, inputs = dims.y, outputs = dims.z, plane = rows*inputs;
+    const int row = group.y*64, col = group.x*128;
+    auto activation = tensor(planes, dextents<int,2>{inputs,rows}, array<int,2>{1,inputs});
+    auto filter = tensor(weights, dextents<int,2>{inputs,outputs}, array<int,2>{1,inputs});
+    auto product = tensor(output, dextents<int,2>{outputs,rows}, array<int,2>{1,outputs});
+    constexpr auto block = matmul2d_descriptor(64,128,256,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<block,execution_simdgroups<8>> multiply;
+    using A = remove_addrspace_t<decltype(activation.slice(0,row))>;
+    using W = remove_addrspace_t<decltype(filter.slice(0,col))>;
+    auto hi = multiply.template get_destination_cooperative_tensor<A,W,float>();
+    auto mid = multiply.template get_destination_cooperative_tensor<A,W,float>();
+    auto lo = multiply.template get_destination_cooperative_tensor<A,W,float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < hi.get_capacity(); ++i) hi[i] = mid[i] = lo[i] = 0.f;
+    for (int k = 0; k < inputs; k += 256) {
+        auto w = filter.slice(k,col);
+        auto midPlane = tensor(planes+plane, dextents<int,2>{inputs,rows}, array<int,2>{1,inputs});
+        auto loPlane = tensor(planes+2*plane, dextents<int,2>{inputs,rows}, array<int,2>{1,inputs});
+        auto highTile = activation.slice(k,row);
+        auto midTile = midPlane.slice(k,row);
+        auto lowTile = loPlane.slice(k,row);
+        multiply.run(highTile,w,hi);
+        multiply.run(midTile,w,mid);
+        multiply.run(lowTile,w,lo);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < hi.get_capacity(); ++i) lo[i] = ((0.f+lo[i])+mid[i])+hi[i];
+    auto dst = product.slice(col,row);
+    lo.store(dst);
+}
+kernel void mlp_guard_reset(device atomic_uint *bad [[buffer(0)]]) {
+    atomic_store_explicit(bad,0u,memory_order_relaxed);
+}
+
+kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w [[buffer(1)]],
+                               device float *y [[buffer(2)]], device atomic_uint *bad [[buffer(3)]],
+                               uint2 g [[threadgroup_position_in_grid]]) {
+    if (!atomic_load_explicit(bad,memory_order_relaxed)) return;
+    auto a = tensor(x,dextents<int,2>{1536,512},array<int,2>{1,1536});
+    auto b = tensor(w,dextents<int,2>{1536,8960},array<int,2>{1,1536});
+    auto c = tensor(y,dextents<int,2>{8960,512},array<int,2>{1,8960});
+    auto lhs = a.slice(0,32*g.y);
+    auto rhs = b.slice(0,32*g.x);
+    auto dst = c.slice(32*g.x,32*g.y);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    op.run(lhs,rhs,dst);
+}
+)msl" options:options error:&error];
+        auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
+            auto fn = [library newFunctionWithName:name];
+            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (p) count(1);
+            return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256 ? p : nil;
+        };
+        return {pipeline(@"mlp_guard_reset"), pipeline(@"mlp_decompose"),
+                pipeline(@"mlp_local_three"), pipeline(@"mlp_native_fallback"), rowPipeline(13)};
+    }
+#endif
+    return {};
+}
+
+extern "C" void tensil_metal_reserve_mlp(Workspace *ws) {
+    @autoreleasepool {
+        if (ws->mlp) return;
+        auto device = ws->queue.device;
+        static const auto p = makeMlpPipelines(device);
+        if (!p.reset || !p.decompose || !p.multiply || !p.fallback || p.point.maxTotalThreadsPerThreadgroup < 256) return;
+        const auto storage = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+        auto guard = [device newBufferWithLength:sizeof(uint32_t) options:storage];
+        auto planes = [device newBufferWithLength:512*1536*3*sizeof(uint16_t) options:storage];
+        if (!guard || !planes) return;
+        count(0);
+        count(0);
+        ws->limbGuard = guard;
+        ws->limbs = planes;
+        ws->mlp = &p;
+    }
+}
+
 extern "C" void *tensil_metal_workspace_new() {
-    @autoreleasepool { return (__bridge_retained void *)[sharedDevice() newCommandQueue]; }
+    @autoreleasepool {
+        auto queue = [sharedDevice() newCommandQueue];
+        if (!queue) return nullptr;
+        return new Workspace{queue};
+    }
 }
 
 extern "C" void tensil_metal_workspace_drop(void *workspace) {
-    @autoreleasepool { CFRelease(workspace); }
+    @autoreleasepool { delete static_cast<Workspace *>(workspace); }
 }
 
 extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape, const int64_t *strides,
@@ -489,7 +627,7 @@ static void encodeCopy(id<MTLComputeCommandEncoder> enc, const CopyPlan *plan, i
 
 extern "C" bool tensil_metal_copy_run(void *plan, void *workspace, void *input, void *output, uint32_t n) {
     @autoreleasepool {
-        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
+        auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
@@ -711,6 +849,41 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
     @autoreleasepool {
         delete plan;
     }
+}
+
+static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const ResidualPlan *plan,
+                           id<MTLBuffer> src, id<MTLBuffer> dst, bool reuse) {
+    const unsigned rows = 512, k = plan->groups, n = plan->width;
+    const unsigned dims[] = {rows, k, n, 3};
+
+    if (!reuse) {
+        [enc setComputePipelineState:ws.mlp->reset];
+        [enc setBuffer:ws.limbGuard offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:ws.mlp->decompose];
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:ws.limbs offset:0 atIndex:1];
+        [enc setBytes:dims length:sizeof(dims) atIndex:2];
+        [enc setBuffer:ws.limbGuard offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(rows*k,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
+    [enc setComputePipelineState:ws.mlp->multiply];
+    [enc setBuffer:ws.limbs offset:0 atIndex:0];
+    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
+    [enc setBuffer:dst offset:0 atIndex:2];
+    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+    [enc setBuffer:ws.limbGuard offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(n/128,rows/64,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:ws.mlp->fallback];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
+    [enc setBuffer:dst offset:0 atIndex:2];
+    [enc setBuffer:ws.limbGuard offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(n/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
 static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0) {
@@ -1841,6 +2014,24 @@ static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, c
     [enc dispatchThreads:MTLSizeMake(width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
 }
 
+static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const Stage *s, const Slots &slots) {
+    const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
+    const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
+    if (!ws.mlp || !gate->expansion || !up->expansion) return false;
+    auto g = slots[s[1].dst], u = slots[s[2].dst], out = slots[s[3].dst];
+    auto x = slots[s[0].src];
+    if (g == x || u == x || g == u) return false;
+    encodeMlpLimbs(enc, ws, gate, x, g, false);
+    encodeMlpLimbs(enc, ws, up, x, u, true);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:ws.mlp->point];
+    [enc setBuffer:g offset:0 atIndex:0];
+    [enc setBuffer:u offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(512*8960,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    return true;
+}
+
 #include "prefill.inc"
 
 extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *origins, size_t count) {
@@ -1863,16 +2054,18 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, void *postQkv, const GateUp *gateUp, void **submitted) {
+                                       void *prefillPipeline, void *decodeAttention, void *postQkv, const GateUp *gateUp,
+                                       const size_t *p512SwiGlu, size_t p512SwiGluLen, void **submitted) {
     @autoreleasepool {
-        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
+        const auto &ws = *static_cast<Workspace *>(workspace);
+        auto cb = [ws.queue commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
-        size_t nextPrefill = 0;
+        size_t nextPrefill = 0, nextSwiGlu = 0;
         for (size_t i = 0; i < len; ++i) {
             if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512)) {
                 const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
@@ -1911,6 +2104,15 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                                  mask.shape[0], mask.width, slots, stages[p.end].dst);
                 if (fused) {
                     i = p.end;
+                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    continue;
+                }
+            }
+            while (nextSwiGlu < p512SwiGluLen && p512SwiGlu[nextSwiGlu] < i) ++nextSwiGlu;
+            if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu]) {
+                ++nextSwiGlu;
+                if (sizes[i].rows == 512 && sizes[i+2].rows == 512 && encodeP512SwiGlu(enc,ws,stages+i,slots)) {
+                    i += 3;
                     if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     continue;
                 }
@@ -2058,7 +2260,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
+        auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
@@ -2073,7 +2275,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        auto cb = [(__bridge id<MTLCommandQueue>)workspace commandBuffer];
+        auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);
         auto enc = [cb computeCommandEncoder];
