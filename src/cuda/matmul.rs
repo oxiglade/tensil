@@ -5,12 +5,14 @@ const MATMUL_PTX: &CStr = ptx(concat!(include_str!("matmul.ptx"), "\0"));
 static MATMUL_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
 pub(crate) struct MatmulPlan {
+    pub(super) allow_blas: bool,
     kernel: Arc<BatchKernel>,
 }
 
 impl MatmulPlan {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) fn new(allow_blas: bool) -> Result<Self> {
         Ok(Self {
+            allow_blas,
             kernel: BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul")?,
         })
     }
@@ -52,6 +54,13 @@ impl MatmulPlan {
                 }
                 if last >= (buffer.bytes / size_of::<f32>()) as u64 {
                     return Err(capacity);
+                }
+            }
+        }
+        if self.allow_blas && rank == 4 && shape[2] == 512 {
+            if let Some(b) = ws.blas() {
+                if b.attention(lhs.ptr, rhs.ptr, output.ptr, size)? {
+                    return Ok(());
                 }
             }
         }

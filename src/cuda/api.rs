@@ -25,6 +25,7 @@ macro_rules! cuda_api {
         driver_api! {
             init = "cuInit"(c_uint);
             device_get = "cuDeviceGet"(*mut Device, c_int);
+            attribute = "cuDeviceGetAttribute"(*mut c_int,c_int,Device);
             retain = "cuDevicePrimaryCtxRetain"(*mut Handle, Device);
             release = "cuDevicePrimaryCtxRelease_v2"(Device);
             push = "cuCtxPushCurrent_v2"(Handle);
@@ -131,6 +132,7 @@ impl Api {
         stream: Handle,
         kernel: Handle,
         grid: u32,
+        threads: u32,
         mut buffers: [DevPtr; 4],
         mut shape: [u32; 4],
     ) -> Status {
@@ -152,7 +154,7 @@ impl Api {
                 grid,
                 1,
                 1,
-                128,
+                threads,
                 1,
                 1,
                 0,

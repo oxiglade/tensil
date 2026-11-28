@@ -93,6 +93,8 @@ const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 pub(crate) struct Workspace {
     pub(super) context: Context,
     pub(super) stream: Handle,
+    blas: std::cell::OnceCell<Option<blas::Blas>>,
+    pub(super) gated: std::cell::RefCell<Option<[Allocation; 2]>>,
     pub(super) index_status: Option<IndexStatus>,
 }
 
@@ -117,7 +119,36 @@ impl Workspace {
             context,
             stream,
             index_status: None,
+            blas: Default::default(),
+            gated: Default::default(),
         })
+    }
+
+    pub(super) fn reserve_blas(&mut self, bytes: usize) -> Result<()> {
+        if self.blas.get().is_none() {
+            let _current = self.context.push()?;
+            let mut major = 0;
+            let mut minor = 0;
+            for (p, attr) in [(&mut major, 75), (&mut minor, 76)] {
+                check(
+                    unsafe { (self.context.api.attribute)(p, attr, self.context.device) },
+                    "cuDeviceGetAttribute",
+                )?;
+            }
+            let value = if (major, minor) == (6, 1) {
+                blas::Blas::open(self.stream)?
+            } else {
+                None
+            };
+            let _ = self.blas.set(value);
+        }
+        if let Some(b) = self.blas.get_mut().unwrap() {
+            b.reserve(bytes)?;
+        }
+        Ok(())
+    }
+    pub(super) fn blas(&self) -> Option<&blas::Blas> {
+        self.blas.get().and_then(Option::as_ref)
     }
 
     pub(crate) fn reserve_index_status(&mut self) -> Result<()> {
@@ -158,6 +189,7 @@ impl Drop for Workspace {
             .context
             .push()
             .unwrap_or_else(|_| std::process::abort());
+        drop(self.blas.take());
         require(
             unsafe { (self.context.api.stream_destroy)(self.stream) },
             "cuStreamDestroy copy",

@@ -1,0 +1,118 @@
+use super::*;
+
+pub(crate) struct Gated {
+    gate: Plan,
+    up: Plan,
+    pair: Arc<BatchKernel>,
+    act: Arc<BatchKernel>,
+}
+impl Gated {
+    pub(crate) fn new(g: &Linear, u: &Linear) -> Result<Self> {
+        const PTX: &CStr = ptx(concat!(include_str!("gated.ptx"), "\0"));
+        static PAIR: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        static ACT: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        Ok(Self {
+            gate: Plan::new(g)?,
+            up: Plan::new(u)?,
+            pair: BatchKernel::get(&PAIR, PTX, c"gated32")?,
+            act: BatchKernel::get(&ACT, PTX, c"actmul")?,
+        })
+    }
+    pub(super) fn reserve(ws: &mut Workspace, max: usize) -> Result<()> {
+        let bytes = max * 8960 * 4;
+        let buffers = ws.gated.get_mut();
+        if buffers.as_ref().is_none_or(|[g, _]| g.bytes < bytes) {
+            *buffers = Some([Allocation::new(bytes)?, Allocation::new(bytes)?]);
+        }
+        if max >= 512 {
+            ws.reserve_blas(1536 * (8960 + 512) * 4)?;
+        }
+        Ok(())
+    }
+    pub(super) unsafe fn enqueue(
+        &self,
+        ws: &Workspace,
+        src: &Allocation,
+        dst: &mut Allocation,
+        rows: u32,
+    ) -> Result<()> {
+        let bytes = rows as usize * 8960 * 4;
+        if rows == 0 {
+            return Ok(());
+        }
+        if dst.bytes < bytes || src.bytes < rows as usize * 1536 * 4 {
+            return Err(Error::Invalid("CUDA gated projection exceeds allocation"));
+        }
+        if rows == 32 {
+            let mut params = [
+                &raw const src.ptr as Handle,
+                &raw const self.gate.weights as Handle,
+                &raw const self.up.weights as Handle,
+                &raw const dst.ptr as Handle,
+            ];
+            return check(
+                unsafe {
+                    (ws.context.api.launch)(
+                        self.pair.function,
+                        140,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ws.stream,
+                        params.as_mut_ptr(),
+                        null_mut(),
+                    )
+                },
+                "cuLaunchKernel gated32",
+            );
+        }
+        let mut buffers = ws.gated.borrow_mut();
+        let [g, u] = buffers
+            .as_mut()
+            .filter(|[g, _]| g.bytes >= bytes)
+            .ok_or(Error::Invalid("CUDA gated scratch not reserved"))?;
+        if rows == 512 {
+            if let Some(b) = ws.blas() {
+                return b.gated_long(
+                    ws,
+                    src.ptr,
+                    [self.gate.weights, self.up.weights],
+                    [g.ptr, u.ptr],
+                    dst.ptr,
+                );
+            }
+        }
+        unsafe {
+            self.gate.enqueue(ws, src, None, g, rows as usize)?;
+            self.up.enqueue(ws, src, None, u, rows as usize)?;
+        }
+        let count = (bytes / 16) as u32;
+        let mut params = [
+            &raw const g.ptr as Handle,
+            &raw const u.ptr as Handle,
+            &raw const dst.ptr as Handle,
+            &raw const count as Handle,
+        ];
+        check(
+            unsafe {
+                (ws.context.api.launch)(
+                    self.act.function,
+                    count.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ws.stream,
+                    params.as_mut_ptr(),
+                    null_mut(),
+                )
+            },
+            "cuLaunchKernel gated activation",
+        )
+    }
+}
