@@ -1479,6 +1479,17 @@ kernel void index_rows(device const uchar *src [[buffer(0)]], device uchar *dst 
         return;
     }
     device const float *initial = reinterpret_cast<device const float *>(src)+base;
+    if (s.op == 15) {
+        auto mask = reinterpret_cast<device const uchar *>(indices)+base;
+        uint best = ~0u;
+        for (uint i=0; i<s.width; ++i) {
+            if (!mask[i]) continue;
+            if (isnan(initial[i])) { best = i; break; }
+            if (best == ~0u || order_key(initial[i]) > order_key(initial[best])) best = i;
+        }
+        reinterpret_cast<device uint *>(dst)[row] = best;
+        return;
+    }
     if (s.op == 6 || s.op == 7) {
         auto queries = reinterpret_cast<device const float *>(indices)+indicesBase;
         auto out = reinterpret_cast<device uint *>(dst)+ulong(row)*s.count;
@@ -2336,7 +2347,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
             } else {
                 auto plan = static_cast<const IndexPlan *>(stage.plan);
-                const auto &s = plan->spec;
+                auto s = plan->spec;
+                if (s.op == 15) s.width = size.width;
                 [enc setComputePipelineState:plan->pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];

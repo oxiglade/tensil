@@ -1668,7 +1668,7 @@ impl Stage {
                 out,
             ),
             Self::Argsort(width, desc) => index::argsort(*width, *desc, input, out),
-            Self::Index(spec) => spec.scalar(input, out, read)?,
+            Self::Index(spec) => spec.scalar(input, out, run.width, read)?,
             Self::Unique {
                 width,
                 capacity,

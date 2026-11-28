@@ -1,6 +1,9 @@
 use super::*;
 use std::ops::{Add, Mul};
 
+/// An index reduction found no eligible element in this slice.
+pub const NO_INDEX: u32 = u32::MAX;
+
 /// A fixed extent or a named extent shared by every axis that uses its copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Dim {
@@ -594,21 +597,25 @@ impl<const R: usize> Tensor<R> {
         ))
     }
 
+    fn axis_last(axis: usize) -> Result<[usize; R]> {
+        if axis >= R {
+            return Err(Error::Invalid("axis outside tensor rank"));
+        }
+        let mut axes = std::array::from_fn(|i| i);
+        axes.swap(axis, R - 1);
+        Ok(axes)
+    }
+
     fn along<U: Element>(
         &self,
         axis: usize,
         f: impl FnOnce(&Self, Dim) -> Result<Tensor<R, U>>,
     ) -> Result<Tensor<R, U>> {
-        let &width = self
-            .dims
-            .get(axis)
-            .ok_or(Error::Invalid("axis outside tensor rank"))?;
+        let axes = Self::axis_last(axis)?;
         if axis == R - 1 {
-            return f(self, width);
+            return f(self, self.dims[axis]);
         }
-        let mut axes = std::array::from_fn(|i| i);
-        axes.swap(axis, R - 1);
-        f(&self.permute(axes)?, width)?.permute(axes)
+        f(&self.permute(axes)?, self.dims[axis])?.permute(axes)
     }
 
     fn reduce_last_as<U: Element>(&self, op: Reduction, width: Dim) -> Tensor<R, U> {
@@ -639,6 +646,45 @@ impl<const R: usize> Tensor<R> {
         self.along(axis, |x, width| {
             Ok(x.reduce_last_as(Reduction::ArgMax, width))
         })
+    }
+
+    /// Like [`Self::argmax`], restricted to nonzero entries of `allowed` broadcast to
+    /// the scores' shape. Ignores disallowed NaNs. Returns [`NO_INDEX`] for an empty selection.
+    pub fn argmax_where<const S: usize>(
+        &self,
+        axis: usize,
+        allowed: &Tensor<S, u8>,
+    ) -> Result<Tensor<R, u32>> {
+        let axes = Self::axis_last(axis)?;
+        let scores = self.permute(axes)?;
+        let mask = allowed.broadcast_to(self.dims)?.permute(axes)?;
+        let mut inputs = scores.value.inputs;
+        mask.value.merge_inputs(&mut inputs)?;
+        let width = self.dims[axis];
+        let mut dims = scores.dims;
+        dims[R - 1] = 1.into();
+        let spec = IndexSpec {
+            op: 15,
+            width: width.max() as u32,
+            count: 1,
+            b: u32::MAX,
+            c: u32::MAX,
+            br: 0,
+            cr: 0,
+            size: 4,
+            start: 0,
+            step: 0,
+        };
+        Tensor::from_value(
+            Value::shaped(
+                Stage::Index(spec),
+                [Some(scores.value.node), Some(mask.value.node), None],
+                inputs,
+                Geometry::lanes(&dims, width),
+            ),
+            dims,
+        )
+        .permute(axes)
     }
 
     /// Maximum along `axis`, keeping that axis at extent one. Propagates NaNs.

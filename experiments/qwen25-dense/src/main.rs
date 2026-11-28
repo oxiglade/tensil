@@ -136,6 +136,7 @@ struct Model {
     rotary: Vec<[f32; 4]>,
     head: PreparedRows,
     head_out: HeadOutput,
+    allowed: Option<(Input<2, u8>, IoBuffer<2, u8>)>,
     workspace: Workspace,
     hidden_slot: Input<2>,
     rotation_slot: Input<5>,
@@ -152,6 +153,7 @@ impl Model {
         cap: usize,
         context: usize,
         token_only: bool,
+        constrained: bool,
     ) -> Result<Self> {
         let w = Checkpoint::open(dir)?;
         let h = cfg.hidden_size;
@@ -183,8 +185,18 @@ impl Model {
         };
         let mut outputs = Outputs::new();
         let logits = scaled_norm(&x.tail(0, 1)?, "model.norm.weight")?.project(&embedding)?;
+        let mut allowed = None;
         let head_out = if token_only {
-            let token = outputs.request(&logits.argmax(1)?);
+            let choice = if constrained {
+                let slot = Input::new([1, cfg.vocab_size])?;
+                let choice = logits.argmax_where(1, &Tensor::input(&slot))?;
+                let buf = slot.reserve(device)?;
+                allowed = Some((slot, buf));
+                choice
+            } else {
+                logits.argmax(1)?
+            };
+            let token = outputs.request(&choice);
             let best = outputs.request(&logits.max(1)?);
             HeadOutput::Token {
                 id: token.reserve(device)?,
@@ -272,6 +284,7 @@ impl Model {
             layers,
             head,
             head_out,
+            allowed,
             workspace,
             hidden_slot,
             rotation_slot,
@@ -356,11 +369,14 @@ impl Model {
         else {
             return Err("expected token head".into());
         };
-        self.head.run(
-            &mut self.workspace,
-            [self.hidden_slot.bind(&self.hidden)],
-            [token.bind(id), best.bind(top)],
-        )?;
+        let hidden = self.hidden_slot.bind(&self.hidden);
+        let outputs = [token.bind(id), best.bind(top)];
+        if let Some((slot, mask)) = &self.allowed {
+            self.head
+                .run(&mut self.workspace, [hidden, slot.bind(mask)], outputs)?;
+        } else {
+            self.head.run(&mut self.workspace, [hidden], outputs)?;
+        }
         let [value] = *top.read()? else {
             return Err("expected one maximum".into());
         };
@@ -370,6 +386,9 @@ impl Model {
         let [id] = *id.read()? else {
             return Err("expected one token ID".into());
         };
+        if id == tensil::NO_INDEX {
+            return Err("no allowed token".into());
+        }
         seq.position = Some(pos);
         Ok(id)
     }
@@ -381,6 +400,7 @@ struct Request {
     decode_steps: usize,
     #[serde(default)]
     continuation: Vec<u32>,
+    allowed_tokens: Option<Vec<u32>>,
 }
 
 #[derive(Deserialize)]
@@ -507,8 +527,20 @@ fn main() -> Result<()> {
     }
     let cfg: Config =
         serde_json::from_reader(BufReader::new(File::open(dir.join("config.json"))?))?;
+    let constrained = reqs.iter().any(|r| r.allowed_tokens.is_some());
+    if constrained && !token_only {
+        return Err("allowed_tokens requires --token-only".into());
+    }
     let mut context = 0;
     for req in &reqs {
+        if req
+            .allowed_tokens
+            .iter()
+            .flatten()
+            .any(|&id| id as usize >= cfg.vocab_size)
+        {
+            return Err("allowed token outside vocabulary".into());
+        }
         if req.prompt.is_empty()
             || (!req.continuation.is_empty() && req.continuation.len() != req.decode_steps)
             || req
@@ -535,7 +567,9 @@ fn main() -> Result<()> {
     let before = (args.len() == 5).then(footprint).flatten();
     let started = Instant::now();
     let mut model = match precision {
-        WorkingPrecision::F32 => Model::load(dir, cfg, device, cap, context, token_only)?,
+        WorkingPrecision::F32 => {
+            Model::load(dir, cfg, device, cap, context, token_only, constrained)?
+        }
     };
     let mut seq = model.sequence(device)?;
     let load_s = started.elapsed().as_secs_f64();
@@ -567,6 +601,18 @@ fn main() -> Result<()> {
     for (case, req) in reqs.iter().enumerate() {
         if case != 0 {
             seq.reset();
+        }
+        if let Some((_, mask)) = &mut model.allowed {
+            mask.fill_with([1, model.cfg.vocab_size], |bytes| {
+                if let Some(ids) = &req.allowed_tokens {
+                    for &id in ids {
+                        bytes[id as usize] = 1;
+                    }
+                } else {
+                    bytes.fill(1);
+                }
+                Ok(())
+            })?;
         }
         let mut next = [0];
         for step in 0..=req.decode_steps {

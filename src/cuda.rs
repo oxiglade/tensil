@@ -377,7 +377,7 @@ pub(super) fn run_batch(
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, size, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows, size.width)?,
                     BatchStep::Index(plan) => {
-                        plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?
+                        plan.enqueue(ws, src, dst, size, resolve, status_ptr)?
                     }
                     BatchStep::Indexed(plan) => {
                         plan.enqueue(ws, src, dst, rows, resolve, status_ptr)?

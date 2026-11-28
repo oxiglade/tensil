@@ -1106,6 +1106,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
     shaped_argmax(device)?;
+    shaped_argmax_where(device)?;
     shaped_windows(device)
 }
 
@@ -1167,6 +1168,71 @@ fn shaped_argmax(device: tensil::Device) -> Result<(), Error> {
         {
             assert!(actual == expected || (actual.is_nan() && expected.is_nan()));
         }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_argmax_where(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor, NO_INDEX};
+    let n = Dim::dynamic(1..=4)?;
+    let slot = Input::new((n, 4))?;
+    let allowed = Input::new((n, 4))?;
+    let x = Tensor::input(&slot);
+    let mask = Tensor::input(&allowed);
+    let shared = Tensor::constant([4], &[0, 1, 0, 255u8])?;
+    assert!(x.argmax_where(2, &mask).is_err());
+    assert!(x.argmax_where(1, &Tensor::constant([3], &[1; 3])?).is_err());
+    let mut outputs = Outputs::new();
+    let rows = outputs.request(&x.argmax_where(1, &mask)?);
+    let cols = outputs.request(&x.argmax_where(0, &mask)?);
+    let broadcast = outputs.request(&x.argmax_where(1, &shared)?);
+    let all = outputs.request(&x.argmax_where(1, &Tensor::constant([], &[2u8])?)?);
+    let plain = outputs.request(&x.argmax(1)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut scores = slot.reserve(device)?;
+    let mut bytes = allowed.reserve(device)?;
+    let [mut r, mut c, mut b, mut a, mut p] = [
+        rows.reserve(device)?,
+        cols.reserve(device)?,
+        broadcast.reserve(device)?,
+        all.reserve(device)?,
+        plain.reserve(device)?,
+    ];
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let data = [
+        [9., nan, 3., 4.],
+        [7., -inf, nan, 3.],
+        [nan, inf, nan, nan],
+        [nan, -0., 0., -1.],
+    ];
+    let masks = [[0, 0, 0, 0], [0, 2, 0, 0], [0, 1, 3, 1], [0, 255, 1, 0]];
+    let before = ALLOCS.get();
+    for (count, expected_cols) in [
+        (4, [NO_INDEX, 2, 2, 2]),
+        (2, [NO_INDEX, 1, NO_INDEX, NO_INDEX]),
+    ] {
+        scores.fill([count, 4], |i| data[i / 4][i % 4])?;
+        bytes.fill([count, 4], |i| masks[i / 4][i % 4])?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&scores), allowed.bind(&bytes)],
+            [
+                rows.bind(&mut r),
+                cols.bind(&mut c),
+                broadcast.bind(&mut b),
+                all.bind(&mut a),
+                plain.bind(&mut p),
+            ],
+        )?;
+        assert_eq!(r.shape(), Some([count, 1]));
+        assert_eq!(c.shape(), Some([1, 4]));
+        assert_eq!(r.read()?, &[NO_INDEX, 1, 2, 1][..count]);
+        assert_eq!(c.read()?, &expected_cols);
+        assert_eq!(b.read()?, &[1, 3, 3, 1][..count]);
+        assert_eq!(a.read()?, p.read()?);
     }
     assert_eq!(ALLOCS.get(), before);
     Ok(())
