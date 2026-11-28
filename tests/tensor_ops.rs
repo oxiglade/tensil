@@ -1105,7 +1105,71 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(raw.shape(), Some([3, 4]));
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
+    shaped_argmax(device)?;
     shaped_windows(device)
+}
+
+fn shaped_argmax(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::<2>::new((Dim::dynamic(1..=4)?, 5))?;
+    let x = Tensor::input(&slot);
+    assert!(matches!(
+        x.argmax(2),
+        Err(Error::Invalid("axis outside tensor rank"))
+    ));
+    let mut outputs = Outputs::new();
+    let ids = outputs.request(&x.argmax(0)?);
+    let best = outputs.request(&x.max(0)?);
+    let row_ids = outputs.request(&x.argmax(1)?);
+    let row_best = outputs.request(&x.max(1)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut logits = slot.reserve(device)?;
+    let mut out = ids.reserve(device)?;
+    let mut top = best.reserve(device)?;
+    let mut row_out = row_ids.reserve(device)?;
+    let mut row_top = row_best.reserve(device)?;
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let data = [
+        [2., 2., -0., inf, -inf],
+        [7., nan, 0., inf, -inf],
+        [7., 7., -1., 0., -inf],
+        [1., nan, -1., 0., -inf],
+    ];
+    let before = ALLOCS.get();
+    for (n, indices, maxima) in [
+        (4, [1, 1, 0, 0, 0], [7., nan, 0., inf, -inf]),
+        (1, [0; 5], [2., 2., 0., inf, -inf]),
+    ] {
+        logits.fill([n, 5], |i| data[i / 5][i % 5])?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&logits)],
+            [
+                ids.bind(&mut out),
+                best.bind(&mut top),
+                row_ids.bind(&mut row_out),
+                row_best.bind(&mut row_top),
+            ],
+        )?;
+        assert_eq!(out.shape(), Some([1, 5]));
+        assert_eq!(top.shape(), Some([1, 5]));
+        assert_eq!(row_out.shape(), Some([n, 1]));
+        assert_eq!(row_top.shape(), Some([n, 1]));
+        assert_eq!(out.read()?, &indices);
+        assert_eq!(row_out.read()?, &[3, 1, 0, 1][..n]);
+        for (&actual, expected) in top
+            .read()?
+            .iter()
+            .zip(maxima)
+            .chain(row_top.read()?.iter().zip([inf, nan, 7., nan]))
+        {
+            assert!(actual == expected || (actual.is_nan() && expected.is_nan()));
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_windows(device: tensil::Device) -> Result<(), Error> {

@@ -258,7 +258,12 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         }
     }
 
-    fn stage<const N: usize>(&self, stage: Stage, dims: [Dim; N], size: Geometry) -> Tensor<N, T> {
+    fn stage<const N: usize, U: Element>(
+        &self,
+        stage: Stage,
+        dims: [Dim; N],
+        size: Geometry,
+    ) -> Tensor<N, U> {
         Tensor::from_value(
             Value::shaped(
                 stage,
@@ -589,7 +594,11 @@ impl<const R: usize> Tensor<R> {
         ))
     }
 
-    fn along(&self, axis: usize, f: impl FnOnce(&Self, Dim) -> Result<Self>) -> Result<Self> {
+    fn along<U: Element>(
+        &self,
+        axis: usize,
+        f: impl FnOnce(&Self, Dim) -> Result<Tensor<R, U>>,
+    ) -> Result<Tensor<R, U>> {
         let &width = self
             .dims
             .get(axis)
@@ -602,14 +611,18 @@ impl<const R: usize> Tensor<R> {
         f(&self.permute(axes)?, width)?.permute(axes)
     }
 
-    fn reduce_last(&self, op: crate::Reduce, width: Dim) -> Self {
+    fn reduce_last_as<U: Element>(&self, op: Reduction, width: Dim) -> Tensor<R, U> {
         let mut dims = self.dims;
         dims[R - 1] = 1.into();
         self.stage(
-            Stage::Reduce(width.max(), Reduction::Float(op)),
+            Stage::Reduce(width.max(), op),
             dims,
             Geometry::lanes(&dims, width),
         )
+    }
+
+    fn reduce_last(&self, op: crate::Reduce, width: Dim) -> Self {
+        self.reduce_last_as(Reduction::Float(op), width)
     }
 
     /// Sum along `axis`, keeping that axis with extent one.
@@ -618,6 +631,22 @@ impl<const R: usize> Tensor<R> {
             axis,
             |x, width| Ok(x.reduce_last(crate::Reduce::Sum, width)),
         )
+    }
+
+    /// Lowest index of a maximum along `axis`, keeping that axis at extent one.
+    /// Signed zeros compare equal. If any element is NaN, returns the lowest NaN index.
+    pub fn argmax(&self, axis: usize) -> Result<Tensor<R, u32>> {
+        self.along(axis, |x, width| {
+            Ok(x.reduce_last_as(Reduction::ArgMax, width))
+        })
+    }
+
+    /// Maximum along `axis`, keeping that axis at extent one. Propagates NaNs.
+    /// The sign of a zero result is unspecified.
+    pub fn max(&self, axis: usize) -> Result<Self> {
+        self.along(axis, |x, width| {
+            Ok(x.reduce_last(crate::Reduce::Maximum, width))
+        })
     }
 
     pub fn softmax(&self, axis: usize) -> Result<Self> {

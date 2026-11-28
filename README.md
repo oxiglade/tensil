@@ -17,7 +17,7 @@ assert_eq!(y.shape(), Some([1, 4]));
 assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 ```
 
-Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum` keeps the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen MLP](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
+Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum`, `max` and `argmax` keep the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen caller](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
 
 `x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
 
