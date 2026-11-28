@@ -3,9 +3,12 @@ use crate::Scan;
 
 const SCAN_PTX: &CStr = ptx(concat!(include_str!("scan.ptx"), "\0"));
 static SCAN_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+static RMS: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+const RMS_PTX: &CStr = ptx(concat!(include_str!("rms.ptx"), "\0"));
 
 pub(crate) struct ScanPlan {
     kernel: Arc<BatchKernel>,
+    rms: Option<Arc<BatchKernel>>,
     width: u32,
     op: u32,
     reverse: bool,
@@ -18,6 +21,7 @@ impl ScanPlan {
     pub(crate) fn new(width: u32, op: Scan, reverse: bool, inclusive: bool) -> Result<Self> {
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            rms: None,
             width,
             op: op.opcode(),
             reverse,
@@ -33,6 +37,7 @@ impl ScanPlan {
         }
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            rms: None,
             width,
             op,
             reverse: false,
@@ -45,6 +50,7 @@ impl ScanPlan {
     pub(crate) fn argsort(width: u32, descending: bool) -> Result<Self> {
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            rms: None,
             width,
             op: 0,
             reverse: descending,
@@ -66,6 +72,11 @@ impl ScanPlan {
         }
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            rms: if kind == 0 {
+                Some(BatchKernel::get(&RMS, RMS_PTX, c"treerms")?)
+            } else {
+                None
+            },
             width,
             op: kind,
             reverse: false,
@@ -78,6 +89,7 @@ impl ScanPlan {
     pub(crate) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            rms: None,
             width,
             op: 0,
             reverse: false,
@@ -123,6 +135,33 @@ impl ScanPlan {
         }
         if rows == 0 || (input_bytes == 0 && self.mode < 5) {
             return Ok(());
+        }
+        if self.mode == 4 && self.op == 0 && width == 1536 && group_width == width {
+            let kernel = self.rms.as_ref().unwrap();
+            let mut params = [
+                &raw const input.ptr as Handle,
+                &raw const output.ptr as Handle,
+                &raw const width as Handle,
+                &raw const self.eps as Handle,
+            ];
+            return check(
+                unsafe {
+                    (ws.context.api.launch)(
+                        kernel.function,
+                        rows,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ws.stream,
+                        params.as_mut_ptr(),
+                        null_mut(),
+                    )
+                },
+                "cuLaunchKernel RMS",
+            );
         }
         let mut pointers = [input.ptr, output.ptr];
         let mut scalars = [

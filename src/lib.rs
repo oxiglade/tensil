@@ -408,10 +408,10 @@ impl Device {
     }
 
     pub fn prepare(self, expr: impl Into<Expression>) -> Result<Block> {
-        Ok(Block {
-            plan: self.prepare_projection(expr)?,
-            workspace: self.workspace()?,
-        })
+        let plan = self.prepare_projection(expr)?;
+        let mut workspace = self.workspace()?;
+        plan.reserve_workspace(&mut workspace)?;
+        Ok(Block { plan, workspace })
     }
 
     /// Prepare a projection without reserving a queue. Supply a workspace at run time.
@@ -599,7 +599,7 @@ impl Block {
 impl ProjectionPlan {
     /// Grow the workspace to fit this plan's maximum batch. Runs never grow it.
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
-        match (&self.kernel, &ws.0, &mut ws.1) {
+        match (&self.kernel, &mut ws.0, &mut ws.1) {
             (Kernel::ScalarExpert(plan), Queue::Scalar, scratch) => {
                 scratch.reserve_scalar(&[plan.b1.len()])?;
             }
@@ -612,7 +612,7 @@ impl ProjectionPlan {
             #[cfg(tensil_metal)]
             (Kernel::Metal(_), Queue::Metal(_), _) => (),
             #[cfg(tensil_cuda)]
-            (Kernel::Cuda(_), Queue::Cuda(_), _) => (),
+            (Kernel::Cuda(p), Queue::Cuda(q), _) => p.reserve(q, *self.x.rows.end())?,
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => return Err(Error::Invalid("device mismatch")),
         }

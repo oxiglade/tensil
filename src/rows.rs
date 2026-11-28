@@ -518,6 +518,10 @@ impl PreparedRows {
             row.merge_inputs(&mut inputs)?;
         }
         let graph::Schedule {
+            #[cfg(tensil_cuda)]
+            softmax,
+            #[cfg(tensil_cuda)]
+            gated,
             constants,
             #[cfg(tensil_metal)]
             prefill,
@@ -696,13 +700,44 @@ impl PreparedRows {
                 let stages: Result<Box<[_]>> = steps
                     .iter()
                     .zip(&geometry)
-                    .map(|((s, src, dst), extent)| {
+                    .enumerate()
+                    .map(|(i, ((s, src, dst), extent))| {
+                        if let Some(&first) = gated.iter().find(|&&f| (f..=f + 3).contains(&i)) {
+                            if i != first {
+                                return Ok((cuda::BatchStep::Skip, *src, *dst));
+                            }
+                            let (Stage::Project(g), Stage::Project(u)) =
+                                (&steps[first].0, &steps[first + 2].0)
+                            else {
+                                unreachable!()
+                            };
+                            return Ok((
+                                cuda::BatchStep::Gated(cuda::Gated::new(g, u)?),
+                                *src,
+                                steps[first + 3].2,
+                            ));
+                        }
+                        if let Some(&(first, scale)) = softmax
+                            .iter()
+                            .find(|&&(first, _)| (first..=first + 6).contains(&i))
+                        {
+                            return if i == first + 1 {
+                                Ok((
+                                    cuda::BatchStep::softmax(scale)?,
+                                    steps[first].1,
+                                    steps[first + 6].2,
+                                ))
+                            } else {
+                                Ok((cuda::BatchStep::Skip, *src, *dst))
+                            };
+                        }
                         Ok((
                             match s {
                                 Stage::Append(..) => cuda::BatchStep::Append,
-                                Stage::Matmul(rhs) => {
-                                    cuda::BatchStep::Matmul(cuda::MatmulPlan::new()?, *rhs)
-                                }
+                                Stage::Matmul(rhs) => cuda::BatchStep::Matmul(
+                                    cuda::MatmulPlan::new(limit == usize::MAX)?,
+                                    *rhs,
+                                ),
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
                                     c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
@@ -711,7 +746,9 @@ impl PreparedRows {
                                     cuda::BatchStep::View(cuda::ViewPlan::new(*bytes as u32)?)
                                 }
                                 Stage::Project(w) => {
-                                    cuda::BatchStep::Projection(cuda::Plan::new(w)?)
+                                    let mut p = cuda::Plan::new(w)?;
+                                    p.allow_workspace_gemm = limit == usize::MAX;
+                                    cuda::BatchStep::Projection(p)
                                 }
                                 Stage::Indexed(w, s) => {
                                     cuda::BatchStep::Indexed(cuda::BankPlan::new(w, *s)?)
@@ -933,7 +970,11 @@ impl PreparedRows {
                 Ok(())
             }
             #[cfg(tensil_cuda)]
-            (Batch::Cuda(_), Queue::Cuda(queue)) => {
+            (Batch::Cuda(batch), Queue::Cuda(queue)) => {
+                batch.reserve(
+                    queue,
+                    self.geometry.iter().map(|e| *e.rows(&self.inputs).end()),
+                )?;
                 if self.checked_index {
                     queue.reserve_index_status()?;
                 }

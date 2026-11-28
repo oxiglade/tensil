@@ -486,7 +486,7 @@ pub(super) enum Queue {
     #[cfg(tensil_metal)]
     Metal(crate::metal::Workspace),
     #[cfg(tensil_cuda)]
-    Cuda(crate::cuda::Workspace),
+    Cuda(Box<crate::cuda::Workspace>),
 }
 
 /// A checked input layout and a kernel that writes a dense row-major prefix.
@@ -544,7 +544,7 @@ impl Device {
                 #[cfg(tensil_metal)]
                 Device::Metal => Queue::Metal(crate::metal::Workspace::new()?),
                 #[cfg(tensil_cuda)]
-                Device::Cuda => Queue::Cuda(crate::cuda::Workspace::new()?),
+                Device::Cuda => Queue::Cuda(Box::new(crate::cuda::Workspace::new()?)),
             },
             Scratch::Empty,
             Vec::new(),

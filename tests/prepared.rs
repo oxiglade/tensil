@@ -159,8 +159,9 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(tensil_metal)]
+#[cfg(any(tensil_cuda, tensil_metal))]
 fn check_gate_up_prefill(
+    row_counts: &[usize],
     weight_row: impl Fn(bool, usize, &mut [u16]),
     sample: impl Fn(usize, usize) -> f32,
     expected_gate: impl Fn(usize, usize) -> f32,
@@ -169,13 +170,13 @@ fn check_gate_up_prefill(
 
     const H: usize = 1536;
     const M: usize = 8960;
-    let device = Device::Metal;
+    let device = GPU;
     let mut ws = device.workspace()?;
     let slot = Input::new((Dim::dynamic(1..=512)?, H))?;
     let x = Tensor::input(&slot);
     let weights = |up| {
         let mut data = vec![0; M * H];
-        for (c, row) in data.chunks_exact_mut(H).enumerate() {
+        for (c, row) in data.as_chunks_mut::<H>().0.iter_mut().enumerate() {
             weight_row(up, c, row);
         }
         Linear::dense_bf16([M, H], data)
@@ -184,42 +185,46 @@ fn check_gate_up_prefill(
     let up = x.project(&weights(true)?)?;
     let product = (&gate.silu() * &up)?;
     let mut input = slot.reserve(device)?;
-    input.fill([512, H], |i| sample(i / H, i % H))?;
 
     let mut outputs = Outputs::new();
-    let y = outputs.request(&product);
-    let plan = outputs.prepare(&mut ws)?;
-    let mut fused = y.reserve(device)?;
-    plan.run(&mut ws, [slot.bind(&input)], [y.bind(&mut fused)])?;
+    let fused_y = outputs.request(&product);
+    let fused_plan = outputs.prepare(&mut ws)?;
+    let mut fused = fused_y.reserve(device)?;
 
     let mut outputs = Outputs::new();
     let y = outputs.request(&product);
     let g = outputs.request(&gate);
     let plan = outputs.prepare(&mut ws)?;
     let (mut split, mut raw) = (y.reserve(device)?, g.reserve(device)?);
-    plan.run(
-        &mut ws,
-        [slot.bind(&input)],
-        [y.bind(&mut split), g.bind(&mut raw)],
-    )?;
-    let (fused, split, raw) = (fused.read()?, split.read()?, raw.read()?);
-    assert_eq!(
-        (fused.len(), split.len(), raw.len()),
-        (512 * M, 512 * M, 512 * M)
-    );
-    for i in 0..512 * M {
-        assert_eq!(raw[i].to_bits(), expected_gate(i / M, i % M).to_bits());
-        assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
+    for &rows in row_counts {
+        input.fill([rows, H], |i| sample(i / H, i % H))?;
+        fused_plan.run(&mut ws, [slot.bind(&input)], [fused_y.bind(&mut fused)])?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&input)],
+            [y.bind(&mut split), g.bind(&mut raw)],
+        )?;
+        let (fused, split, raw) = (fused.read()?, split.read()?, raw.read()?);
+        assert_eq!(
+            (fused.len(), split.len(), raw.len()),
+            (rows * M, rows * M, rows * M)
+        );
+        for i in 0..rows * M {
+            assert_eq!(raw[i].to_bits(), expected_gate(i / M, i % M).to_bits());
+            assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
+        }
     }
     Ok(())
 }
 
-#[cfg(tensil_metal)]
+#[cfg(any(tensil_cuda, tensil_metal))]
+#[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 #[test]
 fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
     const H: usize = 1536;
     let sample = |r: usize, c: usize| (((r * H + c) * 13 % 8191) as f32 - 4095.) / 4096.;
     check_gate_up_prefill(
+        &[1, 7, 32, 512],
         |up, c, row| {
             row[(c + if up { 37 } else { 0 }) % H] = (((1 + c / H) as f32).to_bits() >> 16) as u16;
         },
@@ -231,6 +236,7 @@ fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
 #[cfg(tensil_metal)]
 fn check_gate_up_pair(values: [f32; 4]) -> Result<(), Error> {
     check_gate_up_prefill(
+        &[512],
         |up, c, row| {
             let start = if up { row.len() - 2 } else { 0 };
             row[start..start + 2].copy_from_slice(if c % 2 == 0 {
@@ -988,7 +994,7 @@ fn prepared_residual() -> Result<(), Error> {
 fn cuda_projection() -> Result<(), Error> {
     let device = Device::Cuda;
     check(device)?;
-    let down = Linear::from_rows(vec![[2., -1., 3.], [-1., 4., 1.]])?;
+    let down = Linear::dense_bf16([2, 3], vec![0x4000, 0xbf80, 0x4040, 0xbf80, 0x4080, 0x3f80])?;
     let up = Linear::from_rows(vec![[3., -2.]])?;
     let x = down.input(1..=4);
     let h = RowInput::like(&down.forward(&x));
@@ -1368,6 +1374,36 @@ fn nvfp4_scales_follow_sixteen_weights() -> Result<(), Error> {
 #[test]
 #[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 fn gpu_nvfp4() -> Result<(), Error> {
+    #[cfg(tensil_cuda)]
+    {
+        let (n, k) = (256, 1536);
+        let bf = Linear::dense_bf16([n, k], vec![0x3f80; n * k])?;
+        let nv = Linear::from(NvFp4::from_parts(
+            [n, k],
+            vec![0x22; n * k / 2],
+            vec![0x38; n * k / 16],
+            2.,
+        )?);
+        let mut ws = GPU.workspace()?;
+        let x = bf.input(1..=512);
+        let mut b = GPU.prepare_projection(&bf.forward(&x))?;
+        b.reserve_workspace(&mut ws)?;
+        let mut input = GPU.reserve_io(512 * k)?;
+        input.fill(
+            512 * k,
+            |i| if i % k == 0 { (1 + i / k) as f32 } else { 0. },
+        )?;
+        let mut out = GPU.reserve_io(512 * n)?;
+        for (p, scale) in [
+            (&mut b, 1.),
+            (&mut GPU.prepare_projection(&nv.forward(&x))?, 2.),
+        ] {
+            p.run_into(&mut ws, x.bind_io(&input)?, &mut out)?;
+            for (i, v) in out.read()?.iter().enumerate() {
+                assert_eq!(*v, (1 + i / n) as f32 * scale);
+            }
+        }
+    }
     check_nv_scales(GPU)?;
     let used_scale = Linear::from(NvFp4::from_parts(
         [1, 16],

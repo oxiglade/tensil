@@ -74,6 +74,10 @@ enum Source {
 
 pub(super) struct Schedule {
     pub steps: Vec<Step>,
+    #[cfg(tensil_cuda)]
+    pub gated: Vec<usize>,
+    #[cfg(tensil_cuda)]
+    pub softmax: Vec<(usize, f32)>,
     #[cfg(tensil_metal)]
     pub prefill: Vec<crate::metal::Prefill>,
     #[cfg(tensil_metal)]
@@ -376,6 +380,80 @@ impl Value {
                 }
             }
         }
+        #[cfg(tensil_cuda)]
+        let mut softmax = Vec::new();
+        #[cfg(tensil_cuda)]
+        let mut gated = Vec::new();
+        #[cfg(tensil_cuda)]
+        if limit == usize::MAX && matches!(_queue, super::Queue::Cuda(_)) {
+            use super::Reduction;
+            use crate::{pointwise::Op, Binary, Reduce, Unary};
+            use Source::Stage as S;
+            for (i, group) in stages.windows(4).enumerate() {
+                let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
+                    group
+                else {
+                    continue;
+                };
+                if x == y
+                    && [*a, *b, *c] == [i, i + 1, i + 2]
+                    && matches!(silu.op, Op::Unary(Unary::Silu))
+                    && matches!(mul.op, Op::Binary(Binary::Mul))
+                    && matches!((mul.width, mul.b.row, mul.b.col), (1, 1, 0) | (8960, 0, 1))
+                    && [gate, up].into_iter().all(|w| {
+                        w.widths() == (1536, 8960)
+                            && matches!(w.0.as_ref(), crate::Weights::DenseBf16 { .. })
+                    })
+                    && matches!(&*g.rows, [row] if row.min() == 1)
+                    && [s, u, m].into_iter().all(|p| p.out == g.out)
+                    && (i..i + 3).all(|j| last[j] <= i + 3 && !roots.contains(&j))
+                {
+                    if let S(j) = x {
+                        last[*j] = last[*j].max(i + 3);
+                    }
+                    gated.push(i);
+                }
+            }
+            for (i, group) in stages.windows(7).enumerate() {
+                let [(Stage::Point(scale), [Some(input), None, None], _), (Stage::Point(mask), [Some(S(a)), None, None], Some(causal)), (
+                    Stage::Reduce(_, Reduction::Float(Reduce::Maximum)),
+                    [Some(S(b)), None, None],
+                    Some(max),
+                ), (Stage::Point(sub), [Some(S(c)), Some(S(d)), None], Some(diff)), (Stage::Point(exp), [Some(S(e)), None, None], _), (
+                    Stage::Reduce(_, Reduction::Float(Reduce::Sum)),
+                    [Some(S(f)), None, None],
+                    Some(sum),
+                ), (Stage::Point(div), [Some(S(g)), Some(S(h)), None], Some(quot))] = group
+                else {
+                    continue;
+                };
+                let Op::Scale(scale) = scale.op else { continue };
+                if !matches!(mask.op, Op::MaskCausal)
+                    || !matches!(sub.op, Op::Binary(Binary::Sub))
+                    || !matches!(exp.op, Op::Unary(Unary::Exp))
+                    || !matches!(div.op, Op::Binary(Binary::Div))
+                    || [*a, *b, *c, *d, *e, *f, *g, *h]
+                        != [i, i + 1, i + 1, i + 2, i + 3, i + 4, i + 4, i + 5]
+                    || (i..i + 6).any(|j| last[j] > i + 6 || roots.contains(&j))
+                {
+                    continue;
+                }
+                let [key] = &*causal.width else { continue };
+                if key.max() > 768
+                    || causal.causal_queries.is_none()
+                    || [max, diff, sum, quot]
+                        .iter()
+                        .any(|g| g.rows != causal.rows || g.width != causal.width)
+                    || [sub, div].iter().any(|p| (p.b.row, p.b.col) != (1, 0))
+                {
+                    continue;
+                }
+                if let S(j) = input {
+                    last[*j] = last[*j].max(i + 6);
+                }
+                softmax.push((i, scale));
+            }
+        }
         let leaves = n + constants.len();
         if leaves
             .checked_add(stages.len())
@@ -488,6 +566,10 @@ impl Value {
             })
             .collect();
         Ok(Schedule {
+            #[cfg(tensil_cuda)]
+            softmax,
+            #[cfg(tensil_cuda)]
+            gated,
             steps,
             #[cfg(tensil_metal)]
             post_bias,

@@ -12,6 +12,9 @@ cuda_api! {
 }
 
 mod bank;
+mod blas;
+mod gated;
+pub(crate) use gated::Gated;
 mod index;
 mod matmul;
 mod pointwise;
@@ -26,6 +29,7 @@ pub(super) use scan::ScanPlan;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
 pub(super) use view::ViewPlan;
 
+const BF16_PTX: &CStr = ptx(concat!(include_str!("cuda/bf16.ptx"), "\0"));
 const FP4_PTX: &CStr = ptx(concat!(include_str!("cuda/fp4.ptx"), "\0"));
 const PACKED_INT_PTX: &CStr = ptx(concat!(include_str!("cuda/packed_int.ptx"), "\0"));
 const FP4_NV: u32 = 2;
@@ -67,7 +71,7 @@ impl Drop for Context {
     }
 }
 
-struct BatchKernel {
+pub(super) struct BatchKernel {
     context: Context,
     module: Handle,
     function: Handle,
@@ -128,6 +132,12 @@ pub(super) struct Plan {
     context: Context,
     module: Handle,
     kernel: Handle,
+    prefill: Handle,
+    decode: Handle,
+    parallel_decode: bool,
+    pub(crate) allow_workspace_gemm: bool,
+    wide: Handle,
+    gateup: Handle,
     weights: DevPtr,
     inputs: usize,
     outputs: usize,
@@ -141,6 +151,9 @@ unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
+    Gated(Gated),
+    Softmax(Arc<BatchKernel>, f32),
+    Skip,
     Copy(CopyPlan, u32),
     Append,
     View(ViewPlan),
@@ -152,6 +165,19 @@ pub(super) enum BatchStep {
     Indexed(BankPlan),
 }
 
+impl BatchStep {
+    pub(super) fn softmax(scale: f32) -> Result<Self> {
+        static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        Ok(Self::Softmax(
+            BatchKernel::get(
+                &K,
+                ptx(concat!(include_str!("cuda/softmax.ptx"), "\0")),
+                c"causal_softmax",
+            )?,
+            scale,
+        ))
+    }
+}
 struct Constant(Allocation);
 
 // SAFETY: Only preparation writes this allocation, and upload fences before returning.
@@ -163,6 +189,23 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub(crate) fn reserve(
+        &self,
+        ws: &mut Workspace,
+        maxima: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        for ((step, _, _), max) in self.steps.iter().zip(maxima) {
+            match step {
+                BatchStep::Gated(_) => Gated::reserve(ws, max)?,
+                BatchStep::Projection(p) => p.reserve(ws, max)?,
+                BatchStep::Matmul(p, _) if p.allow_blas && max >= 512 * 128 => {
+                    ws.reserve_blas(0)?
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
     pub(super) fn new<'a>(
         steps: Box<[(BatchStep, u32, u32)]>,
         data: impl Iterator<Item = &'a [u8]>,
@@ -204,6 +247,9 @@ pub(super) fn run_batch(
             )?;
         }
         for ((step, src, dst), size) in batch.steps.iter().zip(sizes) {
+            if matches!(step, BatchStep::Skip) {
+                continue;
+            }
             let rows = size.rows;
             let id = (*dst as usize)
                 .checked_sub(output_start)
@@ -256,6 +302,45 @@ pub(super) fn run_batch(
             // All buffers stay borrowed through the fence; reuses are ordered on this stream.
             unsafe {
                 match step {
+                    BatchStep::Skip => unreachable!(),
+                    BatchStep::Gated(plan) => plan.enqueue(ws, src, dst, rows)?,
+                    BatchStep::Softmax(kernel, scale) => {
+                        let width = size.width;
+                        let queries = size.shape[0];
+                        if rows == 0 || width == 0 {
+                            continue;
+                        }
+                        if queries == 0
+                            || queries > width
+                            || width > 768
+                            || (rows as u64) * (width as u64) * 4 > src.bytes.min(dst.bytes) as u64
+                        {
+                            return Err(Error::Invalid("invalid CUDA softmax extent"));
+                        }
+                        let mut params = [
+                            &raw const src.ptr as Handle,
+                            &raw const dst.ptr as Handle,
+                            &raw const width as Handle,
+                            &raw const queries as Handle,
+                            ptr::from_ref(scale) as Handle,
+                        ];
+                        check(
+                            (ws.context.api.launch)(
+                                kernel.function,
+                                rows,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                ws.stream,
+                                params.as_mut_ptr(),
+                                null_mut(),
+                            ),
+                            "cuLaunchKernel softmax",
+                        )?;
+                    }
                     BatchStep::Copy(plan, width) => {
                         let count = rows
                             .checked_mul(*width)
@@ -326,12 +411,28 @@ pub(super) fn run_batch(
 }
 
 impl Plan {
+    pub(crate) fn reserve(&self, ws: &mut Workspace, max: usize) -> Result<()> {
+        if self.allow_workspace_gemm
+            && !self.prefill.is_null()
+            && matches!(
+                (self.inputs, self.outputs),
+                (1536, 8960) | (8960, 1536) | (1536, 1536) | (1536, 256)
+            )
+            && (max >= 512 || self.inputs == 8960 && max >= 32)
+        {
+            ws.reserve_blas(self.inputs * self.outputs * 4)?;
+        }
+        Ok(())
+    }
     pub(super) fn new(layer: &Linear) -> Result<Self> {
         let shape = layer.widths();
         match layer.0.as_ref() {
             Weights::Dense { data, .. } => Self::prepare(data, &[], shape, DENSE_PTX, c"dense", 0),
-            Weights::DenseBf16 { .. } => {
-                Err(Error::Unsupported("CUDA does not support dense BF16"))
+            Weights::DenseBf16 { data, .. } => {
+                let bits = unsafe {
+                    std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data.as_slice()))
+                };
+                Self::prepare(&[], &[bits], shape, BF16_PTX, c"dense_prefill", 2)
             }
             Weights::Mx(w) => {
                 if !w.0.scales.iter().all(|s| (2..=252).contains(s)) {
@@ -379,6 +480,12 @@ impl Plan {
             context: Context::retain()?,
             module: null_mut(),
             kernel: null_mut(),
+            prefill: null_mut(),
+            decode: null_mut(),
+            parallel_decode: false,
+            allow_workspace_gemm: true,
+            wide: null_mut(),
+            gateup: null_mut(),
             weights: 0,
             inputs,
             outputs,
@@ -397,6 +504,34 @@ impl Plan {
                 (api.get_function)(&mut plan.kernel, module, entry.as_ptr()),
                 "cuModuleGetFunction",
             )?;
+            if entry == c"dense_prefill" {
+                check(
+                    (api.get_function)(&mut plan.prefill, module, c"dense_prefill".as_ptr()),
+                    "cuModuleGetFunction dense_prefill",
+                )?;
+                plan.parallel_decode = inputs.is_multiple_of(2);
+                let decode = if plan.parallel_decode {
+                    c"dense_decode_k"
+                } else {
+                    c"dense_decode"
+                };
+                check(
+                    (api.get_function)(&mut plan.decode, module, decode.as_ptr()),
+                    "cuModuleGetFunction dense_decode",
+                )?;
+                if matches!((inputs, outputs), (1536, 8960) | (8960, 1536)) {
+                    check(
+                        (api.get_function)(&mut plan.gateup, module, c"prefill32x64".as_ptr()),
+                        "cuModuleGetFunction prefill32x64",
+                    )?;
+                }
+                if inputs.is_multiple_of(32) && outputs.is_multiple_of(16) {
+                    check(
+                        (api.get_function)(&mut plan.wide, module, c"dense_prefill16".as_ptr()),
+                        "cuModuleGetFunction dense_prefill16",
+                    )?;
+                }
+            }
             let mut device = 0;
             check((api.alloc)(&mut device, bytes), "cuMemAlloc weights")?;
             plan.weights = device;
@@ -461,13 +596,59 @@ impl Plan {
         if active == 0 {
             return Ok(());
         }
+        if !self.prefill.is_null()
+            && self.allow_workspace_gemm
+            && r.is_none()
+            && matches!(
+                (self.inputs, self.outputs),
+                (1536, 8960) | (8960, 1536) | (1536, 1536) | (1536, 256)
+            )
+            && (rows == 512 || (rows == 32 && self.inputs == 8960))
+        {
+            if let Some(b) = ws.blas() {
+                if b.projection(
+                    ws,
+                    self.weights,
+                    x.ptr,
+                    out.ptr,
+                    [self.inputs as u32, self.outputs as u32, rows as u32],
+                )? {
+                    return Ok(());
+                }
+            }
+        }
         let api = ws.context.api;
         check(
             unsafe {
                 api.launch_projection(
                     ws.stream,
-                    self.kernel,
-                    active.div_ceil(128),
+                    if self.prefill.is_null() {
+                        self.kernel
+                    } else if rows == 1 {
+                        self.decode
+                    } else if !self.gateup.is_null() && rows.is_multiple_of(32) {
+                        self.gateup
+                    } else if !self.wide.is_null() && rows.is_multiple_of(16) {
+                        self.wide
+                    } else {
+                        self.prefill
+                    },
+                    if self.parallel_decode && rows == 1 {
+                        active
+                    } else if self.prefill.is_null() || rows == 1 {
+                        active.div_ceil(128)
+                    } else if !self.gateup.is_null() && rows.is_multiple_of(32) {
+                        active / 2048
+                    } else if !self.wide.is_null() && rows.is_multiple_of(16) {
+                        active / 256
+                    } else {
+                        (rows.div_ceil(8) * self.outputs.div_ceil(16)) as u32
+                    },
+                    if self.parallel_decode && rows == 1 {
+                        256
+                    } else {
+                        128
+                    },
                     [self.weights, x.ptr, r.map_or(0, |r| r.ptr), out.ptr],
                     [
                         self.inputs as u32,

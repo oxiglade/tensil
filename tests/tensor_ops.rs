@@ -2088,9 +2088,13 @@ fn prepared_row_norms() -> Result<(), Error> {
 }
 
 #[test]
-#[cfg(tensil_metal)]
+#[cfg(any(tensil_cuda, tensil_metal))]
+#[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 fn multirow_rms_matches_independent_groups() -> Result<(), Error> {
     use tensil::{Device, Norm, RowInput, RowProgram};
+    #[cfg(tensil_cuda)]
+    let device = Device::Cuda;
+    #[cfg(tensil_metal)]
     let device = Device::Metal;
     let mut ws = device.workspace()?;
     let width = 1536;

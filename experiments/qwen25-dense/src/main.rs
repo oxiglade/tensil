@@ -148,6 +148,8 @@ impl Model {
         let embedding_bytes = w.bytes(embedding_key);
         let tied_duplicate_bytes = match device {
             Device::Scalar => 0,
+            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+            Device::Cuda => embedding_bytes,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Device::Metal => embedding_bytes,
         };
@@ -415,15 +417,17 @@ fn main() -> Result<()> {
     };
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: qwen25-dense [--working-precision fp32] scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]"
+            "usage: qwen25-dense [--working-precision fp32] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]"
                 .into(),
         );
     }
     let device = match args[0].to_str() {
         Some("scalar") => Device::Scalar,
+        #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+        Some("cuda") => Device::Cuda,
         #[cfg(all(feature = "metal", target_os = "macos"))]
         Some("metal") => Device::Metal,
-        _ => return Err("expected scalar or a macOS build with --features metal".into()),
+        _ => return Err("expected scalar or a GPU backend enabled for this platform".into()),
     };
     let dir = Path::new(&args[1]);
     let mut reqs = match serde_json::from_reader(BufReader::new(File::open(&args[2])?))? {
