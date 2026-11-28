@@ -1105,9 +1105,67 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(raw.shape(), Some([3, 4]));
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
+    shaped_timestep_embedding(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let times = Input::new((Dim::dynamic(1..=3)?, 1))?;
+    let indices: [f32; 16] = std::array::from_fn(|i| i as f32);
+    let frequencies = (&Tensor::constant([16], &indices)? * (-10000_f32.ln() / 16.)).exp();
+    let angles = Tensor::input(&times).mul(&frequencies)?;
+    let mut outputs = Outputs::new();
+    let phase = outputs.request(&angles);
+    let cos = outputs.request(&angles.cos());
+    let sin = outputs.request(&angles.sin());
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut time = times.reserve(device)?;
+    let mut a = phase.reserve(device)?;
+    let mut c = cos.reserve(device)?;
+    let mut s = sin.reserve(device)?;
+    let before = ALLOCS.get();
+    for steps in [
+        &[801., 0., -17.5][..],
+        &[355., 710.],
+        &[999.],
+        &[f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+    ] {
+        time.fill([steps.len(), 1], |i| steps[i])?;
+        plan.run(
+            &mut ws,
+            [times.bind(&time)],
+            [phase.bind(&mut a), cos.bind(&mut c), sin.bind(&mut s)],
+        )?;
+        assert_eq!(c.shape(), Some([steps.len(), 16]));
+        assert_eq!(s.shape(), c.shape());
+        let angles = a.read()?;
+        for (values, trig) in [
+            (c.read()?, f64::cos as fn(f64) -> f64),
+            (s.read()?, f64::sin),
+        ] {
+            for (i, &value) in values.iter().enumerate() {
+                let step = f64::from(steps[i / 16]);
+                if !step.is_finite() {
+                    assert!(value.is_nan());
+                    continue;
+                }
+                let want = trig(f64::from(angles[i]));
+                assert!(
+                    (f64::from(value) - want).abs() <= 5e-6 * want.abs(),
+                    "angle {}: {value} vs {want}",
+                    angles[i]
+                );
+                let angle = step * 10000_f64.powf(-((i % 16) as f64) / 16.);
+                assert!((f64::from(value) - trig(angle)).abs() < 5e-5);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_argmax(device: tensil::Device) -> Result<(), Error> {

@@ -402,6 +402,17 @@ impl<const R: usize> Tensor<R> {
     pub fn exp(&self) -> Self {
         self.unary(Op::Unary(Unary::Exp))
     }
+
+    /// Elementwise cosine in radians. Precision depends on the backend.
+    pub fn cos(&self) -> Self {
+        self.unary(Op::Unary(Unary::Cos))
+    }
+
+    /// Elementwise sine in radians. Precision depends on the backend.
+    pub fn sin(&self) -> Self {
+        self.unary(Op::Unary(Unary::Sin))
+    }
+
     pub fn silu(&self) -> Self {
         self.unary(Op::Unary(Unary::Silu))
     }
