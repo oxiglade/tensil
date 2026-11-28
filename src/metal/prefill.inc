@@ -122,22 +122,140 @@ extern "C" void *tensil_metal_prefill_pipeline() {
     }
 }
 
+enum class D513Attention { Direct, Paired, Partitioned };
+
+static bool d513Device() {
+    static const bool supported = [] {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0, *)) {
+            auto device = sharedDevice();
+            return [device.name isEqualToString:@"Apple M5 Max"] &&
+                [device.architecture.name isEqualToString:@"applegpu_g17s"];
+        }
+#endif
+        return false;
+    }();
+    return supported;
+}
+
+static D513Attention d513Attention() {
+    static const auto route = [] {
+        const char *mode = std::getenv("TENSIL_M5_D513_ATTENTION");
+        if (mode && !strcmp(mode,"paired")) return D513Attention::Paired;
+        if (mode && !strcmp(mode,"partitioned")) return D513Attention::Partitioned;
+        return D513Attention::Direct;
+    }();
+    return route;
+}
+
 extern "C" void *tensil_metal_decode_attention() {
     @autoreleasepool {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
                 auto device = sharedDevice();
-                if (![device supportsFamily:MTLGPUFamilyApple7] || ![device.name isEqualToString:@"Apple M1 Max"] ||
-                    ![device.architecture.name isEqualToString:@"applegpu_g13s"]) return nil;
+                if (![device supportsFamily:MTLGPUFamilyApple7]) return nil;
+                const bool m1 = [device.name isEqualToString:@"Apple M1 Max"] &&
+                    [device.architecture.name isEqualToString:@"applegpu_g13s"];
+                const auto route = d513Device() ? d513Attention() : D513Attention::Direct;
+                if (!m1 && route == D513Attention::Direct) return nil;
+                const bool partition = route == D513Attention::Partitioned;
+                auto options = rowMathOptions();
+                if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
                 NSString *source = [pointShader stringByAppendingString:@R"msl(
-kernel void decode_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+#ifdef TENSIL_D513_PARTITIONED
+#define DECODE_KERNEL decode_attention_partitioned
+#define DECODE_THREADS (keys == 513 ? 256u : 128u)
+bool decode_partitions(device const float *q, device const float *k, device const float *v,
+                       device float *y, uint keys, uint kvWidth, float scale, threadgroup float *p,
+                       uint sg, uint lane) {
+    const uint t = sg*32+lane;
+    const uint first = sg*65, last = min(first+65,keys);
+    threadgroup float *summaries = p+520;
+    threadgroup float *local = summaries+131*sg;
+    for (uint i=first+lane; i<last; i+=32) {
+        float even=0, odd=0;
+        for (uint j=0; j<128; j+=2) {
+            even += q[j]*k[i*kvWidth+j];
+            odd += q[j+1]*k[i*kvWidth+j+1];
+        }
+        p[i] = multiply(even+odd,scale);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        float peak = p[first];
+        bool bad = false;
+        for (uint i=first; i<last; ++i) {
+            bad |= !isfinite(p[i]);
+            peak = maximum(peak,p[i]);
+        }
+        local[128] = peak;
+        local[130] = float(bad);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=first+lane; i<last; i+=32) {
+        float x = p[i]-local[128];
+        p[i] = x < -80.f ? exp_tail(x,1.f) : exp(x);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        float sum = 0.f;
+        for (uint i=first; i<last; ++i) sum = add(sum,p[i]);
+        local[129] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=first+lane; i<last; i+=32) p[i] /= local[129];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 value = 0.f;
+    bool bad = false;
+    for (uint i=first; i<last; ++i) {
+        const float4 x = *reinterpret_cast<device const float4 *>(v+i*kvWidth+4*lane);
+        bad |= !all(isfinite(x));
+        value += p[i]*x;
+    }
+    bad = simd_any(bad || !all(isfinite(value)));
+    for (uint j=0; j<4; ++j) local[4*lane+j] = value[j];
+    if (!lane) local[130] = float(bad || local[130] != 0.f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // All lanes must take the same fallback before either path reaches another barrier.
+    for (uint g=0; g<8; ++g)
+        if (summaries[131*g+130] != 0.f) return false;
+    if (t < 8) {
+        float peak = summaries[128];
+        for (uint g=1; g<8; ++g) peak = maximum(peak,summaries[131*g+128]);
+        float x = summaries[131*t+128]-peak;
+        p[t] = (x < -80.f ? exp_tail(x,1.f) : exp(x))*summaries[131*t+129];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 128) {
+        float sum = 0.f, out = 0.f;
+        for (uint g=0; g<8; ++g) sum += p[g];
+        for (uint g=0; g<8; ++g) out += (p[g]/sum)*summaries[131*g+t];
+        y[t] = out;
+    }
+    return true;
+}
+#else
+#define DECODE_KERNEL decode_attention
+#define DECODE_THREADS 128
+#endif
+
+kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                              device const float *v [[buffer(2)]], device float *y [[buffer(3)]],
                              constant uint *s [[buffer(4)]], threadgroup float *p [[threadgroup(0)]],
-                             uint h [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+                             uint h [[threadgroup_position_in_grid]],
+#ifdef TENSIL_D513_PARTITIONED
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = sg*32+lane;
+#else
+                             uint t [[thread_index_in_threadgroup]]) {
+#endif
     uint keys = s[9], kh = h/(s[10]/s[11]);
     q += h*128; k += kh*128; v += kh*128;
-    for (uint i=t; i<keys; i+=128) {
+#ifdef TENSIL_D513_PARTITIONED
+    if (keys == 513 && decode_partitions(q,k,v,y+h*128,keys,s[4],as_type<float>(s[13]),p,sg,lane)) return;
+#endif
+    for (uint i=t; i<keys; i+=DECODE_THREADS) {
         float even=0, odd=0;
         for (uint j=0; j<128; j+=2) {
             even += q[j]*k[i*s[4]+j];
@@ -151,12 +269,15 @@ kernel void decode_attention(device const float *q [[buffer(0)]], device const f
         float a=p[0]; for (uint i=1;i<keys;++i) a=maximum(a,p[i]); m=a;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i=t;i<keys;i+=128) { float a=p[i]-m; p[i]=a < -80.f ? exp_tail(a,1.f) : exp(a); }
+    for (uint i=t;i<keys;i+=DECODE_THREADS) { float a=p[i]-m; p[i]=a < -80.f ? exp_tail(a,1.f) : exp(a); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!t) { float a=0; for (uint i=0;i<keys;++i) a=add(a,p[i]); den=a; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i=t;i<keys;i+=128) p[i]/=den;
+    for (uint i=t;i<keys;i+=DECODE_THREADS) p[i]/=den;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef TENSIL_D513_PARTITIONED
+    if (t >= 128) return;
+#endif
     float even=0, odd=0;
     for (uint i=0;i+1<keys;i+=2) { even+=p[i]*v[i*s[4]+t]; odd+=p[i+1]*v[(i+1)*s[4]+t]; }
     if (keys&1) even+=p[keys-1]*v[(keys-1)*s[4]+t];
@@ -164,10 +285,10 @@ kernel void decode_attention(device const float *q [[buffer(0)]], device const f
 }
 )msl"];
                 NSError *error = nil;
-                auto lib = [device newLibraryWithSource:source options:rowMathOptions() error:&error];
-                auto fn = [lib newFunctionWithName:@"decode_attention"];
+                auto lib = [device newLibraryWithSource:source options:options error:&error];
+                auto fn = [lib newFunctionWithName:(partition ? @"decode_attention_partitioned" : @"decode_attention")];
                 auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-                if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
+                if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < (partition ? 256u : 128u)) {
                     NSLog(@"decode_attention unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                     return nil;
                 }
@@ -184,11 +305,14 @@ kernel void decode_attention(device const float *q [[buffer(0)]], device const f
 static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, id<MTLComputePipelineState> single,
                           const Prefill &p, uint32_t queries, uint32_t keys, const Slots &slots,
                           uint32_t out) {
-    bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
+    const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
+    const bool m5Decode = decode && single && d513Device();
+    if (m5Decode && keys != 513) return false;
+    const bool partition = m5Decode && d513Attention() == D513Attention::Partitioned;
     if (decode) pipeline = single;
     if (!pipeline || (!decode && (queries < 8 || queries % 8)) || keys < queries) return false;
     const uint32_t padded = (keys+7)&~7u;
-    const size_t scratch = (decode ? 1 : 8)*padded*sizeof(float);
+    const size_t scratch = ((decode ? 1 : 8)*padded + (partition ? 8*131 : 0))*sizeof(float);
     if (scratch + pipeline.staticThreadgroupMemoryLength > pipeline.device.maxThreadgroupMemoryLength) return false;
     const uint32_t heads = p.heads*p.groups, qw = heads*128, kw = p.heads*128;
     struct Shape { uint32_t qrow, qhead, krow, khead, vrow, vhead, yrow, yhead;
@@ -202,6 +326,6 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     for (unsigned i=0; i<4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
     [enc setBytes:&shape length:sizeof(shape) atIndex:4];
     [enc setThreadgroupMemoryLength:scratch atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(partition ? 256 : 128,1,1)];
     return true;
 }
