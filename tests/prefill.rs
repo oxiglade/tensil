@@ -3,6 +3,122 @@
 use tensil::{Device, Dim, Input, Outputs, Tensor};
 
 #[test]
+fn d513_reads_fresh_key_and_value() -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let rows = Dim::dynamic(1..=8)?;
+    let keys = Dim::dynamic(1..=513)?;
+    let (q, k, v) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+        Input::new((rows, 256))?,
+    );
+    let mut prepare = |observe: bool| -> Result<_, tensil::Error> {
+        let mut outputs = Outputs::new();
+        let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+        let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+        let qt = (&Tensor::input(&q) * 1.)
+            .reshape((rows, 2, 6, 128))?
+            .permute([1, 2, 0, 3])?;
+        let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+        let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+        let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+        let y = outputs.request(
+            &p.matmul(&vt)?
+                .permute([2, 0, 1, 3])?
+                .reshape((rows, 1536))?,
+        );
+        let po = observe.then(|| outputs.request(&p));
+        Ok((outputs.prepare(&mut ws)?, ko, vo, y, po))
+    };
+    let (plan, ko, vo, y, _) = prepare(false)?;
+    let (split, sk, sv, sy, po) = prepare(true)?;
+    let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+    let (mut kc, mut vc, mut yb) = (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+    qb.fill([1, 1536], |i| if i % 128 == 0 { 8. } else { 0. })?;
+
+    for (fresh_k, fresh_v) in [([0., 0.], [2., -3.]), ([8., 6.], [-4., 5.])] {
+        kc.fill([512, 256], |_| 0.)?;
+        vc.fill([512, 256], |_| 0.)?;
+        kb.fill(
+            [1, 256],
+            |i| if i % 128 == 0 { fresh_k[i / 128] } else { 0. },
+        )?;
+        vb.fill([1, 256], |i| fresh_v[i / 128])?;
+        plan.run(
+            &mut ws,
+            [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+            [ko.bind(&mut kc), vo.bind(&mut vc), y.bind(&mut yb)],
+        )?;
+        let out = yb.read()?;
+        assert_eq!(out.len(), 1536);
+        for (i, &actual) in out.iter().enumerate() {
+            let group = i / 768;
+            let weight = f32::exp(fresh_k[group]);
+            let expected = fresh_v[group] * weight / (512. + weight);
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "channel {i}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(&kc.read()?[512 * 256..], kb.read()?);
+        assert_eq!(&vc.read()?[512 * 256..], vb.read()?);
+    }
+
+    let po = po.unwrap();
+    let (mut reference, mut probabilities) = (sy.reserve(device)?, po.reserve(device)?);
+    let sample = |i: usize, salt: u32| {
+        let x = (i as u32 ^ salt).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        ((x >> 20) & 255) as f32 / 256. - 0.5
+    };
+    qb.fill([1, 1536], |i| 0.625 + sample(i, 19))?;
+    kb.fill([1, 256], |i| sample(512 * 256 + i, 57))?;
+    for infinite in [false, true] {
+        vb.fill([1, 256], |i| {
+            if infinite && i == 128 + 63 {
+                f32::INFINITY
+            } else {
+                sample(512 * 256 + i, 231)
+            }
+        })?;
+        let args = || [q.bind(&qb), k.bind(&kb), v.bind(&vb)];
+        kc.fill([512, 256], |i| sample(i, 57))?;
+        vc.fill([512, 256], |i| sample(i, 231))?;
+        plan.run(
+            &mut ws,
+            args(),
+            [ko.bind(&mut kc), vo.bind(&mut vc), y.bind(&mut yb)],
+        )?;
+        kc.fill([512, 256], |i| sample(i, 57))?;
+        vc.fill([512, 256], |i| sample(i, 231))?;
+        split.run(
+            &mut ws,
+            args(),
+            [
+                sk.bind(&mut kc),
+                sv.bind(&mut vc),
+                sy.bind(&mut reference),
+                po.bind(&mut probabilities),
+            ],
+        )?;
+        let (actual, expected) = (yb.read()?, reference.read()?);
+        assert_eq!((actual.len(), expected.len()), (1536, 1536));
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            if infinite && i / 128 >= 6 && i % 128 == 63 {
+                assert_eq!((a, b), (f32::INFINITY, f32::INFINITY), "channel {i}");
+            } else {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "channel {i}, infinite={infinite}: {a} vs {b}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
     let device = Device::Metal;
     let n = Dim::dynamic(1..=32)?;
