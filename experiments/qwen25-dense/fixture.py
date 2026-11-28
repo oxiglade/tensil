@@ -114,10 +114,17 @@ def check(binary, backend, root):
     prompt, continuation = [2, 11, 5, 2, 8], [12, 4, 1]
     request = root / 'request.json'
     requests = [dict(prompt=prompt, decode_steps=3, continuation=continuation),
-                dict(prompt=[10, 3], decode_steps=1, continuation=[0])]
+                dict(prompt=[10, 3], decode_steps=1)]
     request.write_text(json.dumps(requests))
-    reference = [oracle(weights, req['prompt'] + req['continuation'][:i])
-                 for req in requests for i in range(req['decode_steps'] + 1)]
+    reference = []
+    for req in requests:
+        ids = req['prompt'].copy()
+        for step in range(req['decode_steps'] + 1):
+            row = oracle(weights, ids)
+            reference.append(row)
+            if step < req['decode_steps']:
+                ids.append(req['continuation'][step] if 'continuation' in req else max(range(13), key=row.__getitem__))
+    expected_ids = [max(range(13), key=row.__getitem__) for row in reference]
     capture = root / 'logits.jsonl'
     args = [backend, str(root), str(request)]
     tolerance = 2e-5 if backend == 'scalar' else 2e-4
@@ -134,17 +141,38 @@ def check(binary, backend, root):
         assert [step['input_rows'] for step in steps] == [5, 1, 1, 1, 2, 1]
         assert [step['position'] for step in steps] == [5, 6, 7, 8, 2, 3]
         assert [step['chunks'] for step in steps] == [(n + cap - 1) // cap for n in [5, 1, 1, 1, 2, 1]]
-        assert [step['argmax'] for step in steps] == [max(range(13), key=row.__getitem__) for row in reference]
+        assert [step['argmax'] for step in steps] == expected_ids
         logits = [json.loads(line) for line in capture.read_text().splitlines()]
         assert len(logits) == len(reference) and all(len(row) == 13 for row in logits)
         assert all(math.isfinite(value) for row in logits for value in row)
         error = max(abs(a - b) for row, ref in zip(logits, reference) for a, b in zip(row, ref))
         assert error < tolerance, (cap, error)
-        print(f'{backend} cap={cap} steps=6 max_abs={error:.3g}')
+        result = subprocess.check_output([binary, *precision, *args, str(cap), '--token-only'], text=True)
+        storage, *steps = map(json.loads, result.splitlines())
+        assert storage['host_logit_copy_bytes'] == 0
+        assert [step['argmax'] for step in steps] == expected_ids
+        print(f'{backend} cap={cap} steps=6 max_abs={error:.3g} token IDs match')
 
     path, header, payload = shards[0]
     key = 'model.embed_tokens.weight'
     entry = header[key]
+    request.write_text(json.dumps(dict(prompt=prompt, decode_steps=0)))
+    # ID 6 is not in the prompt: its weight affects only its own output logit.
+    offset = entry['data_offsets'][0] + 6 * 16 * 2
+    for value in [math.inf, -math.inf, math.nan]:
+        modified = payload.copy()
+        modified[offset:offset + 2] = struct.pack('<f', value)[2:]
+        write_shard(path, header, modified)
+        weights[key][6][0] = value
+        row = oracle(weights, prompt)
+        for mode in [[], ['--token-only']]:
+            result = subprocess.run([binary, *args, '3', *mode], capture_output=True, text=True)
+            if math.isnan(value):
+                assert result.returncode != 0 and 'invalid top-k input or output' in result.stderr, result.stderr
+            else:
+                assert math.isinf(row[6]) and result.returncode == 0, result.stderr
+                assert json.loads(result.stdout.splitlines()[-1])['argmax'] == max(range(13), key=row.__getitem__)
+    print('full-logit and token-only generation accepted both infinities and rejected NaN')
     for change, message in [({'data_offsets': [1, 417]}, 'overlap or leave a gap'),
                             ({'shape': [16, 13]}, 'expected [13, 16]'),
                             ({'dtype': 'I32'}, 'only dense BF16/F32 supported')]:

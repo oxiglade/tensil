@@ -115,6 +115,16 @@ fn rotate(
         .reshape((tokens, width))
 }
 
+enum HeadOutput {
+    Logits(RowOutput<2>, IoBuffer<2>),
+    Token {
+        token: RowOutput<2, u32>,
+        id: IoBuffer<2, u32>,
+        best: RowOutput<2>,
+        top: IoBuffer<2>,
+    },
+}
+
 struct Model {
     cfg: Config,
     cap: usize,
@@ -125,18 +135,24 @@ struct Model {
     layers: Vec<Layer>,
     rotary: Vec<[f32; 4]>,
     head: PreparedRows,
-    head_out: RowOutput<2>,
+    head_out: HeadOutput,
     workspace: Workspace,
     hidden_slot: Input<2>,
     rotation_slot: Input<5>,
     hidden: IoBuffer<2>,
     next: IoBuffer<2>,
     rotation: IoBuffer<5>,
-    logits: IoBuffer<2>,
 }
 
 impl Model {
-    fn load(dir: &Path, cfg: Config, device: Device, cap: usize, context: usize) -> Result<Self> {
+    fn load(
+        dir: &Path,
+        cfg: Config,
+        device: Device,
+        cap: usize,
+        context: usize,
+        token_only: bool,
+    ) -> Result<Self> {
         let w = Checkpoint::open(dir)?;
         let h = cfg.hidden_size;
         let m = cfg.intermediate_size;
@@ -166,8 +182,21 @@ impl Model {
             Ok((&x.rms_norm(1, cfg.rms_norm_eps)? * &weight)?)
         };
         let mut outputs = Outputs::new();
-        let head_out = outputs
-            .request(&scaled_norm(&x.tail(0, 1)?, "model.norm.weight")?.project(&embedding)?);
+        let logits = scaled_norm(&x.tail(0, 1)?, "model.norm.weight")?.project(&embedding)?;
+        let head_out = if token_only {
+            let token = outputs.request(&logits.argmax(1)?);
+            let best = outputs.request(&logits.max(1)?);
+            HeadOutput::Token {
+                id: token.reserve(device)?,
+                top: best.reserve(device)?,
+                token,
+                best,
+            }
+        } else {
+            let slot = outputs.request(&logits);
+            let buf = slot.reserve(device)?;
+            HeadOutput::Logits(slot, buf)
+        };
         let head = outputs.prepare(&mut workspace)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -230,7 +259,6 @@ impl Model {
             })
             .collect();
         Ok(Self {
-            logits: head_out.reserve(device)?,
             cfg,
             cap,
             context,
@@ -262,7 +290,7 @@ impl Model {
         })
     }
 
-    fn run(&mut self, seq: &mut Sequence, ids: &[u32]) -> Result<&[f32]> {
+    fn advance(&mut self, seq: &mut Sequence, ids: &[u32]) -> Result<usize> {
         let mut pos = seq.position.ok_or("reset sequence after a failed step")?;
         if ids.is_empty()
             || ids.len() > self.context - pos
@@ -298,20 +326,52 @@ impl Model {
             }
             pos += n;
         }
-        self.head.run(
-            &mut self.workspace,
-            [self.hidden_slot.bind(&self.hidden)],
-            [self.head_out.bind(&mut self.logits)],
-        )?;
-        let logits = self.logits.read()?;
-        seq.position = Some(pos);
-        Ok(logits)
+        Ok(pos)
     }
 
     fn host_logits(&mut self, seq: &mut Sequence, ids: &[u32], logits: &mut [f32]) -> Result<f64> {
         let start = Instant::now();
-        logits.copy_from_slice(self.run(seq, ids)?);
+        let pos = self.advance(seq, ids)?;
+        let HeadOutput::Logits(slot, buf) = &mut self.head_out else {
+            return Err("expected full-logit head".into());
+        };
+        self.head.run(
+            &mut self.workspace,
+            [self.hidden_slot.bind(&self.hidden)],
+            [slot.bind(buf)],
+        )?;
+        logits.copy_from_slice(buf.read()?);
+        seq.position = Some(pos);
         Ok(start.elapsed().as_secs_f64() * 1e3)
+    }
+
+    fn next_token(&mut self, seq: &mut Sequence, ids: &[u32]) -> Result<u32> {
+        let pos = self.advance(seq, ids)?;
+        let HeadOutput::Token {
+            token,
+            id,
+            best,
+            top,
+        } = &mut self.head_out
+        else {
+            return Err("expected token head".into());
+        };
+        self.head.run(
+            &mut self.workspace,
+            [self.hidden_slot.bind(&self.hidden)],
+            [token.bind(id), best.bind(top)],
+        )?;
+        let [value] = *top.read()? else {
+            return Err("expected one maximum".into());
+        };
+        if value.is_nan() {
+            return Err(tensil::Error::Invalid("invalid top-k input or output").into());
+        }
+        let [id] = *id.read()? else {
+            return Err("expected one token ID".into());
+        };
+        seq.position = Some(pos);
+        Ok(id)
     }
 }
 
@@ -417,7 +477,7 @@ fn main() -> Result<()> {
     };
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: qwen25-dense [--working-precision fp32] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]"
+            "usage: qwen25-dense [--working-precision fp32] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse|--token-only]"
                 .into(),
         );
     }
@@ -435,6 +495,7 @@ fn main() -> Result<()> {
         Requests::Many(reqs) => reqs,
     };
     let mode = args.get(4).and_then(|arg| arg.to_str());
+    let token_only = mode == Some("--token-only");
     let timed = matches!(mode, Some("forward" | "reverse"));
     if timed {
         if reqs.iter().map(|r| r.prompt.len()).collect::<Vec<_>>() != [32, 512] {
@@ -474,11 +535,12 @@ fn main() -> Result<()> {
     let before = (args.len() == 5).then(footprint).flatten();
     let started = Instant::now();
     let mut model = match precision {
-        WorkingPrecision::F32 => Model::load(dir, cfg, device, cap, context)?,
+        WorkingPrecision::F32 => Model::load(dir, cfg, device, cap, context, token_only)?,
     };
     let mut seq = model.sequence(device)?;
     let load_s = started.elapsed().as_secs_f64();
     let precision = precision.to_string();
+    let host_logits_len = if token_only { 0 } else { model.cfg.vocab_size };
     println!(
         "{}",
         json!({"load_s": load_s, "row_cap": cap, "context": context, "timing_order": mode.filter(|_| timed),
@@ -486,18 +548,22 @@ fn main() -> Result<()> {
         "baseline_footprint_bytes": before, "loaded_footprint_bytes": (args.len() == 5).then(footprint).flatten(),
         "embedding_bytes": model.embedding_bytes, "tied_duplicate_bytes": model.tied_duplicate_bytes,
         "last_row_f32_bytes": model.cfg.hidden_size * size_of::<f32>(), "last_row_copy_bytes": 0,
-        "host_logit_copy_bytes": model.cfg.vocab_size * size_of::<f32>(),
+        "host_logit_copy_bytes": host_logits_len * size_of::<f32>(),
         "joined_setup_qkv_bytes": 0,
         "kv_f32_bytes": 2 * context * model.cfg.kv_width() * model.cfg.num_hidden_layers * size_of::<f32>()})
     );
-    let mut logits = vec![0.; model.cfg.vocab_size];
+    let mut logits = vec![0.; host_logits_len];
     if timed {
         for req in &reqs {
             time_pairs(&mut model, &mut seq, req, &mut logits, &precision)?;
         }
         return Ok(());
     }
-    let mut capture = args.get(4).map(File::create).transpose()?;
+    let mut capture = args
+        .get(4)
+        .filter(|_| !token_only)
+        .map(File::create)
+        .transpose()?;
     for (case, req) in reqs.iter().enumerate() {
         if case != 0 {
             seq.reset();
@@ -512,9 +578,16 @@ fn main() -> Result<()> {
                 &req.continuation[step - 1..step]
             };
             let n = ids.len();
-            let seconds = model.host_logits(&mut seq, ids, &mut logits)? / 1e3;
+            let seconds = if token_only {
+                let start = Instant::now();
+                next[0] = model.next_token(&mut seq, ids)?;
+                start.elapsed().as_secs_f64()
+            } else {
+                let seconds = model.host_logits(&mut seq, ids, &mut logits)? / 1e3;
+                topk_into(&logits, &mut next, &mut [0.])?;
+                seconds
+            };
             let phase = capture.is_some().then(footprint).flatten();
-            topk_into(&logits, &mut next, &mut [0.])?;
             println!(
                 "{}",
                 json!({"case": case, "step": step, "input_rows": n, "chunks": n.div_ceil(cap),

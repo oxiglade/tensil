@@ -3,7 +3,7 @@
 Build this standalone experiment with `cargo build --release --locked` from this directory. Add `--features metal` for the macOS backend. On the hub, run builds and each benchmark arm through the shared `turn.py` and `guarded.py`.
 
 ```text
-target/release/qwen25-dense [--working-precision fp32] scalar|metal CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse]
+target/release/qwen25-dense [--working-precision fp32] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse|--token-only]
 ```
 
 `fp32` is the default and the only supported working precision; `bf16` is rejected. Each stdout record includes `working_precision`.
@@ -24,7 +24,9 @@ The embedding gather and head use one `Linear`. Scalar retains one backing alloc
 
 After the last chunk, the head applies final RMSNorm to the single hidden row on device and projects it through the tied weights. Timing includes the copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture. `last_row_copy_bytes` counts host copies; the head still materializes one row in its workspace.
 
-The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements. This caller supports Scalar and Metal only.
+With `--token-only`, the process prepares a different head on the same tied weights. It reads one `u32` from `logits.argmax(1)?` and one `f32` from `logits.max(1)?`. Generation rejects NaNs and accepts infinities, just as it does with host top-1. The reported seconds include the reductions and both scalar reads; do not compare them as full-logit benchmark samples.
+
+The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements.
 
 Attention needs three score-sized scratch buffers at peak. Each takes `4 × query_heads × row_cap × context` bytes: at 12 heads, cap 512 and context 513, that is 12.6 MB each, or 37.8 MB shared across layers. This excludes scratch for the other layer operations. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.
 
