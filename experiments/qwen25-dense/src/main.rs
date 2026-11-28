@@ -198,8 +198,13 @@ impl Model {
                 .matmul(&v)?
                 .permute([2, 0, 1, 3])?
                 .reshape((tokens, h))?;
-            let residual =
-                (&x + &attention.project(&linear("self_attn.o_proj.weight", [h, h])?)?)?;
+            let (residual_input, attention) = if i + 1 == cfg.num_hidden_layers {
+                (x.tail(0, 1)?, attention.tail(0, 1)?)
+            } else {
+                (x.clone(), attention)
+            };
+            let residual = (&residual_input
+                + &attention.project(&linear("self_attn.o_proj.weight", [h, h])?)?)?;
             let normalized = scaled_norm(&residual, &name("post_attention_layernorm.weight"))?;
             let gate = normalized.project(&linear("mlp.gate_proj.weight", [m, h])?)?;
             let up = normalized.project(&linear("mlp.up_proj.weight", [m, h])?)?;
