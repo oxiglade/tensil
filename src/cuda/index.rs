@@ -11,7 +11,7 @@ pub(crate) struct IndexPlan {
 
 impl IndexPlan {
     pub(crate) fn new(spec: IndexSpec) -> Result<Self> {
-        if spec.op > 14
+        if spec.op > 15
             || !matches!(spec.size, 1 | 2 | 4)
             || (!matches!(spec.op, 0 | 14) && spec.size != 4)
         {
@@ -29,12 +29,17 @@ impl IndexPlan {
         ws: &Workspace,
         input: &Allocation,
         output: &mut Allocation,
-        rows: u32,
+        run: &crate::rows::RunSize,
         resolve: impl Fn(u32) -> Option<&'a Allocation>,
         status: DevPtr,
     ) -> Result<()> {
+        let rows = run.rows;
         if rows == 0 {
             return Ok(());
+        }
+        let mut spec = self.spec;
+        if spec.op == 15 {
+            spec.width = run.width;
         }
         let IndexSpec {
             op,
@@ -46,7 +51,7 @@ impl IndexPlan {
             cr,
             size,
             ..
-        } = self.spec;
+        } = spec;
         let fits = |buffer: &Allocation, elements: u64, size: u32| {
             elements <= (buffer.bytes / size as usize) as u64
         };
@@ -72,18 +77,18 @@ impl IndexPlan {
             input.ptr,
             output.ptr,
             match op {
+                15 => arg(b, width, width, 1)?,
                 8 => arg(b, br, width, 1)?,
                 0..=7 | 14 => arg(b, br, count, 4)?,
                 _ => 0,
             },
-            if matches!(op, 0 | 6 | 7 | 14) {
+            if matches!(op, 0 | 6 | 7 | 14 | 15) {
                 0
             } else {
                 arg(c, cr, count, 4)?
             },
             status,
         ];
-        let mut spec = self.spec;
         let mut rows_arg = rows;
         let [x, y, indices, updates, status] = pointers.each_mut().map(|v| ptr::from_mut(v).cast());
         let mut params = [

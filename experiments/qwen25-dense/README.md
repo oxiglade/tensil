@@ -26,6 +26,8 @@ After the last chunk, the head applies final RMSNorm to the single hidden row on
 
 With `--token-only`, the process prepares a different head on the same tied weights. It reads one `u32` from `logits.argmax(1)?` and one `f32` from `logits.max(1)?`. Generation rejects NaNs and accepts infinities, just as it does with host top-1. The reported seconds include the reductions and both scalar reads; do not compare them as full-logit benchmark samples.
 
+In token-only mode, a request can set `"allowed_tokens":[3,8]` to restrict each prediction to those vocabulary IDs. If any request supplies a list, the head uses `logits.argmax_where(1, &allowed)?` with a byte mask bound per request. Omitting the list allows every token; an empty list has no winner. The caller still rejects a NaN anywhere in the logits.
+
 The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements.
 
 Attention needs three score-sized scratch buffers at peak. Each takes `4 × query_heads × row_cap × context` bytes: at 12 heads, cap 512 and context 513, that is 12.6 MB each, or 37.8 MB shared across layers. This excludes scratch for the other layer operations. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.

@@ -153,10 +153,21 @@ def check(binary, backend, root):
         assert [step['argmax'] for step in steps] == expected_ids
         print(f'{backend} cap={cap} steps=6 max_abs={error:.3g} token IDs match')
 
+    allowed = [7, 2, 4]
+    request.write_text(json.dumps([dict(requests[0], allowed_tokens=allowed), requests[1]]))
+    result = subprocess.check_output([binary, *args, '3', '--token-only'], text=True)
+    storage, *steps = map(json.loads, result.splitlines())
+    assert storage['host_logit_copy_bytes'] == 0
+    expected = [max(sorted(allowed), key=row.__getitem__) for row in reference[:4]]
+    assert [s['argmax'] for s in steps] == expected + expected_ids[4:]
+    for ids, error in [([], 'no allowed token'), ([13], 'allowed token outside vocabulary')]:
+        request.write_text(json.dumps(dict(requests[0], allowed_tokens=ids)))
+        result = subprocess.run([binary, *args, '3', '--token-only'], capture_output=True, text=True)
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+
     path, header, payload = shards[0]
     key = 'model.embed_tokens.weight'
     entry = header[key]
-    request.write_text(json.dumps(dict(prompt=prompt, decode_steps=0)))
     # ID 6 is not in the prompt: its weight affects only its own output logit.
     offset = entry['data_offsets'][0] + 6 * 16 * 2
     for value in [math.inf, -math.inf, math.nan]:
@@ -165,14 +176,17 @@ def check(binary, backend, root):
         write_shard(path, header, modified)
         weights[key][6][0] = value
         row = oracle(weights, prompt)
-        for mode in [[], ['--token-only']]:
+        for mode, fields in [([], {}), (['--token-only'], {}),
+                             (['--token-only'], {'allowed_tokens': [3] if math.isnan(value) else [6]})]:
+            request.write_text(json.dumps(dict(prompt=prompt, decode_steps=0, **fields)))
             result = subprocess.run([binary, *args, '3', *mode], capture_output=True, text=True)
             if math.isnan(value):
                 assert result.returncode != 0 and 'invalid top-k input or output' in result.stderr, result.stderr
             else:
                 assert math.isinf(row[6]) and result.returncode == 0, result.stderr
-                assert json.loads(result.stdout.splitlines()[-1])['argmax'] == max(range(13), key=row.__getitem__)
+                assert json.loads(result.stdout.splitlines()[-1])['argmax'] == max(fields.get('allowed_tokens', range(13)), key=row.__getitem__)
     print('full-logit and token-only generation accepted both infinities and rejected NaN')
+    request.write_text(json.dumps(dict(prompt=prompt, decode_steps=0)))
     for change, message in [({'data_offsets': [1, 417]}, 'overlap or leave a gap'),
                             ({'shape': [16, 13]}, 'expected [13, 16]'),
                             ({'dtype': 'I32'}, 'only dense BF16/F32 supported')]:

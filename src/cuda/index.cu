@@ -28,6 +28,18 @@ extern "C" __global__ void row_index(const void *input, void *output, const void
     uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     auto indices = static_cast<const uint32_t *>(arg);
+    if (s.op == 15) {
+        auto x = static_cast<const float *>(input) + row * s.width;
+        auto mask = static_cast<const uint8_t *>(arg) + row * s.width;
+        uint32_t best = UINT32_MAX;
+        for (uint32_t i = 0; i < s.width; ++i) {
+            if (!mask[i]) continue;
+            if (isnan(x[i])) { best = i; break; }
+            if (best == UINT32_MAX || x[i] > x[best]) best = i;
+        }
+        static_cast<uint32_t *>(output)[row] = best;
+        return;
+    }
     if (s.op == 0 || s.op == 14) {
         if (!s.count) return;
         if (s.size == 1) gather<uint8_t>(input, output, indices, status, row, s);

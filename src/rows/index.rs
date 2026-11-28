@@ -211,7 +211,7 @@ pub(super) fn argsort(width: usize, desc: bool, input: &[u8], out: &mut [u8]) {
 
 impl IndexSpec {
     pub(crate) fn output_width(self) -> usize {
-        if matches!(self.op, 0 | 6 | 7 | 14) {
+        if matches!(self.op, 0 | 6 | 7 | 14 | 15) {
             self.count as usize
         } else {
             self.width as usize
@@ -222,10 +222,33 @@ impl IndexSpec {
         self,
         src: &[u8],
         out: &mut [u8],
+        live_width: u32,
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
         let (width, count, size) = (self.width as usize, self.count as usize, self.size as usize);
-        if matches!(self.op, 0 | 14) {
+        if self.op == 15 {
+            let width = live_width as usize;
+            for ((row, mask), dst) in elements::<f32>(src)
+                .chunks_exact(width)
+                .zip(read(self.b).chunks_exact(width))
+                .zip(elements_mut::<u32>(out))
+            {
+                let mut best = crate::NO_INDEX;
+                for (i, (&x, &allowed)) in row.iter().zip(mask).enumerate() {
+                    if allowed == 0 {
+                        continue;
+                    }
+                    if x.is_nan() {
+                        best = i as u32;
+                        break;
+                    }
+                    if best == crate::NO_INDEX || x > row[best as usize] {
+                        best = i as u32;
+                    }
+                }
+                *dst = best;
+            }
+        } else if matches!(self.op, 0 | 14) {
             let ids = elements::<u32>(read(self.b));
             for (r, (x, y)) in src
                 .chunks_exact(width * size)
