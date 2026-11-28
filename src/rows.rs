@@ -595,10 +595,10 @@ impl PreparedRows {
                     None
                 };
                 let mut p512_swiglu = p512_swiglu;
-                if !p512_swiglu.is_empty() {
+                if p512_swiglu.uses_limbs() {
                     let available = limit - scratch.iter().sum::<usize>() * size_of::<f32>();
                     if available < 3 * 512 * 1536 * size_of::<u16>() + size_of::<u32>() {
-                        p512_swiglu.clear();
+                        p512_swiglu.stages.clear();
                     }
                 }
                 let stages: Result<Vec<_>> = steps

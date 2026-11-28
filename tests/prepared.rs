@@ -273,6 +273,81 @@ fn gate_up_prefill_rejects_inexact_input() -> Result<(), Error> {
     check_gate_up_pair([f32::from_bits(0x087fffff), 0., 4., 1.])
 }
 
+#[cfg(tensil_metal)]
+#[test]
+fn gate_up_prefill_down_preserves_other_readers() -> Result<(), Error> {
+    use tensil::{Input, Outputs, Tensor};
+
+    const H: usize = 1536;
+    const M: usize = 8960;
+    let weights = |cols, rows, stride, offset, word| {
+        let mut w = vec![0; cols * rows];
+        for (i, row) in w.chunks_exact_mut(cols).enumerate() {
+            row[(stride * i + offset) % cols] = word;
+        }
+        Linear::dense_bf16([rows, cols], w)
+    };
+    let input = Input::new((512, H))?;
+    let x = Tensor::input(&input);
+    let x = (&x + &x)?;
+    let gate = x.project(&weights(H, M, 1, 0, 0x3f80)?)?;
+    let activated = gate.silu();
+    let up = x.project(&weights(H, M, 3, 7, 0xbf80)?)?;
+    let product = (&activated * &up)?;
+    let down = product.project(&weights(M, H, 5, 3, 0x3f80)?)?;
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let mut xb = input.reserve(device)?;
+    let sample = |i| ((i % 1009) as f32 - 504.) / 512.;
+    xb.fill([512, H], sample)?;
+
+    let mut outputs = Outputs::new();
+    let d = outputs.request(&down);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut observed = d.reserve(device)?;
+    let before = ALLOCS.get();
+    plan.run(&mut ws, [input.bind(&xb)], [d.bind(&mut observed)])?;
+    assert_eq!(ALLOCS.get(), before);
+    let later = (&product + &product)?;
+    for (which, other) in [&gate, &activated, &up, &product, &later]
+        .into_iter()
+        .enumerate()
+    {
+        let mut outputs = Outputs::new();
+        let d = outputs.request(&down);
+        let o = outputs.request(other);
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut db, mut ob) = (d.reserve(device)?, o.reserve(device)?);
+        plan.run(
+            &mut ws,
+            [input.bind(&xb)],
+            [d.bind(&mut db), o.bind(&mut ob)],
+        )?;
+        for (expected, actual) in observed.read()?.iter().zip(db.read()?) {
+            assert_eq!(expected.to_bits(), actual.to_bits());
+        }
+        for (i, &v) in ob.read()?.iter().enumerate() {
+            let base = i / M * H;
+            let c = i % M;
+            let g = 2. * f64::from(sample(base + c % H));
+            let u = -2. * f64::from(sample(base + (3 * c + 7) % H));
+            let a = g / (1. + (-g).exp());
+            let expected = [g, a, u, a * u, 2. * a * u][which];
+            assert!(
+                (f64::from(v) - expected).abs() < 1e-6 * expected.abs().max(1.),
+                "reader {which}, output {i}"
+            );
+        }
+        if which == 3 {
+            let product = ob.read()?;
+            for (i, &v) in db.read()?.iter().enumerate() {
+                assert_eq!(v, product[i / H * M + 5 * (i % H) + 3]);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Count;
 thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[global_allocator]

@@ -124,20 +124,6 @@ extern "C" void *tensil_metal_prefill_pipeline() {
 
 enum class D513Attention { Direct, Paired, Partitioned };
 
-static bool d513Device() {
-    static const bool supported = [] {
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-        if (@available(macOS 14.0, *)) {
-            auto device = sharedDevice();
-            return [device.name isEqualToString:@"Apple M5 Max"] &&
-                [device.architecture.name isEqualToString:@"applegpu_g17s"];
-        }
-#endif
-        return false;
-    }();
-    return supported;
-}
-
 static D513Attention d513Attention() {
     static const auto route = [] {
         const char *mode = std::getenv("TENSIL_M5_D513_ATTENTION");
@@ -157,7 +143,7 @@ extern "C" void *tensil_metal_decode_attention() {
                 if (![device supportsFamily:MTLGPUFamilyApple7]) return nil;
                 const bool m1 = [device.name isEqualToString:@"Apple M1 Max"] &&
                     [device.architecture.name isEqualToString:@"applegpu_g13s"];
-                const auto route = d513Device() ? d513Attention() : D513Attention::Direct;
+                const auto route = tensil_metal_m5_max() ? d513Attention() : D513Attention::Direct;
                 if (!m1 && route == D513Attention::Direct) return nil;
                 const bool partition = route == D513Attention::Partitioned;
                 auto options = rowMathOptions();
@@ -306,7 +292,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
                           const Prefill &p, uint32_t queries, uint32_t keys, const Slots &slots,
                           uint32_t out) {
     const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
-    const bool m5Decode = decode && single && d513Device();
+    const bool m5Decode = decode && single && tensil_metal_m5_max();
     if (m5Decode && keys != 513) return false;
     const bool partition = m5Decode && d513Attention() == D513Attention::Partitioned;
     if (decode) pipeline = single;

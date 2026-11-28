@@ -333,6 +333,20 @@ static id<MTLDevice> sharedDevice() {
     return device.hasUnifiedMemory ? device : nil;
 }
 
+extern "C" bool tensil_metal_m5_max() {
+    static const bool supported = [] {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (@available(macOS 14.0, *)) {
+            auto device = sharedDevice();
+            return [device.name isEqualToString:@"Apple M5 Max"] &&
+                [device.architecture.name isEqualToString:@"applegpu_g17s"];
+        }
+#endif
+        return false;
+    }();
+    return supported;
+}
+
 static bool checkExpand16Layout(id<MTLComputePipelineState> pipeline) {
     // The fragment's two elements per lane have no portable row/column mapping.
     struct Tile { float x[64][16]; uint16_t w[64][16]; float y[64][64]; };
@@ -1743,6 +1757,87 @@ static MTLCompileOptions *rowMathOptions() {
     return options;
 }
 
+static NSString *const strictSwiGluShader = @R"msl(
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+kernel void strict_swiglu(device float *x [[buffer(0)]], device bfloat *gate [[buffer(1)]],
+                         device bfloat *up [[buffer(2)]], device float *out [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    auto a = tensor(x,dextents<int,2>{1536,512},array<int,2>{1,1536});
+    auto b = tensor(gate,dextents<int,2>{1536,8960},array<int,2>{1,1536});
+    auto c = tensor(up,dextents<int,2>{1536,8960},array<int,2>{1,1536});
+    auto lhs = a.slice(0,32*g.y);
+    auto wg = b.slice(0,32*g.x);
+    auto wu = c.slice(0,32*g.x);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    using A = remove_addrspace_t<decltype(lhs)>;
+    using B = remove_addrspace_t<decltype(wg)>;
+    threadgroup float gt[32*32], ut[32*32];
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(lhs,wg,acc);
+        auto tile = tensor(gt,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(lhs,wu,acc);
+        auto tile = tensor(ut,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+    // Pair by tile coordinates rather than assuming the fragments enumerate elements in the same order.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32*32; i += 128) {
+        uint j = (32*g.y+i/32)*8960+32*g.x+i%32;
+        out[j] = ::multiply(gated(gt[i],gt[i]),ut[i]);
+    }
+}
+
+kernel void strict_swiglu_copy(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    dst[i] = src[i];
+}
+)msl";
+
+struct StrictSwiGlu {
+    id<MTLComputePipelineState> product, copy;
+};
+
+extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        static const StrictSwiGlu pipelines = []() -> StrictSwiGlu {
+            auto device = sharedDevice();
+            if (!tensil_metal_m5_max() || ![device supportsFamily:MTLGPUFamilyApple10]) return {};
+            auto options = rowMathOptions();
+            options.languageVersion = MTLLanguageVersion4_0;
+            options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:strictSwiGluShader]
+                                            options:options error:&error];
+            auto productFn = [lib newFunctionWithName:@"strict_swiglu"];
+            auto copyFn = [lib newFunctionWithName:@"strict_swiglu_copy"];
+            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&error] : nil;
+            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&error] : nil;
+            if (product.threadExecutionWidth != 32 || product.maxTotalThreadsPerThreadgroup < 128 ||
+                product.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength ||
+                copy.maxTotalThreadsPerThreadgroup < 128) {
+                NSLog(@"M5 P512 strict gate/up epilogue unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return {};
+            }
+            count(1);
+            count(1);
+            return {product, copy};
+        }();
+        return pipelines.product ? &pipelines : nullptr;
+    }
+#endif
+    return nullptr;
+}
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
@@ -1759,8 +1854,9 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
         NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv"};
-        pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[kind]] error:&error];
-        if (!pipeline) { NSLog(@"%@", error); return nil; }
+        auto fn = [lib newFunctionWithName:names[kind]];
+        pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        if (!pipeline) { NSLog(@"%@ unavailable: %@", names[kind], error.localizedDescription ?: @"missing function"); return nil; }
         count(1);
     }
     return pipeline;
@@ -1779,7 +1875,10 @@ extern "C" void *tensil_metal_post_qkv_pipeline() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0,*)) {
             auto device=sharedDevice();
-            if ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) return (__bridge void *)rowPipeline(14);
+            if (tensil_metal_m5_max() || ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"])) {
+                static auto pipeline = rowPipeline(14);
+                return (__bridge void *)pipeline;
+            }
         }
 #endif
         return nullptr;
@@ -2000,6 +2099,11 @@ struct GateUp {
     size_t first, scratch;
 };
 
+struct P512SwiGlu {
+    size_t first;
+    bool forwardDown;
+};
+
 static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, const Stage *s,
                          const Slots &slots, id<MTLBuffer> joined) {
     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
@@ -2013,6 +2117,56 @@ static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, c
     [enc setBuffer:slots[s[3].dst] offset:0 atIndex:1];
     [enc setBytes:&width length:sizeof(width) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+}
+
+static unsigned encodeStrictSwiGlu(id<MTLComputeCommandEncoder> enc, const StrictSwiGlu &p,
+                                   const Stage *s, const Slots &slots, const Stage *down = nullptr) {
+    constexpr size_t elements = 512*8960, outputBytes = elements*sizeof(float), weightBytes = 1536*8960*sizeof(uint16_t);
+    const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
+    const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
+    for (const auto *plan : {gate, up}) {
+        if (!plan->expansion || plan->mlpP512 || plan->groups != 1536 || plan->width != 8960 ||
+            plan->weightOffset > plan->weights.length || weightBytes > plan->weights.length-plan->weightOffset) return 0;
+    }
+    auto x = slots[s[0].src], out = slots[s[3].dst];
+    if (x.length < 512*1536*sizeof(float) || out.length < outputBytes || out == gate->weights || out == up->weights) return 0;
+    auto dst = out;
+    const ResidualPlan *forward = nullptr;
+    if (out == x) {
+        const auto *downPlan = down ? static_cast<const ResidualPlan *>(down->plan) : nullptr;
+        id<MTLBuffer> downOut = down ? slots[down->dst] : nil;
+        if (downOut == x || downOut.length < 512*1536*sizeof(float)) downPlan = nullptr;
+        // The selected slot must survive until down finishes reading it, including down's writes.
+        for (auto candidate : {slots[s[1].dst], slots[s[2].dst]}) {
+            if (candidate == x || candidate == gate->weights || candidate == up->weights || candidate.length < outputBytes) continue;
+            if (dst == out) dst = candidate;
+            if (!downPlan) break;
+            if (candidate != downOut && candidate != downPlan->weights) {
+                dst = candidate;
+                forward = downPlan;
+                break;
+            }
+        }
+        if (dst == x) return 0;
+    }
+    [enc setComputePipelineState:p.product];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:gate->weights offset:gate->weightOffset atIndex:1];
+    [enc setBuffer:up->weights offset:up->weightOffset atIndex:2];
+    [enc setBuffer:dst offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(8960/32,512/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    if (dst != out) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (forward) {
+            encodeProjection(enc, forward, dst, nil, slots[down->dst], 512);
+            return 5;
+        }
+        [enc setComputePipelineState:p.copy];
+        [enc setBuffer:dst offset:0 atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(elements,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    }
+    return 4;
 }
 
 static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const Stage *s, const Slots &slots) {
@@ -2056,7 +2210,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
                                        void *prefillPipeline, void *decodeAttention, void *postQkv, const GateUp *gateUp,
-                                       const size_t *p512SwiGlu, size_t p512SwiGluLen, void **submitted) {
+                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict, void **submitted) {
     @autoreleasepool {
         const auto &ws = *static_cast<Workspace *>(workspace);
         auto cb = [ws.queue commandBuffer];
@@ -2109,13 +2263,19 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     continue;
                 }
             }
-            while (nextSwiGlu < p512SwiGluLen && p512SwiGlu[nextSwiGlu] < i) ++nextSwiGlu;
-            if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu]) {
-                ++nextSwiGlu;
-                if (sizes[i].rows == 512 && sizes[i+2].rows == 512 && encodeP512SwiGlu(enc,ws,stages+i,slots)) {
-                    i += 3;
-                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    continue;
+            while (nextSwiGlu < p512SwiGluLen && p512SwiGlu[nextSwiGlu].first < i) ++nextSwiGlu;
+            if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu].first) {
+                const auto &match = p512SwiGlu[nextSwiGlu++];
+                if (sizes[i].rows == 512 && sizes[i+2].rows == 512) {
+                    const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && stages[i+4].param == 0
+                        ? stages+i+4 : nullptr;
+                    unsigned consumed = strict ? encodeStrictSwiGlu(enc,*strict,stages+i,slots,down)
+                                               : encodeP512SwiGlu(enc,ws,stages+i,slots) ? 4 : 0;
+                    if (consumed) {
+                        i += consumed-1;
+                        if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        continue;
+                    }
                 }
             }
             if (gateUp && i == gateUp->first && sizes[i].rows == 512) {

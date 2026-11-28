@@ -85,7 +85,7 @@ pub(super) struct Schedule {
     #[cfg(tensil_metal)]
     pub gate_up: Option<(usize, usize)>,
     #[cfg(tensil_metal)]
-    pub p512_swiglu: Vec<usize>,
+    pub p512_swiglu: crate::metal::SwiGlu,
     pub constants: Vec<Arc<dyn ConstantData>>,
     pub geometry: Vec<Extent<Arc<Geometry>>>,
     pub scratch: Vec<usize>,
@@ -304,12 +304,14 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut post_bias = Vec::new();
         #[cfg(tensil_metal)]
-        let mut p512_swiglu = Vec::new();
+        let mut p512_swiglu = crate::metal::SwiGlu::default();
         #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
             use Source::Stage as S;
-            if cfg!(tensil_post_qkv) {
+            let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
+            let strict = !limbs && crate::metal::tensil_metal_m5_max();
+            if strict || cfg!(tensil_post_qkv) {
                 for i in 0..stages.len() {
                     let (Stage::Point(add), [Some(S(producer)), Some(_), None], Some(_)) =
                         stages[i]
@@ -345,10 +347,15 @@ impl Value {
                         }
                         _ => continue,
                     };
+                    if post_bias.is_empty()
+                        && crate::metal::tensil_metal_post_qkv_pipeline().is_null()
+                    {
+                        break;
+                    }
                     post_bias.push((i, skip));
                 }
             }
-            let try_p512 = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
+            let mut try_p512 = strict || limbs;
             for (i, group) in stages.windows(4).enumerate() {
                 let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
                     group
@@ -373,7 +380,23 @@ impl Value {
                         gate_up = Some((i, 2 * gate.widths().1));
                     }
                     if try_p512 && row.min() <= 512 && row.max() >= 512 {
-                        p512_swiglu.push(i);
+                        if strict && p512_swiglu.stages.is_empty() && !p512_swiglu.prepare_strict()
+                        {
+                            try_p512 = false;
+                            continue;
+                        }
+                        let product = i + 3;
+                        let forward_down = strict
+                            && last[product] == i + 4
+                            && !roots.contains(&product)
+                            && matches!(stages.get(i + 4),
+                                Some((Stage::Project(down), [Some(S(src)), None, None], _))
+                                if *src == product && down.widths() == (8960, 1536)
+                                    && matches!(down.0.as_ref(), Weights::DenseBf16 { .. }));
+                        p512_swiglu.stages.push(crate::metal::P512SwiGlu {
+                            first: i,
+                            forward_down,
+                        });
                     } else if !try_p512 && gate_up.is_some() {
                         break;
                     }

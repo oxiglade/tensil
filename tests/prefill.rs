@@ -121,7 +121,7 @@ fn d513_reads_fresh_key_and_value() -> Result<(), tensil::Error> {
 #[test]
 fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
     let device = Device::Metal;
-    let n = Dim::dynamic(1..=32)?;
+    let n = Dim::dynamic(1..=512)?;
     let x = Input::new((n, 1))?;
     let r = Input::new((n, 1, 64, 2, 2))?;
     let weights: Vec<_> = (0..256).map(|i| (i % 11) as f32 - 4.).collect();
@@ -133,10 +133,12 @@ fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
         .matmul(&pairs)?
         .permute([0, 1, 3, 2, 4])?
         .reshape((n, 256))?;
+    let rotation = [0.93, -0.37, 0.58, 0.81];
+    let mut fused = Vec::new();
     for observe_bias in [false, true] {
         let mut ws = device.workspace()?;
         let mut outputs = Outputs::new();
-        let (_, cache) = rotated.append_rows(Dim::dynamic(1..=33)?, &mut outputs)?;
+        let (_, cache) = rotated.append_rows(Dim::dynamic(1..=545)?, &mut outputs)?;
         let observed = observe_bias.then(|| outputs.request(&b));
         let plan = outputs.prepare(&mut ws)?;
         let (mut xb, mut rb, mut kb) = (
@@ -144,9 +146,9 @@ fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
             r.reserve(device)?,
             cache.reserve(device)?,
         );
-        for (start, count) in [(0, 1), (1, 32)] {
-            xb.fill([count, 1], |i| (start + i + 1) as f32)?;
-            rb.fill([count, 1, 64, 2, 2], |i| [2., -3., 1., 4.][i % 4])?;
+        for (start, count) in [(0, 1), (1, 32), (33, 512)] {
+            xb.fill([count, 1], |i| (start + i + 1) as f32 / 7.)?;
+            rb.fill([count, 1, 64, 2, 2], |i| rotation[i % 4])?;
             let args = [x.bind(&xb), r.bind(&rb)];
             if let Some(observed) = &observed {
                 let mut data = observed.reserve(device)?;
@@ -158,28 +160,33 @@ fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
                 for (i, &actual) in data.read()?.iter().enumerate() {
                     assert_eq!(
                         actual,
-                        (start + i / 256 + 1) as f32 * weights[i % 256] + bias[i % 256]
+                        (start + i / 256 + 1) as f32 / 7. * weights[i % 256] + bias[i % 256]
                     );
                 }
             } else {
                 plan.run(&mut ws, args, [cache.bind(&mut kb)])?;
             }
         }
-        assert_eq!(kb.read()?.len(), 33 * 256);
+        assert_eq!(kb.read()?.len(), 545 * 256);
         for (i, &actual) in kb.read()?.iter().enumerate() {
             let j = i % 256;
             let col = j / 128 * 128 + j % 64;
-            let token = (i / 256 + 1) as f32;
+            let token = (i / 256 + 1) as f32 / 7.;
             let a = token * weights[col] + bias[col];
             let b = token * weights[col + 64] + bias[col + 64];
             assert_eq!(
                 actual,
                 if j % 128 < 64 {
-                    2. * a - 3. * b
+                    rotation[0] * a + rotation[1] * b
                 } else {
-                    a + 4. * b
+                    rotation[2] * a + rotation[3] * b
                 }
             );
+            if observe_bias {
+                assert_eq!(actual.to_bits(), fused[i], "cache element {i}");
+            } else {
+                fused.push(actual.to_bits());
+            }
         }
     }
     Ok(())

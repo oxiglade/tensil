@@ -74,11 +74,14 @@ unsafe extern "C" {
         decode_attention: *mut c_void,
         post_qkv: *mut c_void,
         gate_up: *const GateUp,
-        p512_swiglu: *const usize,
+        p512_swiglu: *const P512SwiGlu,
         p512_swiglu_len: usize,
+        strict_swiglu: *const c_void,
         submitted: *mut *mut c_void,
     ) -> bool;
-    fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
+    pub(super) safe fn tensil_metal_m5_max() -> bool;
+    fn tensil_metal_strict_swiglu() -> *mut c_void;
+    pub(super) safe fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
@@ -195,7 +198,7 @@ impl Workspace {
     }
 
     pub(super) fn reserve_mlp(&mut self, batch: &Batch) {
-        if !batch.p512_swiglu.is_empty() {
+        if batch.p512_swiglu.uses_limbs() {
             unsafe { tensil_metal_reserve_mlp(self.0.as_ptr()) }
         }
     }
@@ -536,6 +539,29 @@ pub(super) struct GateUp {
     scratch: usize,
 }
 
+#[repr(C)]
+pub(super) struct P512SwiGlu {
+    pub first: usize,
+    pub forward_down: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SwiGlu {
+    pub stages: Vec<P512SwiGlu>,
+    strict: Option<NonNull<c_void>>,
+}
+
+impl SwiGlu {
+    pub(super) fn prepare_strict(&mut self) -> bool {
+        self.strict = NonNull::new(unsafe { tensil_metal_strict_swiglu() });
+        self.strict.is_some()
+    }
+
+    pub(super) fn uses_limbs(&self) -> bool {
+        self.strict.is_none() && !self.stages.is_empty()
+    }
+}
+
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
         NonNull::new(unsafe { tensil_metal_gate_up_pipeline() }).map(|pipeline| Self {
@@ -740,7 +766,7 @@ pub(super) struct Batch {
     decode_attention: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
-    p512_swiglu: Vec<usize>,
+    p512_swiglu: SwiGlu,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -755,7 +781,7 @@ impl Batch {
         prefill: Vec<Prefill>,
         gate_up: Option<GateUp>,
         post_bias: Vec<(usize, u32)>,
-        p512_swiglu: Vec<usize>,
+        p512_swiglu: SwiGlu,
     ) -> Result<Self> {
         let prefill_pipeline = if prefill.is_empty() {
             None
@@ -805,7 +831,7 @@ impl Batch {
         let post_qkv = if post_bias.is_empty() {
             None
         } else {
-            NonNull::new(unsafe { tensil_metal_post_qkv_pipeline() })
+            NonNull::new(tensil_metal_post_qkv_pipeline())
         };
         for (first, skip) in post_bias {
             descriptors[first].param = skip;
@@ -891,8 +917,11 @@ impl Batch {
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
-                self.p512_swiglu.as_ptr(),
-                self.p512_swiglu.len(),
+                self.p512_swiglu.stages.as_ptr(),
+                self.p512_swiglu.stages.len(),
+                self.p512_swiglu
+                    .strict
+                    .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 if submit {
                     &mut command
                 } else {
