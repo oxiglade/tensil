@@ -918,6 +918,54 @@ impl<const R: usize> Tensor<R> {
     }
 }
 
+impl Tensor<3> {
+    /// Select one bank entry per `[token, route]` ID, preserving route order.
+    /// Reshape shared input to `[tokens, 1, inputs]` to reuse it without a copy.
+    /// Broadcasting it to `[tokens, routes, inputs]` first materializes the repeated rows.
+    pub fn indexed_project(
+        &self,
+        bank: &crate::IndexedLinear,
+        ids: &Tensor<2, u32>,
+    ) -> Result<Self> {
+        let [tokens, slots, width] = self.dims;
+        let [rows, routes] = ids.dims;
+        let (k, m) = bank.weights[0].widths();
+        if tokens != rows
+            || routes.is_dynamic()
+            || (slots != 1.into() && slots != routes)
+            || width != k.into()
+        {
+            return Err(Error::Invalid("indexed projection input shape differs"));
+        }
+        let dims = [tokens, routes, m.into()];
+        max_elements(&dims)?;
+        let mut inputs = self.value.inputs.clone();
+        ids.value.merge_inputs(&mut inputs)?;
+        let route_stride = if slots == 1.into() { 0 } else { k };
+        let mut size = Geometry::flat(&dims);
+        size.rows = Arc::from([tokens]);
+        Ok(Self::from_value(
+            Value::shaped(
+                Stage::indexed(
+                    bank,
+                    routes.max(),
+                    route_stride,
+                    routes.max() as u32,
+                    ids.value.index_bound,
+                )?,
+                [
+                    Some(self.value.node.clone()),
+                    Some(ids.value.node.clone()),
+                    None,
+                ],
+                inputs,
+                size,
+            ),
+            dims,
+        ))
+    }
+}
+
 impl Tensor<1, u32> {
     /// Decodes one row of `table` to FP32 per ID, preserving order and duplicates.
     /// ID `i` selects the weights for output feature `i` of [`Tensor::project`].
