@@ -8,7 +8,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tensil::{
-    topk_into, Device, Dim, Input, IoBuffer, Linear, Outputs, PreparedRows, RowOutput, Tensor,
+    topk_into, Device, Dim, Input, IoBuffer, Outputs, PreparedRows, RowOutput, Tensor,
     WorkingPrecision, Workspace,
 };
 
@@ -129,9 +129,9 @@ struct Model {
     cfg: Config,
     cap: usize,
     context: usize,
-    embedding: Linear,
+    token_ids: IoBuffer<1, u32>,
+    token_slot: Input<1, u32>,
     embedding_bytes: u64,
-    tied_duplicate_bytes: u64,
     layers: Vec<Layer>,
     rotary: Vec<[f32; 4]>,
     head: PreparedRows,
@@ -164,14 +164,8 @@ impl Model {
         let embedding_key = "model.embed_tokens.weight";
         let embedding = w.linear(embedding_key, [cfg.vocab_size, h])?;
         let embedding_bytes = w.bytes(embedding_key);
-        let tied_duplicate_bytes = match device {
-            Device::Scalar => 0,
-            #[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
-            Device::Cuda => embedding_bytes,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            Device::Metal => embedding_bytes,
-        };
         let tokens = Dim::dynamic(1..=cap)?;
+        let token_slot = Input::new([tokens])?;
         let keys = Dim::dynamic(1..=context)?;
         let heads = cfg.num_key_value_heads;
         let groups = cfg.num_attention_heads / heads;
@@ -212,6 +206,11 @@ impl Model {
         let head = outputs.prepare(&mut workspace)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
+            let x = if i == 0 {
+                Tensor::input(&token_slot).embedding(&embedding)?
+            } else {
+                x.clone()
+            };
             let name = |s: &str| format!("model.layers.{i}.{s}");
             let linear = |s: &str, shape| w.linear(&name(s), shape);
             let normalized = scaled_norm(&x, &name("input_layernorm.weight"))?;
@@ -274,9 +273,9 @@ impl Model {
             cfg,
             cap,
             context,
-            embedding,
+            token_ids: token_slot.reserve(device)?,
+            token_slot,
             embedding_bytes,
-            tied_duplicate_bytes,
             rotary,
             hidden: hidden_slot.reserve(device)?,
             next: hidden_slot.reserve(device)?,
@@ -311,7 +310,6 @@ impl Model {
         {
             return Err("token batch outside model context or vocabulary".into());
         }
-        let h = self.cfg.hidden_size;
         let half = self.cfg.head_dim() / 2;
         seq.position = None;
         for chunk in ids.chunks(self.cap) {
@@ -319,16 +317,16 @@ impl Model {
             self.rotation.fill([n, 1, half, 2, 2], |i| {
                 self.rotary[pos * half + i / 4][i % 4]
             })?;
-            self.hidden.fill_with([n, h], |dst| {
-                self.embedding.gather_rows_into(chunk, dst).map(|_| ())
-            })?;
-            for (b, (k, v)) in self.layers.iter().zip(&mut seq.cache) {
+            self.token_ids.fill([n], |i| chunk[i])?;
+            for (i, (b, (k, v))) in self.layers.iter().zip(&mut seq.cache).enumerate() {
+                let input = if i == 0 {
+                    self.token_slot.bind(&self.token_ids)
+                } else {
+                    self.hidden_slot.bind(&self.hidden)
+                };
                 b.block.run(
                     &mut self.workspace,
-                    [
-                        self.hidden_slot.bind(&self.hidden),
-                        self.rotation_slot.bind(&self.rotation),
-                    ],
+                    [input, self.rotation_slot.bind(&self.rotation)],
                     [
                         b.key.bind(k),
                         b.value.bind(v),
@@ -580,7 +578,7 @@ fn main() -> Result<()> {
         json!({"load_s": load_s, "row_cap": cap, "context": context, "timing_order": mode.filter(|_| timed),
         "working_precision": precision,
         "baseline_footprint_bytes": before, "loaded_footprint_bytes": (args.len() == 5).then(footprint).flatten(),
-        "embedding_bytes": model.embedding_bytes, "tied_duplicate_bytes": model.tied_duplicate_bytes,
+        "embedding_bytes": model.embedding_bytes, "tied_duplicate_bytes": 0,
         "last_row_f32_bytes": model.cfg.hidden_size * size_of::<f32>(), "last_row_copy_bytes": 0,
         "host_logit_copy_bytes": host_logits_len * size_of::<f32>(),
         "joined_setup_qkv_bytes": 0,

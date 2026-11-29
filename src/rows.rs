@@ -569,12 +569,23 @@ impl PreparedRows {
             }
         }
         #[cfg(any(tensil_cuda, tensil_metal))]
-        let checked_index = steps.iter().any(|(s, _, _)| match s {
+        let checks = steps.iter().enumerate().filter(|(_, (s, _, _))| match s {
             Stage::Index(p) => p.op <= 5,
             Stage::Indexed(_, p) => p.checked != 0,
             Stage::Embedding(_) => true,
             _ => false,
         });
+        #[cfg(any(tensil_cuda, tensil_metal))]
+        let checked_index = checks.clone().next().is_some();
+        #[cfg(tensil_metal)]
+        let lookup_inputs = checks
+            .map(|(i, (s, src, _))| match s {
+                Stage::Embedding(w) if (*src as usize) < inputs.len() => {
+                    Some((i, *src as usize, w.widths().1))
+                }
+                _ => None,
+            })
+            .collect();
         #[cfg(any(tensil_cuda, tensil_metal))]
         let payloads = constants.iter().map(|c| c.bytes());
         let backend = match &ws.0 {
@@ -835,6 +846,8 @@ impl PreparedRows {
             scratch,
             #[cfg(any(tensil_cuda, tensil_metal))]
             checked_index,
+            #[cfg(tensil_metal)]
+            lookup_inputs,
         };
         plan.reserve_workspace(ws)?;
         Ok(plan)
@@ -967,6 +980,8 @@ pub struct PreparedRows {
     scratch: Vec<usize>,
     #[cfg(any(tensil_cuda, tensil_metal))]
     checked_index: bool,
+    #[cfg(tensil_metal)]
+    lookup_inputs: Option<Box<[(usize, usize, usize)]>>,
 }
 
 impl PreparedRows {
@@ -1405,7 +1420,7 @@ impl PreparedRows {
                 unsafe {
                     batch.run(
                         queue,
-                        self.checked_index,
+                        self.lookup_inputs.as_deref(),
                         _submit,
                         &dests,
                         appends,

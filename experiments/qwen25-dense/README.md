@@ -20,7 +20,7 @@ Attention computes Q × Kᵀ, scales the dots, replaces future scores with −�
 
 The plans share one `Workspace`. Input and output `IoBuffer`s are allocated at load time and reused for each chunk, including one-row decode. Norm scales and biases are fixed tensor constants; the caller binds the rotation for the active positions. Prefill and decode use the same layer loop.
 
-The embedding gather and head use one `Linear`. Scalar retains one backing allocation. Metal copies the weights into the prepared projection's `MTLBuffer` and retains the CPU copy for row gather. The pinned BF16 1.5B snapshot's tied matrix is 466,747,392 bytes, all of which is duplicated on Metal.
+The first layer binds token IDs and looks up their embedding rows before RMSNorm. Its residual uses those same rows. Lookup and the logits head share the tied `Linear`: the Scalar plans retain the CPU weights, and the Metal and CUDA plans retain the same encoded device weights. The model does not keep a second table for host lookup. The pinned BF16 1.5B snapshot’s tied matrix contains 466,747,392 bytes.
 
 After the last chunk, the head applies final RMSNorm to the single hidden row on device and projects it through the tied weights. Timing includes the copy of the completed FP32 logits into a preallocated host row (607,744 bytes for the pinned model), but excludes top-1 and capture. `last_row_copy_bytes` counts host copies; the head still materializes one row in its workspace.
 
@@ -28,7 +28,7 @@ With `--token-only`, the process prepares a different head on the same tied weig
 
 In token-only mode, a request can set `"allowed_tokens":[3,8]` to restrict each prediction to those vocabulary IDs. If any request supplies a list, the head uses `logits.argmax_where(1, &allowed)?` with a byte mask bound per request. Omitting the list allows every token; an empty list has no winner. The caller still rejects a NaN anywhere in the logits.
 
-The pinned index reports 3,087,428,608 bytes of tensor payload before the Metal tied duplicate. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements.
+The pinned index reports 3,087,428,608 bytes of tensor payload. FP32 K/V storage adds 57,344 bytes per context token across the 28 layers, before activation scratch, pipeline allocations and allocator overhead. These are payload sizes, not process-footprint measurements.
 
 Attention needs three score-sized scratch buffers at peak. Each takes `4 × query_heads × row_cap × context` bytes: at 12 heads, cap 512 and context 513, that is 12.6 MB each, or 37.8 MB shared across layers. This excludes scratch for the other layer operations. The effective row cap cannot exceed the longest prompt; the context includes decode steps. Lower the cap to reduce prefill scratch. At context 513, cap 32 processes a 512-token prompt in 16 chunks; cap 512 processes it in one.
 
