@@ -537,6 +537,38 @@ impl<const R: usize> Tensor<R> {
         self.unary(Op::Unary(Unary::Silu))
     }
 
+    pub fn sigmoid(&self) -> Self {
+        self.unary(Op::Unary(Unary::Sigmoid))
+    }
+
+    /// Clip to ordered, non-NaN bounds, which may be infinite. An input NaN propagates.
+    /// On a zero tie, take the lower bound's sign first, then the upper bound's.
+    pub fn clamp(&self, min: f32, max: f32) -> Result<Self> {
+        if min.is_nan() || max.is_nan() || min > max {
+            return Err(Error::Invalid("invalid clamp bounds"));
+        }
+        let lo = Tensor::constant([], &[min])?;
+        let hi = Tensor::constant([], &[max])?;
+        Ok(Self::from_value(
+            Value::shaped(
+                Stage::Point(Point {
+                    op: Op::Clip,
+                    width: 1,
+                    b: Arg::NONE,
+                    c: Arg::NONE,
+                }),
+                [
+                    Some(self.value.node.clone()),
+                    Some(lo.value.node),
+                    Some(hi.value.node),
+                ],
+                self.value.inputs.clone(),
+                Geometry::flat(&self.dims),
+            ),
+            self.dims,
+        ))
+    }
+
     /// Elementwise `x * Φ(x)` (erf form, not the tanh approximation).
     /// Tail accuracy depends on the backend. At negative infinity the result is NaN.
     pub fn gelu(&self) -> Self {

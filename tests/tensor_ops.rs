@@ -1128,6 +1128,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_timestep_embedding(device)?;
     shaped_concat(device)?;
     shaped_geglu(device)?;
+    shaped_gate(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
     shaped_embedding(device)?;
@@ -1516,6 +1517,69 @@ fn shaped_geglu(device: tensil::Device) -> Result<(), Error> {
                     (f64::from(got) - expected).abs() <= tolerance,
                     "{got} vs {expected}"
                 );
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_gate(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let n = Dim::dynamic(1..=6)?;
+    let slot = Input::new((n, 4))?;
+    let pairs = Tensor::input(&slot).reshape((n, 2, 2))?;
+    let gate = pairs.narrow(2, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
+    let up = pairs.narrow(2, 1, 1)?.clamp(-7., 7.)?;
+    let glu = (&gate * &(&gate * 1.702).sigmoid())?;
+    let hidden = (&glu * &(&up + &Tensor::constant([], &[1.])?)?)?.reshape((n, 2))?;
+    assert!(gate.clamp(2., 2.).is_ok());
+    assert!(gate.clamp(1., -1.).is_err());
+    assert!(gate.clamp(f32::NAN, 1.).is_err());
+    assert!(gate.clamp(0., f32::NAN).is_err());
+    let mut outputs = Outputs::new();
+    let out = outputs.request(&hidden);
+    let nonnegative = outputs.request(&gate.clamp(0., 6.)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut x, mut y) = (slot.reserve(device)?, out.reserve(device)?);
+    let mut clipped = nonnegative.reserve(device)?;
+    let values = [
+        [9., -12.],
+        [-14., -8.],
+        [-0., 2.],
+        [-2., -1.],
+        [7., f32::INFINITY],
+        [f32::from_bits(7f32.to_bits() + 1), f32::NEG_INFINITY],
+        [f32::NAN, -0.25],
+        [1., f32::NAN],
+        [f32::NEG_INFINITY, 1.],
+        [f32::INFINITY, 4.],
+        [-60., 0.],
+        [0.5, -0.25],
+    ];
+    let before = ALLOCS.get();
+    for rows in [1, 6, 2] {
+        x.fill([rows, 4], |i| values.as_flattened()[i])?;
+        plan.run(
+            &mut ws,
+            &x,
+            [out.bind(&mut y), nonnegative.bind(&mut clipped)],
+        )?;
+        assert_eq!(y.shape(), Some([rows, 2]));
+        if rows >= 2 {
+            assert_eq!(clipped.read()?[2].to_bits(), 0f32.to_bits());
+        }
+        for (&actual, [g, u]) in y.read()?.iter().zip(values) {
+            let g = f64::from(g).clamp(f64::NEG_INFINITY, 7.);
+            let sigmoid = (1. / (1. + (-1.702 * g).exp())) as f32;
+            let expected = g * f64::from(sigmoid) * (f64::from(u).clamp(-7., 7.) + 1.);
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else if expected == 0. {
+                assert_eq!(actual.to_bits(), (expected as f32).to_bits());
+            } else {
+                assert!((f64::from(actual) - expected).abs() < expected.abs() * 2e-6);
             }
         }
     }
