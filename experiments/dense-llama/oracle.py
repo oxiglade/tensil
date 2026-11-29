@@ -54,6 +54,9 @@ def capture(path, dest, ids):
             p = np.exp(scores - scores.max(-1, keepdims=True))
             attn = np.einsum('hts,shd->thd', p / p.sum(-1, keepdims=True), v)
             x += attn.reshape(n, -1) @ w('self_attn.o_proj').T
+            if layer == 0 and step == 1:
+                np.array(ids, '<u4').tofile(dest / 'attention-ids.u32')
+                x.astype('<f4').tofile(dest / 'attention-residual.f32')
             h = rms(x, w('post_attention_layernorm'))
             gate = h @ w('mlp.gate_proj').T
             up = h @ w('mlp.up_proj').T
