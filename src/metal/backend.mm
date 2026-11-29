@@ -1057,6 +1057,34 @@ kernel void matmul_dense(device const float *lhs [[buffer(0)]], device float *ds
     dst[i] = even + odd;
 }
 
+struct ConvSpec {
+    uint channels, height, width, outputs, groupChannels, kh, kw, oh, ow, groups;
+    ulong stride[2], padding[2], dilation[2];
+};
+
+kernel void conv2d(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                   device float *y [[buffer(2)]], constant ConvSpec &s [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint plane = i / s.ow / s.oh, o = plane % s.outputs;
+    uint c0 = o / (s.outputs / s.groups) * s.groupChannels;
+    ulong top = (i / s.ow % s.oh) * s.stride[0], left = (i % s.ow) * s.stride[1];
+    float sum = 0.f;
+    for (uint c = 0; c < s.groupChannels; ++c) {
+        for (uint ky = 0; ky < s.kh; ++ky) {
+            ulong h = top + ky * s.dilation[0] - s.padding[0];
+            if (h >= s.height) continue;
+            for (uint kx = 0; kx < s.kw; ++kx) {
+                ulong col = left + kx * s.dilation[1] - s.padding[1];
+                if (col < s.width) {
+                    uint a = ((plane / s.outputs * s.channels + c0 + c) * s.height + uint(h)) * s.width + uint(col);
+                    uint b = ((o * s.groupChannels + c) * s.kh + ky) * s.kw + kx;
+                    sum += x[a] * w[b];
+                }
+            }
+        }
+    }
+    y[i] = sum;
+}
+
 float exp_tail(float x, float scale) {
     // Metal exp flushes subnormal results. Scale by 2^128, then pack the tail.
     float scaled = exp(x+88.722839111673f)*abs(scale);
@@ -1896,7 +1924,7 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[16];
+    static id<MTLComputePipelineState> pipelines[17];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1908,7 +1936,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part", @"conv2d"};
         auto fn = [lib newFunctionWithName:names[kind]];
         pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
         if (!pipeline) { NSLog(@"%@ unavailable: %@", names[kind], error.localizedDescription ?: @"missing function"); return nil; }
@@ -1946,6 +1974,10 @@ extern "C" void *tensil_metal_post_qkv_pipeline() {
 
 extern "C" void *tensil_metal_matmul_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(9); }
+}
+
+extern "C" void *tensil_metal_conv2d_pipeline() {
+    @autoreleasepool { return (__bridge void *)rowPipeline(16); }
 }
 
 extern "C" void *tensil_metal_append_pipeline() {
@@ -2429,6 +2461,16 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             } else if (stage.kind == 5) {
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);
+            } else if (stage.kind == 10) {
+                struct ConvPlan { void *pipeline; struct { uint32_t shape[10]; uint64_t params[6]; } spec; };
+                auto plan = static_cast<const ConvPlan *>(stage.plan);
+                auto pipeline = (__bridge id<MTLComputePipelineState>)plan->pipeline;
+                [enc setComputePipelineState:pipeline];
+                [enc setBuffer:src offset:0 atIndex:0];
+                [enc setBuffer:slots[stage.param] offset:0 atIndex:1];
+                [enc setBuffer:dst offset:0 atIndex:2];
+                [enc setBytes:&plan->spec length:sizeof(plan->spec) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
             } else if (stage.kind == 9) {
                 struct ConcatPlan { void *pipeline; uint32_t sides[2]; };
                 auto plan = static_cast<const ConcatPlan *>(stage.plan);

@@ -1109,9 +1109,73 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_concat(device)?;
     shaped_geglu(device)?;
     shaped_layer_norm(device)?;
+    shaped_conv2d(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_conv2d(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv2d, Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let slot = Input::new((batch, 5, 6, 8))?;
+    let x = Tensor::input(&slot)
+        .permute([0, 2, 1, 3])?
+        .narrow(3, 1, 6)?;
+    let weights = Input::new([4, 3, 3, 2])?;
+    let w = Tensor::input(&weights);
+    let params = Conv2d {
+        stride: [1, 2],
+        padding: [1, 1],
+        dilation: [2, 1],
+        groups: 2,
+    };
+    assert!(x.conv2d(&w, Conv2d::default()).is_err());
+    let mut outs = Outputs::new();
+    let out = outs.request(&x.conv2d(&w, params)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut dst) = (slot.reserve(device)?, out.reserve(device)?);
+    let mut filter = weights.reserve(device)?;
+    let pixel = |i: usize| (i % 19) as i32 - 11;
+    let tap = |i: usize| (i % 13) as i32 - 5;
+    let mut expected = [[[[0i32; 4]; 3]; 4]; 2];
+    for (b, image) in expected.iter_mut().enumerate() {
+        for (o, plane) in image.iter_mut().enumerate() {
+            for c in 0..3 {
+                for h in 0..5 {
+                    for x in 0..6 {
+                        let v = pixel(((b * 5 + h) * 6 + o / 2 * 3 + c) * 8 + 1 + x);
+                        for ky in 0..3 {
+                            let y = h as isize + 1 - 2 * ky as isize;
+                            if (0..3).contains(&y) {
+                                let kx = (x + 1) % 2;
+                                plane[y as usize][x.div_ceil(2)] +=
+                                    v * tap(((o * 3 + c) * 3 + ky) * 2 + kx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        filter.fill([4, 3, 3, 2], |i| (tap(i) * n as i32) as f32)?;
+        src.fill([n, 5, 6, 8], |i| pixel(i) as f32)?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src), weights.bind(&filter)],
+            [out.bind(&mut dst)],
+        )?;
+        assert_eq!(dst.shape(), Some([n, 4, 3, 4]));
+        let want = expected[..n].as_flattened().as_flattened().as_flattened();
+        for (&v, &w) in dst.read()?.iter().zip(want) {
+            assert_eq!(v.to_bits(), ((w * n as i32) as f32).to_bits());
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_layer_norm(device: tensil::Device) -> Result<(), Error> {

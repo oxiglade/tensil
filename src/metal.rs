@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_concat_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
+    fn tensil_metal_conv2d_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
@@ -588,6 +589,13 @@ pub(super) enum Stage {
     View(ViewPlan),
     Concat(ConcatPlan, u32),
     Matmul(MatmulPlan, u32),
+    Conv2d(ConvPlan, u32),
+}
+
+#[repr(C)]
+pub(super) struct ConvPlan {
+    pipeline: NonNull<c_void>,
+    spec: crate::conv::ConvSpec,
 }
 
 #[repr(C)]
@@ -597,6 +605,12 @@ pub(super) struct ConcatPlan {
 }
 
 impl Stage {
+    pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
+        let pipeline = NonNull::new(unsafe { tensil_metal_conv2d_pipeline() })
+            .ok_or(Error::Device("could not prepare Metal conv2d"))?;
+        Ok(Self::Conv2d(ConvPlan { pipeline, spec }, rhs))
+    }
+
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
         let pipeline = NonNull::new(unsafe { tensil_metal_concat_pipeline() })
             .ok_or(Error::Device("could not prepare Metal concat"))?;
@@ -836,6 +850,7 @@ impl Batch {
                     Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
                     Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
+                    Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Append => (
                         NonNull::new(unsafe { tensil_metal_append_pipeline() })
                             .ok_or(Error::Device("could not prepare Metal append"))?,
