@@ -1048,6 +1048,8 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let p = outputs.request(&probabilities);
     let s = outputs.request(&scores);
     let t = outputs.request(&sums);
+    let d = outputs.request(&(&Tensor::input(&a) - &Tensor::input(&b))?);
+    let neg = outputs.request(&Tensor::input(&bias).sub(&scores)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut outputs = Outputs::new();
@@ -1059,6 +1061,8 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         bias.reserve(device)?,
     );
     let (mut prob, mut raw, mut sum) = (p.reserve(device)?, s.reserve(device)?, t.reserve(device)?);
+    let mut diff = d.reserve(device)?;
+    let mut negated = neg.reserve(device)?;
     assert_eq!(raw.shape(), None);
     let before = ALLOCS.get();
     for (m, n) in [(5, 6), (2, 6), (3, 4)] {
@@ -1076,7 +1080,13 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         plan.run(
             &mut ws,
             [bias.bind(&z), b.bind(&y), a.bind(&x)],
-            [t.bind(&mut sum), s.bind(&mut raw), p.bind(&mut prob)],
+            [
+                t.bind(&mut sum),
+                s.bind(&mut raw),
+                p.bind(&mut prob),
+                d.bind(&mut diff),
+                neg.bind(&mut negated),
+            ],
         )?;
         assert_eq!(raw.shape(), Some([m, n]));
         assert_eq!(sum.shape(), Some([n, 1, 1]));
@@ -1084,11 +1094,15 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         let raw = raw.read()?;
         let sum = sum.read()?;
         let prob = prob.read()?;
+        let diff = diff.read()?;
+        let negated = negated.read()?;
         for j in 0..n {
             assert_eq!(sum[j], ((j + 1) * m * (m + 1) / 2) as f32);
             let denom: f64 = (1..=m).map(|i| (((j + 1) * i) as f64).exp()).sum();
             for i in 0..m {
                 let value = ((i + 1) * (j + 1)) as f64;
+                assert_eq!(diff[i * n + j], i as f32 - j as f32);
+                assert_eq!(negated[i * n + j], -value as f32);
                 assert_eq!(raw[i * n + j], value as f32);
                 assert!((prob[j * m + i] as f64 - value.exp() / denom).abs() < 1e-5);
             }
@@ -1099,7 +1113,13 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         .run(
             &mut ws,
             [a.bind(&x), b.bind(&y), bias.bind(&z)],
-            [p.bind(&mut prob), s.bind(&mut raw), t.bind(&mut sum)]
+            [
+                p.bind(&mut prob),
+                s.bind(&mut raw),
+                t.bind(&mut sum),
+                d.bind(&mut diff),
+                neg.bind(&mut negated)
+            ]
         )
         .is_err());
     assert_eq!(raw.shape(), Some([3, 4]));

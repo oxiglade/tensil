@@ -1,5 +1,5 @@
 use super::*;
-use std::ops::{Add, Mul};
+use std::ops::{Add, Mul, Sub};
 
 /// An index reduction found no eligible element in this slice.
 pub const NO_INDEX: u32 = u32::MAX;
@@ -644,6 +644,10 @@ impl<const R: usize> Tensor<R> {
     pub fn add<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
         self.zip(Binary::Add, rhs)
     }
+    /// Subtract `rhs` after broadcasting to the rank of `self`.
+    pub fn sub<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        self.zip(Binary::Sub, rhs)
+    }
     /// Multiply values after broadcasting to the rank of `self`.
     pub fn mul<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
         self.zip(Binary::Mul, rhs)
@@ -979,6 +983,13 @@ impl<const R: usize, const S: usize> Add<&Tensor<S>> for &Tensor<R> {
     type Output = Result<Tensor<R>>;
     fn add(self, rhs: &Tensor<S>) -> Self::Output {
         Tensor::add(self, rhs)
+    }
+}
+
+impl<const R: usize, const S: usize> Sub<&Tensor<S>> for &Tensor<R> {
+    type Output = Result<Tensor<R>>;
+    fn sub(self, rhs: &Tensor<S>) -> Self::Output {
+        Tensor::sub(self, rhs)
     }
 }
 
