@@ -177,8 +177,8 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     let tokens = Dim::dynamic(1..=CAP)?;
     let ids = Input::new((tokens, TOP))?;
     let x = Input::new((tokens, K))?;
-    let h = Input::new((tokens, TOP, K))?;
-    let mut prepare = |input: Tensor<3>, name, bias, width| -> Result<_> {
+    let routes = Tensor::input(&ids);
+    let project = |input: Tensor<3>, name, bias, width| -> Result<_> {
         let mut weights = Vec::new();
         let mut biases = Vec::new();
         for e in 0..EXPERTS {
@@ -188,29 +188,29 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
         }
         let bank = IndexedLinear::prepare(weights)?;
         let bias = Linear::dense([EXPERTS, width], biases)?;
-        let ids = Tensor::input(&ids);
-        let mut outputs = Outputs::new();
-        let projected = input.indexed_project(&bank, &ids)?;
-        let result = outputs.request(&(&projected + &ids.embedding(&bias)?)?);
-        let scratch = 2 * CAP * TOP * width * size_of::<f32>();
-        Ok((outputs.prepare_with_limit(&mut ws, scratch)?, result))
+        let projected = input.indexed_project(&bank, &routes)?;
+        Ok((&projected + &routes.embedding(&bias)?)?)
     };
     let shared = Tensor::input(&x).reshape((tokens, 1, K))?;
-    let (up, gate_up) = prepare(shared, "mlp1.bin", "b1.bin", 2 * K)?;
-    let (down, projected) = prepare(Tensor::input(&h), "mlp2.bin", "b2.bin", K)?;
-    let (mut j, mut input, mut hidden) =
-        (ids.reserve(device)?, x.reserve(device)?, h.reserve(device)?);
-    let (mut z, mut y) = (gate_up.reserve(device)?, projected.reserve(device)?);
+    let pairs = project(shared, "mlp1.bin", "b1.bin", 2 * K)?.reshape((tokens, TOP, K, 2))?;
+    let gate = pairs.narrow(3, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
+    let linear = pairs.narrow(3, 1, 1)?.clamp(-7., 7.)?;
+    let glu = (&gate * &(&gate * 1.702).sigmoid())?;
+    let shifted = (&linear + &Tensor::constant([], &[1.])?)?;
+    let hidden = (&glu * &shifted)?.reshape((tokens, TOP, K))?;
+    let mut outputs = Outputs::new();
+    let projected = outputs.request(&project(hidden, "mlp2.bin", "b2.bin", K)?);
+    let scratch = 7 * CAP * TOP * K * size_of::<f32>();
+    let plan = outputs.prepare_with_limit(&mut ws, scratch)?;
+    let (mut j, mut input) = (ids.reserve(device)?, x.reserve(device)?);
+    let mut y = projected.reserve(device)?;
     let mut dst = vec![GUARD; (CAP + 1) * K];
     for n in [1, CAP] {
         let batch = Batch::read(dir, n)?;
         let before = ALLOCS.get();
         j.fill([n, TOP], |i| batch.ids[i])?;
         input.fill([n, K], |i| batch.x[i])?;
-        up.run(&mut ws, (&input, &j), [gate_up.bind(&mut z)])?;
-        let pairs = z.read()?.as_chunks::<2>().0;
-        hidden.fill([n, TOP, K], |i| super::swiglu(pairs[i]))?;
-        down.run(&mut ws, (&hidden, &j), [projected.bind(&mut y)])?;
+        plan.run(&mut ws, (&input, &j), [projected.bind(&mut y)])?;
         combine(&mut dst[..n * K], y.read()?, &batch.gates);
         assert_eq!(ALLOCS.get(), before);
         let err = check(&dst[..n * K], &batch.reference);

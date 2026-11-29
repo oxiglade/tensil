@@ -143,6 +143,8 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 
 For a shaped expert projection, `x.reshape((tokens, 1, k))?.indexed_project(&bank, &ids)?` shares the token activation without copying it. With a different activation per route, pass `[tokens, routes, k]` directly. IDs have shape `[tokens, routes]`; the result is `[tokens, routes, outputs]` in slot order, even for repeated IDs. In-plan top-k IDs need no bounds check when the bank covers the score axis. Reshaping those IDs preserves the bound; narrowing them or supplying external IDs requires a check.
 
+The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the biased projection to `[tokens, routes, k, 2]` and narrows the last axis to select gate and linear lanes. `gate.clamp(f32::NEG_INFINITY, 7.)?` caps only the gate’s upper tail. `sigmoid()` and ordinary arithmetic feed the down projection in the same plan, without a host read between projections.
+
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `indexed_project`: select one `IndexedLinear` entry per token and route | All `Linear` weight formats | Homogeneous FP32 or MXFP4 bank | Homogeneous FP32 or MXFP4 bank |
