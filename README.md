@@ -148,7 +148,8 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Grouped FP32 convolution (NCHW/OIHW) | `Tensor::conv2d` or eager views | `Tensor::conv2d` | `Tensor::conv2d` |
 | Affine GroupNorm | FP32 views or reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops |
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
-| Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
+| Axis concatenation | `Tensor::concat` or eager views | `Tensor::concat` | `Tensor::concat` |
+| NCHW nearest-neighbor resize | Eager views; reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
 | FP32 prefix sum, product, minimum, maximum and log-add-exp | `TensorView::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
 | Sum, product, extrema, log-sum-exp, mean, population variance and standard deviation | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
@@ -157,7 +158,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | RMS, centered and L2 normalization | Prepared FP32 groups; eager affine RMSNorm and LayerNorm | Prepared FP32 groups | Prepared FP32 groups |
 | Split-half RoPE | FP32 slices | No public device operation | No public device operation |
 | Batched FP32 matmul with broadcast batch axes | Prepared tensors; equal-rank eager views | Prepared tensors | Prepared tensors |
-| Stateless scaled dot-product attention, including cross-attention and boolean masking | FP32 views, one score row of scratch | No public device operation | No public device operation |
+| Stateless scaled dot-product attention, including cross-attention | Eager FP32 views with optional boolean mask; prepared matmul, scaling and softmax | Prepared matmul, scaling and softmax | Prepared matmul, scaling and softmax |
 | Causal grouped-query attention, with optional sink logits | Prepared | Prepared | Unsupported |
 | Biased, interleaved gpt-oss expert | Prepared | Prepared | Unsupported |
 
@@ -165,7 +166,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 
 The [dense Llama caller](experiments/dense-llama/src/main.rs) runs all 30 layers of [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/93efa2f097d58c2a74874c7e644dbc9b0cee75a2) on CPU using public operations. It widens BF16 weights at load and shares the embedding matrix with the output projection. To check the five-token prompt “The capital of France is”, pass that revision’s `model.safetensors` to `python3 experiments/dense-llama/oracle.py model.safetensors fixture 504 3575 282 4649 314` (NumPy required). Then run `cargo run --manifest-path experiments/dense-llama/Cargo.toml --release --locked --offline -- fixture`. It compares the last-token logits and three cached continuations against uncached FP64 inference, first with one prefill and then with a split prefill.
 
-The [diffusion caller](experiments/diffusion/README.md) runs one guided tiny Stable Diffusion U-Net step on CPU. It checks both condition predictions, their guided combination and the next latent against Diffusers. The scheduler and checkpoint loader belong to the caller; the `tensil` crate has no dependencies on them.
+The [diffusion caller](experiments/diffusion/README.md) prepares one plan for a guided tiny Stable Diffusion U-Net step. Its optional backend argument is `scalar` (default), `metal` or `cuda`. It checks both condition predictions, their guided combination and the next latent against Diffusers on two inputs. The scheduler and checkpoint loader belong to the caller; the `tensil` crate has no dependencies on them.
 
 The dense CPU projection computes eight output columns together so the compiler can vectorize across columns without reordering each dot product. It uses stable Rust, with no SIMD crate or runtime ISA selector. The same source runs on x86-64, AArch64 and WebAssembly, including Wasm builds with `-C target-feature=+simd128`.
 

@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+cuda = ["tensil/cuda"]
+metal = ["tensil/metal"]
+
 [dependencies]
 safetensors = "0.6"
 serde_json = "1"
