@@ -40,7 +40,6 @@ macro_rules! cuda_api {
             alloc_host = "cuMemAllocHost_v2"(*mut Handle, usize);
             free = "cuMemFree_v2"(DevPtr);
             free_host = "cuMemFreeHost"(Handle);
-            upload = "cuMemcpyHtoDAsync_v2"(DevPtr, *const c_void, usize, Handle);
             launch = "cuLaunchKernel"(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut Handle, *mut Handle);
             $($name = $symbol ($($arg),*);)*
         }

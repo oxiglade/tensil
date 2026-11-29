@@ -142,6 +142,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `indexed_project`: select one `IndexedLinear` entry per token and route | All `Linear` weight formats | Homogeneous FP32 or MXFP4 bank | Homogeneous FP32 or MXFP4 bank |
+| `ids.embedding(&table)`: decode one FP32 row per `u32` ID | All `Linear` formats | All formats, subject to scale limits below | All formats, subject to scale limits below |
 | Grouped FP32 convolution (NCHW/OIHW) | `Tensor::conv2d` or eager views | `Tensor::conv2d` | `Tensor::conv2d` |
 | Affine GroupNorm | FP32 views or reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops |
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
@@ -202,6 +203,8 @@ Pass `Linear::dense([outputs, inputs], values)` for FP32 weights, or construct a
 | ModelOpt row-major NVFP4, E2M1 + one E4M3FN byte per 16 weights + FP32 tensor multiplier | `NvFp4::from_parts` | Yes | Direct, scale limits below | Direct |
 
 `linear.gather_rows_into(indices, out)` reads selected weight rows on the CPU in any of these formats, including repeated rows. It decodes directly into the FP32 output rather than expanding the matrix at load. The gpt-oss caller keeps its embedding and vocabulary matrices in BF16; selecting a token widens one embedding row, and projecting logits widens each head weight before multiplication.
+
+Use `ids.embedding(&linear)?` for a rank-one ID tensor in a prepared plan. Lookup and projection of the same `Linear` can share its encoded device weights. A GPU plan containing a lookup waits for completion to report an out-of-range ID before `run` returns.
 
 `PackedInt` restarts on a byte boundary at every output row. Signed two’s-complement codes start at the low bit and can cross bytes. Each row has a positive finite FP32 scale. `quantize` rounds ties to even and uses a symmetric range: at 2 bits it emits −1, 0 and 1, while `from_parts` also accepts −2. This layout is not a GGUF block format.
 

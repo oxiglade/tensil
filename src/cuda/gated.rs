@@ -46,8 +46,8 @@ impl Gated {
         if rows == 32 {
             let mut params = [
                 &raw const src.ptr as Handle,
-                &raw const self.gate.weights as Handle,
-                &raw const self.up.weights as Handle,
+                &raw const self.gate.weights.0.ptr as Handle,
+                &raw const self.up.weights.0.ptr as Handle,
                 &raw const dst.ptr as Handle,
             ];
             return check(
@@ -79,7 +79,7 @@ impl Gated {
                 return b.gated_long(
                     ws,
                     src.ptr,
-                    [self.gate.weights, self.up.weights],
+                    [self.gate.weights.0.ptr, self.up.weights.0.ptr],
                     [g.ptr, u.ptr],
                     dst.ptr,
                 );

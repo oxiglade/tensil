@@ -32,17 +32,23 @@ unsafe extern "C" {
         output: *mut c_void,
         n: u32,
     ) -> bool;
-    fn tensil_metal_prepare(
-        weights: *const c_void,
-        scales: *const c_void,
+    fn tensil_metal_upload_weights(
+        codes: *const u8,
+        bytes: usize,
+        scales: *const u8,
+        scale_bytes: usize,
         nv_table: *const f32,
-        bits: u32,
+        interleaved_rows: u32,
+    ) -> *mut c_void;
+    fn tensil_metal_drop_weights(weights: *mut c_void);
+    fn tensil_metal_prepare(
+        weights: *mut c_void,
+        format: u32,
         inputs: u32,
         width: u32,
         min_rows: u32,
         max_rows: u32,
         fused: bool,
-        bf16: bool,
         shared: *mut c_void,
         offset: usize,
     ) -> *mut c_void;
@@ -93,6 +99,7 @@ unsafe extern "C" {
     fn tensil_metal_concat_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
     fn tensil_metal_conv2d_pipeline() -> *mut c_void;
+    fn tensil_metal_embedding_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
@@ -305,7 +312,85 @@ impl Drop for CopyPlan {
     }
 }
 
-pub(super) struct Plan(NonNull<c_void>);
+pub(super) struct DeviceWeights(NonNull<c_void>);
+
+// SAFETY: The retained Metal buffers are immutable after upload.
+unsafe impl Send for DeviceWeights {}
+unsafe impl Sync for DeviceWeights {}
+
+impl DeviceWeights {
+    pub(super) fn new(layer: &Linear) -> Result<Self> {
+        let (format, codes, scales) = layer.encoded_parts();
+        let table: [f32; 128];
+        let mut nv_table = std::ptr::null();
+        match &layer.0.host {
+            Weights::Mx(_) if !scales.iter().all(|s| (2..=252).contains(s)) => {
+                return Err(Error::Unsupported("Metal requires MXFP4 scales in 2..=252"));
+            }
+            Weights::Int(w) => {
+                let bound = (1u32 << (w.bits - 1)) as f32;
+                if !w
+                    .parts()
+                    .1
+                    .iter()
+                    .all(|&s| s.is_normal() && (s * bound).is_finite())
+                {
+                    return Err(Error::Unsupported(
+                        "Metal requires normal finite integer weight magnitudes",
+                    ));
+                }
+            }
+            Weights::Nv(w) => {
+                table = w.scale_table();
+                let supported =
+                    table.map(|s| s == 0. || ((0.5 * s).is_normal() && (6. * s).is_finite()));
+                if !w.blocks.scales.iter().all(|&s| supported[usize::from(s)]) {
+                    return Err(Error::Unsupported(
+                        "Metal requires zero or normal finite NVFP4 weights",
+                    ));
+                }
+                nv_table = table.as_ptr();
+            }
+            _ => (),
+        };
+        let len = codes.len()
+            / match format {
+                0 => 4,
+                1 => 2,
+                _ => 1,
+            };
+        if len > u32::MAX as usize {
+            return Err(Error::Unsupported("Metal weight indices exceed 32 bits"));
+        }
+        NonNull::new(unsafe {
+            tensil_metal_upload_weights(
+                codes.as_ptr(),
+                codes.len(),
+                scales.as_ptr(),
+                scales.len(),
+                nv_table,
+                if format == 4 {
+                    layer.widths().1 as u32
+                } else {
+                    0
+                },
+            )
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not upload Metal weights"))
+    }
+}
+
+impl Drop for DeviceWeights {
+    fn drop(&mut self) {
+        unsafe { tensil_metal_drop_weights(self.0.as_ptr()) }
+    }
+}
+
+pub(super) struct Plan {
+    handle: NonNull<c_void>,
+    _weights: Option<Arc<DeviceWeights>>,
+}
 
 // SAFETY: This uniquely owns the native plan and its retained Metal resources.
 // Encoders are local to each run, which waits for all committed work before returning.
@@ -327,74 +412,32 @@ impl Plan {
         storage: Option<(&Buffer<u16>, usize)>,
     ) -> Result<Self> {
         let (inputs, width) = layer.widths();
+        let weights = storage
+            .is_none()
+            .then(|| layer.device_weights())
+            .transpose()?;
         let (shared, offset) = storage.map_or((std::ptr::null_mut(), 0), |(buf, offset)| {
             (buf.handle().as_ptr(), offset)
         });
-        let table: [f32; 128];
-        let mut nv_table = std::ptr::null();
-        let mut bits = 0;
-        let bf16 = matches!(layer.0.as_ref(), Weights::DenseBf16 { .. });
-        let (weights, len, scales) = match layer.0.as_ref() {
-            Weights::Dense { data, .. } => (data.as_ptr().cast(), data.len(), std::ptr::null()),
-            Weights::DenseBf16 { data, .. } => (data.as_ptr().cast(), data.len(), std::ptr::null()),
-            Weights::Mx(w) => {
-                let (codes, scales) = (&w.0.codes, &w.0.scales);
-                if !scales.iter().all(|s| (2..=252).contains(s)) {
-                    return Err(Error::Unsupported("Metal requires MXFP4 scales in 2..=252"));
-                }
-                (codes.as_ptr().cast(), codes.len(), scales.as_ptr().cast())
-            }
-            Weights::Int(w) => {
-                let (codes, scales) = w.parts();
-                bits = u32::from(w.bits);
-                let bound = (1u32 << (bits - 1)) as f32;
-                if !scales
-                    .iter()
-                    .all(|&s| s.is_normal() && (s * bound).is_finite())
-                {
-                    return Err(Error::Unsupported(
-                        "Metal requires normal finite integer weight magnitudes",
-                    ));
-                }
-                (codes.as_ptr().cast(), codes.len(), scales.as_ptr().cast())
-            }
-            Weights::Nv(w) => {
-                table = w.scale_table();
-                let supported =
-                    table.map(|s| s == 0. || ((0.5 * s).is_normal() && (6. * s).is_finite()));
-                if !w.blocks.scales.iter().all(|&s| supported[usize::from(s)]) {
-                    return Err(Error::Unsupported(
-                        "Metal requires zero or normal finite NVFP4 weights",
-                    ));
-                }
-                nv_table = table.as_ptr();
-                (
-                    w.blocks.codes.as_ptr().cast(),
-                    w.blocks.codes.len(),
-                    w.blocks.scales.as_ptr().cast(),
-                )
-            }
-        };
-        if len > u32::MAX as usize {
-            return Err(Error::Unsupported("Metal weight indices exceed 32 bits"));
-        }
         NonNull::new(unsafe {
             tensil_metal_prepare(
-                weights,
-                scales,
-                nv_table,
-                bits,
+                weights
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |w| w.0.as_ptr()),
+                layer.encoded_parts().0,
                 inputs as u32,
                 width as u32,
                 *rows.start() as u32,
                 *rows.end() as u32,
                 fused,
-                bf16,
                 shared,
                 offset,
             )
         })
-        .map(Self)
+        .map(|handle| Self {
+            handle,
+            _weights: weights,
+        })
         .ok_or(Error::Device("could not prepare Metal residual"))
     }
 
@@ -404,7 +447,7 @@ impl Plan {
         rows: &std::ops::RangeInclusive<usize>,
     ) -> Result<Option<[Self; 2]>> {
         let (Weights::DenseBf16 { data: g, .. }, Weights::DenseBf16 { data: u, .. }) =
-            (gate.0.as_ref(), up.0.as_ref())
+            (&gate.0.host, &up.0.host)
         else {
             unreachable!()
         };
@@ -435,7 +478,7 @@ impl Plan {
         out.usage.host(false)?;
         let done = unsafe {
             tensil_metal_run(
-                self.0.as_ptr(),
+                self.handle.as_ptr(),
                 ws.0.as_ptr(),
                 x.handle.as_ptr(),
                 r.map_or(std::ptr::null_mut(), |r| r.handle.as_ptr()),
@@ -454,7 +497,7 @@ impl Plan {
 
 impl Drop for Plan {
     fn drop(&mut self) {
-        unsafe { tensil_metal_drop_plan(self.0.as_ptr()) }
+        unsafe { tensil_metal_drop_plan(self.handle.as_ptr()) }
     }
 }
 
@@ -590,6 +633,14 @@ pub(super) enum Stage {
     Concat(ConcatPlan, u32),
     Matmul(MatmulPlan, u32),
     Conv2d(ConvPlan, u32),
+    Embedding(EmbeddingPlan, Arc<DeviceWeights>),
+}
+
+#[repr(C)]
+pub(super) struct EmbeddingPlan {
+    pipeline: NonNull<c_void>,
+    weights: NonNull<c_void>,
+    dims: [u32; 3],
 }
 
 #[repr(C)]
@@ -605,6 +656,28 @@ pub(super) struct ConcatPlan {
 }
 
 impl Stage {
+    pub(super) fn embedding(w: &Linear) -> Result<Self> {
+        let pipeline = NonNull::new(unsafe { tensil_metal_embedding_pipeline() })
+            .ok_or(Error::Device("could not prepare Metal embedding"))?;
+        let weights = w.device_weights()?;
+        let (width, vocab) = w.widths();
+        let dims = [
+            width as u32,
+            vocab
+                .try_into()
+                .map_err(|_| Error::Unsupported("Metal vocabulary exceeds 32 bits"))?,
+            w.encoded_parts().0,
+        ];
+        Ok(Self::Embedding(
+            EmbeddingPlan {
+                pipeline,
+                weights: weights.0,
+                dims,
+            },
+            weights,
+        ))
+    }
+
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
         let pipeline = NonNull::new(unsafe { tensil_metal_conv2d_pipeline() })
             .ok_or(Error::Device("could not prepare Metal conv2d"))?;
@@ -729,14 +802,14 @@ impl BankPlan {
         if weights.is_empty() || weights.len() != spec.experts as usize {
             return Err(Error::Invalid("invalid Metal weight bank size"));
         }
-        let mx = matches!(weights[0].0.as_ref(), Weights::Mx(_));
+        let mx = matches!(weights[0].0.host, Weights::Mx(_));
         let parts = weights
             .iter()
             .map(|w| {
                 if w.widths() != (spec.inputs as usize, spec.outputs as usize) {
                     return Err(Error::Invalid("invalid Metal weight bank dimensions"));
                 }
-                match w.0.as_ref() {
+                match &w.0.host {
                     Weights::Dense { data, .. } if !mx => {
                         let bytes = unsafe {
                             slice::from_raw_parts(
@@ -842,7 +915,7 @@ impl Batch {
             .map(|(stage, src, dst)| {
                 let (plan, kind, param) = match stage {
                     Stage::Copy(plan, width) => (plan.0, 0, *width),
-                    Stage::Projection(plan) => (plan.0, 1, 0),
+                    Stage::Projection(plan) => (plan.handle, 1, 0),
                     Stage::Point(plan) => (plan.0, 2, 0),
                     Stage::Scan(plan) => (plan.0, 3, 0),
                     Stage::Index(plan) => (plan.0, 4, 0),
@@ -851,6 +924,7 @@ impl Batch {
                     Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
+                    Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
                     Stage::Append => (
                         NonNull::new(unsafe { tensil_metal_append_pipeline() })
                             .ok_or(Error::Device("could not prepare Metal append"))?,
@@ -1023,8 +1097,8 @@ impl Expert {
             tensil_metal_expert_steps(
                 b1.as_ptr(),
                 b2.as_ptr(),
-                up.0.as_ptr(),
-                down.0.as_ptr(),
+                up.handle.as_ptr(),
+                down.handle.as_ptr(),
                 *rows.end() as u32,
             )
         })
@@ -1044,8 +1118,8 @@ impl Expert {
         out.usage.host(false)?;
         let done = unsafe {
             tensil_metal_run_expert(
-                self.up.0.as_ptr(),
-                self.down.0.as_ptr(),
+                self.up.handle.as_ptr(),
+                self.down.handle.as_ptr(),
                 self.steps.as_ptr(),
                 ws.0.as_ptr(),
                 scratch[0].as_ptr(),

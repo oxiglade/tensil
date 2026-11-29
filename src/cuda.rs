@@ -128,6 +128,40 @@ impl Drop for BatchKernel {
     }
 }
 
+pub(super) struct DeviceWeights(Allocation);
+
+// SAFETY: Preparation completes all uploads before sharing the read-only allocation.
+unsafe impl Sync for DeviceWeights {}
+
+impl DeviceWeights {
+    pub(super) fn new(layer: &Linear) -> Result<Self> {
+        let (_, codes, scales) = layer.encoded_parts();
+        let table;
+        let parts = match &layer.0.host {
+            Weights::Int(_) => [scales, codes, &[][..]],
+            Weights::Nv(w) => {
+                table = w.scale_table();
+                [crate::rows::bytes(&table), codes, scales]
+            }
+            Weights::Mx(_) if !scales.iter().all(|s| (2..=252).contains(s)) => {
+                return Err(Error::Unsupported("CUDA requires MXFP4 scales in 2..=252"));
+            }
+            _ => [codes, scales, &[][..]],
+        };
+        let bytes = parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .ok_or(Error::Unsupported("CUDA weight payload too large"))?;
+        let device = Allocation::new(bytes)?;
+        let mut offset = 0;
+        for part in parts {
+            device.upload_at(offset, part)?;
+            offset += part.len();
+        }
+        Ok(Self(device))
+    }
+}
+
 pub(super) struct Plan {
     context: Context,
     module: Handle,
@@ -138,7 +172,7 @@ pub(super) struct Plan {
     pub(crate) allow_workspace_gemm: bool,
     wide: Handle,
     gateup: Handle,
-    weights: DevPtr,
+    weights: Arc<DeviceWeights>,
     inputs: usize,
     outputs: usize,
     flags: u32,
@@ -159,6 +193,7 @@ pub(super) enum BatchStep {
     View(ViewPlan),
     Concat(Arc<BatchKernel>, u32, [u32; 2]),
     Projection(Plan),
+    Embedding(Arc<BatchKernel>, Arc<DeviceWeights>, [u32; 3]),
     Matmul(MatmulPlan, u32),
     Conv2d(Arc<BatchKernel>, crate::conv::ConvSpec, u32),
     Point(PointPlan),
@@ -168,6 +203,27 @@ pub(super) enum BatchStep {
 }
 
 impl BatchStep {
+    pub(super) fn embedding(w: &Linear) -> Result<Self> {
+        static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        let (width, vocab) = w.widths();
+        let dims = [
+            width as u32,
+            vocab
+                .try_into()
+                .map_err(|_| Error::Unsupported("CUDA vocabulary exceeds 32 bits"))?,
+            w.encoded_parts().0,
+        ];
+        Ok(Self::Embedding(
+            BatchKernel::get(
+                &K,
+                ptx(concat!(include_str!("cuda/embedding.ptx"), "\0")),
+                c"embedding",
+            )?,
+            w.device_weights()?,
+            dims,
+        ))
+    }
+
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         Ok(Self::Conv2d(
@@ -425,6 +481,44 @@ pub(super) fn run_batch(
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
+                    BatchStep::Embedding(kernel, weights, dims) => {
+                        let count = rows
+                            .checked_mul(dims[0])
+                            .ok_or(Error::Invalid("CUDA embedding size overflow"))?;
+                        if count == 0 {
+                            continue;
+                        }
+                        if status_ptr == 0
+                            || rows as usize > src.bytes / 4
+                            || count as usize > dst.bytes / 4
+                        {
+                            return Err(Error::Invalid("invalid CUDA embedding buffers"));
+                        }
+                        let mut params = [
+                            &raw const src.ptr as Handle,
+                            &raw const weights.0.ptr as Handle,
+                            &raw const dst.ptr as Handle,
+                            &raw const status_ptr as Handle,
+                            ptr::from_ref(dims) as Handle,
+                            &raw const count as Handle,
+                        ];
+                        check(
+                            (ws.context.api.launch)(
+                                kernel.function,
+                                count.div_ceil(128),
+                                1,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                ws.stream,
+                                params.as_mut_ptr(),
+                                null_mut(),
+                            ),
+                            "cuLaunchKernel embedding",
+                        )?;
+                    }
                     BatchStep::Matmul(plan, rhs) => {
                         let rhs = resolve(*rhs).ok_or(Error::Invalid("missing CUDA matmul rhs"))?;
                         plan.enqueue(ws, src, rhs, dst, size)?;
@@ -507,58 +601,16 @@ impl Plan {
         Ok(())
     }
     pub(super) fn new(layer: &Linear) -> Result<Self> {
-        let shape = layer.widths();
-        match layer.0.as_ref() {
-            Weights::Dense { data, .. } => Self::prepare(data, &[], shape, DENSE_PTX, c"dense", 0),
-            Weights::DenseBf16 { data, .. } => {
-                let bits = unsafe {
-                    std::slice::from_raw_parts(data.as_ptr().cast(), size_of_val(data.as_slice()))
-                };
-                Self::prepare(&[], &[bits], shape, BF16_PTX, c"dense_prefill", 2)
-            }
-            Weights::Mx(w) => {
-                if !w.0.scales.iter().all(|s| (2..=252).contains(s)) {
-                    return Err(Error::Unsupported("CUDA requires MXFP4 scales in 2..=252"));
-                }
-                Self::prepare(&[], &[&w.0.codes, &w.0.scales], shape, FP4_PTX, c"fp4", 0)
-            }
-            Weights::Nv(w) => Self::prepare(
-                &w.scale_table(),
-                &[&w.blocks.codes, &w.blocks.scales],
-                shape,
-                FP4_PTX,
-                c"fp4",
-                FP4_NV,
-            ),
-            Weights::Int(w) => {
-                let (codes, scales) = w.parts();
-                Self::prepare(
-                    scales,
-                    &[codes],
-                    shape,
-                    PACKED_INT_PTX,
-                    c"packed_int",
-                    u32::from(w.bits) << 1,
-                )
-            }
-        }
-    }
-
-    fn prepare(
-        prefix: &[f32],
-        suffix: &[&[u8]],
-        (inputs, outputs): (usize, usize),
-        ptx: &CStr,
-        entry: &CStr,
-        flags: u32,
-    ) -> Result<Self> {
-        let prefix_bytes = size_of_val(prefix);
-        let bytes = suffix
-            .iter()
-            .try_fold(prefix_bytes, |len, part| len.checked_add(part.len()))
-            .filter(|&bytes| bytes <= isize::MAX as usize)
-            .ok_or(Error::Unsupported("CUDA weight payload too large"))?;
+        let (inputs, outputs) = layer.widths();
+        let (ptx, entry, flags) = match &layer.0.host {
+            Weights::Dense { .. } => (DENSE_PTX, c"dense", 0),
+            Weights::DenseBf16 { .. } => (BF16_PTX, c"dense_prefill", 2),
+            Weights::Mx(_) => (FP4_PTX, c"fp4", 0),
+            Weights::Nv(_) => (FP4_PTX, c"fp4", FP4_NV),
+            Weights::Int(w) => (PACKED_INT_PTX, c"packed_int", u32::from(w.bits) << 1),
+        };
         let mut plan = Self {
+            weights: layer.device_weights()?,
             context: Context::retain()?,
             module: null_mut(),
             kernel: null_mut(),
@@ -568,7 +620,6 @@ impl Plan {
             allow_workspace_gemm: true,
             wide: null_mut(),
             gateup: null_mut(),
-            weights: 0,
             inputs,
             outputs,
             flags,
@@ -614,28 +665,6 @@ impl Plan {
                     )?;
                 }
             }
-            let mut device = 0;
-            check((api.alloc)(&mut device, bytes), "cuMemAlloc weights")?;
-            plan.weights = device;
-            let mut staging = null_mut();
-            check(
-                (api.alloc_host)(&mut staging, bytes),
-                "cuMemAllocHost weights",
-            )?;
-            ptr::copy_nonoverlapping(prefix.as_ptr(), staging.cast(), prefix.len());
-            let mut offset = prefix_bytes;
-            for part in suffix {
-                ptr::copy_nonoverlapping(
-                    part.as_ptr(),
-                    staging.cast::<u8>().add(offset),
-                    part.len(),
-                );
-                offset += part.len();
-            }
-            let status = (api.upload)(device, staging, bytes, null_mut());
-            require((api.synchronize)(null_mut()), "cuStreamSynchronize weights");
-            require((api.free_host)(staging), "cuMemFreeHost weights");
-            check(status, "cuMemcpyHtoDAsync weights")?;
         }
         Ok(plan)
     }
@@ -690,7 +719,7 @@ impl Plan {
             if let Some(b) = ws.blas() {
                 if b.projection(
                     ws,
-                    self.weights,
+                    self.weights.0.ptr,
                     x.ptr,
                     out.ptr,
                     [self.inputs as u32, self.outputs as u32, rows as u32],
@@ -731,7 +760,7 @@ impl Plan {
                     } else {
                         128
                     },
-                    [self.weights, x.ptr, r.map_or(0, |r| r.ptr), out.ptr],
+                    [self.weights.0.ptr, x.ptr, r.map_or(0, |r| r.ptr), out.ptr],
                     [
                         self.inputs as u32,
                         self.outputs as u32,
@@ -756,9 +785,6 @@ impl Drop for Plan {
             .unwrap_or_else(|_| std::process::abort());
         let api = self.context.api;
         unsafe {
-            if self.weights != 0 {
-                require((api.free)(self.weights), "cuMemFree weights");
-            }
             require((api.module_unload)(self.module), "cuModuleUnload");
         }
     }
