@@ -918,6 +918,15 @@ impl Input {
         &self,
         data: &'a IoBuffer<R, T>,
     ) -> RowBinding<'a> {
+        RowBinding {
+            id: self.id,
+            ..data.into()
+        }
+    }
+}
+
+impl<'a, T: Element, const R: usize> From<&'a IoBuffer<R, T>> for RowBinding<'a> {
+    fn from(data: &'a IoBuffer<R, T>) -> Self {
         let memory = match &data.memory {
             Memory::Scalar(x) => BoundMemory::Scalar(bytes(&x[..data.active])),
             #[cfg(tensil_metal)]
@@ -926,7 +935,7 @@ impl Input {
             Memory::Cuda { .. } => BoundMemory::Cuda(data),
         };
         RowBinding {
-            id: self.id,
+            id: data.input_id,
             axes: data.logical_axes(),
             dtype: T::CODE,
             active: data.active,
@@ -935,6 +944,35 @@ impl Input {
         }
     }
 }
+
+/// Inputs to a prepared run, matched by slot rather than argument position.
+/// Pass one buffer by reference, a tuple of up to 12 inputs, or a `RowBinding` array of any length.
+pub trait RunInputs<'a, const N: usize> {
+    fn bindings(self) -> [RowBinding<'a>; N];
+}
+
+impl<'a, const N: usize> RunInputs<'a, N> for [RowBinding<'a>; N] {
+    fn bindings(self) -> [RowBinding<'a>; N] {
+        self
+    }
+}
+
+impl<'a, T: Element, const R: usize> RunInputs<'a, 1> for &'a IoBuffer<R, T> {
+    fn bindings(self) -> [RowBinding<'a>; 1] {
+        [self.into()]
+    }
+}
+
+macro_rules! tuple_inputs {
+    ([$($t:ident:$i:tt,)*] $next:ident:$n:tt $(, $rest:ident:$j:tt)*) => {
+        impl<'a, $($t: Into<RowBinding<'a>>,)* $next: Into<RowBinding<'a>>> RunInputs<'a, {1 + $n}> for ($($t,)* $next,) {
+            fn bindings(self) -> [RowBinding<'a>; 1 + $n] { [$(self.$i.into(),)* self.$n.into()] }
+        }
+        tuple_inputs!([$($t:$i,)* $next:$n,] $($rest:$j),*);
+    };
+    ([$($t:ident:$i:tt,)*]) => {};
+}
+tuple_inputs!([] A:0, B:1, C:2, D:3, E:4, F:5, G:6, H:7, I:8, J:9, K:10, L:11);
 
 pub struct RowPlan<T: Element, I: Element = f32>(PreparedRows, PhantomData<fn(I) -> T>);
 
@@ -1060,13 +1098,13 @@ impl PreparedRows {
         self.run_outputs(ws, args, outputs, false)
     }
 
-    pub fn run<const N: usize, const O: usize>(
+    pub fn run<'a, const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
-        args: [RowBinding<'_>; N],
+        args: impl RunInputs<'a, N>,
         outputs: [RowDestination<'_>; O],
     ) -> Result<()> {
-        self.run_outputs(ws, args, outputs, true)
+        self.run_outputs(ws, args.bindings(), outputs, true)
     }
 
     fn run_outputs<const N: usize, const O: usize>(

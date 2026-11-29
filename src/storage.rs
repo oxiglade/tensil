@@ -50,6 +50,7 @@ primitive!(u8, 4, u32::from, |x| x as u8);
 pub struct IoBuffer<const R: usize = 1, T: Element = f32> {
     pub(super) memory: Memory<T>,
     pub(super) capacity: usize,
+    pub(super) input_id: u64,
     pub(super) active: usize,
     pub(super) invalidated: bool,
     pub(super) axes: [usize; R],
@@ -530,6 +531,7 @@ impl Device {
         Ok(IoBuffer {
             memory,
             capacity,
+            input_id: 0,
             active: 0,
             invalidated: false,
             axes: [0; R],

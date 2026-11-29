@@ -32,7 +32,7 @@ pub use rows::shape::{Dim, Input, Tensor, NO_INDEX};
 pub use rows::RowOutputs as Outputs;
 pub use rows::{
     PreparedRows, RowBinding, RowDestination, RowOperand, RowOutput, RowOutputs, RowPlan,
-    RowProgram, Scatter,
+    RowProgram, RunInputs, Scatter,
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};

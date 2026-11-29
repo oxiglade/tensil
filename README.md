@@ -12,10 +12,12 @@ let plan = outputs.prepare(&mut ws)?;
 let mut a = x.reserve(device)?;
 let mut y = sum.reserve(device)?;
 a.fill([2, 4], |i| i as f32)?;
-plan.run(&mut ws, [x.bind(&a)], [sum.bind(&mut y)])?;
+plan.run(&mut ws, &a, [sum.bind(&mut y)])?;
 assert_eq!(y.shape(), Some([1, 4]));
 assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 ```
+
+`Input::reserve` gives the buffer its input slot. Pass one buffer by reference or several as a tuple, in any order. Use `slot.bind(&previous_output)` to supply a buffer from another slot for one run. Output bindings stay explicit.
 
 Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Dim` on axes that must agree. Reshape can regroup fixed factors around a dynamic axis; permute moves the axis. Computed views materialize compactly, with at most 16 axes for a nontrivial permute or broadcast. `sum`, `max` and `argmax` keep the reduced axis at length one; `softmax` normalizes over the named axis. The [Qwen caller](experiments/qwen25-dense) uses the same prepared plan for a prefill chunk and a single decode row.
 

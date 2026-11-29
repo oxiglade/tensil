@@ -1134,7 +1134,47 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_routes(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
+    reserved_guidance_inputs(device)?;
     shaped_windows(device)
+}
+
+fn reserved_guidance_inputs(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Outputs, Tensor};
+    let shape = [1, 4, 6, 10];
+    let cond = Input::new(shape)?;
+    let uncond = Input::new(shape)?;
+    let (c, u) = (Tensor::input(&cond), Tensor::input(&uncond));
+    let mut outputs = Outputs::new();
+    let guided = outputs.request(&u.add(&(&c.sub(&u)? * 3.5))?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut a, mut b) = (cond.reserve(device)?, uncond.reserve(device)?);
+    let mut out = guided.reserve(device)?;
+    a.fill(shape, |i| 3. * i as f32 - 2.)?;
+    b.fill(shape, |i| i as f32 + 1.)?;
+    let before = ALLOCS.get();
+    for _ in 0..2 {
+        plan.run(&mut ws, (&a, &b), [guided.bind(&mut out)])?;
+        for (i, &v) in out.read()?.iter().enumerate() {
+            assert_eq!(v, 8. * i as f32 - 9.5);
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    out.fill(shape, |_| -77.)?;
+    assert!(plan
+        .run(&mut ws, (&a, &a), [guided.bind(&mut out)])
+        .is_err());
+    assert_eq!(out.read()?, &[-77.; 240]);
+    plan.run(
+        &mut ws,
+        (cond.bind(&b), uncond.bind(&a)),
+        [guided.bind(&mut out)],
+    )?;
+    assert_eq!(out.read()?[0], 8.5);
+    plan.run(&mut ws, (&b, &a), [guided.bind(&mut out)])?;
+    assert_eq!(out.read()?[0], -9.5);
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
@@ -1375,7 +1415,7 @@ fn shaped_layer_norm(device: tensil::Device) -> Result<(), Error> {
     let before = ALLOCS.get();
     for n in [3, 1, 2] {
         x.fill([n, 3], |i| values[i / 3][i % 3])?;
-        plan.run(&mut ws, [slot.bind(&x)], [out.bind(&mut y)])?;
+        plan.run(&mut ws, &x, [out.bind(&mut y)])?;
         assert_eq!(y.shape(), Some([n, 3]));
         let result = y.read()?;
         for j in 0..3 {
@@ -1388,6 +1428,8 @@ fn shaped_layer_norm(device: tensil::Device) -> Result<(), Error> {
             }
         }
     }
+    assert!(plan.run(&mut ws, &y, [out.bind(&mut x)]).is_err());
+    assert_eq!(x.read()?, values[..2].as_flattened());
     assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
@@ -1696,7 +1738,7 @@ fn shaped_argmax_where(device: tensil::Device) -> Result<(), Error> {
         bytes.fill([count, 4], |i| masks[i / 4][i % 4])?;
         plan.run(
             &mut ws,
-            [slot.bind(&scores), allowed.bind(&bytes)],
+            (&bytes, &scores),
             [
                 rows.bind(&mut r),
                 cols.bind(&mut c),
