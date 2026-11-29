@@ -8,7 +8,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tensil::{
-    topk_into, Device, Dim, Input, IoBuffer, Outputs, PreparedRows, RowOutput, Tensor,
+    topk_into, Device, Dim, Input, IoBuffer, Outputs, PreparedRows, RowBinding, RowOutput, Tensor,
     WorkingPrecision, Workspace,
 };
 
@@ -130,16 +130,13 @@ struct Model {
     cap: usize,
     context: usize,
     token_ids: IoBuffer<1, u32>,
-    token_slot: Input<1, u32>,
     embedding_bytes: u64,
     layers: Vec<Layer>,
     rotary: Vec<[f32; 4]>,
     head: PreparedRows,
     head_out: HeadOutput,
-    allowed: Option<(Input<2, u8>, IoBuffer<2, u8>)>,
+    allowed: Option<IoBuffer<2, u8>>,
     workspace: Workspace,
-    hidden_slot: Input<2>,
-    rotation_slot: Input<5>,
     hidden: IoBuffer<2>,
     next: IoBuffer<2>,
     rotation: IoBuffer<5>,
@@ -184,8 +181,7 @@ impl Model {
             let choice = if constrained {
                 let slot = Input::new([1, cfg.vocab_size])?;
                 let choice = logits.argmax_where(1, &Tensor::input(&slot))?;
-                let buf = slot.reserve(device)?;
-                allowed = Some((slot, buf));
+                allowed = Some(slot.reserve(device)?);
                 choice
             } else {
                 logits.argmax(1)?
@@ -274,7 +270,6 @@ impl Model {
             cap,
             context,
             token_ids: token_slot.reserve(device)?,
-            token_slot,
             embedding_bytes,
             rotary,
             hidden: hidden_slot.reserve(device)?,
@@ -285,8 +280,6 @@ impl Model {
             head_out,
             allowed,
             workspace,
-            hidden_slot,
-            rotation_slot,
         })
     }
 
@@ -319,14 +312,14 @@ impl Model {
             })?;
             self.token_ids.fill([n], |i| chunk[i])?;
             for (i, (b, (k, v))) in self.layers.iter().zip(&mut seq.cache).enumerate() {
-                let input = if i == 0 {
-                    self.token_slot.bind(&self.token_ids)
+                let input: RowBinding<'_> = if i == 0 {
+                    (&self.token_ids).into()
                 } else {
-                    self.hidden_slot.bind(&self.hidden)
+                    (&self.hidden).into()
                 };
                 b.block.run(
                     &mut self.workspace,
-                    [input, self.rotation_slot.bind(&self.rotation)],
+                    (input, &self.rotation),
                     [
                         b.key.bind(k),
                         b.value.bind(v),
@@ -346,11 +339,8 @@ impl Model {
         let HeadOutput::Logits(slot, buf) = &mut self.head_out else {
             return Err("expected full-logit head".into());
         };
-        self.head.run(
-            &mut self.workspace,
-            [self.hidden_slot.bind(&self.hidden)],
-            [slot.bind(buf)],
-        )?;
+        self.head
+            .run(&mut self.workspace, &self.hidden, [slot.bind(buf)])?;
         logits.copy_from_slice(buf.read()?);
         seq.position = Some(pos);
         Ok(start.elapsed().as_secs_f64() * 1e3)
@@ -367,13 +357,12 @@ impl Model {
         else {
             return Err("expected token head".into());
         };
-        let hidden = self.hidden_slot.bind(&self.hidden);
         let outputs = [token.bind(id), best.bind(top)];
-        if let Some((slot, mask)) = &self.allowed {
+        if let Some(mask) = &self.allowed {
             self.head
-                .run(&mut self.workspace, [hidden, slot.bind(mask)], outputs)?;
+                .run(&mut self.workspace, (&self.hidden, mask), outputs)?;
         } else {
-            self.head.run(&mut self.workspace, [hidden], outputs)?;
+            self.head.run(&mut self.workspace, &self.hidden, outputs)?;
         }
         let [value] = *top.read()? else {
             return Err("expected one maximum".into());
@@ -600,7 +589,7 @@ fn main() -> Result<()> {
         if case != 0 {
             seq.reset();
         }
-        if let Some((_, mask)) = &mut model.allowed {
+        if let Some(mask) = &mut model.allowed {
             mask.fill_with([1, model.cfg.vocab_size], |bytes| {
                 if let Some(ids) = &req.allowed_tokens {
                     for &id in ids {

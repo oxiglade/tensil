@@ -124,7 +124,9 @@ impl<const R: usize, T: Element> Input<R, T> {
     }
 
     pub fn reserve(&self, device: crate::Device) -> Result<IoBuffer<R, T>> {
-        device.reserve_ranked::<T, R>(self.slot.width)
+        let mut buf = device.reserve_ranked(self.slot.width)?;
+        buf.input_id = self.slot.id;
+        Ok(buf)
     }
 
     pub fn bind<'a>(&self, data: &'a IoBuffer<R, T>) -> RowBinding<'a> {
