@@ -475,6 +475,12 @@ impl<const R: usize> Tensor<R> {
         self.unary(Op::Unary(Unary::Silu))
     }
 
+    /// Elementwise `x * Φ(x)` (erf form, not the tanh approximation).
+    /// Tail accuracy depends on the backend. At negative infinity the result is NaN.
+    pub fn gelu(&self) -> Self {
+        self.unary(Op::Unary(Unary::Gelu))
+    }
+
     /// On the trailing [Q, K] axes, replace score (i, j) with −∞ when j > K − Q + i.
     /// Requires K ≥ Q. Masking a score does not exclude its value from a later matmul.
     pub fn mask_causal(&self) -> Result<Self> {
