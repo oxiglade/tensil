@@ -83,6 +83,8 @@ pub(super) struct Schedule {
     #[cfg(tensil_metal)]
     pub post_bias: Vec<(usize, u32)>,
     #[cfg(tensil_metal)]
+    pub rms_gain: Vec<usize>,
+    #[cfg(tensil_metal)]
     pub gate_up: Option<(usize, usize)>,
     #[cfg(tensil_metal)]
     pub p512_swiglu: crate::metal::SwiGlu,
@@ -304,6 +306,8 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut post_bias = Vec::new();
         #[cfg(tensil_metal)]
+        let mut rms_gain = Vec::new();
+        #[cfg(tensil_metal)]
         let mut p512_swiglu = crate::metal::SwiGlu::default();
         #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
@@ -311,6 +315,38 @@ impl Value {
             use Source::Stage as S;
             let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             let strict = !limbs && crate::metal::tensil_metal_m5_max();
+            if strict {
+                for (i, pair) in stages.windows(2).enumerate() {
+                    let [(
+                        Stage::Normalize {
+                            width: 1536,
+                            group: 1536,
+                            kind: crate::Norm::Rms,
+                            ..
+                        },
+                        _,
+                        Some(norm),
+                    ), (
+                        Stage::Point(mul),
+                        [Some(S(src)), Some(Source::Leaf(gain)), None],
+                        Some(out),
+                    )] = pair
+                    else {
+                        continue;
+                    };
+                    if *src == i
+                        && *gain >= n
+                        && last[i] == i + 1
+                        && !roots.contains(&i)
+                        && norm.out == out.out
+                        && matches!(&*norm.rows, [r] if r.min() <= 512 && r.max() >= 512)
+                        && matches!(mul.op, Op::Binary(Binary::Mul))
+                        && (mul.width, mul.b.row, mul.b.col) == (1536, 0, 1)
+                    {
+                        rms_gain.push(i);
+                    }
+                }
+            }
             if strict || cfg!(tensil_post_qkv) {
                 for i in 0..stages.len() {
                     let (Stage::Point(add), [Some(S(producer)), Some(_), None], Some(_)) =
@@ -596,6 +632,8 @@ impl Value {
             steps,
             #[cfg(tensil_metal)]
             post_bias,
+            #[cfg(tensil_metal)]
+            rms_gain,
             #[cfg(tensil_metal)]
             prefill: prefill
                 .into_iter()

@@ -528,6 +528,8 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             post_bias,
             #[cfg(tensil_metal)]
+            rms_gain,
+            #[cfg(tensil_metal)]
             gate_up,
             #[cfg(tensil_metal)]
             p512_swiglu,
@@ -691,6 +693,7 @@ impl PreparedRows {
                     prefill,
                     joined,
                     post_bias,
+                    rms_gain,
                     p512_swiglu,
                 )?)
             }
