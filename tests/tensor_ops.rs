@@ -2486,11 +2486,14 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let dense = IndexedLinear::prepare(vec![
         Linear::from_rows(vec![[2., 1.], [1., -1.]])?,
         Linear::from_rows(vec![[1., -2.], [3., 1.]])?,
+        Linear::from_rows(vec![[1., 0.], [0., 1.]])?,
     ])?;
     let tokens = Dim::dynamic(1..=2)?;
     let slot = Input::new((tokens, 2))?;
     let x = Tensor::input(&slot);
-    let ids = x.topk_indices(1, 2)?;
+    let router = Linear::from_rows(vec![[1., 0.], [0., 1.], [-1., 0.]])?;
+    let scores = (&x.project(&router)? + &Tensor::constant([3], &[0., 0., -0.5])?)?;
+    let ids = scores.topk_indices(1, 2)?;
     let shared = x.reshape((tokens, 1, 2))?;
     for bad in [(tokens, 1, 1), (tokens, 3, 2), (Dim::dynamic(1..=2)?, 1, 2)] {
         let input = Tensor::input(&Input::new(bad)?);
@@ -2501,20 +2504,40 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         .indexed_project(&dense, &Tensor::input(&dynamic_routes))
         .is_err());
     let up = shared.indexed_project(&dense, &ids)?;
-    let bias = Linear::from_rows(vec![[3., 8.], [11., -4.]])?;
+    let bias = Linear::from_rows(vec![[3., 8.], [11., -4.], [5., -6.]])?;
+    let parts = (&up.indexed_project(&dense, &ids)? + &ids.embedding(&bias)?)?;
+    let weights = scores
+        .take_along(1, &ids)?
+        .softmax(1)?
+        .reshape((tokens, 1, 2))?;
     let mut outputs = Outputs::new();
-    let down = outputs.request(&(&up.indexed_project(&dense, &ids)? + &ids.embedding(&bias)?)?);
+    let down = outputs.request(&parts);
+    let sum = outputs.request(&weights.matmul(&parts)?.reshape((tokens, 2))?);
     let plan = outputs.prepare(&mut ws)?;
     let (mut src, mut dst) = (slot.reserve(device)?, down.reserve(device)?);
+    let mut combined = sum.reserve(device)?;
     let before = ALLOCS.get();
-    for n in [2, 1] {
+    for n in [1, 2, 1] {
         src.fill([n, 2], |i| [2., -1., -3., 4.][i])?;
-        plan.run(&mut ws, [slot.bind(&src)], [down.bind(&mut dst)])?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src)],
+            [down.bind(&mut dst), sum.bind(&mut combined)],
+        )?;
         assert_eq!(dst.shape(), Some([n, 2, 2]));
-        assert_eq!(
-            dst.read()?,
-            &[12., 8., 5., 13., 10., -42., -8., 13.][..4 * n]
-        );
+        let parts = [[12., 8., 5., 13.], [10., -42., 2., -2.]];
+        assert_eq!(dst.read()?, &parts.as_flattened()[..4 * n]);
+        assert_eq!(combined.shape(), Some([n, 2]));
+        let values = combined.read()?;
+        assert_eq!(values.len(), 2 * n);
+        for row in 0..n {
+            let odds = [3.0_f64, 1.5][row].exp();
+            for j in 0..2 {
+                let [a, b] = [parts[row][j], parts[row][2 + j]].map(f64::from);
+                let expected = (odds * a + b) / (odds + 1.);
+                assert!((f64::from(values[2 * row + j]) - expected).abs() < 5e-6);
+            }
+        }
     }
     assert_eq!(ALLOCS.get(), before);
 
@@ -2534,7 +2557,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     x.fill(4, |i| [2., -1., -3., 4.][i])?;
     let before = ALLOCS.get();
     for bad in [false, true, false] {
-        j.fill(3, |i| [1u32, 0, if bad { 2 } else { 1 }][i])?;
+        j.fill(3, |i| [1u32, 0, if bad { 3 } else { 1 }][i])?;
         let result = plan.run_bound_into(
             &mut ws,
             [ids.bind_arg(&j), xslot.bind_arg(&x)],
