@@ -148,6 +148,8 @@ extern "C" void *tensil_metal_decode_attention() {
                 const bool partition = route == D513Attention::Partitioned;
                 auto options = rowMathOptions();
                 if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
+                else if (route == D513Attention::Paired)
+                    options.preprocessorMacros = @{@"TENSIL_D513_ORDERED_PEAK": @1};
                 NSString *source = [pointShader stringByAppendingString:@R"msl(
 #ifdef TENSIL_D513_PARTITIONED
 #define DECODE_KERNEL decode_attention_partitioned
@@ -226,6 +228,25 @@ bool decode_partitions(device const float *q, device const float *k, device cons
 #define DECODE_THREADS 128
 #endif
 
+#ifdef TENSIL_D513_ORDERED_PEAK
+uint peak_pair(uint a, uint b) {
+    if ((a & 0x7fffffffu) > 0x7f800000u) return a;
+    if ((b & 0x7fffffffu) > 0x7f800000u) return b;
+    return order_key(as_type<float>(a)) > order_key(as_type<float>(b)) ? a : b;
+}
+
+uint ordered_peak513(threadgroup const float *p, uint lane) {
+    const uint first = 513u*lane/32u, end = 513u*(lane+1u)/32u;
+    uint word = as_type<uint>(p[first]);
+    for (uint i=first+1; i<end; ++i) word = peak_pair(word,as_type<uint>(p[i]));
+    for (uint step=1; step<32; step*=2) {
+        const uint sibling = simd_shuffle_xor(word,ushort(step));
+        if ((lane & (2*step-1)) == 0) word = peak_pair(word,sibling);
+    }
+    return word;
+}
+#endif
+
 kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                              device const float *v [[buffer(2)]], device float *y [[buffer(3)]],
                              constant uint *s [[buffer(4)]], threadgroup float *p [[threadgroup(0)]],
@@ -234,6 +255,9 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint t = sg*32+lane;
 #else
+#ifdef TENSIL_D513_ORDERED_PEAK
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+#endif
                              uint t [[thread_index_in_threadgroup]]) {
 #endif
     uint keys = s[9], kh = h/(s[10]/s[11]);
@@ -251,6 +275,14 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
     }
     threadgroup float den, m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef TENSIL_D513_ORDERED_PEAK
+    if (keys == 513) {
+        if (!sg) {
+            const uint word = ordered_peak513(p,lane);
+            if (!lane) m = as_type<float>(word);
+        }
+    } else
+#endif
     if (!t) {
         float a=p[0]; for (uint i=1;i<keys;++i) a=maximum(a,p[i]); m=a;
     }
