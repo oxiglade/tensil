@@ -22,6 +22,39 @@ impl Default for Conv2d {
     }
 }
 
+impl Conv2d {
+    pub(crate) fn spatial_output(
+        self,
+        [channels, h, w]: [usize; 3],
+        [o, c, kh, kw]: [usize; 4],
+    ) -> Result<[usize; 2]> {
+        if self.groups == 0
+            || c == 0
+            || o == 0
+            || c.checked_mul(self.groups) != Some(channels)
+            || !o.is_multiple_of(self.groups)
+        {
+            return Err(Error::Invalid("invalid conv2d channel groups"));
+        }
+        Ok([
+            output_len(h, kh, self.stride[0], self.padding[0], self.dilation[0])?,
+            output_len(w, kw, self.stride[1], self.padding[1], self.dilation[1])?,
+        ])
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ConvSpec {
+    pub input: [u32; 3],
+    pub filter: [u32; 4],
+    pub output: [u32; 2],
+    pub groups: u32,
+    pub stride: [u64; 2],
+    pub padding: [u64; 2],
+    pub dilation: [u64; 2],
+}
+
 /// Compute FP32 cross-correlation of strided `[N, C, H, W]` input and
 /// `[O, C/groups, Kh, Kw]` weights, without flipping the filter. Groups must
 /// divide both channel counts and each group uses consecutive channels.
@@ -44,19 +77,10 @@ pub fn conv2d_into<'out>(
 ) -> Result<TensorView<'out, 4>> {
     let [batches, channels, height, width] = input.shape();
     let [outputs, group_channels, kh, kw] = weights.shape();
-    if params.groups == 0
-        || group_channels == 0
-        || outputs == 0
-        || group_channels.checked_mul(params.groups) != Some(channels)
-        || outputs % params.groups != 0
-    {
-        return Err(Error::Invalid("invalid conv2d channel groups"));
-    }
+    let [oh, ow] = params.spatial_output([channels, height, width], weights.shape())?;
     let [sh, sw] = params.stride;
     let [ph, pw] = params.padding;
     let [dh, dw] = params.dilation;
-    let oh = output_len(height, kh, sh, ph, dh)?;
-    let ow = output_len(width, kw, sw, pw, dw)?;
     let shape = [batches, outputs, oh, ow];
     let active = output_prefix(out, &shape)?;
     let group_outputs = outputs / params.groups;

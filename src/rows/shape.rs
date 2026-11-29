@@ -837,6 +837,54 @@ impl<const R: usize> Tensor<R> {
     }
 }
 
+impl Tensor<4> {
+    /// Cross-correlate NCHW input with OIHW filters using [`crate::Conv2d`] parameters.
+    /// Only the batch extent may be dynamic. Add channel bias as `[O, 1, 1]`;
+    /// rank-one bias broadcasts along width. Out-of-bounds taps are skipped.
+    /// Accumulation uses FP32; its order may differ between backends.
+    pub fn conv2d(&self, weight: &Self, params: crate::Conv2d) -> Result<Self> {
+        let [n, c, h, w] = self.dims;
+        if [c, h, w]
+            .into_iter()
+            .chain(weight.dims)
+            .any(|d| d.is_dynamic())
+        {
+            return Err(Error::Invalid(
+                "conv2d requires fixed channels, spatial axes and filter shape",
+            ));
+        }
+        let input = [c, h, w].map(Dim::max);
+        let filter = weight.dims.map(Dim::max);
+        let output = params.spatial_output(input, filter)?;
+        let dims = [n, weight.dims[0], output[0].into(), output[1].into()];
+        max_elements(&dims)?;
+        let spec = crate::conv::ConvSpec {
+            input: input.map(|v| v as u32),
+            filter: filter.map(|v| v as u32),
+            output: output.map(|v| v as u32),
+            groups: params.groups as u32,
+            stride: params.stride.map(|v| v as u64),
+            padding: params.padding.map(|v| v as u64),
+            dilation: params.dilation.map(|v| v as u64),
+        };
+        let mut inputs = self.value.inputs.clone();
+        weight.value.merge_inputs(&mut inputs)?;
+        Ok(Self::from_value(
+            Value::shaped(
+                Stage::Conv2d(spec, u32::MAX),
+                [
+                    Some(self.value.node.clone()),
+                    Some(weight.value.node.clone()),
+                    None,
+                ],
+                inputs,
+                Geometry::flat(&dims),
+            ),
+            dims,
+        ))
+    }
+}
+
 impl<const R: usize, const S: usize> Add<&Tensor<S>> for &Tensor<R> {
     type Output = Result<Tensor<R>>;
     fn add(self, rhs: &Tensor<S>) -> Self::Output {

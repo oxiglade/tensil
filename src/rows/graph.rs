@@ -587,7 +587,7 @@ impl Value {
                 spec.c = c;
             } else if let Stage::Indexed(_, spec) = &mut stage {
                 spec.ids = b;
-            } else if let Stage::Matmul(rhs) = &mut stage {
+            } else if let Stage::Matmul(rhs) | Stage::Conv2d(_, rhs) = &mut stage {
                 *rhs = b;
             } else if let Stage::Concat(_, sides) = &mut stage {
                 *sides = [b, c];

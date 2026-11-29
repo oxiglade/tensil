@@ -160,6 +160,7 @@ pub(super) enum BatchStep {
     Concat(Arc<BatchKernel>, u32, [u32; 2]),
     Projection(Plan),
     Matmul(MatmulPlan, u32),
+    Conv2d(Arc<BatchKernel>, crate::conv::ConvSpec, u32),
     Point(PointPlan),
     Scan(ScanPlan),
     Index(IndexPlan),
@@ -167,6 +168,19 @@ pub(super) enum BatchStep {
 }
 
 impl BatchStep {
+    pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
+        static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        Ok(Self::Conv2d(
+            BatchKernel::get(
+                &K,
+                ptx(concat!(include_str!("cuda/conv2d.ptx"), "\0")),
+                c"conv2d",
+            )?,
+            spec,
+            rhs,
+        ))
+    }
+
     pub(super) fn softmax(scale: f32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         Ok(Self::Softmax(
@@ -414,6 +428,33 @@ pub(super) fn run_batch(
                     BatchStep::Matmul(plan, rhs) => {
                         let rhs = resolve(*rhs).ok_or(Error::Invalid("missing CUDA matmul rhs"))?;
                         plan.enqueue(ws, src, rhs, dst, size)?;
+                    }
+                    BatchStep::Conv2d(kernel, spec, rhs) => {
+                        let rhs =
+                            resolve(*rhs).ok_or(Error::Invalid("missing CUDA conv2d weights"))?;
+                        let mut params = [
+                            &raw const src.ptr as Handle,
+                            &raw const rhs.ptr as Handle,
+                            &raw const dst.ptr as Handle,
+                            ptr::from_ref(spec) as Handle,
+                            &raw const rows as Handle,
+                        ];
+                        check(
+                            (ws.context.api.launch)(
+                                kernel.function,
+                                rows.div_ceil(128),
+                                1,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                ws.stream,
+                                params.as_mut_ptr(),
+                                null_mut(),
+                            ),
+                            "cuLaunchKernel conv2d",
+                        )?;
                     }
                     BatchStep::Point(plan) => plan.enqueue(ws, src, dst, size, resolve)?,
                     BatchStep::Scan(plan) => plan.enqueue(ws, src, dst, rows, size.width)?,

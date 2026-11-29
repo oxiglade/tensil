@@ -79,6 +79,7 @@ enum Stage {
     View(usize),
     Concat(usize, [u32; 2]),
     Matmul(u32),
+    Conv2d(crate::conv::ConvSpec, u32),
     Copy(CopyRow),
     Project(Linear),
     Indexed(Arc<[Linear]>, BankSpec),
@@ -616,6 +617,7 @@ impl PreparedRows {
                                 Stage::Matmul(rhs) => {
                                     metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
                                 }
+                                Stage::Conv2d(spec, rhs) => metal::Stage::conv2d(*spec, *rhs)?,
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
@@ -745,6 +747,7 @@ impl PreparedRows {
                                     cuda::MatmulPlan::new(limit == usize::MAX)?,
                                     *rhs,
                                 ),
+                                Stage::Conv2d(spec, rhs) => cuda::BatchStep::conv2d(*spec, *rhs)?,
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
                                     c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
@@ -1593,7 +1596,7 @@ impl Stage {
         match self {
             Self::Append(..) => (1, size_of::<f32>()),
             Self::View(bytes) | Self::Concat(bytes, _) => (1, *bytes),
-            Self::Matmul(_) => (1, 4),
+            Self::Matmul(_) | Self::Conv2d(..) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
             Self::Indexed(_, s) => ((s.routes * s.outputs) as usize, size_of::<f32>()),
@@ -1641,6 +1644,22 @@ impl Stage {
                     }
                     offset += width;
                 }
+            }
+            Self::Conv2d(s, rhs) => {
+                let [c, h, w] = s.input.map(|v| v as usize);
+                let [oh, ow] = s.output.map(|v| v as usize);
+                let n = run.rows as usize / oh / ow / s.filter[0] as usize;
+                crate::conv2d_into(
+                    &TensorView::row_major(elements(input), [n, c, h, w]),
+                    &TensorView::row_major(elements(read(*rhs)), s.filter.map(|v| v as usize)),
+                    crate::Conv2d {
+                        stride: s.stride.map(|v| v as usize),
+                        padding: s.padding.map(|v| v as usize),
+                        dilation: s.dilation.map(|v| v as usize),
+                        groups: s.groups as usize,
+                    },
+                    elements_mut(out),
+                )?;
             }
             Self::Matmul(rhs) => {
                 let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));

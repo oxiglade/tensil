@@ -142,7 +142,8 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `indexed_project`: select one `IndexedLinear` entry per token and route | All `Linear` weight formats | Homogeneous FP32 or MXFP4 bank | Homogeneous FP32 or MXFP4 bank |
-| Grouped Conv2d (NCHW/OIHW), affine GroupNorm | FP32 views | No public device operation | No public device operation |
+| Grouped FP32 convolution (NCHW/OIHW) | `Tensor::conv2d` or eager views | `Tensor::conv2d` | `Tensor::conv2d` |
+| Affine GroupNorm | FP32 views or reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops |
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation, NCHW nearest-neighbor resize | Typed views | No public device operation | No public device operation |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
