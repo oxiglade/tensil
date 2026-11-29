@@ -48,9 +48,9 @@ fn floats(dir: &Path, name: &str, count: usize) -> Result<Vec<f32>> {
         .collect())
 }
 
-fn swiglu(pair: &[f32; 2], bias: &[f32; 2]) -> f32 {
-    let gate = (pair[0] + bias[0]).clamp(f32::NEG_INFINITY, 7.);
-    let linear = (pair[1] + bias[1]).clamp(-7., 7.);
+fn swiglu([gate, linear]: [f32; 2]) -> f32 {
+    let gate = gate.clamp(f32::NEG_INFINITY, 7.);
+    let linear = linear.clamp(-7., 7.);
     (gate * (1. / (1. + (-1.702 * gate).exp()))) * (linear + 1.)
 }
 
@@ -203,7 +203,7 @@ fn main() -> Result<()> {
                     .zip(z.as_chunks::<2>().0)
                     .zip(b1.as_chunks::<2>().0)
                 {
-                    *v = swiglu(pair, bias);
+                    *v = swiglu([pair[0] + bias[0], pair[1] + bias[1]]);
                 }
             })?;
             let t = Instant::now();

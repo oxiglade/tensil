@@ -971,7 +971,21 @@ impl Tensor<1, u32> {
     /// ID `i` selects the weights for output feature `i` of [`Tensor::project`].
     /// An out-of-range ID fails the run, clears ordinary outputs and preserves append prefixes.
     pub fn embedding(&self, table: &Linear) -> Result<Tensor<2>> {
-        let dims = [self.dims[0], table.widths().0.into()];
+        self.lookup(table, [self.dims[0], table.widths().0.into()])
+    }
+}
+
+impl Tensor<2, u32> {
+    /// Looks up each ID as in [`Tensor::<1, u32>::embedding`], appending the table width
+    /// to the two ID dimensions.
+    pub fn embedding(&self, table: &Linear) -> Result<Tensor<3>> {
+        let [a, b] = self.dims;
+        self.lookup(table, [a, b, table.widths().0.into()])
+    }
+}
+
+impl<const R: usize> Tensor<R, u32> {
+    fn lookup<const N: usize>(&self, table: &Linear, dims: [Dim; N]) -> Result<Tensor<N>> {
         max_elements(&dims)?;
         Ok(self.stage(
             Stage::Embedding(table.clone()),

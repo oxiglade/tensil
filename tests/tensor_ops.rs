@@ -1332,6 +1332,34 @@ fn shaped_embedding(device: tensil::Device) -> Result<(), Error> {
         assert_eq!(history.read()?, &expected);
         assert_eq!(ALLOCS.get(), before);
     }
+
+    let input = Input::new((tokens, 2))?;
+    let table = Linear::from_rows(vec![[-0., 4.], [3., 2.], [7., -6.]])?;
+    let ids = [2, 0, 2, 1, 0, 1];
+    let mut expected = [0.; 12];
+    table.gather_rows_into(&ids, &mut expected)?;
+    let mut outputs = Outputs::new();
+    let rows = outputs.request(&Tensor::input(&input).embedding(&table)?);
+    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let (mut src, mut out) = (input.reserve(device)?, rows.reserve(device)?);
+    let before = ALLOCS.get();
+    for n in [3, 1] {
+        src.fill([n, 2], |i| ids[i])?;
+        plan.run(&mut ws, (&src,), [rows.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([n, 2, 2]));
+        assert!(out
+            .read()?
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected[..4 * n].iter().map(|v| v.to_bits())));
+    }
+    src.fill([3, 2], |i| if i == 5 { 3 } else { ids[i] })?;
+    assert_eq!(
+        plan.run(&mut ws, (&src,), [rows.bind(&mut out)]),
+        Err(Error::Invalid("row index out of bounds"))
+    );
+    assert_eq!(out.shape(), None);
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 
@@ -2409,8 +2437,9 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         .indexed_project(&dense, &Tensor::input(&dynamic_routes))
         .is_err());
     let up = shared.indexed_project(&dense, &ids)?;
+    let bias = Linear::from_rows(vec![[3., 8.], [11., -4.]])?;
     let mut outputs = Outputs::new();
-    let down = outputs.request(&up.indexed_project(&dense, &ids)?);
+    let down = outputs.request(&(&up.indexed_project(&dense, &ids)? + &ids.embedding(&bias)?)?);
     let plan = outputs.prepare(&mut ws)?;
     let (mut src, mut dst) = (slot.reserve(device)?, down.reserve(device)?);
     let before = ALLOCS.get();
@@ -2420,7 +2449,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
         assert_eq!(dst.shape(), Some([n, 2, 2]));
         assert_eq!(
             dst.read()?,
-            &[9., 0., -6., 17., -1., -38., -11., 5.][..4 * n]
+            &[12., 8., 5., 13., 10., -42., -8., 13.][..4 * n]
         );
     }
     assert_eq!(ALLOCS.get(), before);

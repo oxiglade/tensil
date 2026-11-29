@@ -171,7 +171,7 @@ impl Layer {
 }
 
 fn indexed_check(device: Device, dir: &Path) -> Result<()> {
-    use tensil::{Dim, IndexedLinear, Input, Outputs, Tensor};
+    use tensil::{Dim, IndexedLinear, Input, Linear, Outputs, Tensor};
     const CAP: usize = 32;
     let mut ws = device.workspace()?;
     let tokens = Dim::dynamic(1..=CAP)?;
@@ -184,20 +184,23 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
         for e in 0..EXPERTS {
             let path = dir.join(format!("expert-{e}"));
             weights.push(layer(&path, name, width)?);
-            biases.push(floats(&path, bias, width)?);
+            biases.extend(floats(&path, bias, width)?);
         }
         let bank = IndexedLinear::prepare(weights)?;
+        let bias = Linear::dense([EXPERTS, width], biases)?;
+        let ids = Tensor::input(&ids);
         let mut outputs = Outputs::new();
-        let result = outputs.request(&input.indexed_project(&bank, &Tensor::input(&ids))?);
-        Ok((outputs.prepare_with_limit(&mut ws, 0)?, result, biases))
+        let projected = input.indexed_project(&bank, &ids)?;
+        let result = outputs.request(&(&projected + &ids.embedding(&bias)?)?);
+        let scratch = 2 * CAP * TOP * width * size_of::<f32>();
+        Ok((outputs.prepare_with_limit(&mut ws, scratch)?, result))
     };
     let shared = Tensor::input(&x).reshape((tokens, 1, K))?;
-    let (up, gate_up, b1) = prepare(shared, "mlp1.bin", "b1.bin", 2 * K)?;
-    let (down, projected, b2) = prepare(Tensor::input(&h), "mlp2.bin", "b2.bin", K)?;
+    let (up, gate_up) = prepare(shared, "mlp1.bin", "b1.bin", 2 * K)?;
+    let (down, projected) = prepare(Tensor::input(&h), "mlp2.bin", "b2.bin", K)?;
     let (mut j, mut input, mut hidden) =
         (ids.reserve(device)?, x.reserve(device)?, h.reserve(device)?);
     let (mut z, mut y) = (gate_up.reserve(device)?, projected.reserve(device)?);
-    let mut parts = vec![0.; CAP * TOP * K];
     let mut dst = vec![GUARD; (CAP + 1) * K];
     for n in [1, CAP] {
         let batch = Batch::read(dir, n)?;
@@ -206,15 +209,9 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
         input.fill([n, K], |i| batch.x[i])?;
         up.run(&mut ws, (&input, &j), [gate_up.bind(&mut z)])?;
         let pairs = z.read()?.as_chunks::<2>().0;
-        hidden.fill([n, TOP, K], |i| {
-            let bias = b1[batch.ids[i / K] as usize].as_chunks::<2>().0;
-            super::swiglu(&pairs[i], &bias[i % K])
-        })?;
+        hidden.fill([n, TOP, K], |i| super::swiglu(pairs[i]))?;
         down.run(&mut ws, (&hidden, &j), [projected.bind(&mut y)])?;
-        for (i, &v) in y.read()?.iter().enumerate() {
-            parts[i] = v + b2[batch.ids[i / K] as usize][i % K];
-        }
-        combine(&mut dst[..n * K], &parts[..n * TOP * K], &batch.gates);
+        combine(&mut dst[..n * K], y.read()?, &batch.gates);
         assert_eq!(ALLOCS.get(), before);
         let err = check(&dst[..n * K], &batch.reference);
         assert!(dst[n * K..].iter().all(|&v| v == GUARD));
