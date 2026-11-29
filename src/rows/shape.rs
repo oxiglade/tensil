@@ -406,6 +406,66 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
     }
 
+    fn axis_last(axis: usize) -> Result<[usize; R]> {
+        if axis >= R {
+            return Err(Error::Invalid("axis outside tensor rank"));
+        }
+        let mut axes = std::array::from_fn(|i| i);
+        axes.swap(axis, R - 1);
+        Ok(axes)
+    }
+
+    /// Gather `u32` indices along `axis`, preserving order, repeats and element bits.
+    /// The result has the indices' shape. Both selected extents must be fixed;
+    /// all other dimensions must match without broadcasting. Indices returned by
+    /// [`Tensor::topk_indices`] from an axis no wider than this one need no bounds check.
+    /// Without that bound, GPU plans wait for completion to check the indices. An
+    /// out-of-range index fails the run, clears ordinary outputs and preserves append prefixes.
+    pub fn take_along(&self, axis: usize, indices: &Tensor<R, u32>) -> Result<Self> {
+        let axes = Self::axis_last(axis)?;
+        let (width, count) = (self.dims[axis], indices.dims[axis]);
+        if width.is_dynamic() || count.is_dynamic() {
+            return Err(Error::Invalid("take_along needs fixed selected extents"));
+        }
+        for (i, (&left, &right)) in self.dims.iter().zip(&indices.dims).enumerate() {
+            if i != axis && left != right {
+                return Err(Error::Shape {
+                    op: "take_along",
+                    axis: i,
+                    left,
+                    right,
+                });
+            }
+        }
+        let proven = indices.value.index_bound.is_some_and(|n| n <= width.max());
+        let src = self.permute(axes)?;
+        let ids = indices.permute(axes)?;
+        let mut inputs = src.value.inputs;
+        ids.value.merge_inputs(&mut inputs)?;
+        let spec = IndexSpec {
+            op: if proven { 14 } else { 0 },
+            width: width.max() as u32,
+            count: count.max() as u32,
+            b: u32::MAX,
+            c: u32::MAX,
+            br: count.max() as u32,
+            cr: 0,
+            size: size_of::<T>() as u32,
+            start: 0,
+            step: 0,
+        };
+        Self::from_value(
+            Value::shaped(
+                Stage::Index(spec),
+                [Some(src.value.node), Some(ids.value.node), None],
+                inputs,
+                Geometry::lanes(&ids.dims, width),
+            ),
+            ids.dims,
+        )
+        .permute(axes)
+    }
+
     /// Output axis `i` takes source axis `axes[i]`.
     pub fn permute(&self, axes: [usize; R]) -> Result<Self> {
         let mut seen = [false; R];
@@ -672,15 +732,6 @@ impl<const R: usize> Tensor<R> {
         ))
     }
 
-    fn axis_last(axis: usize) -> Result<[usize; R]> {
-        if axis >= R {
-            return Err(Error::Invalid("axis outside tensor rank"));
-        }
-        let mut axes = std::array::from_fn(|i| i);
-        axes.swap(axis, R - 1);
-        Ok(axes)
-    }
-
     fn along<U: Element>(
         &self,
         axis: usize,
@@ -721,6 +772,30 @@ impl<const R: usize> Tensor<R> {
         self.along(axis, |x, width| {
             Ok(x.reduce_last_as(Reduction::ArgMax, width))
         })
+    }
+
+    /// Indices of the `k` largest values along a fixed axis, in descending order.
+    /// Ties favor the lower index. NaNs sort last, so a selection can omit a NaN
+    /// and `k = 1` can differ from [`Self::argmax`]. Metal sorts the entire lane
+    /// in one GPU thread using one `u32` index per element, even for small `k`.
+    pub fn topk_indices(&self, axis: usize, k: usize) -> Result<Tensor<R, u32>> {
+        let mut ids = self.along(axis, |x, width| {
+            if width.is_dynamic() || k == 0 || k > width.max() {
+                return Err(Error::Invalid("invalid top-k width or dynamic axis"));
+            }
+            let ids = x.stage(
+                Stage::Argsort(width.max(), true),
+                x.dims,
+                Geometry::lanes(&x.dims, width),
+            );
+            if k == width.max() {
+                Ok(ids)
+            } else {
+                ids.narrow(R - 1, 0, k)
+            }
+        })?;
+        ids.value.index_bound = Some(self.dims[axis].max());
+        Ok(ids)
     }
 
     /// Like [`Self::argmax`], restricted to nonzero entries of `allowed` broadcast to

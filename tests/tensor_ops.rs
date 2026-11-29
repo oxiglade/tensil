@@ -1111,9 +1111,77 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
     shaped_embedding(device)?;
+    shaped_routes(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let n = Dim::dynamic(1..=2)?;
+    let scores = Input::new((n, 4, 2))?;
+    let labels = Input::<3, u32>::new(scores.dims())?;
+    let x = Tensor::input(&scores);
+    let ids = x.topk_indices(1, 2)?;
+    let mut outputs = Outputs::new();
+    let routes = outputs.request(&ids);
+    let selected = outputs.request(&Tensor::input(&labels).take_along(1, &ids)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut s, mut l) = (scores.reserve(device)?, labels.reserve(device)?);
+    let (mut i, mut y) = (routes.reserve(device)?, selected.reserve(device)?);
+    let values = [
+        f32::NAN,
+        -1.,
+        5.,
+        4.,
+        5.,
+        1.,
+        2.,
+        7.,
+        0.,
+        6.,
+        -0.,
+        6.,
+        -1.,
+        6.,
+        1.,
+        6.,
+    ];
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        s.fill([n, 4, 2], |j| values[j])?;
+        l.fill([n, 4, 2], |j| u32::MAX - j as u32)?;
+        plan.run(
+            &mut ws,
+            [scores.bind(&s), labels.bind(&l)],
+            [routes.bind(&mut i), selected.bind(&mut y)],
+        )?;
+        assert_eq!(i.shape(), Some([n, 2, 2]));
+        assert_eq!(i.read()?, &[1, 3, 2, 1, 3, 0, 0, 1][..4 * n]);
+        let offsets = [2, 7, 4, 3, 14, 9, 8, 11];
+        assert_eq!(y.read()?, &offsets.map(|j| u32::MAX - j)[..4 * n]);
+    }
+    assert_eq!(ALLOCS.get(), before);
+
+    let fewer = Tensor::input(&labels).narrow(1, 0, 3)?;
+    let mut outputs = Outputs::new();
+    let selected = outputs.request(&fewer.take_along(1, &ids)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut out = selected.reserve(device)?;
+    let run = |out: &mut _, ws: &mut _, s: &_| {
+        plan.run(ws, [scores.bind(s), labels.bind(&l)], [selected.bind(out)])
+    };
+    assert_eq!(
+        run(&mut out, &mut ws, &s),
+        Err(Error::Invalid("row index out of bounds"))
+    );
+    assert_eq!(out.shape(), None);
+    s.fill([1, 4, 2], |j| -(j as f32))?;
+    run(&mut out, &mut ws, &s)?;
+    assert_eq!(out.read()?, &l.read()?[..4]);
+    Ok(())
 }
 
 fn shaped_embedding(device: tensil::Device) -> Result<(), Error> {
