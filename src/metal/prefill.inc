@@ -127,7 +127,7 @@ enum class D513Attention { Direct, Paired, Partitioned };
 static D513Attention d513Attention() {
     static const auto route = [] {
         const char *mode = std::getenv("TENSIL_M5_D513_ATTENTION");
-        if (mode && !strcmp(mode,"paired")) return D513Attention::Paired;
+        if (!mode || !strcmp(mode,"paired")) return D513Attention::Paired;
         if (mode && !strcmp(mode,"partitioned")) return D513Attention::Partitioned;
         return D513Attention::Direct;
     }();
