@@ -543,6 +543,29 @@ impl PreparedRows {
             equal_rows,
         } = Value::schedule(outputs, &inputs, limit, &ws.0)?;
         #[cfg(tensil_metal)]
+        let v_tags = post_bias.iter().any(|&(i, skip)| {
+            if skip != 1 {
+                return false;
+            }
+            let end = i + 1;
+            let (Stage::Append(a, _), _, dst) = &steps[end] else {
+                return false;
+            };
+            a.columns == 256
+                && [a.chunk, a.prefix]
+                    .iter()
+                    .all(|d| d.min() <= 512 && d.max() >= 512)
+                && prefill
+                    .iter()
+                    .find(|p| p.first as usize > end)
+                    .is_some_and(|p| {
+                        p.heads == 2
+                            && p.groups == 6
+                            && p.v == *dst
+                            && steps[end + 1..p.first as usize].iter().all(|s| s.2 != *dst)
+                    })
+        });
+        #[cfg(tensil_metal)]
         let mut scratch = scratch;
         let input_dim = |d: &Dim| {
             !d.is_dynamic()
@@ -844,6 +867,8 @@ impl PreparedRows {
             outputs,
             equal_rows,
             scratch,
+            #[cfg(tensil_metal)]
+            v_tags,
             #[cfg(any(tensil_cuda, tensil_metal))]
             checked_index,
             #[cfg(tensil_metal)]
@@ -1016,6 +1041,8 @@ pub struct PreparedRows {
     geometry: Vec<Extent<Arc<Geometry>>>,
     equal_rows: Vec<(u32, u32)>,
     scratch: Vec<usize>,
+    #[cfg(tensil_metal)]
+    v_tags: bool,
     #[cfg(any(tensil_cuda, tensil_metal))]
     checked_index: bool,
     #[cfg(tensil_metal)]
@@ -1036,7 +1063,7 @@ impl PreparedRows {
                     queue.reserve_index_error()?;
                 }
                 ws.1.reserve_metal(&self.scratch)?;
-                queue.reserve_mlp(batch);
+                queue.reserve_fusions(batch, self.v_tags);
                 Ok(())
             }
             #[cfg(tensil_cuda)]

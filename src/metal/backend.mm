@@ -460,6 +460,8 @@ struct Workspace {
     id<MTLCommandQueue> queue;
     id<MTLBuffer> limbs, limbGuard;
     const MlpPipelines *mlp;
+    id<MTLBuffer> vTags;
+    id<MTLComputePipelineState> tagWriter, tagAttention;
 };
 
 static MlpPipelines makeMlpPipelines(id<MTLDevice> device) {
@@ -2378,6 +2380,50 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
 
 #include "prefill.inc"
 
+struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };
+
+static VTagPipelines makeVTagPipelines(id<MTLDevice> device) {
+    auto w = [device newLibraryWithSource:@R"msl(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+using namespace metal;
+kernel void post_vtags(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                       device const float *bias [[buffer(2)]], device uchar *tags [[buffer(5)]],
+                       uint i [[thread_position_in_grid]]) {
+    uint d=i%256, base=(i/256)*16*256+d;
+    float b=bias[d];
+    uchar last=0;
+    for (uint j=0; j<16; ++j) {
+        float value=src[base+j*256]+b;
+        dst[base+j*256]=value;
+        if (!isfinite(value)) last=uchar(j+1);
+    }
+    tags[i]=last;
+}
+)msl" options:rowMathOptions() error:nil];
+    auto opt=[MTLCompileOptions new]; opt.mathMode=MTLMathModeSafe;
+    opt.preprocessorMacros=@{@"TENSIL_VTAGS":@1,@"TENSIL_SCAN_FOUR":@1};
+    auto a=[device newLibraryWithSource:prefillSource options:opt error:nil];
+    auto wf=[w newFunctionWithName:@"post_vtags"], af=[a newFunctionWithName:@"prefill8_vtags"];
+    auto wp=wf ? [device newComputePipelineStateWithFunction:wf error:nil] : nil;
+    auto ap=af ? [device newComputePipelineStateWithFunction:af error:nil] : nil;
+    if (wp.threadExecutionWidth!=32 || wp.maxTotalThreadsPerThreadgroup<256 || ap.threadExecutionWidth!=32 ||
+        ap.maxTotalThreadsPerThreadgroup<128 || ap.staticThreadgroupMemoryLength+16384>device.maxThreadgroupMemoryLength) return {};
+    count(1); count(1);
+    return {wp, ap};
+}
+
+extern "C" void tensil_metal_reserve_vtags(Workspace *ws) {
+    @autoreleasepool {
+        if (ws->vTags || !tensil_metal_m5_max()) return;
+        static const auto p = makeVTagPipelines(sharedDevice());
+        if (!p.writer) return;
+        ws->vTags = [ws->queue.device newBufferWithLength:8192 options:MTLResourceStorageModePrivate];
+        if (!ws->vTags) return;
+        ws->tagWriter = p.writer; ws->tagAttention = p.attention; count(0);
+    }
+}
+
 extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *origins, size_t count) {
     @autoreleasepool {
         [(__bridge id<MTLCommandBuffer>)commands[count-1] waitUntilCompleted];
@@ -2411,6 +2457,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         count(3);
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         size_t nextPrefill = 0, nextSwiGlu = 0;
+        size_t taggedSite = len;
         for (size_t i = 0; i < len; ++i) {
             if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512 || (sizes[i].rows==1 && tensil_metal_m5_max()))) {
                 const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
@@ -2432,11 +2479,22 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (matches) {
                     auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
+                    bool tagged = false;
+                    if (ws.vTags && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
+                        const auto &p=prefill[nextPrefill];
+                        tagged = p.first>end && p.heads==2 && p.groups==6 &&
+                            sizes[p.first+2].shape[0]==512 && sizes[p.first+2].width==512 && slots[p.v]==dst;
+                        for (size_t j=end+1; tagged && j<p.first; ++j) tagged = slots[stages[j].dst]!=dst;
+                        if (tagged) { pipeline=ws.tagWriter; taggedSite=p.first; [enc setBuffer:ws.vTags offset:0 atIndex:5]; }
+                    }
                     [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
-                    [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2]; [enc setBuffer:rot offset:0 atIndex:3];
-                    [enc setBytes:shape length:sizeof(shape) atIndex:4];
+                    [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2];
+                    if (!tagged) {
+                        [enc setBuffer:rot offset:0 atIndex:3];
+                        [enc setBytes:shape length:sizeof(shape) atIndex:4];
+                    }
                     NSUInteger lanes = n == 512 && postQkvP512Lanes ? postQkvP512Lanes : pipeline.threadExecutionWidth;
-                    [enc dispatchThreads:MTLSizeMake(n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(lanes,1,1)];
+                    [enc dispatchThreads:MTLSizeMake(tagged ? 8192 : n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(tagged ? 256 : lanes,1,1)];
                     i=end;
                     if (i!=len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     continue;
@@ -2445,9 +2503,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             if (nextPrefill < prefillLen && i == prefill[nextPrefill].first) {
                 const auto &p = prefill[nextPrefill++];
                 const auto &mask = sizes[i+2];
-                const bool fused = encodePrefill(enc, (__bridge id<MTLComputePipelineState>)prefillPipeline,
+                const bool tagged = i == taggedSite;
+                const bool fused = encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
                                                  (__bridge id<MTLComputePipelineState>)decodeAttention, p,
-                                                 mask.shape[0], mask.width, slots, stages[p.end].dst);
+                                                 mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil);
                 if (fused) {
                     i = p.end;
                     if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

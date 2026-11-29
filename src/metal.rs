@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn tensil_metal_drop_buffer(buffer: *mut c_void);
     fn tensil_metal_workspace_new() -> *mut c_void;
     fn tensil_metal_reserve_mlp(workspace: *mut c_void);
+    fn tensil_metal_reserve_vtags(workspace: *mut c_void);
     fn tensil_metal_workspace_drop(workspace: *mut c_void);
     fn tensil_metal_copy_prepare(
         rank: u32,
@@ -210,9 +211,12 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn reserve_mlp(&mut self, batch: &Batch) {
+    pub(super) fn reserve_fusions(&mut self, batch: &Batch, v_tags: bool) {
         if batch.p512_swiglu.uses_limbs() {
             unsafe { tensil_metal_reserve_mlp(self.0.as_ptr()) }
+        }
+        if v_tags && batch.prefill_pipeline.is_some() && batch.post_qkv.is_some() {
+            unsafe { tensil_metal_reserve_vtags(self.0.as_ptr()) }
         }
     }
 
