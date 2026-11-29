@@ -955,17 +955,23 @@ fn dense_bf16_contraction_replays_live_rows() -> Result<(), Error> {
 #[cfg(tensil_metal)]
 #[test]
 fn dense_bf16_expansion_replays_512_rows() -> Result<(), Error> {
-    check_bf16_expansion_columns(512)
+    check_bf16_expansion_columns(&[512])
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn dense_bf16_expansion_preserves_p32_columns() -> Result<(), Error> {
+    check_bf16_expansion_columns(&[32, 31, 33])
 }
 
 #[cfg(tensil_metal)]
 #[test]
 fn dense_bf16_expansion_preserves_decode_columns() -> Result<(), Error> {
-    check_bf16_expansion_columns(1)
+    check_bf16_expansion_columns(&[1])
 }
 
 #[cfg(tensil_metal)]
-fn check_bf16_expansion_columns(n: usize) -> Result<(), Error> {
+fn check_bf16_expansion_columns(counts: &[usize]) -> Result<(), Error> {
     const INPUTS: usize = 1536;
     const OUTPUTS: usize = 8960;
     let mut weights = vec![0; OUTPUTS * INPUTS];
@@ -974,22 +980,29 @@ fn check_bf16_expansion_columns(n: usize) -> Result<(), Error> {
         row[INPUTS - 1] = (((c / (INPUTS - 1)) as f32).to_bits() >> 16) as u16;
     }
     let layer = Linear::dense_bf16([OUTPUTS, INPUTS], weights)?;
-    let x = layer.input(1..=n);
+    let cap = *counts.iter().max().unwrap();
+    let x = layer.input(1..=cap);
     let mut plan = Device::Metal.prepare(&layer.forward(&x))?;
     let mut input = Device::Metal.buffer_for(&x)?;
     let mut output = plan.output_buffer()?;
-    let rows = input.fill_rows(..n, |r, row| {
-        for (k, v) in row.iter_mut().enumerate() {
-            *v = (r * OUTPUTS + k + 1) as f32;
+    for &n in counts {
+        output.fill_rows(..cap, |_, row| row.fill(-99.))?;
+        let rows = input.fill_rows(..n, |r, row| {
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = (r * OUTPUTS + k + 1) as f32;
+            }
+            row[INPUTS - 1] = (INPUTS - 1) as f32;
+        })?;
+        let before = ALLOCS.get();
+        let y = plan.run_into(x.bind(&rows), &mut output)?;
+        assert_eq!(ALLOCS.get(), before);
+        assert_eq!(y.as_flat().len(), n * OUTPUTS);
+        for (i, &v) in y.as_flat().iter().enumerate() {
+            assert_eq!(v, (i + 1) as f32, "n={n} output {i}");
         }
-        row[INPUTS - 1] = (INPUTS - 1) as f32;
-    })?;
-    let before = ALLOCS.get();
-    let y = plan.run_into(x.bind(&rows), &mut output)?;
-    assert_eq!(ALLOCS.get(), before);
-    assert_eq!(y.as_flat().len(), n * OUTPUTS);
-    for (i, &v) in y.as_flat().iter().enumerate() {
-        assert_eq!(v, (i + 1) as f32, "output {i}");
+        assert!(output.view(..cap)?.as_flat()[n * OUTPUTS..]
+            .iter()
+            .all(|&v| v == -99.));
     }
     Ok(())
 }

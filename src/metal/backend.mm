@@ -270,6 +270,7 @@ struct ResidualPlan {
     id<MTLComputePipelineState> expand16;
     id<MTLComputePipelineState> gateUpPrefill;
     id<MTLComputePipelineState> gemv;
+    id<MTLComputePipelineState> gate32;
 };
 
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
@@ -761,9 +762,31 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
         id<MTLComputePipelineState> decode = nil;
         id<MTLComputePipelineState> expand16 = nil;
         id<MTLComputePipelineState> gemv = nil;
+        id<MTLComputePipelineState> gate32 = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             const bool tiledBf16 = bf16 && !fused && !scales && !nvTable && !bits && tile && apple7;
+            if (tiledBf16 && inputs == 1536 && width == 8960 && minRows <= 32 && maxRows >= 32 &&
+                [device.name isEqualToString:@"Apple M1"] && [device.architecture.name isEqualToString:@"applegpu_g13g"]) {
+                static auto pipeline = [&]() -> id<MTLComputePipelineState> {
+                    MTLCompileOptions *opts = [options copy];
+                    NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
+                    macros[@"TENSIL_TILE_COLS"] = @32;
+                    macros[@"project_tile"] = @"gate_p32_tile32";
+                    opts.preprocessorMacros = macros;
+                    NSError *error = nil;
+                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
+                    auto fn = [library newFunctionWithName:@"gate_p32_tile32"];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
+                        NSLog(@"gate_p32_tile32 unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return p;
+                }();
+                gate32 = pipeline;
+            }
             const bool maxBf16 = tiledBf16 &&
                 [device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"];
             const bool m5MaxBf16 = tiledBf16 &&
@@ -856,7 +879,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const void *weights, const void *s
             static auto pipeline = rowPipeline(13);
             if (pipeline.maxTotalThreadsPerThreadgroup >= 256) gateUpPrefill = pipeline;
         }
-        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv};
+        return new ResidualPlan{project, vec, tile, w, s, table, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32};
     }
 }
 
@@ -914,7 +937,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     expansion = expansion && !mlpP512;
     bool decode = plan->decode && n == 1 && !partial && !r;
     bool gemv = plan->gemv && n == 1 && !partial && !r;
-    [enc setComputePipelineState:gemv ? plan->gemv : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    bool narrow = tiled && n == 32 && !partial && !joinedWidth && !r && plan->gate32;
+    [enc setComputePipelineState:gemv ? plan->gemv : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -936,7 +960,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     } else if (mlpP512) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/(wide ? 64 : 32),n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
-        [enc dispatchThreadgroups:MTLSizeMake(width/plan->tileCols,(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake(width/(narrow ? 32 : plan->tileCols),(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->vecCols,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else {
