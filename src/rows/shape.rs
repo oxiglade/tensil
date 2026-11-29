@@ -781,6 +781,16 @@ impl<const R: usize> Tensor<R> {
 
     /// Normalize by the root mean square along `axis`, without affine weights.
     pub fn rms_norm(&self, axis: usize, eps: f32) -> Result<Self> {
+        self.normalize(axis, eps, crate::Norm::Rms)
+    }
+
+    /// Center along `axis` and divide by `sqrt(population variance + eps)`, without affine weights.
+    /// A rank-one gain or bias applied afterwards broadcasts along the final axis.
+    pub fn layer_norm(&self, axis: usize, eps: f32) -> Result<Self> {
+        self.normalize(axis, eps, crate::Norm::Centered)
+    }
+
+    fn normalize(&self, axis: usize, eps: f32, kind: crate::Norm) -> Result<Self> {
         if !(eps.is_finite() && eps > 0.) {
             return Err(Error::Invalid("epsilon must be finite and positive"));
         }
@@ -789,7 +799,7 @@ impl<const R: usize> Tensor<R> {
                 Stage::Normalize {
                     width: width.max(),
                     group: width.max(),
-                    kind: crate::Norm::Rms,
+                    kind,
                     eps,
                 },
                 x.dims,

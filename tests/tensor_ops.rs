@@ -1108,9 +1108,44 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_timestep_embedding(device)?;
     shaped_concat(device)?;
     shaped_geglu(device)?;
+    shaped_layer_norm(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_layer_norm(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=3)?, 3))?;
+    let t = Tensor::input(&slot);
+    assert!(t.layer_norm(2, 0.0625).is_err());
+    for eps in [0., -1., f32::NAN, f32::INFINITY] {
+        assert!(t.layer_norm(0, eps).is_err());
+    }
+    let mut outs = Outputs::new();
+    let out = outs.request(&t.layer_norm(0, 0.0625)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut x, mut y) = (slot.reserve(device)?, out.reserve(device)?);
+    let values = [[100000., -4., 7.], [100000.25, 3., 7.], [100001., -1., 7.]];
+    let before = ALLOCS.get();
+    for n in [3, 1, 2] {
+        x.fill([n, 3], |i| values[i / 3][i % 3])?;
+        plan.run(&mut ws, [slot.bind(&x)], [out.bind(&mut y)])?;
+        assert_eq!(y.shape(), Some([n, 3]));
+        let result = y.read()?;
+        for j in 0..3 {
+            let col = values[..n].iter().map(|row| f64::from(row[j]));
+            let mean = col.clone().sum::<f64>() / n as f64;
+            let var = col.clone().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+            for (i, v) in col.enumerate() {
+                let expected = (v - mean) / (var + 0.0625).sqrt();
+                assert!((f64::from(result[3 * i + j]) - expected).abs() < 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_geglu(device: tensil::Device) -> Result<(), Error> {
