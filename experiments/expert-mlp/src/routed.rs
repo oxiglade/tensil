@@ -177,6 +177,7 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     let tokens = Dim::dynamic(1..=CAP)?;
     let ids = Input::new((tokens, TOP))?;
     let x = Input::new((tokens, K))?;
+    let gates = Input::new((tokens, TOP))?;
     let routes = Tensor::input(&ids);
     let project = |input: Tensor<3>, name, bias, width| -> Result<_> {
         let mut weights = Vec::new();
@@ -198,23 +199,27 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     let glu = (&gate * &(&gate * 1.702).sigmoid())?;
     let shifted = (&linear + &Tensor::constant([], &[1.])?)?;
     let hidden = (&glu * &shifted)?.reshape((tokens, TOP, K))?;
+    let parts = project(hidden, "mlp2.bin", "b2.bin", K)?;
+    let weights = Tensor::input(&gates).reshape((tokens, 1, TOP))?;
     let mut outputs = Outputs::new();
-    let projected = outputs.request(&project(hidden, "mlp2.bin", "b2.bin", K)?);
+    let result = outputs.request(&weights.matmul(&parts)?.reshape((tokens, K))?);
     let scratch = 7 * CAP * TOP * K * size_of::<f32>();
     let plan = outputs.prepare_with_limit(&mut ws, scratch)?;
     let (mut j, mut input) = (ids.reserve(device)?, x.reserve(device)?);
-    let mut y = projected.reserve(device)?;
-    let mut dst = vec![GUARD; (CAP + 1) * K];
-    for n in [1, CAP] {
+    let mut w = gates.reserve(device)?;
+    let mut y = result.reserve(device)?;
+    for n in [1, CAP, 1] {
         let batch = Batch::read(dir, n)?;
         let before = ALLOCS.get();
         j.fill([n, TOP], |i| batch.ids[i])?;
         input.fill([n, K], |i| batch.x[i])?;
-        plan.run(&mut ws, (&input, &j), [projected.bind(&mut y)])?;
-        combine(&mut dst[..n * K], y.read()?, &batch.gates);
+        w.fill([n, TOP], |i| batch.gates[i])?;
+        plan.run(&mut ws, (&input, &j, &w), [result.bind(&mut y)])?;
+        assert_eq!(y.shape(), Some([n, K]));
+        let row = y.read()?;
+        assert_eq!(row.len(), batch.reference.len());
+        let err = check(row, &batch.reference);
         assert_eq!(ALLOCS.get(), before);
-        let err = check(&dst[..n * K], &batch.reference);
-        assert!(dst[n * K..].iter().all(|&v| v == GUARD));
         println!("indexed tokens={n} max_abs={err:e} rust_allocations=0");
     }
     Ok(())
