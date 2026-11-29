@@ -1655,7 +1655,17 @@ kernel void normalize_rows(device const float *src [[buffer(0)]], device float *
 }
 
 #if TENSIL_ORDERED_RMS
-kernel void rms_ordered(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+#if TENSIL_RMS_GAIN
+#define ORDERED_RMS_ENTRY rms_ordered_gain
+#define ORDERED_RMS_STORE(value) multiply((value),gain[i])
+#else
+#define ORDERED_RMS_ENTRY rms_ordered
+#define ORDERED_RMS_STORE(value) (value)
+#endif
+kernel void ORDERED_RMS_ENTRY(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+#if TENSIL_RMS_GAIN
+                        device const float *gain [[buffer(3)]],
+#endif
                         constant uint4 &d [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_simdgroup]]) {
     src += ulong(row)*1536; dst += ulong(row)*1536;
@@ -1663,8 +1673,8 @@ kernel void rms_ordered(device const float *src [[buffer(0)]], device float *dst
     for (uint i=lane; i<1536; i+=32) largest = max(largest,as_type<uint>(src[i])&0x7fffffffu);
     largest = simd_max(largest);
     if (largest == 0 || largest >= 0x7f800000u) {
-        for (uint i=lane; i<1536; i+=32) dst[i] = largest == 0 ? src[i] :
-            largest > 0x7f800000u ? NAN : src[i]/INFINITY;
+        for (uint i=lane; i<1536; i+=32) dst[i] = ORDERED_RMS_STORE(largest == 0 ? src[i] :
+            largest > 0x7f800000u ? NAN : src[i]/INFINITY);
         return;
     }
     float eps = as_type<float>(d.w);
@@ -1686,9 +1696,11 @@ kernel void rms_ordered(device const float *src [[buffer(0)]], device float *dst
     den = simd_broadcast_first(den);
     for (uint i=lane; i<1536; i+=32) {
         float x = norm_scale(src[i],shift);
-        dst[i] = den == 0.f ? x : x/den;
+        dst[i] = ORDERED_RMS_STORE(den == 0.f ? x : x/den);
     }
 }
+#undef ORDERED_RMS_STORE
+#undef ORDERED_RMS_ENTRY
 #endif
 
 #if TENSIL_SIMD_RMS
@@ -1904,6 +1916,12 @@ extern "C" void *tensil_metal_append_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(10); }
 }
 
+extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
+    if (!tensil_metal_m5_max()) return 0;
+    auto pipeline = (__bridge id<MTLComputePipelineState>)tensil_metal_post_qkv_pipeline();
+    return pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 256 : 0;
+}
+
 extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
     @autoreleasepool {
         auto pipeline = rowPipeline(0);
@@ -2040,6 +2058,41 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     auto lanes = MTLSizeMake(pipeline.threadExecutionWidth,1,1);
     if (ordered || parallel) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
     else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
+}
+
+extern "C" void *tensil_metal_rms_gain_pipeline() {
+    static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
+        @autoreleasepool {
+            auto device = sharedDevice();
+            auto options = rowMathOptions();
+            options.preprocessorMacros = @{@"TENSIL_ORDERED_RMS": @1, @"TENSIL_RMS_GAIN": @1};
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
+            auto fn = [lib newFunctionWithName:@"rms_ordered_gain"];
+            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                NSLog(@"rms_ordered_gain unavailable: %@",error);
+                return nil;
+            }
+            count(1);
+            return p;
+        }
+    }();
+    return (__bridge void *)pipeline;
+}
+
+static bool encodeRmsGain(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const ScanPlan *plan,
+                          id<MTLBuffer> src, id<MTLBuffer> gain, id<MTLBuffer> dst) {
+    constexpr size_t row = 1536*sizeof(float), bytes = 512*row;
+    if (!pipeline || !plan->ordered || src == dst || gain == dst || src == gain ||
+        src.length < bytes || gain.length < row || dst.length < bytes) return false;
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
+    [enc setBuffer:gain offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(512,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    return true;
 }
 
 struct IndexSpec { uint32_t op, width, count, b, c, br, cr, size, start, step; };
@@ -2220,7 +2273,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, void *postQkv, const GateUp *gateUp,
+                                       void *prefillPipeline, void *decodeAttention, void *postQkv, uint32_t postQkvP512Lanes,
+                                       void *rmsGain, const GateUp *gateUp,
                                        const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict, void **submitted) {
     @autoreleasepool {
         const auto &ws = *static_cast<Workspace *>(workspace);
@@ -2256,7 +2310,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
                     [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2]; [enc setBuffer:rot offset:0 atIndex:3];
                     [enc setBytes:shape length:sizeof(shape) atIndex:4];
-                    [enc dispatchThreads:MTLSizeMake(n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+                    NSUInteger lanes = n == 512 && postQkvP512Lanes ? postQkvP512Lanes : pipeline.threadExecutionWidth;
+                    [enc dispatchThreads:MTLSizeMake(n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(lanes,1,1)];
                     i=end;
                     if (i!=len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     continue;
@@ -2327,7 +2382,14 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             } else if (stage.kind == 2) {
                 encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, size, slots);
             } else if (stage.kind == 3) {
-                encodeScan(enc, static_cast<const ScanPlan *>(stage.plan), src, dst, size);
+                const auto *scan = static_cast<const ScanPlan *>(stage.plan);
+                if (rmsGain && stage.param && rows == 512 && sizes[i+1].rows == 512 && sizes[i+1].width == 1536 &&
+                    encodeRmsGain(enc,(__bridge id<MTLComputePipelineState>)rmsGain,scan,src,
+                                  slots[static_cast<const PointPlan *>(stages[i+1].plan)->spec.b],slots[stages[i+1].dst])) {
+                    ++i;
+                } else {
+                    encodeScan(enc,scan,src,dst,size);
+                }
             } else if (stage.kind == 5) {
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);

@@ -73,6 +73,8 @@ unsafe extern "C" {
         prefill_pipeline: *mut c_void,
         decode_attention: *mut c_void,
         post_qkv: *mut c_void,
+        post_qkv_p512_lanes: u32,
+        rms_gain: *mut c_void,
         gate_up: *const GateUp,
         p512_swiglu: *const P512SwiGlu,
         p512_swiglu_len: usize,
@@ -82,6 +84,8 @@ unsafe extern "C" {
     pub(super) safe fn tensil_metal_m5_max() -> bool;
     fn tensil_metal_strict_swiglu() -> *mut c_void;
     pub(super) safe fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
+    safe fn tensil_metal_post_qkv_p512_lanes() -> u32;
+    safe fn tensil_metal_rms_gain_pipeline() -> *mut c_void;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
@@ -765,6 +769,8 @@ pub(super) struct Batch {
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
+    post_qkv_p512_lanes: u32,
+    rms_gain: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
     p512_swiglu: SwiGlu,
 }
@@ -781,6 +787,7 @@ impl Batch {
         prefill: Vec<Prefill>,
         gate_up: Option<GateUp>,
         post_bias: Vec<(usize, u32)>,
+        rms_gain: Vec<usize>,
         p512_swiglu: SwiGlu,
     ) -> Result<Self> {
         let prefill_pipeline = if prefill.is_empty() {
@@ -833,8 +840,19 @@ impl Batch {
         } else {
             NonNull::new(tensil_metal_post_qkv_pipeline())
         };
+        let post_qkv_p512_lanes = post_qkv.map_or(0, |_| tensil_metal_post_qkv_p512_lanes());
         for (first, skip) in post_bias {
             descriptors[first].param = skip;
+        }
+        let rms_gain_pipeline = if rms_gain.is_empty() {
+            None
+        } else {
+            NonNull::new(tensil_metal_rms_gain_pipeline())
+        };
+        if rms_gain_pipeline.is_some() {
+            for first in rms_gain {
+                descriptors[first].param = 1;
+            }
         }
         Ok(Self {
             descriptors,
@@ -845,6 +863,8 @@ impl Batch {
             prefill_pipeline,
             decode_attention,
             post_qkv,
+            post_qkv_p512_lanes,
+            rms_gain: rms_gain_pipeline,
             gate_up,
             p512_swiglu,
         })
@@ -914,6 +934,8 @@ impl Batch {
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.post_qkv_p512_lanes,
+                self.rms_gain.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
