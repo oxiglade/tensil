@@ -209,7 +209,16 @@ impl RowInput {
 }
 
 #[derive(Clone)]
-pub struct Linear(Arc<Weights>);
+pub struct Linear(Arc<LinearStorage>);
+struct LinearStorage {
+    host: Weights,
+    #[cfg(any(tensil_cuda, tensil_metal))]
+    device: Mutex<std::sync::Weak<DeviceWeights>>,
+}
+#[cfg(tensil_cuda)]
+use cuda::DeviceWeights;
+#[cfg(tensil_metal)]
+use metal::DeviceWeights;
 enum Weights {
     Dense { inputs: usize, data: Vec<f32> },
     DenseBf16 { inputs: usize, data: Vec<u16> },
@@ -219,33 +228,64 @@ enum Weights {
 }
 impl From<NvFp4> for Linear {
     fn from(w: NvFp4) -> Self {
-        Self(Arc::new(Weights::Nv(w)))
+        Self::new(Weights::Nv(w))
     }
 }
 impl From<PackedInt> for Linear {
     fn from(w: PackedInt) -> Self {
-        Self(Arc::new(Weights::Int(w)))
+        Self::new(Weights::Int(w))
     }
 }
 impl From<MxFp4> for Linear {
     fn from(w: MxFp4) -> Self {
-        Self(Arc::new(Weights::Mx(w)))
+        Self::new(Weights::Mx(w))
     }
 }
 impl Linear {
+    fn new(host: Weights) -> Self {
+        Self(Arc::new(LinearStorage {
+            host,
+            #[cfg(any(tensil_cuda, tensil_metal))]
+            device: Mutex::default(),
+        }))
+    }
+
+    #[cfg(any(tensil_cuda, tensil_metal))]
+    fn device_weights(&self) -> Result<Arc<DeviceWeights>> {
+        let mut cached = self.0.device.lock().unwrap();
+        if let Some(weights) = cached.upgrade() {
+            return Ok(weights);
+        }
+        let weights = Arc::new(DeviceWeights::new(self)?);
+        *cached = Arc::downgrade(&weights);
+        Ok(weights)
+    }
+
+    #[cfg(any(tensil_cuda, tensil_metal))]
+    fn encoded_parts(&self) -> (u32, &[u8], &[u8]) {
+        use rows::bytes;
+        match &self.0.host {
+            Weights::Dense { data, .. } => (0, bytes(data), &[]),
+            Weights::DenseBf16 { data, .. } => (1, bytes(data), &[]),
+            Weights::Int(w) => (u32::from(w.bits), w.parts().0, bytes(w.parts().1)),
+            Weights::Mx(w) => (9, &w.0.codes, &w.0.scales),
+            Weights::Nv(w) => (10, &w.blocks.codes, &w.blocks.scales),
+        }
+    }
+
     /// Weights are row-major, one row per output feature.
     pub fn dense([outputs, inputs]: [usize; 2], data: Vec<f32>) -> Result<Self> {
         if outputs == 0 || inputs == 0 || outputs.checked_mul(inputs) != Some(data.len()) {
             return Err(Error::Invalid("invalid dense weight dimensions"));
         }
-        Ok(Self(Arc::new(Weights::Dense { inputs, data })))
+        Ok(Self::new(Weights::Dense { inputs, data }))
     }
     /// Row-major BF16 weight bits, one row per output feature. Activations and accumulation are FP32.
     pub fn dense_bf16([outputs, inputs]: [usize; 2], data: Vec<u16>) -> Result<Self> {
         if outputs == 0 || inputs == 0 || outputs.checked_mul(inputs) != Some(data.len()) {
             return Err(Error::Invalid("invalid dense weight dimensions"));
         }
-        Ok(Self(Arc::new(Weights::DenseBf16 { inputs, data })))
+        Ok(Self::new(Weights::DenseBf16 { inputs, data }))
     }
     pub fn from_rows<const K: usize>(rows: Vec<[f32; K]>) -> Result<Self> {
         Self::dense([rows.len(), K], rows.into_flattened())
@@ -266,7 +306,7 @@ impl Linear {
         let active = tensor::output_prefix(out, &shape)?;
         for (&i, dst) in indices.iter().zip(active.chunks_exact_mut(width)) {
             let row = i as usize;
-            match self.0.as_ref() {
+            match &self.0.host {
                 Weights::Dense { data, .. } => dst.copy_from_slice(&data[row * width..][..width]),
                 Weights::DenseBf16 { data, .. } => {
                     for (dst, &bits) in dst.iter_mut().zip(&data[row * width..]) {
@@ -282,7 +322,7 @@ impl Linear {
     }
 
     fn widths(&self) -> (usize, usize) {
-        match self.0.as_ref() {
+        match &self.0.host {
             Weights::Dense { inputs, data } => (*inputs, data.len() / inputs),
             Weights::DenseBf16 { inputs, data } => (*inputs, data.len() / inputs),
             Weights::Mx(w) => w.0.widths(),
@@ -298,7 +338,7 @@ impl Linear {
     }
 
     fn project(&self, x: &[f32], y: &mut [f32]) {
-        match self.0.as_ref() {
+        match &self.0.host {
             Weights::Dense { data, .. } => tensor::project_dense(data, x, y, |w| w),
             Weights::DenseBf16 { data, .. } => {
                 tensor::project_dense(data, x, y, |w| f32::from_bits(u32::from(w) << 16))

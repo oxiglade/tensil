@@ -837,6 +837,21 @@ impl<const R: usize> Tensor<R> {
     }
 }
 
+impl Tensor<1, u32> {
+    /// Decodes one row of `table` to FP32 per ID, preserving order and duplicates.
+    /// ID `i` selects the weights for output feature `i` of [`Tensor::project`].
+    /// An out-of-range ID fails the run, clears ordinary outputs and preserves append prefixes.
+    pub fn embedding(&self, table: &Linear) -> Result<Tensor<2>> {
+        let dims = [self.dims[0], table.widths().0.into()];
+        max_elements(&dims)?;
+        Ok(self.stage(
+            Stage::Embedding(table.clone()),
+            dims,
+            Geometry::lanes(&dims, 1.into()),
+        ))
+    }
+}
+
 impl Tensor<4> {
     /// Cross-correlate NCHW input with OIHW filters using [`crate::Conv2d`] parameters.
     /// Only the batch extent may be dynamic. Add channel bias as `[O, 1, 1]`;

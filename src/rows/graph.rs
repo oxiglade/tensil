@@ -404,8 +404,7 @@ impl Value {
                     && matches!(mul.op, Op::Binary(Binary::Mul))
                     && matches!((mul.width, mul.b.row, mul.b.col), (1, 1, 0) | (8960, 0, 1))
                     && [gate, up].into_iter().all(|w| {
-                        w.widths() == (1536, 8960)
-                            && matches!(w.0.as_ref(), Weights::DenseBf16 { .. })
+                        w.widths() == (1536, 8960) && matches!(w.0.host, Weights::DenseBf16 { .. })
                     })
                     && matches!(&*g.rows, [_])
                     && [s, u, m].into_iter().all(|p| p.out == g.out)
@@ -428,7 +427,7 @@ impl Value {
                             && matches!(stages.get(i + 4),
                                 Some((Stage::Project(down), [Some(S(src)), None, None], _))
                                 if *src == product && down.widths() == (8960, 1536)
-                                    && matches!(down.0.as_ref(), Weights::DenseBf16 { .. }));
+                                    && matches!(down.0.host, Weights::DenseBf16 { .. }));
                         p512_swiglu.stages.push(crate::metal::P512SwiGlu {
                             first: i,
                             forward_down,
@@ -461,7 +460,7 @@ impl Value {
                     && matches!((mul.width, mul.b.row, mul.b.col), (1, 1, 0) | (8960, 0, 1))
                     && [gate, up].into_iter().all(|w| {
                         w.widths() == (1536, 8960)
-                            && matches!(w.0.as_ref(), crate::Weights::DenseBf16 { .. })
+                            && matches!(w.0.host, crate::Weights::DenseBf16 { .. })
                     })
                     && matches!(&*g.rows, [row] if row.min() == 1)
                     && [s, u, m].into_iter().all(|p| p.out == g.out)

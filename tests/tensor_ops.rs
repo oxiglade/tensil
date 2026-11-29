@@ -1110,9 +1110,101 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_geglu(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
+    shaped_embedding(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_embedding(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Linear, MxFp4, NvFp4, Outputs, PackedInt, Tensor, NO_INDEX};
+    let tokens = Dim::dynamic(1..=3)?;
+    let input = Input::new([tokens])?;
+    let ids = Tensor::input(&input);
+    let mut ws = device.workspace()?;
+    let mut src = input.reserve(device)?;
+    let mut tables = vec![
+        (
+            Linear::dense_bf16([35, 3], (0..105).map(|i| 0x3f80 + i).collect())?,
+            3,
+        ),
+        (
+            Linear::dense([35, 3], (0..105).map(|i| 3. - i as f32).collect())?,
+            3,
+        ),
+        (
+            MxFp4::from_parts(
+                [35, 32],
+                (0..560).map(|i| i as u8).collect(),
+                (0..35).map(|i| 125 + i % 5).collect(),
+            )?
+            .into(),
+            32,
+        ),
+        (
+            NvFp4::from_parts(
+                [35, 32],
+                (0..560).map(|i| i as u8).collect(),
+                (0..70).map(|i| 40 + i % 13).collect(),
+                0.5,
+            )?
+            .into(),
+            32,
+        ),
+    ];
+    for bits in 2u8..=8 {
+        let stride = (9 * usize::from(bits)).div_ceil(8);
+        tables.push((
+            PackedInt::from_parts(
+                [35, 9],
+                bits,
+                (0..35 * stride).map(|i| (73 * i + 19) as u8).collect(),
+                (1..=35).map(|i| i as f32 / 32.).collect(),
+            )?
+            .into(),
+            9,
+        ));
+    }
+    for (table, width) in tables {
+        let mut expected = vec![0.; 4 * width];
+        table.gather_rows_into(&[34, 0, 34, 31], &mut expected)?;
+        let mut outputs = Outputs::new();
+        let rows = ids.embedding(&table)?;
+        let (_, prefix) = rows.append_rows(Dim::dynamic(1..=6)?, &mut outputs)?;
+        let output = outputs.request(&rows);
+        let lookup = outputs.prepare(&mut ws)?;
+        let (mut out, mut history) = (output.reserve(device)?, prefix.reserve(device)?);
+        drop((rows, table));
+        let before = ALLOCS.get();
+        let mut step = |indices: &[u32], out: &mut _, history: &mut _| {
+            src.fill([indices.len()], |i| indices[i])?;
+            lookup.run(
+                &mut ws,
+                [input.bind(&src)],
+                [output.bind(out), prefix.bind(history)],
+            )
+        };
+        step(&[34, 0, 34], &mut out, &mut history)?;
+        assert!(out
+            .read()?
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        for invalid in [35, NO_INDEX] {
+            assert_eq!(
+                step(&[1, invalid], &mut out, &mut history),
+                Err(Error::Invalid("row index out of bounds"))
+            );
+            assert_eq!(out.shape(), None);
+            assert_eq!(history.shape(), Some([3, width]));
+            assert_eq!(history.read()?, &expected[..3 * width]);
+        }
+        step(&[31], &mut out, &mut history)?;
+        assert_eq!(out.shape(), Some([1, width]));
+        assert_eq!(history.read()?, &expected);
+        assert_eq!(ALLOCS.get(), before);
+    }
+    Ok(())
 }
 
 fn shaped_conv2d(device: tensil::Device) -> Result<(), Error> {

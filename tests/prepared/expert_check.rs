@@ -29,7 +29,7 @@ fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> 
     #[cfg(tensil_metal_counters)]
     if device == Device::Metal {
         let after = resources();
-        assert_eq!(after[0] - setup[0], 7);
+        assert_eq!(after[0] - setup[0], 5);
         println!(
             "Metal prepared both plans with {} pipelines",
             after[1] - setup[1]
@@ -117,7 +117,7 @@ fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> 
     #[cfg(tensil_metal_counters)]
     if device == Device::Metal {
         assert_eq!(resources(), before);
-        println!("Metal: 7 buffers at setup; 0 buffers/pipelines, 1 command buffer + 1 encoder per successful run; invalid runs did not dispatch");
+        println!("Metal: 5 buffers at setup; 0 buffers/pipelines, 1 command buffer + 1 encoder per successful run; invalid runs did not dispatch");
     }
     Ok(())
 }

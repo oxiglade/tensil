@@ -27,10 +27,10 @@ impl BankPlan {
         {
             return Err(invalid);
         }
-        let packed = matches!(first.0.as_ref(), Weights::Mx(_));
+        let packed = matches!(first.0.host, Weights::Mx(_));
         let mut bytes = 0usize;
         for weight in weights {
-            let len = match weight.0.as_ref() {
+            let len = match &weight.0.host {
                 Weights::Dense { data, .. } if !packed => size_of_val(data.as_slice()),
                 Weights::Mx(w) if packed => {
                     if !w.0.scales.iter().all(|s| (2..=252).contains(s)) {
@@ -51,7 +51,7 @@ impl BankPlan {
             .try_reserve_exact(bytes)
             .map_err(|_| Error::Device("CUDA indexed projection host staging allocation"))?;
         for weight in weights {
-            match weight.0.as_ref() {
+            match &weight.0.host {
                 Weights::Dense { data, .. } => {
                     let data = data.as_slice();
                     // SAFETY: All bytes of the contiguous FP32 slice are initialized.
