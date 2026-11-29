@@ -589,6 +589,8 @@ impl Value {
                 spec.ids = b;
             } else if let Stage::Matmul(rhs) = &mut stage {
                 *rhs = b;
+            } else if let Stage::Concat(_, sides) = &mut stage {
+                *sides = [b, c];
             }
             steps.push((stage, src, dst));
             geometry.push(extent);

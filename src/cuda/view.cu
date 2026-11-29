@@ -19,3 +19,19 @@ extern "C" __global__ void view_copy(const void *input, void *output, RunSize si
     else
         static_cast<uint32_t *>(output)[i] = static_cast<const uint32_t *>(input)[source];
 }
+
+extern "C" __global__ void concat_rows(const void *a, const void *b, const void *c, void *out,
+                                      RunSize size, uint32_t bytes) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size.rows) return;
+    uint32_t col = i % size.width, row = i / size.width, width = size.strides[0];
+    const void *src = a;
+    if (col >= width) {
+        col -= width; width = size.strides[1]; src = b;
+        if (col >= width) { col -= width; width = size.strides[2]; src = c; }
+    }
+    uint32_t j = row * width + col;
+    if (bytes == 4) static_cast<uint32_t *>(out)[i] = static_cast<const uint32_t *>(src)[j];
+    else if (bytes == 2) static_cast<uint16_t *>(out)[i] = static_cast<const uint16_t *>(src)[j];
+    else static_cast<uint8_t *>(out)[i] = static_cast<const uint8_t *>(src)[j];
+}

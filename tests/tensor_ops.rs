@@ -1106,9 +1106,65 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
     shaped_timestep_embedding(device)?;
+    shaped_concat(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_concat(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let inner = Dim::dynamic(1..=3)?;
+    let a = Input::<3, u8>::new((2, 1, inner))?;
+    let b = Input::<3, u8>::new((2, 2, inner))?;
+    let other = Input::<3, u8>::new(a.dims())?;
+    let (x, y, z) = (Tensor::input(&a), Tensor::input(&b), Tensor::input(&other));
+    assert!(Tensor::<3, u8>::concat(&[], 1).is_err());
+    assert!(Tensor::concat(&[&x], 3).is_err());
+    assert_eq!(Tensor::concat(&[&x], 2)?.dims(), x.dims());
+    assert!(Tensor::concat(&[&x, &z], 2).is_err());
+    assert!(Tensor::concat(&[&x, &y], 0).is_err());
+    let independent = Tensor::input(&Input::new((2, 1, Dim::dynamic(1..=3)?))?);
+    assert!(Tensor::concat(&[&x, &independent], 1).is_err());
+    let limit = (isize::MAX as usize / 4).min(u32::MAX as usize);
+    let huge = Tensor::input(&Input::<1>::new([limit])?);
+    assert!(Tensor::concat(&[&huge, &huge], 0).is_err());
+    let mut outputs = Outputs::new();
+    let long = outputs.request(&Tensor::concat(&[&x, &y, &z, &y, &x], 1)?);
+    let bits = [0x7fc0_1234, 0x8000_0000, 0xffc0_0099];
+    let f = Tensor::constant([1, 3], &bits.map(f32::from_bits))?;
+    let dup = outputs.request(&Tensor::concat(&[&f, &f, &f], 0)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut first, mut second) = (a.reserve(device)?, b.reserve(device)?);
+    let (mut result, mut raw) = (long.reserve(device)?, dup.reserve(device)?);
+    let before = ALLOCS.get();
+    for n in [3, 1, 2] {
+        first.fill([2, 1, n], |i| 10 + i as u8)?;
+        second.fill([2, 2, n], |i| 100 + i as u8)?;
+        plan.run(
+            &mut ws,
+            [a.bind(&first), b.bind(&second), other.bind(&first)],
+            [long.bind(&mut result), dup.bind(&mut raw)],
+        )?;
+        assert_eq!(raw.shape(), Some([3, 3]));
+        assert!(raw
+            .read()?
+            .iter()
+            .zip(bits.into_iter().cycle())
+            .all(|(v, b)| v.to_bits() == b));
+        assert_eq!(result.shape(), Some([2, 7, n]));
+        for (row, chunk) in result.read()?.chunks_exact(7 * n).enumerate() {
+            let a = &first.read()?[row * n..][..n];
+            let b = &second.read()?[row * 2 * n..][..2 * n];
+            assert!(chunk
+                .iter()
+                .copied()
+                .eq([a, b, a, b, a].into_iter().flatten().copied()));
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
@@ -1117,19 +1173,23 @@ fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
     let indices: [f32; 16] = std::array::from_fn(|i| i as f32);
     let frequencies = (&Tensor::constant([16], &indices)? * (-10000_f32.ln() / 16.)).exp();
     let angles = Tensor::input(&times).mul(&frequencies)?;
+    let (c_half, s_half) = (angles.cos(), angles.sin());
     let mut outputs = Outputs::new();
     let phase = outputs.request(&angles);
-    let cos = outputs.request(&angles.cos());
-    let sin = outputs.request(&angles.sin());
+    let cos = outputs.request(&c_half);
+    let sin = outputs.request(&s_half);
+    let joined = outputs.request(&Tensor::concat(&[&c_half, &s_half], 1)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut time = times.reserve(device)?;
     let mut a = phase.reserve(device)?;
     let mut c = cos.reserve(device)?;
     let mut s = sin.reserve(device)?;
+    let mut y = joined.reserve(device)?;
     let before = ALLOCS.get();
     for steps in [
         &[801., 0., -17.5][..],
+        &[0., 801.],
         &[355., 710.],
         &[999.],
         &[f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
@@ -1138,10 +1198,29 @@ fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
         plan.run(
             &mut ws,
             [times.bind(&time)],
-            [phase.bind(&mut a), cos.bind(&mut c), sin.bind(&mut s)],
+            [
+                phase.bind(&mut a),
+                cos.bind(&mut c),
+                sin.bind(&mut s),
+                joined.bind(&mut y),
+            ],
         )?;
         assert_eq!(c.shape(), Some([steps.len(), 16]));
         assert_eq!(s.shape(), c.shape());
+        assert_eq!(y.shape(), Some([steps.len(), 32]));
+        for ((row, c), s) in y
+            .read()?
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(c.read()?.as_chunks::<16>().0)
+            .zip(s.read()?.as_chunks::<16>().0)
+        {
+            assert!(row
+                .iter()
+                .zip(c.iter().chain(s))
+                .all(|(v, h)| v.to_bits() == h.to_bits()));
+        }
         let angles = a.read()?;
         for (values, trig) in [
             (c.read()?, f64::cos as fn(f64) -> f64),
@@ -1160,7 +1239,7 @@ fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
                     angles[i]
                 );
                 let angle = step * 10000_f64.powf(-((i % 16) as f64) / 16.);
-                assert!((f64::from(value) - trig(angle)).abs() < 5e-5);
+                assert!((f64::from(angles[i]) - angle).abs() <= 5e-6 * angle.abs());
             }
         }
     }
