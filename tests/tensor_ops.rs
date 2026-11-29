@@ -1107,9 +1107,71 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(ALLOCS.get(), before);
     shaped_timestep_embedding(device)?;
     shaped_concat(device)?;
+    shaped_geglu(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_windows(device)
+}
+
+fn shaped_geglu(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=6)?, 4))?;
+    let projected = Tensor::input(&slot);
+    let value = projected.narrow(1, 0, 2)?;
+    let gate = projected.narrow(1, 2, 2)?;
+    let mut outputs = Outputs::new();
+    let gated = outputs.request(&value.mul(&gate.gelu())?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut x, mut y) = (slot.reserve(device)?, gated.reserve(device)?);
+    let input = [
+        [1., -2., 2.7, -2.7],
+        [3., -4., -0.75, 0.75],
+        [1., 1., -6., -8.],
+        [1., 1., -0., 0.],
+        [1., 1., 20., f32::INFINITY],
+        [1., 1., f32::NEG_INFINITY, f32::NAN],
+    ];
+    // value * gate * erfc(-gate / sqrt(2)) / 2, evaluated in FP64.
+    let want = [
+        2.69063921959,
+        0.01872165618,
+        -0.50991154285,
+        -2.32011794287,
+        -5.91952587023e-9,
+        -4.97676845942e-15,
+        -0.,
+        0.,
+        20.,
+        f64::INFINITY,
+        f64::NAN,
+        f64::NAN,
+    ];
+    let before = ALLOCS.get();
+    for n in [6, 1] {
+        x.fill([n, 4], |i| input[i / 4][i % 4])?;
+        plan.run(&mut ws, [slot.bind(&x)], [gated.bind(&mut y)])?;
+        assert_eq!(y.shape(), Some([n, 2]));
+        for (&got, expected) in y.read()?.iter().zip(want) {
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else if expected == 0. || expected.is_infinite() {
+                assert_eq!(got.to_bits(), (expected as f32).to_bits());
+            } else {
+                let tolerance = if expected.abs() < 1e-8 {
+                    0.012 * expected.abs()
+                } else {
+                    4e-7 + 4e-7 * expected.abs()
+                };
+                assert!(
+                    (f64::from(got) - expected).abs() <= tolerance,
+                    "{got} vs {expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
 }
 
 fn shaped_concat(device: tensil::Device) -> Result<(), Error> {
