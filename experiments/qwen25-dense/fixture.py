@@ -134,7 +134,7 @@ def check(binary, backend, root):
         storage, *steps = map(json.loads, result.splitlines())
         assert all(r['working_precision'] == 'fp32' for r in [storage, *steps])
         assert storage['embedding_bytes'] == 416
-        assert storage['tied_duplicate_bytes'] == (0 if backend == 'scalar' else 416)
+        assert storage['tied_duplicate_bytes'] == 0
         assert storage['last_row_f32_bytes'] == 64 and storage['last_row_copy_bytes'] == 0
         assert storage['host_logit_copy_bytes'] == 52
         assert storage['kv_f32_bytes'] == 1024

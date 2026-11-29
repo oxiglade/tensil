@@ -62,6 +62,13 @@ impl Usage {
     pub(crate) fn host(&self, reads: bool) -> Result<()> {
         self.bind(None, reads)
     }
+    pub(super) fn idle_after_bind(&self, queue: &Arc<Mutex<Pending>>, pending: &Pending) -> bool {
+        // bind already drained any use on another queue.
+        self.last
+            .borrow()
+            .as_ref()
+            .is_none_or(|(last, seq)| !Arc::ptr_eq(last, queue) || *seq <= pending.completed)
+    }
     pub(crate) fn reset(&self) {
         self.invalid.store(0, Ordering::Release);
     }
@@ -166,6 +173,75 @@ impl Pending {
         self.commands.clear();
         self.writes.clear();
     }
+}
+
+#[test]
+fn lookup_defers_only_for_idle_in_range_ids() -> Result<()> {
+    use crate::{Device, Input, Linear, Outputs, Tensor};
+    let d = Device::Metal;
+    let mut ws = d.workspace()?;
+    let pending = |ws: &crate::Workspace| match &ws.0 {
+        crate::storage::Queue::Metal(q) => q.2.lock().unwrap().commands.len(),
+        _ => unreachable!(),
+    };
+    let slot = Input::<1, u32>::new([1])?;
+    let scores = Input::<1>::new([3])?;
+    let mut outputs = Outputs::new();
+    let table = Linear::from_rows(vec![[10., 11.], [20., 21.]])?;
+    let row = outputs.request(&Tensor::input(&slot).embedding(&table)?);
+    let lookup = outputs.prepare(&mut ws)?;
+    let mut outputs = Outputs::new();
+    let pick = outputs.request(&Tensor::input(&scores).argmax(0)?);
+    let choose = outputs.prepare(&mut ws)?;
+    let mut ids = slot.reserve(d)?;
+    let mut x = scores.reserve(d)?;
+    let mut y = row.reserve(d)?;
+    let run = |ws: &mut _, ids: &_, y: &mut _| lookup.run(ws, [slot.bind(ids)], [row.bind(y)]);
+
+    ids.fill(1, |_| 2)?;
+    assert_eq!(
+        run(&mut ws, &ids, &mut y),
+        Err(crate::rows::CHECKED_INDEX_ERROR)
+    );
+    assert_eq!(y.shape(), None);
+    ids.fill(1, |_| 1)?;
+    run(&mut ws, &ids, &mut y)?;
+    assert_eq!(pending(&ws), 1);
+    assert_eq!(y.read()?, &[20., 21.]);
+
+    for completed in [false, true] {
+        x.fill(3, |i| f32::from(i == 0))?;
+        choose.run(&mut ws, [scores.bind(&x)], [pick.bind(&mut ids)])?;
+        if completed {
+            assert_eq!(ids.read()?, &[0]);
+        }
+        run(&mut ws, &ids, &mut y)?;
+        assert_eq!(pending(&ws), usize::from(completed));
+        assert_eq!(y.read()?, &[10., 11.]);
+    }
+
+    let columns = Input::<2, u32>::new([1, 1])?;
+    let mut outputs = Outputs::new();
+    let selected = outputs.request(
+        &Tensor::input(&slot)
+            .embedding(&table)?
+            .take_along(1, &Tensor::input(&columns))?,
+    );
+    let mixed = outputs.prepare(&mut ws)?;
+    let mut bad = columns.reserve(d)?;
+    bad.fill([1, 1], |_| 2)?;
+    let mut out = selected.reserve(d)?;
+    assert_eq!(
+        mixed.run(
+            &mut ws,
+            [columns.bind(&bad), slot.bind(&ids)],
+            [selected.bind(&mut out)]
+        ),
+        Err(crate::rows::CHECKED_INDEX_ERROR)
+    );
+    assert_eq!(pending(&ws), 0);
+    assert_eq!(out.shape(), None);
+    Ok(())
 }
 
 #[test]

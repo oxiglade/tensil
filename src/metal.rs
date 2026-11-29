@@ -171,11 +171,11 @@ impl<T: Element> Buffer<T> {
     }
 }
 
-pub(crate) type Binding<'a> = (NonNull<c_void>, &'a Usage);
+pub(crate) type Binding<'a> = (NonNull<c_void>, &'a Usage, *const u8);
 
 impl<T> Buffer<T> {
     pub(crate) fn binding(&self) -> Binding<'_> {
-        (self.handle, &self.usage)
+        (self.handle, &self.usage, self.rows.cast())
     }
     pub(super) fn handle(&self) -> NonNull<c_void> {
         self.handle
@@ -987,7 +987,7 @@ impl Batch {
     pub(super) unsafe fn run<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
-        checked: bool,
+        lookup_inputs: Option<&[(usize, usize, usize)]>,
         submit: bool,
         outputs: &[Binding<'_>; O],
         appends: [bool; O],
@@ -995,24 +995,37 @@ impl Batch {
         sizes: &[crate::rows::RunSize],
         args: &[Binding<'_>; N],
     ) -> Result<()> {
-        let submit = submit && !checked;
         let shared = ws.2.clone();
-        for &(_, usage) in args {
+        for &(_, usage, _) in args {
             usage.bind(Some(&shared), true)?;
         }
-        for ((_, usage), reads) in outputs.iter().zip(appends) {
+        for ((_, usage, _), reads) in outputs.iter().zip(appends) {
             usage.bind(Some(&shared), reads)?;
         }
-        let mut pending = shared.lock().unwrap();
-        pending.check(!submit, O)?;
-        let (queue, mut error_word) = ws.batch_parts(checked)?;
         if sizes.len() != self.descriptors.len() {
             return Err(Error::Invalid("wrong Metal stage size count"));
         }
+        let mut pending = shared.lock().unwrap();
+        let submit = submit
+            && lookup_inputs.is_some_and(|lookups| {
+                lookups.iter().all(|&(stage, input, vocab)| {
+                    let (_, usage, data) = args[input];
+                    if !usage.idle_after_bind(&shared, &pending) {
+                        return false;
+                    }
+                    // A direct embedding input has one u32 per live row and no pending writer.
+                    let ids = unsafe {
+                        slice::from_raw_parts(data.cast::<u32>(), sizes[stage].rows as usize)
+                    };
+                    ids.iter().all(|&id| (id as usize) < vocab)
+                })
+            });
+        pending.check(!submit, O)?;
+        let (queue, mut error_word) = ws.batch_parts(!matches!(lookup_inputs, Some([])))?;
         if self.descriptors.is_empty() {
             return Ok(());
         }
-        if let Some(word) = &mut error_word {
+        if let Some(word) = error_word.as_mut().filter(|_| !submit) {
             word.as_mut_slice()[0] = 0;
         }
         let index_error = error_word
@@ -1060,11 +1073,11 @@ impl Batch {
             if submit {
                 pending.record(&shared, command, &args.map(|b| b.1), &outputs.map(|b| b.1));
             } else {
-                for (_, usage) in outputs {
+                for (_, usage, _) in outputs {
                     usage.reset();
                 }
             }
-            if error_word.is_some_and(|word| word.as_slice()[0] != 0) {
+            if !submit && error_word.is_some_and(|word| word.as_slice()[0] != 0) {
                 return Err(crate::rows::CHECKED_INDEX_ERROR);
             }
             Ok(())
