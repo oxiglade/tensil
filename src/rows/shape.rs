@@ -144,6 +144,7 @@ pub(super) struct Append {
 pub(super) enum Layouts {
     View(ViewAxes),
     Narrow(ViewAxes, usize, Option<usize>),
+    Concat(usize, [u32; 3]),
     Matmul(ViewAxes, ViewAxes),
 }
 
@@ -276,6 +277,63 @@ impl<const R: usize, T: Element> Tensor<R, T> {
             ),
             dims,
         )
+    }
+
+    /// Join values in order along `axis`. Off-axis dimensions must match exactly.
+    /// A single input is unchanged; joining multiple inputs needs fixed joined extents.
+    pub fn concat(inputs: &[&Self], axis: usize) -> Result<Self> {
+        let Some(&first) = inputs.first().filter(|_| axis < R) else {
+            return Err(Error::Invalid("concat needs inputs and a valid axis"));
+        };
+        if inputs.len() == 1 {
+            return Ok(first.clone());
+        }
+        if inputs.len() > 3 {
+            let (left, right) = inputs.split_at(inputs.len() / 2);
+            return Self::concat(
+                &[&Self::concat(left, axis)?, &Self::concat(right, axis)?],
+                axis,
+            );
+        }
+        let mut dims = first.dims;
+        let mut slots = first.value.inputs.clone();
+        let mut deps = [None, None, None];
+        let mut extents = [0u32; 3];
+        let mut total = 0u32;
+        for (i, x) in inputs.iter().enumerate() {
+            for (j, (&left, &right)) in first.dims.iter().zip(&x.dims).enumerate() {
+                if j != axis && left != right {
+                    return Err(Error::Shape {
+                        op: "concat",
+                        axis: j,
+                        left,
+                        right,
+                    });
+                }
+            }
+            if x.dims[axis].is_dynamic() {
+                return Err(Error::Invalid("concat needs fixed joined extents"));
+            }
+            extents[i] = x.dims[axis].max() as u32;
+            total = total
+                .checked_add(extents[i])
+                .ok_or(Error::Invalid("concat axis too large"))?;
+            deps[i] = Some(x.value.node.clone());
+            x.value.merge_inputs(&mut slots)?;
+        }
+        dims[axis] = (total as usize).into();
+        max_elements(&dims)?;
+        let mut size = Geometry::flat(&dims);
+        size.layouts = Some(Layouts::Concat(axis, extents));
+        Ok(Self::from_value(
+            Value::shaped(
+                Stage::Concat(size_of::<T>(), [u32::MAX; 2]),
+                deps,
+                slots,
+                size,
+            ),
+            dims,
+        ))
     }
 
     /// Regroup fixed axes without moving elements across a dynamic axis.

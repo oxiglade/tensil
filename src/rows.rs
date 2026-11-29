@@ -77,6 +77,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 enum Stage {
     Append(Append, Arc<()>),
     View(usize),
+    Concat(usize, [u32; 2]),
     Matmul(u32),
     Copy(CopyRow),
     Project(Linear),
@@ -618,6 +619,9 @@ impl PreparedRows {
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
+                                Stage::Concat(bytes, sides) => {
+                                    metal::Stage::concat(*bytes as u32, *sides)?
+                                }
                                 Stage::Copy(c) => metal::Stage::Copy(
                                     c.native(*range.end())?,
                                     c.row.numel() as u32,
@@ -747,6 +751,9 @@ impl PreparedRows {
                                 ),
                                 Stage::View(bytes) => {
                                     cuda::BatchStep::View(cuda::ViewPlan::new(*bytes as u32)?)
+                                }
+                                Stage::Concat(bytes, sides) => {
+                                    cuda::BatchStep::concat(*bytes as u32, *sides)?
                                 }
                                 Stage::Project(w) => {
                                     let mut p = cuda::Plan::new(w)?;
@@ -1298,6 +1305,13 @@ impl PreparedRows {
                                 Ok(())
                             };
                         let (source, axes) = match layouts {
+                            Layouts::Concat(axis, extents) => {
+                                let inner = count(&g.out[axis + 1..])? as u32;
+                                let widths = extents.map(|n| n * inner);
+                                size.strides[..3].copy_from_slice(&widths);
+                                size.width = widths.iter().sum();
+                                continue;
+                            }
                             Layouts::View(a) => a,
                             Layouts::Narrow(a, axis, start) => {
                                 let offset = start
@@ -1578,7 +1592,7 @@ impl Stage {
     fn output_spec(&self) -> (usize, usize) {
         match self {
             Self::Append(..) => (1, size_of::<f32>()),
-            Self::View(bytes) => (1, *bytes),
+            Self::View(bytes) | Self::Concat(bytes, _) => (1, *bytes),
             Self::Matmul(_) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
@@ -1610,6 +1624,24 @@ impl Stage {
     ) -> Result<()> {
         match self {
             Self::Append(..) => out.copy_from_slice(&input[..out.len()]),
+            Self::Concat(bytes, [b, c]) => {
+                let sources = [
+                    Some(input),
+                    Some(read(*b)),
+                    (*c != u32::MAX).then(|| read(*c)),
+                ];
+                let mut offset = 0;
+                for (src, &stride) in sources.into_iter().flatten().zip(&run.strides) {
+                    let width = stride as usize * bytes;
+                    for (row, part) in out
+                        .chunks_exact_mut(run.width as usize * bytes)
+                        .zip(src.chunks_exact(width))
+                    {
+                        row[offset..offset + width].copy_from_slice(part);
+                    }
+                    offset += width;
+                }
+            }
             Self::Matmul(rhs) => {
                 let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));
                 let r = run.rank as usize;

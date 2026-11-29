@@ -90,6 +90,7 @@ unsafe extern "C" {
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
+    fn tensil_metal_concat_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
     fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
@@ -585,7 +586,22 @@ pub(super) enum Stage {
     Index(IndexPlan),
     Indexed(BankPlan),
     View(ViewPlan),
+    Concat(ConcatPlan, u32),
     Matmul(MatmulPlan, u32),
+}
+
+#[repr(C)]
+pub(super) struct ConcatPlan {
+    pipeline: NonNull<c_void>,
+    sides: [u32; 2],
+}
+
+impl Stage {
+    pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
+        let pipeline = NonNull::new(unsafe { tensil_metal_concat_pipeline() })
+            .ok_or(Error::Device("could not prepare Metal concat"))?;
+        Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
+    }
 }
 
 pub(super) struct ViewPlan {
@@ -819,6 +835,7 @@ impl Batch {
                     Stage::Indexed(plan) => (plan.0, 5, 0),
                     Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
                     Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
+                    Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Append => (
                         NonNull::new(unsafe { tensil_metal_append_pipeline() })
                             .ok_or(Error::Device("could not prepare Metal append"))?,

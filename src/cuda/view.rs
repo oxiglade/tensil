@@ -4,6 +4,17 @@ use crate::rows::RunSize;
 const VIEW_PTX: &CStr = ptx(concat!(include_str!("view.ptx"), "\0"));
 static VIEW_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
+impl BatchStep {
+    pub(crate) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
+        static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        Ok(Self::Concat(
+            BatchKernel::get(&KERNEL, VIEW_PTX, c"concat_rows")?,
+            bytes,
+            sides,
+        ))
+    }
+}
+
 pub(crate) struct ViewPlan {
     kernel: Arc<BatchKernel>,
     element_bytes: u32,

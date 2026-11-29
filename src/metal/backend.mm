@@ -972,6 +972,14 @@ kernel void append_f32(device const uint *src [[buffer(0)]], device uint *dst [[
     dst[ulong(s.width)+i] = src[i];
 }
 
+kernel void concat_part(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                        constant uint4 &s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint j = i / s.x * s.y + s.z + i % s.x;
+    if (s.w == 4) reinterpret_cast<device uint *>(dst)[j] = reinterpret_cast<device const uint *>(src)[i];
+    else if (s.w == 2) reinterpret_cast<device ushort *>(dst)[j] = reinterpret_cast<device const ushort *>(src)[i];
+    else dst[j] = src[i];
+}
+
 kernel void post_qkv(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
                      device const float *bias [[buffer(2)]], device const float *rot [[buffer(3)]],
                      constant uint2 &shape [[buffer(4)]], uint i [[thread_position_in_grid]]) {
@@ -1864,7 +1872,7 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[15];
+    static id<MTLComputePipelineState> pipelines[16];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -1876,7 +1884,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part"};
         auto fn = [lib newFunctionWithName:names[kind]];
         pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
         if (!pipeline) { NSLog(@"%@ unavailable: %@", names[kind], error.localizedDescription ?: @"missing function"); return nil; }
@@ -1887,6 +1895,10 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 
 extern "C" void *tensil_metal_view_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(8); }
+}
+
+extern "C" void *tensil_metal_concat_pipeline() {
+    @autoreleasepool { return (__bridge void *)rowPipeline(15); }
 }
 
 extern "C" void *tensil_metal_gate_up_pipeline() {
@@ -2393,6 +2405,20 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             } else if (stage.kind == 5) {
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);
+            } else if (stage.kind == 9) {
+                struct ConcatPlan { void *pipeline; uint32_t sides[2]; };
+                auto plan = static_cast<const ConcatPlan *>(stage.plan);
+                auto pipeline = (__bridge id<MTLComputePipelineState>)plan->pipeline;
+                [enc setComputePipelineState:pipeline];
+                [enc setBuffer:dst offset:0 atIndex:1];
+                uint32_t offset = 0;
+                for (unsigned j = 0; j < 3 && size.strides[j]; ++j) {
+                    uint32_t width = size.strides[j], args[] = {width, size.width, offset, stage.param};
+                    [enc setBuffer:slots[j ? plan->sides[j-1] : stage.src] offset:0 atIndex:0];
+                    [enc setBytes:args length:sizeof(args) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(rows / size.width * width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+                    offset += width;
+                }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8) {
                 if (stage.kind == 8 && (rows > src.length/sizeof(float) ||
                                         size_t(size.width)+rows > dst.length/sizeof(float))) {

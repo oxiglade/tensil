@@ -157,6 +157,7 @@ pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
     Append,
     View(ViewPlan),
+    Concat(Arc<BatchKernel>, u32, [u32; 2]),
     Projection(Plan),
     Matmul(MatmulPlan, u32),
     Point(PointPlan),
@@ -367,6 +368,46 @@ pub(super) fn run_batch(
                         )?;
                     }
                     BatchStep::View(plan) => plan.enqueue(ws, src, dst, size)?,
+                    BatchStep::Concat(kernel, bytes, sides) => {
+                        let sources = [Some(src), resolve(sides[0]), resolve(sides[1])];
+                        let groups = rows / size.width;
+                        for (src, &width) in sources.iter().zip(&size.strides) {
+                            if u64::from(groups) * u64::from(width) * u64::from(*bytes)
+                                > src.map_or(0, |a| a.bytes as u64)
+                            {
+                                return Err(Error::Invalid("CUDA concat exceeds input"));
+                            }
+                        }
+                        if u64::from(rows) * u64::from(*bytes) > dst.bytes as u64 {
+                            return Err(Error::Invalid("CUDA concat exceeds destination"));
+                        }
+                        let mut ptrs = sources.map(|a| a.map_or(0, |a| a.ptr));
+                        let [a, b, c] = ptrs.each_mut().map(|p| ptr::from_mut(p).cast());
+                        let mut params = [
+                            a,
+                            b,
+                            c,
+                            &raw const dst.ptr as Handle,
+                            ptr::from_ref(size) as Handle,
+                            ptr::from_ref(bytes) as Handle,
+                        ];
+                        check(
+                            (ws.context.api.launch)(
+                                kernel.function,
+                                rows.div_ceil(128),
+                                1,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                ws.stream,
+                                params.as_mut_ptr(),
+                                null_mut(),
+                            ),
+                            "cuLaunchKernel concat",
+                        )?;
+                    }
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?
                     }
