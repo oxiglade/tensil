@@ -10,8 +10,14 @@ struct PrefillShape {
     float scale;
 };
 
+#ifdef TENSIL_VTAGS
+#define prefill8 prefill8_vtags
+#endif
 kernel void prefill8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                      device const float *v [[buffer(2)]], device float *y [[buffer(3)]],
+#ifdef TENSIL_VTAGS
+                     device const uchar *tags [[buffer(5)]],
+#endif
                      constant PrefillShape &s [[buffer(4)]], threadgroup float *p [[threadgroup(0)]],
                      uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
@@ -72,6 +78,12 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
     threadgroup_barrier(mem_flags::mem_device);
     uint d=sg*32+lane;
     uint latestPlusOne=0;
+#ifdef TENSIL_VTAGS
+    for (uint chunk=32; chunk>(row+1)/16; --chunk) {
+        uint last=tags[(chunk-1)*256+kh*128+d];
+        if (last) { latestPlusOne=(chunk-1)*16+last; break; }
+    }
+#else
 #ifdef TENSIL_SCAN_FOUR
     uint lower=min(s.keys,s.causalOffset+row+1), t=s.keys;
     for (; t-lower>=4; t-=4) {
@@ -85,6 +97,7 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
 #endif
         if (!isfinite(v[size_t(t-1)*s.v.row+d])) { latestPlusOne=t; break; }
     }
+#endif
     for (uint r=0; r<8; ++r) {
         uint visible=min(s.keys,s.causalOffset+row+r+1);
         size_t index=size_t(row+r)*s.y.row+d;
@@ -322,7 +335,7 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
 
 static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, id<MTLComputePipelineState> single,
                           const Prefill &p, uint32_t queries, uint32_t keys, const Slots &slots,
-                          uint32_t out) {
+                          uint32_t out, id<MTLBuffer> tags=nil) {
     const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
     const bool m5Decode = decode && single && tensil_metal_m5_max();
     if (m5Decode && keys != 513) return false;
@@ -342,6 +355,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
         if (buffers[i].length/sizeof(float) < counts[i]) return false;
     [enc setComputePipelineState:pipeline];
     for (unsigned i=0; i<4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+    if (tags) [enc setBuffer:tags offset:0 atIndex:5];
     [enc setBytes:&shape length:sizeof(shape) atIndex:4];
     [enc setThreadgroupMemoryLength:scratch atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(partition ? 256 : 128,1,1)];
