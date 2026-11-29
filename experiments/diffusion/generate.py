@@ -125,6 +125,20 @@ def generate(checkpoint, output, export_weights):
     values.update(final)
     layouts.update({k: 'NCHW' for k in final})
 
+    scheduler.set_timesteps(5, device='cpu')
+    assert scheduler.counter == 0 and not scheduler.ets
+    shifted, swapped = latent + 0.25, text.flip(0)
+    du, dc = unet(scheduler.scale_model_input(shifted.expand(2, -1, -1, -1).contiguous(), t),
+                  t, encoder_hidden_states=swapped).sample.chunk(2)
+    dg = du + guidance * (dc - du)
+    decoy = {'input.latent': shifted, 'input.text_embeddings': swapped,
+             'prediction.unconditional': du, 'prediction.conditional': dc, 'prediction.guided': dg,
+             'scheduler.next_latent': scheduler.step(dg, t, shifted).prev_sample}
+    for name, value in decoy.items():
+        assert float((value - values[name]).abs().max()) > 0.01, name
+        values['decoy.' + name] = value
+        layouts['decoy.' + name] = layouts[name]
+
     (output / 'tensors').mkdir(parents=True, exist_ok=True)
     tensors = {}
     for name, tensor in values.items():
