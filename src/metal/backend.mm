@@ -2412,7 +2412,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         size_t nextPrefill = 0, nextSwiGlu = 0;
         for (size_t i = 0; i < len; ++i) {
-            if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512)) {
+            if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512 || (sizes[i].rows==1 && tensil_metal_m5_max()))) {
                 const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
                 const auto skip=stages[i].param, width=sizes[i].width, n=sizes[i].rows;
                 const bool rotate=skip!=1, append=skip!=2;
