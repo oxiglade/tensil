@@ -171,13 +171,14 @@ impl Layer {
 }
 
 fn indexed_check(device: Device, dir: &Path) -> Result<()> {
-    use tensil::{IndexedLinear, RowProgram};
+    use tensil::{Dim, IndexedLinear, Input, Outputs, Tensor};
     const CAP: usize = 32;
     let mut ws = device.workspace()?;
-    let ids = RowInput::matrix(1..=CAP, TOP)?;
-    let x = RowInput::matrix(1..=CAP, K)?;
-    let h = RowInput::matrix(1..=CAP, TOP * K)?;
-    let mut prepare = |slot: &RowInput, name, bias, width| -> Result<_> {
+    let tokens = Dim::dynamic(1..=CAP)?;
+    let ids = Input::new((tokens, TOP))?;
+    let x = Input::new((tokens, K))?;
+    let h = Input::new((tokens, TOP, K))?;
+    let mut prepare = |input: Tensor<3>, name, bias, width| -> Result<_> {
         let mut weights = Vec::new();
         let mut biases = Vec::new();
         for e in 0..EXPERTS {
@@ -185,32 +186,31 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
             weights.push(layer(&path, name, width)?);
             biases.push(floats(&path, bias, width)?);
         }
-        let plan = RowProgram::new(slot)?
-            .indexed_project(&IndexedLinear::prepare(weights)?, &ids)?
-            .prepare(&mut ws, 0)?;
-        Ok((plan, biases))
+        let bank = IndexedLinear::prepare(weights)?;
+        let mut outputs = Outputs::new();
+        let result = outputs.request(&input.indexed_project(&bank, &Tensor::input(&ids))?);
+        Ok((outputs.prepare_with_limit(&mut ws, 0)?, result, biases))
     };
-    let (up, b1) = prepare(&x, "mlp1.bin", "b1.bin", 2 * K)?;
-    let (down, b2) = prepare(&h, "mlp2.bin", "b2.bin", K)?;
-    let mut j = device.reserve_io(CAP * TOP)?;
-    let mut input = device.reserve_io(CAP * K)?;
-    let mut z = device.reserve_io(CAP * TOP * 2 * K)?;
-    let mut hidden = device.reserve_io(CAP * TOP * K)?;
-    let mut y = device.reserve_io(CAP * TOP * K)?;
+    let shared = Tensor::input(&x).reshape((tokens, 1, K))?;
+    let (up, gate_up, b1) = prepare(shared, "mlp1.bin", "b1.bin", 2 * K)?;
+    let (down, projected, b2) = prepare(Tensor::input(&h), "mlp2.bin", "b2.bin", K)?;
+    let (mut j, mut input, mut hidden) =
+        (ids.reserve(device)?, x.reserve(device)?, h.reserve(device)?);
+    let (mut z, mut y) = (gate_up.reserve(device)?, projected.reserve(device)?);
     let mut parts = vec![0.; CAP * TOP * K];
     let mut dst = vec![GUARD; (CAP + 1) * K];
     for n in [1, CAP] {
         let batch = Batch::read(dir, n)?;
         let before = ALLOCS.get();
-        j.fill(n * TOP, |i| batch.ids[i])?;
-        input.fill(n * K, |i| batch.x[i])?;
-        up.run_bound_into(&mut ws, [x.bind_arg(&input), ids.bind_arg(&j)], &mut z)?;
+        j.fill([n, TOP], |i| batch.ids[i])?;
+        input.fill([n, K], |i| batch.x[i])?;
+        up.run(&mut ws, (&input, &j), [gate_up.bind(&mut z)])?;
         let pairs = z.read()?.as_chunks::<2>().0;
-        hidden.fill(n * TOP * K, |i| {
+        hidden.fill([n, TOP, K], |i| {
             let bias = b1[batch.ids[i / K] as usize].as_chunks::<2>().0;
             super::swiglu(&pairs[i], &bias[i % K])
         })?;
-        down.run_bound_into(&mut ws, [h.bind_arg(&hidden), ids.bind_arg(&j)], &mut y)?;
+        down.run(&mut ws, (&hidden, &j), [projected.bind(&mut y)])?;
         for (i, &v) in y.read()?.iter().enumerate() {
             parts[i] = v + b2[batch.ids[i / K] as usize][i % K];
         }

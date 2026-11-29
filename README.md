@@ -141,6 +141,8 @@ On Apple7 and newer Metal GPUs, a single ungrouped 1536-wide RMSNorm row uses la
 
 Selection preserves the chosen element's bits, including a NaN payload or negative zero. Ordering, sign, step and rounding distinguish subnormals from zero; rounding breaks ties to even. Other Metal floating-point arithmetic may flush subnormal operands or results. Transcendental results need not match bit for bit: the numerical tests compare ordinary unary values to FP64 at 5e-6 relative tolerance. `ErfInv` uses 4e-5 in the interior and 1e-3 near ±1. Scalar erf-form GELU's CDF approximation reaches about 1% relative error at −8. These are checks at the tested inputs, not worst-case bounds.
 
+For a shaped expert projection, `x.reshape((tokens, 1, k))?.indexed_project(&bank, &ids)?` shares the token activation without copying it. With a different activation per route, pass `[tokens, routes, k]` directly. IDs have shape `[tokens, routes]`; the result is `[tokens, routes, outputs]` in slot order, even for repeated IDs. In-plan top-k IDs need no bounds check when the bank covers the score axis. Reshaping those IDs preserves the bound; narrowing them or supplying external IDs requires a check.
+
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
 | `indexed_project`: select one `IndexedLinear` entry per token and route | All `Linear` weight formats | Homogeneous FP32 or MXFP4 bank | Homogeneous FP32 or MXFP4 bank |

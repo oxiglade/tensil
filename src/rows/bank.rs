@@ -23,36 +23,56 @@ impl<I: Element> RowProgram<f32, I> {
         ids: impl Into<RowOperand<u32>>,
     ) -> Result<Self> {
         let ids = ids.into();
-        let weights = &bank.weights;
-        let (k, m) = weights[0].widths();
-        let invalid = Error::Invalid("indexed projection exceeds device index range");
-        let dim = |n: usize| u32::try_from(n).map_err(|_| invalid);
-        let routes = dim(ids.0.width)?;
-        let outputs = dim(m)?;
-        routes.checked_mul(outputs).ok_or(invalid)?;
+        let (k, _) = bank.weights[0].widths();
         let route_stride = if self.value.width == k {
             0
         } else if k.checked_mul(ids.0.width) == Some(self.value.width) {
-            dim(k)?
+            k
         } else {
             return Err(Error::Invalid("indexed projection input shape differs"));
         };
         let mut inputs = self.value.inputs.clone();
-        let spec = BankSpec {
-            inputs: dim(k)?,
-            outputs,
-            experts: dim(weights.len())?,
-            routes,
-            route_stride,
-            ids: u32::MAX,
-            id_stride: ids.bind(&mut inputs)?,
-            checked: u32::from(!ids.0.index_bound.is_some_and(|n| n <= weights.len())),
-        };
         Ok(Self::flat_value(Value::apply(
-            Stage::Indexed(weights.clone(), spec),
+            Stage::indexed(
+                bank,
+                ids.0.width,
+                route_stride,
+                ids.bind(&mut inputs)?,
+                ids.0.index_bound,
+            )?,
             [Some(self.value.node.clone()), Some(ids.0.node), None],
             inputs,
         )))
+    }
+}
+
+impl Stage {
+    pub(super) fn indexed(
+        bank: &IndexedLinear,
+        routes: usize,
+        route_stride: usize,
+        id_stride: u32,
+        bound: Option<usize>,
+    ) -> Result<Self> {
+        let (k, m) = bank.weights[0].widths();
+        let invalid = Error::Invalid("indexed projection exceeds device index range");
+        let dim = |n: usize| u32::try_from(n).map_err(|_| invalid);
+        let routes = dim(routes)?;
+        let outputs = dim(m)?;
+        routes.checked_mul(outputs).ok_or(invalid)?;
+        Ok(Self::Indexed(
+            bank.weights.clone(),
+            BankSpec {
+                inputs: dim(k)?,
+                outputs,
+                experts: dim(bank.weights.len())?,
+                routes,
+                route_stride: dim(route_stride)?,
+                ids: u32::MAX,
+                id_stride,
+                checked: u32::from(!bound.is_some_and(|n| n <= bank.weights.len())),
+            },
+        ))
     }
 }
 

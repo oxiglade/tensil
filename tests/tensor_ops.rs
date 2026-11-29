@@ -2387,12 +2387,44 @@ fn cuda_row_outputs() -> Result<(), Error> {
 }
 
 fn row_bank(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{IndexedLinear, Linear, MxFp4, RowInput, RowOutputs, RowProgram};
+    use tensil::{
+        Dim, IndexedLinear, Input, Linear, MxFp4, Outputs, RowInput, RowOutputs, RowProgram, Tensor,
+    };
     let mut ws = device.workspace()?;
     let dense = IndexedLinear::prepare(vec![
         Linear::from_rows(vec![[2., 1.], [1., -1.]])?,
         Linear::from_rows(vec![[1., -2.], [3., 1.]])?,
     ])?;
+    let tokens = Dim::dynamic(1..=2)?;
+    let slot = Input::new((tokens, 2))?;
+    let x = Tensor::input(&slot);
+    let ids = x.topk_indices(1, 2)?;
+    let shared = x.reshape((tokens, 1, 2))?;
+    for bad in [(tokens, 1, 1), (tokens, 3, 2), (Dim::dynamic(1..=2)?, 1, 2)] {
+        let input = Tensor::input(&Input::new(bad)?);
+        assert!(input.indexed_project(&dense, &ids).is_err());
+    }
+    let dynamic_routes = Input::new((tokens, Dim::dynamic(1..=2)?))?;
+    assert!(shared
+        .indexed_project(&dense, &Tensor::input(&dynamic_routes))
+        .is_err());
+    let up = shared.indexed_project(&dense, &ids)?;
+    let mut outputs = Outputs::new();
+    let down = outputs.request(&up.indexed_project(&dense, &ids)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut src, mut dst) = (slot.reserve(device)?, down.reserve(device)?);
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        src.fill([n, 2], |i| [2., -1., -3., 4.][i])?;
+        plan.run(&mut ws, [slot.bind(&src)], [down.bind(&mut dst)])?;
+        assert_eq!(dst.shape(), Some([n, 2, 2]));
+        assert_eq!(
+            dst.read()?,
+            &[9., 0., -6., 17., -1., -38., -11., 5.][..4 * n]
+        );
+    }
+    assert_eq!(ALLOCS.get(), before);
+
     let xslot = RowInput::matrix(1..=2, 2)?;
     let ids = RowInput::matrix(1..=1, 3)?;
     let xrow = RowProgram::new(&xslot)?;
