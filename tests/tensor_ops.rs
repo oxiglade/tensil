@@ -1142,8 +1142,59 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_routes(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
+    shaped_scan(device, 0)?;
+    shaped_scan(device, 1)?;
     reserved_guidance_inputs(device)?;
     shaped_windows(device)
+}
+
+fn shaped_scan(device: tensil::Device, axis: usize) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Scan::*, ScanMode::*, Tensor};
+    let mut dims = [2.into(); 2];
+    dims[axis] = Dim::dynamic(1..=4)?;
+    let slot = Input::new(dims)?;
+    let x = Tensor::input(&slot);
+    let mut ws = device.workspace()?;
+    let mut input = slot.reserve(device)?;
+    let data = [1., 2., -16777216., 3., 1., 5., 16777216., 7.];
+    for (mode, reverse, inclusive) in [
+        (ForwardInclusive, false, true),
+        (ForwardExclusive, false, false),
+        (ReverseInclusive, true, true),
+        (ReverseExclusive, true, false),
+    ] {
+        for op in [Sum, Product, Minimum, Maximum, LogAddExp] {
+            let mut outputs = Outputs::new();
+            let dest = outputs.request(&x.scan(axis, op, mode)?);
+            let plan = outputs.prepare(&mut ws)?;
+            let mut out = dest.reserve(device)?;
+            let before = ALLOCS.get();
+            for n in [4, 3, 1, 4] {
+                let mut shape = [2; 2];
+                shape[axis] = n;
+                input.fill(shape, |i| data[i])?;
+                plan.run(&mut ws, [slot.bind(&input)], [dest.bind(&mut out)])?;
+                assert_eq!(out.shape(), Some(shape));
+                let mut expected = [0.; 8];
+                TensorView::view(&data[..2 * n], shape)?.scan_axis_into(
+                    axis,
+                    op,
+                    reverse,
+                    inclusive,
+                    &mut expected,
+                )?;
+                for (&got, &want) in out.read()?.iter().zip(&expected[..2 * n]) {
+                    assert!(
+                        got.to_bits() == want.to_bits()
+                            || (op == LogAddExp && (got - want).abs() < 1e-6),
+                        "{op:?} {mode:?}: {got} vs {want}"
+                    );
+                }
+            }
+            assert_eq!(ALLOCS.get(), before);
+        }
+    }
+    Ok(())
 }
 
 fn reserved_guidance_inputs(device: tensil::Device) -> Result<(), Error> {

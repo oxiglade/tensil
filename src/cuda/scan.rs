@@ -109,7 +109,7 @@ impl ScanPlan {
         live_width: u32,
     ) -> Result<()> {
         let (width, group_width) = match (self.mode, live_width) {
-            (2, w) if w != 0 => (w, 0),
+            (0..=2, w) if w != 0 => (w, 0),
             (4, w) if w != 0 => (w, w),
             _ => (self.width, self.group_width),
         };

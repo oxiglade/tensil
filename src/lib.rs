@@ -28,7 +28,7 @@ pub use reduce::Reduce;
 pub use row_ops::{
     group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into, Norm,
 };
-pub use rows::shape::{Dim, Input, Tensor, NO_INDEX};
+pub use rows::shape::{Dim, Input, ScanMode, Tensor, NO_INDEX};
 pub use rows::RowOutputs as Outputs;
 pub use rows::{
     PreparedRows, RowBinding, RowDestination, RowOperand, RowOutput, RowOutputs, RowPlan,
