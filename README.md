@@ -143,7 +143,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 
 For a shaped expert projection, `x.reshape((tokens, 1, k))?.indexed_project(&bank, &ids)?` shares the token activation without copying it. With a different activation per route, pass `[tokens, routes, k]` directly. IDs have shape `[tokens, routes]`; the result is `[tokens, routes, outputs]` in slot order, even for repeated IDs. In-plan top-k IDs need no bounds check when the bank covers the score axis. Reshaping those IDs preserves the bound; narrowing them or supplying external IDs requires a check.
 
-The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the biased projection to `[tokens, routes, k, 2]` and narrows the last axis to select gate and linear lanes. `gate.clamp(f32::NEG_INFINITY, 7.)?` caps only the gate’s upper tail. `sigmoid()` and ordinary arithmetic feed the down projection in the same plan. To combine its `[tokens, routes, k]` result, reshape the router weights to `[tokens, 1, routes]` and call `weights.matmul(&parts)?`. The host reads only the final `[tokens, k]` values.
+The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the biased projection to `[tokens, routes, k, 2]` and narrows the last axis to select gate and linear lanes. `gate.clamp(f32::NEG_INFINITY, 7.)?` caps only the gate’s upper tail. `sigmoid()` and ordinary arithmetic feed the down projection in the same plan. To combine its `[tokens, routes, k]` result, reshape the router weights to `[tokens, 1, routes]` and call `weights.matmul(&parts)?`. The fixed-route `indexed-check` reads only the final `[tokens, k]` values. `computed-check` takes only `x` and returns both the weighted sum and the four expert IDs in descending score order.
 
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
@@ -296,6 +296,13 @@ python3 "$bench/routed_capture.py" time forward 1 32 512
 Both timers end with the weighted sum in caller-owned FP32 host memory. Tensil counts assignments, gathers rows, runs each nonempty expert once and combines in the original top-four order. MLX uses mlx-lm’s `experts(x, indices)`, then weights and sums its outputs. Neither timer includes the router, model loading or reference checks. Both check each output row against an independently decoded FP64 reference. These are layer latencies on one routing distribution, not model tokens per second.
 
 Use `reverse` for the opposite size order. The Tensil plans accept up to 512 rows each; `cap32` times the same 32 tokens with a smaller reservation. `check` skips the timing loop. `profile` measures the host phases separately from the designated comparison. `scalar-routed fixture check` runs the same caller without Metal.
+
+For the untimed computed-router diagnostic, use the same `assets` and `fixture` after `prefix32`. The oracle reads layer 0’s BF16 router weights and bias, computes the top four of 32 and applies softmax to those four logits. It checks the selected set and gates by expert ID against the BF16 capture, but uses unrounded FP64 gates for the expert sum. The diagnostic checks the ordered IDs, each output row and Rust allocations at 1, 32 and 1 tokens. Its scratch limit is 10,326,016 bytes, 4,096 bytes above the fixed-route plan.
+
+```sh
+python3 "$bench/routed_oracle.py" fixture --computed assets
+cargo run --manifest-path "$bench/Cargo.toml" --release --locked --offline -- scalar-routed fixture computed-check
+```
 
 Four workers beat MLX on the single decode token; MLX won at both prefill sizes. Each cell gives the pooled median / p90 in milliseconds on an M5 Max, with 512-row plans for Tensil and TF32 disabled for MLX. All four crossed blocks agreed on the direction for both metrics (101 samples per block and cell, after a three-second warmup).
 

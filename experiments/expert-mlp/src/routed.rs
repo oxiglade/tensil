@@ -11,6 +11,8 @@ mod workers;
 const EXPERTS: usize = 32;
 const TOP: usize = 4;
 const MAX_TOKENS: usize = 512;
+const INDEXED_CAP: usize = 32;
+const INDEXED_SCRATCH: usize = 7 * INDEXED_CAP * TOP * K * size_of::<f32>();
 
 struct Batch {
     x: Vec<f32>,
@@ -19,17 +21,21 @@ struct Batch {
     reference: Vec<f32>,
 }
 
+fn read_ids(path: &Path, n: usize) -> Result<Vec<u32>> {
+    let raw = fs::read(path)?;
+    assert_eq!(raw.len(), n * TOP * 4);
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
+}
+
 impl Batch {
     fn read(dir: &Path, n: usize) -> Result<Self> {
-        let raw = fs::read(dir.join(format!("{n}-ids.bin")))?;
-        assert_eq!(raw.len(), n * TOP * 4);
-        let ids: Vec<u32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
+        let ids = read_ids(&dir.join(format!("{n}-ids.bin")), n)?;
         let gates = floats(dir, &format!("{n}-gates.bin"), n * TOP)?;
         for (experts, scores) in ids
             .as_chunks::<TOP>()
@@ -170,15 +176,14 @@ impl Layer {
     }
 }
 
-fn indexed_check(device: Device, dir: &Path) -> Result<()> {
-    use tensil::{Dim, IndexedLinear, Input, Linear, Outputs, Tensor};
-    const CAP: usize = 32;
-    let mut ws = device.workspace()?;
-    let tokens = Dim::dynamic(1..=CAP)?;
-    let ids = Input::new((tokens, TOP))?;
-    let x = Input::new((tokens, K))?;
-    let gates = Input::new((tokens, TOP))?;
-    let routes = Tensor::input(&ids);
+fn expert_sum(
+    dir: &Path,
+    tokens: tensil::Dim,
+    x: &tensil::Tensor<2>,
+    routes: &tensil::Tensor<2, u32>,
+    gates: &tensil::Tensor<2>,
+) -> Result<tensil::Tensor<2>> {
+    use tensil::{IndexedLinear, Linear, Tensor};
     let project = |input: Tensor<3>, name, bias, width| -> Result<_> {
         let mut weights = Vec::new();
         let mut biases = Vec::new();
@@ -189,10 +194,10 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
         }
         let bank = IndexedLinear::prepare(weights)?;
         let bias = Linear::dense([EXPERTS, width], biases)?;
-        let projected = input.indexed_project(&bank, &routes)?;
+        let projected = input.indexed_project(&bank, routes)?;
         Ok((&projected + &routes.embedding(&bias)?)?)
     };
-    let shared = Tensor::input(&x).reshape((tokens, 1, K))?;
+    let shared = x.reshape((tokens, 1, K))?;
     let pairs = project(shared, "mlp1.bin", "b1.bin", 2 * K)?.reshape((tokens, TOP, K, 2))?;
     let gate = pairs.narrow(3, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
     let linear = pairs.narrow(3, 1, 1)?.clamp(-7., 7.)?;
@@ -200,15 +205,32 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     let shifted = (&linear + &Tensor::constant([], &[1.])?)?;
     let hidden = (&glu * &shifted)?.reshape((tokens, TOP, K))?;
     let parts = project(hidden, "mlp2.bin", "b2.bin", K)?;
-    let weights = Tensor::input(&gates).reshape((tokens, 1, TOP))?;
+    Ok(gates
+        .reshape((tokens, 1, TOP))?
+        .matmul(&parts)?
+        .reshape((tokens, K))?)
+}
+
+fn indexed_check(device: Device, dir: &Path) -> Result<()> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let mut ws = device.workspace()?;
+    let tokens = Dim::dynamic(1..=INDEXED_CAP)?;
+    let ids = Input::new((tokens, TOP))?;
+    let x = Input::new((tokens, K))?;
+    let gates = Input::new((tokens, TOP))?;
     let mut outputs = Outputs::new();
-    let result = outputs.request(&weights.matmul(&parts)?.reshape((tokens, K))?);
-    let scratch = 7 * CAP * TOP * K * size_of::<f32>();
-    let plan = outputs.prepare_with_limit(&mut ws, scratch)?;
+    let result = outputs.request(&expert_sum(
+        dir,
+        tokens,
+        &Tensor::input(&x),
+        &Tensor::input(&ids),
+        &Tensor::input(&gates),
+    )?);
+    let plan = outputs.prepare_with_limit(&mut ws, INDEXED_SCRATCH)?;
     let (mut j, mut input) = (ids.reserve(device)?, x.reserve(device)?);
     let mut w = gates.reserve(device)?;
     let mut y = result.reserve(device)?;
-    for n in [1, CAP, 1] {
+    for n in [1, INDEXED_CAP, 1] {
         let batch = Batch::read(dir, n)?;
         let before = ALLOCS.get();
         j.fill([n, TOP], |i| batch.ids[i])?;
@@ -225,9 +247,49 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn computed_check(device: Device, dir: &Path) -> Result<()> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let mut ws = device.workspace()?;
+    let tokens = Dim::dynamic(1..=INDEXED_CAP)?;
+    let slot = Input::new((tokens, K))?;
+    let x = Tensor::input(&slot);
+    let router = transformer::model::bf16(&dir.join("router-weight.bf16"), [EXPERTS, K])?;
+    let bias = Tensor::constant([EXPERTS], &floats(dir, "router-bias.bin", EXPERTS)?)?;
+    let logits = (&x.project(&router)? + &bias)?;
+    let ids = logits.topk_indices(1, TOP)?;
+    let gates = logits.take_along(1, &ids)?.softmax(1)?;
+    let mut outputs = Outputs::new();
+    let result = outputs.request(&expert_sum(dir, tokens, &x, &ids, &gates)?);
+    let routes = outputs.request(&ids);
+    let scratch = INDEXED_SCRATCH + INDEXED_CAP * EXPERTS * size_of::<f32>();
+    let plan = outputs.prepare_with_limit(&mut ws, scratch)?;
+    let mut input = slot.reserve(device)?;
+    let (mut y, mut j) = (result.reserve(device)?, routes.reserve(device)?);
+    for n in [1, INDEXED_CAP, 1] {
+        let xs = floats(dir, &format!("{n}-x.bin"), n * K)?;
+        let reference = floats(dir, &format!("{n}-computed-ref.bin"), n * K)?;
+        let ids = read_ids(&dir.join(format!("{n}-computed-ids.bin")), n)?;
+        let before = ALLOCS.get();
+        input.fill([n, K], |i| xs[i])?;
+        plan.run(&mut ws, &input, [result.bind(&mut y), routes.bind(&mut j)])?;
+        assert_eq!(j.shape(), Some([n, TOP]));
+        assert_eq!(j.read()?, ids);
+        assert_eq!(y.shape(), Some([n, K]));
+        let row = y.read()?;
+        assert_eq!(row.len(), reference.len());
+        let err = check(row, &reference);
+        assert_eq!(ALLOCS.get(), before);
+        println!("computed tokens={n} max_abs={err:e} rust_allocations=0");
+    }
+    Ok(())
+}
+
 pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
     if order == "indexed-check" {
         return indexed_check(device, dir);
+    }
+    if order == "computed-check" {
+        return computed_check(device, dir);
     }
     if matches!(order, "workers" | "workers-reverse" | "workers-check") {
         return workers::bench(device, dir, order);
