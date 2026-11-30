@@ -243,15 +243,28 @@ fn lookup_defers_for_proven_or_idle_in_range_ids() -> Result<()> {
     assert_eq!(out.shape(), None);
 
     let mut ws = d.workspace()?;
-    let mut outputs = Outputs::new();
-    let table = Linear::from_rows(vec![[10., 11.], [20., 21.], [30., 31.]])?;
-    let ids = Tensor::input(&scores).topk_indices(0, 1)?;
-    let row = outputs.request(&ids.embedding(&table)?);
-    let proven = outputs.prepare(&mut ws)?;
+    let wide = Linear::from_rows(vec![[10., 11.], [20., 21.], [30., 31.]])?;
+    let s = Tensor::input(&scores);
+    let width = crate::Dim::dynamic(1..=3)?;
+    let dynamic = Input::<1>::new([width])?;
+    let min = Tensor::input(&dynamic)
+        .reshape((width, 1))?
+        .argmin(0)?
+        .reshape([1])?;
     x.fill(3, |i| i as f32)?;
-    proven.run(&mut ws, [scores.bind(&x)], [row.bind(&mut y)])?;
-    assert_eq!(pending(&ws), 1);
-    assert_eq!(y.read()?, &[30., 31.]);
+    for (ids, input, weights, queued, expected) in [
+        (s.topk_indices(0, 1)?, &scores, &wide, 1, [30., 31.]),
+        (s.argmax(0)?, &scores, &wide, 1, [30., 31.]),
+        (min.clone(), &dynamic, &wide, 1, [10., 11.]),
+        (min, &dynamic, &table, 0, [10., 11.]),
+    ] {
+        let mut outputs = Outputs::new();
+        let row = outputs.request(&ids.embedding(weights)?);
+        let lookup = outputs.prepare(&mut ws)?;
+        lookup.run(&mut ws, [input.bind(&x)], [row.bind(&mut y)])?;
+        assert_eq!(pending(&ws), queued);
+        assert_eq!(y.read()?, &expected);
+    }
     Ok(())
 }
 
