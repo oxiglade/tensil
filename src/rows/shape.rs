@@ -807,12 +807,14 @@ impl<const R: usize> Tensor<R> {
         self.reduce_last_as(Reduction::Float(op), width)
     }
 
+    /// Reduce the live extent of `axis`, keeping that axis with extent one.
+    pub fn reduce(&self, axis: usize, op: crate::Reduce) -> Result<Self> {
+        self.along(axis, |x, width| Ok(x.reduce_last(op, width)))
+    }
+
     /// Sum along `axis`, keeping that axis with extent one.
     pub fn sum(&self, axis: usize) -> Result<Self> {
-        self.along(
-            axis,
-            |x, width| Ok(x.reduce_last(crate::Reduce::Sum, width)),
-        )
+        self.reduce(axis, crate::Reduce::Sum)
     }
 
     /// Lowest index of a maximum along `axis`, keeping that axis at extent one.
@@ -906,9 +908,7 @@ impl<const R: usize> Tensor<R> {
     /// Maximum along `axis`, keeping that axis at extent one. Propagates NaNs.
     /// The sign of a zero result is unspecified.
     pub fn max(&self, axis: usize) -> Result<Self> {
-        self.along(axis, |x, width| {
-            Ok(x.reduce_last(crate::Reduce::Maximum, width))
-        })
+        self.reduce(axis, crate::Reduce::Maximum)
     }
 
     pub fn softmax(&self, axis: usize) -> Result<Self> {
