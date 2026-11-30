@@ -171,7 +171,7 @@ impl Model {
         let rotation = Tensor::input(&rotation_slot);
         let x = Tensor::input(&hidden_slot);
         let scaled_norm = |x: &Tensor<2>, name: &str| -> Result<Tensor<2>> {
-            let weight = Tensor::constant([h], &w.vector(name, h)?)?;
+            let weight = Tensor::constant_owned([h], w.vector(name, h)?)?;
             Ok((&x.rms_norm(1, cfg.rms_norm_eps)? * &weight)?)
         };
         let mut outputs = Outputs::new();
@@ -216,9 +216,9 @@ impl Model {
                     [width, h],
                 )?)?;
                 Ok((&p
-                    + &Tensor::constant(
+                    + &Tensor::constant_owned(
                         [width],
-                        &w.vector(&name(&format!("self_attn.{part}_proj.bias")), width)?,
+                        w.vector(&name(&format!("self_attn.{part}_proj.bias")), width)?,
                     )?)?)
             };
             let mut outputs = Outputs::new();
