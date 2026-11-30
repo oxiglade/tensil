@@ -1140,6 +1140,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
+    shaped_argmin(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
     shaped_scan(device, 0)?;
@@ -1865,6 +1866,41 @@ fn shaped_timestep_embedding(device: tensil::Device) -> Result<(), Error> {
                 assert!((f64::from(angles[i]) - angle).abs() <= 5e-6 * angle.abs());
             }
         }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_argmin(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let n = Dim::dynamic(1..=4)?;
+    let slot = Input::new([n, n])?;
+    let x = Tensor::input(&slot);
+    let mut outputs = Outputs::new();
+    let cols = outputs.request(&x.argmin(0)?);
+    let rows = outputs.request(&x.argmin(1)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut c = cols.reserve(device)?;
+    let mut r = rows.reserve(device)?;
+    let data = [
+        [8., 6., 0., -0.],
+        [9., 7., 4., 3.],
+        [1., f32::NAN, 9., f32::NAN],
+        [2., 1., 0., 4.],
+    ];
+    let before = ALLOCS.get();
+    for (n, ci, ri) in [
+        (4, &[2, 2, 0, 2][..], &[2, 3, 1, 2][..]),
+        (2, &[0, 0], &[1, 1]),
+    ] {
+        input.fill([n, n], |i| data[i / n][i % n])?;
+        plan.run(&mut ws, &input, [cols.bind(&mut c), rows.bind(&mut r)])?;
+        assert_eq!(c.shape(), Some([1, n]));
+        assert_eq!(r.shape(), Some([n, 1]));
+        assert_eq!(c.read()?, ci);
+        assert_eq!(r.read()?, ri);
     }
     assert_eq!(ALLOCS.get(), before);
     Ok(())

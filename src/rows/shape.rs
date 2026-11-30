@@ -851,6 +851,14 @@ impl<const R: usize> Tensor<R> {
         self.reduce(axis, crate::Reduce::Sum)
     }
 
+    /// Lowest index of a minimum along `axis`, keeping that axis at extent one.
+    /// Signed zeros compare equal. If any element is NaN, returns the lowest NaN index.
+    pub fn argmin(&self, axis: usize) -> Result<Tensor<R, u32>> {
+        self.along(axis, |x, width| {
+            Ok(x.reduce_last_as(Reduction::ArgMin, width))
+        })
+    }
+
     /// Lowest index of a maximum along `axis`, keeping that axis at extent one.
     /// Signed zeros compare equal. If any element is NaN, returns the lowest NaN index.
     pub fn argmax(&self, axis: usize) -> Result<Tensor<R, u32>> {
