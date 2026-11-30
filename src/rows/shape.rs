@@ -420,9 +420,10 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     /// Gather `u32` indices along `axis`, preserving order, repeats and element bits.
     /// The result has the indices' shape. Both selected extents must be fixed;
     /// all other dimensions must match without broadcasting. Indices returned by
-    /// [`Tensor::topk_indices`] from an axis no wider than this one need no bounds check.
-    /// Without that bound, GPU plans wait for completion to check the indices. An
-    /// out-of-range index fails the run, clears ordinary outputs and preserves append prefixes.
+    /// [`Tensor::argsort`] or [`Tensor::topk_indices`] from an axis no wider than
+    /// this one need no bounds check. Without that bound, GPU plans wait for completion
+    /// to check the indices. An out-of-range index fails the run, clears ordinary
+    /// outputs and preserves append prefixes.
     pub fn take_along(&self, axis: usize, indices: &Tensor<R, u32>) -> Result<Self> {
         let axes = Self::axis_last(axis)?;
         let (width, count) = (self.dims[axis], indices.dims[axis]);
@@ -817,12 +818,29 @@ impl<const R: usize> Tensor<R> {
     /// and `k = 1` can differ from [`Self::argmax`]. Metal sorts the entire lane
     /// in one GPU thread using one `u32` index per element, even for small `k`.
     pub fn topk_indices(&self, axis: usize, k: usize) -> Result<Tensor<R, u32>> {
+        self.ordered_indices(axis, true, Some(k))
+    }
+
+    /// Return indices in numeric order along a fixed axis. In both directions, ties
+    /// keep their original order (including signed zeros) and NaNs sort last.
+    /// Metal sorts each lane with a heapsort in one GPU thread.
+    pub fn argsort(&self, axis: usize, descending: bool) -> Result<Tensor<R, u32>> {
+        self.ordered_indices(axis, descending, None)
+    }
+
+    fn ordered_indices(
+        &self,
+        axis: usize,
+        descending: bool,
+        k: Option<usize>,
+    ) -> Result<Tensor<R, u32>> {
         let mut ids = self.along(axis, |x, width| {
+            let k = k.unwrap_or(width.max());
             if width.is_dynamic() || k == 0 || k > width.max() {
-                return Err(Error::Invalid("invalid top-k width or dynamic axis"));
+                return Err(Error::Invalid("invalid sort width or dynamic axis"));
             }
             let ids = x.stage(
-                Stage::Argsort(width.max(), true),
+                Stage::Argsort(width.max(), descending),
                 x.dims,
                 Geometry::lanes(&x.dims, width),
             );
