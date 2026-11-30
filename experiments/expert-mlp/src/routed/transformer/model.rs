@@ -10,7 +10,7 @@ use tensil::{IoBuffer, ProjectionPlan, Workspace};
 
 const VOCAB: usize = 201088;
 
-fn bf16(path: &Path, shape: [usize; 2]) -> Result<Linear> {
+pub(in crate::routed) fn bf16(path: &Path, shape: [usize; 2]) -> Result<Linear> {
     let elements = shape.iter().product::<usize>();
     let mut f = File::open(path)?;
     if f.metadata()?.len() != elements as u64 * 2 {
