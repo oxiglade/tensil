@@ -1625,8 +1625,11 @@ fn run_scalar(
             bytes(data)
         };
         let (width, size) = stage.output_spec();
-        let width = if run.width != 0 && matches!(stage, Stage::Normalize { .. } | Stage::Point(_))
-        {
+        let width = if run.width != 0
+            && matches!(
+                stage,
+                Stage::Normalize { .. } | Stage::Point(_) | Stage::Scan { .. }
+            ) {
             run.width as usize
         } else {
             width
@@ -1835,8 +1838,13 @@ impl Stage {
                 reverse,
                 inclusive,
             } => {
+                let width = if run.width == 0 {
+                    *width
+                } else {
+                    run.width as usize
+                };
                 let x = elements::<f32>(&input[..out.len()]);
-                TensorView::row_major(x, [x.len() / width, *width])
+                TensorView::row_major(x, [x.len() / width, width])
                     .scan_axis_into(1, *op, *reverse, *inclusive, elements_mut::<f32>(out))
                     .unwrap();
             }

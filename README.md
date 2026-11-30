@@ -35,7 +35,9 @@ A fresh or cleared buffer starts a sequence. On a checked index error, `run` dra
 
 `Tensor::constant([hidden], &scale)?` copies a slice into the graph. `Tensor::constant_owned([hidden], scale)?` takes ownership of the vector without copying its elements. Both create a fixed-shape constant. The plan places it on the device at prepare time, outside the scratch limit. Use constants for scales, biases and small tables; use an `Input` for values that change between runs. Use `Linear` for weight matrices that need packed storage or tuned projection kernels.
 
-Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. For elementwise add and multiply, put a bias or scale matching the trailing axes on the right to avoid copying its broadcast. Write an FP32 scalar multiplier on the right too: `&scores * 0.5`. `RowProgram` retains operations such as scans; they will move onto `Tensor` in groups. New operations belong on `Tensor`. There is no rank-two conversion between the two APIs.
+Binary operations broadcast to the left operand’s rank. If the right operand has more axes, call `broadcast_to` on the left first. For elementwise add and multiply, put a bias or scale matching the trailing axes on the right to avoid copying its broadcast. Write an FP32 scalar multiplier on the right too: `&scores * 0.5`. New operations belong on `Tensor`. There is no rank-two conversion between `RowProgram` and `Tensor`.
+
+`x.scan(axis, Scan::Sum, ScanMode::ForwardInclusive)?` computes a cumulative sum along an axis without changing the shape. Use `ReverseInclusive` for a suffix sum, or an exclusive mode to leave each position's own value out of the fold.
 
 `Tensor::matmul` contracts the last left axis with the penultimate right axis. It broadcasts singleton batch axes and reads a directly permuted operand through its strides. Reshape vectors to matrices first. For a shorter left operand, reshape it with leading ones. If an operand needs both a reshape and a permutation, reshape first when the layout allows it: reshaping a permuted cache can force a full cache copy on every run. The same prepared plan and device give repeatable FP32 results; accumulation order may differ between implementations.
 
@@ -155,7 +157,7 @@ The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the bias
 | Axis concatenation | `Tensor::concat` or eager views | `Tensor::concat` | `Tensor::concat` |
 | NCHW nearest-neighbor resize | Eager views; reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
-| FP32 prefix sum, product, minimum, maximum and log-add-exp | `TensorView::scan_axis_into` on any axis; `RowProgram::scan` across columns | Prepared, across columns | Prepared, across columns |
+| FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan` or `TensorView::scan_axis_into` on any axis | `Tensor::scan` on any axis | `Tensor::scan` on any axis |
 | Sum, product, extrema, log-sum-exp, mean, population variance and standard deviation | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
 | Argmin/argmax, mask all/any, softmax, median, count nonzero and first differences | Prepared rows | Prepared rows | Prepared rows |
 | Sort, top-k indices, partition, searchsorted, unique, gather, scatter, masked scatter and slice update | Prepared rows | Prepared rows | Prepared rows |

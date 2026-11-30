@@ -5,6 +5,15 @@ use std::ops::{Add, Mul, Sub};
 /// An index reduction found no eligible element in this slice.
 pub const NO_INDEX: u32 = u32::MAX;
 
+/// Scan direction and whether each output includes its corresponding input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanMode {
+    ForwardInclusive,
+    ForwardExclusive,
+    ReverseInclusive,
+    ReverseExclusive,
+}
+
 /// A fixed extent or a named extent shared by every axis that uses its copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Dim {
@@ -805,6 +814,31 @@ impl<const R: usize> Tensor<R> {
 
     fn reduce_last(&self, op: crate::Reduce, width: Dim) -> Self {
         self.reduce_last_as(Reduction::Float(op), width)
+    }
+
+    /// Scan along `axis` without changing shape. Reverse modes fold from the live
+    /// end and leave each result in place. Inclusive modes include the current input;
+    /// exclusive modes start with 0 for sum, 1 for product, +∞ for minimum, and
+    /// −∞ for maximum or log-add-exp.
+    pub fn scan(&self, axis: usize, op: Scan, mode: ScanMode) -> Result<Self> {
+        let (reverse, inclusive) = match mode {
+            ScanMode::ForwardInclusive => (false, true),
+            ScanMode::ForwardExclusive => (false, false),
+            ScanMode::ReverseInclusive => (true, true),
+            ScanMode::ReverseExclusive => (true, false),
+        };
+        self.along(axis, |x, width| {
+            Ok(x.stage(
+                Stage::Scan {
+                    width: width.max(),
+                    op,
+                    reverse,
+                    inclusive,
+                },
+                x.dims,
+                Geometry::lanes(&x.dims, width),
+            ))
+        })
     }
 
     /// Reduce the live extent of `axis`, keeping that axis with extent one.
