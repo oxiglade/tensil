@@ -2394,6 +2394,7 @@ fn tensor_constant_checks_shape_and_exact_length() {
     use tensil::Tensor;
     assert!(Tensor::constant([2, 3], &[1u8; 5]).is_err());
     assert!(Tensor::constant([2, 3], &[1u8; 7]).is_err());
+    assert!(Tensor::constant_owned([2, 3], vec![1u8; 5]).is_err());
     assert!(Tensor::<0>::constant([], &[]).is_err());
     assert!(Tensor::<1>::constant([0], &[]).is_err());
     assert!(Tensor::<2>::constant([usize::MAX, 2], &[]).is_err());
@@ -2406,8 +2407,7 @@ fn tensor_constants(device: tensil::Device) -> Result<(), Error> {
         let mut source = vec![2., -3., 4.];
         let scale = Tensor::constant([3], &source)?;
         source.copy_from_slice(&[1., 5., -2.]);
-        let bias = Tensor::constant([3], &source)?;
-        source.fill(f32::NAN);
+        let bias = Tensor::constant_owned([3], source)?;
         (scale, bias)
     };
     shareable(&scale);

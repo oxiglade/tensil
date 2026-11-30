@@ -17,7 +17,7 @@ impl Unet {
     }
 
     fn weight<const R: usize>(&mut self, name: &str, shape: [usize; R]) -> Result<Tensor<R>> {
-        Tensor::constant(shape, &self.take(name, shape))
+        Tensor::constant_owned(shape, self.take(name, shape))
     }
 
     fn linear(&mut self, x: &Tensor<3>, name: &str, width: usize, bias: bool) -> Result<Tensor<3>> {

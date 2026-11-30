@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::ops::{Add, Mul, Sub};
 
 /// An index reduction found no eligible element in this slice.
@@ -235,6 +236,15 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     /// Copy fixed-shape row-major data into the graph. Each prepared plan reads
     /// the constant on its own backend without a run-time binding.
     pub fn constant(shape: [usize; R], data: &[T]) -> Result<Self> {
+        Self::constant_data(shape, Cow::Borrowed(data))
+    }
+
+    /// Take ownership of a row-major vector as a fixed graph constant without copying its elements.
+    pub fn constant_owned(shape: [usize; R], data: Vec<T>) -> Result<Self> {
+        Self::constant_data(shape, Cow::Owned(data))
+    }
+
+    fn constant_data(shape: [usize; R], data: Cow<'_, [T]>) -> Result<Self> {
         let dims = shape.map(Dim::from);
         let width = max_elements(&dims)?;
         if data.len() != width {
@@ -242,7 +252,7 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         }
         Ok(Self::from_value(
             Value {
-                node: Arc::new(graph::Node::Constant(Arc::new(data.to_vec()))),
+                node: Arc::new(graph::Node::Constant(Arc::new(data.into_owned()))),
                 inputs: Arc::default(),
                 width,
                 dims: Some(Arc::from(dims)),
