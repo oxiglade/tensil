@@ -176,7 +176,7 @@ impl Pending {
 }
 
 #[test]
-fn lookup_defers_only_for_idle_in_range_ids() -> Result<()> {
+fn lookup_defers_for_proven_or_idle_in_range_ids() -> Result<()> {
     use crate::{Device, Input, Linear, Outputs, Tensor};
     let d = Device::Metal;
     let mut ws = d.workspace()?;
@@ -241,6 +241,17 @@ fn lookup_defers_only_for_idle_in_range_ids() -> Result<()> {
     );
     assert_eq!(pending(&ws), 0);
     assert_eq!(out.shape(), None);
+
+    let mut ws = d.workspace()?;
+    let mut outputs = Outputs::new();
+    let table = Linear::from_rows(vec![[10., 11.], [20., 21.], [30., 31.]])?;
+    let ids = Tensor::input(&scores).topk_indices(0, 1)?;
+    let row = outputs.request(&ids.embedding(&table)?);
+    let proven = outputs.prepare(&mut ws)?;
+    x.fill(3, |i| i as f32)?;
+    proven.run(&mut ws, [scores.bind(&x)], [row.bind(&mut y)])?;
+    assert_eq!(pending(&ws), 1);
+    assert_eq!(y.read()?, &[30., 31.]);
     Ok(())
 }
 

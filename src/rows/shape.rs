@@ -1019,8 +1019,9 @@ impl Tensor<2, u32> {
 impl<const R: usize> Tensor<R, u32> {
     fn lookup<const N: usize>(&self, table: &Linear, dims: [Dim; N]) -> Result<Tensor<N>> {
         max_elements(&dims)?;
+        let checked = self.value.index_bound.is_none_or(|n| n > table.widths().1);
         Ok(self.stage(
-            Stage::Embedding(table.clone()),
+            Stage::Embedding(table.clone(), checked),
             dims,
             Geometry::lanes(&dims, 1.into()),
         ))

@@ -983,7 +983,7 @@ impl Batch {
     // SAFETY: Every index must name a live buffer of the required format and size.
     // Args and constants are read-only, outputs and scratch are exclusive, and no stage may alias a read with its destination.
     // Op 14 requires proven in-range indices.
-    // Indexed projections require an error word when checked and proven in-range IDs otherwise.
+    // Embeddings and indexed projections require an error word unless their IDs are proven in range.
     // Copy counts must fit u32. A view's rank is at most 16; its shape and strides must
     // map its live output elements to in-bounds source elements.
     // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists
