@@ -1361,6 +1361,51 @@ fn shaped_embedding(device: tensil::Device) -> Result<(), Error> {
     );
     assert_eq!(out.shape(), None);
     assert_eq!(ALLOCS.get(), before);
+
+    let scores = Input::new((tokens, 3))?;
+    let ids = Tensor::input(&scores).topk_indices(1, 1)?;
+    let small = Linear::from_rows(vec![[1., 2., 3.], [4., 5., 6.]])?;
+    let short = ids.embedding(&small)?.reshape((tokens, 3))?;
+    let mut outputs = Outputs::new();
+    let row = outputs.request(&short);
+    let lookup = outputs.prepare(&mut ws)?;
+    let mut src = scores.reserve(device)?;
+    let mut result = row.reserve(device)?;
+    src.fill([1, 3], |i| i as f32)?;
+    assert_eq!(
+        lookup.run(&mut ws, (&src,), [row.bind(&mut result)]),
+        Err(Error::Invalid("row index out of bounds"))
+    );
+    assert_eq!(result.shape(), None);
+
+    let mut outputs = Outputs::new();
+    let wide = outputs.request(&ids.embedding(&table)?);
+    let (_, prefix) = short.append_rows(Dim::dynamic(1..=2)?, &mut outputs)?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut out, mut history) = (wide.reserve(device)?, prefix.reserve(device)?);
+    let before = ALLOCS.get();
+    for winner in [1, 2, 0] {
+        src.fill([1, 3], |i| if i == winner { 1. } else { 0. })?;
+        let run = plan.run(
+            &mut ws,
+            (&src,),
+            [wide.bind(&mut out), prefix.bind(&mut history)],
+        );
+        if winner == 2 {
+            assert_eq!(run, Err(Error::Invalid("row index out of bounds")));
+            assert_eq!(out.shape(), None);
+            assert_eq!(history.shape(), Some([1, 3]));
+            assert_eq!(history.read()?, &[4., 5., 6.]);
+        } else {
+            run?;
+            assert_eq!(
+                out.read()?,
+                if winner == 1 { &[3., 2.] } else { &[-0., 4.] }
+            );
+        }
+    }
+    assert_eq!(history.read()?, &[4., 5., 6., 1., 2., 3.]);
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 

@@ -2585,7 +2585,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:p->weights->codes offset:0 atIndex:1];
                 [enc setBuffer:dst offset:0 atIndex:2];
-                [enc setBuffer:(__bridge id<MTLBuffer>)indexError offset:0 atIndex:3];
+                [enc setBuffer:indexError ? (__bridge id<MTLBuffer>)indexError : dst offset:0 atIndex:3];
                 [enc setBytes:p->dims length:sizeof(p->dims) atIndex:4];
                 [enc setBuffer:p->weights->scales ?: p->weights->codes offset:0 atIndex:5];
                 [enc setBuffer:p->weights->table ?: p->weights->codes offset:0 atIndex:6];

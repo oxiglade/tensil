@@ -488,17 +488,15 @@ pub(super) fn run_batch(
                         if count == 0 {
                             continue;
                         }
-                        if status_ptr == 0
-                            || rows as usize > src.bytes / 4
-                            || count as usize > dst.bytes / 4
-                        {
+                        if rows as usize > src.bytes / 4 || count as usize > dst.bytes / 4 {
                             return Err(Error::Invalid("invalid CUDA embedding buffers"));
                         }
+                        let error = if status_ptr == 0 { dst.ptr } else { status_ptr };
                         let mut params = [
                             &raw const src.ptr as Handle,
                             &raw const weights.0.ptr as Handle,
                             &raw const dst.ptr as Handle,
-                            &raw const status_ptr as Handle,
+                            &raw const error as Handle,
                             ptr::from_ref(dims) as Handle,
                             &raw const count as Handle,
                         ];

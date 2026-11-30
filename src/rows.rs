@@ -82,7 +82,7 @@ enum Stage {
     Conv2d(crate::conv::ConvSpec, u32),
     Copy(CopyRow),
     Project(Linear),
-    Embedding(Linear),
+    Embedding(Linear, bool),
     Indexed(Arc<[Linear]>, BankSpec),
     Point(Point),
     Scan {
@@ -595,7 +595,7 @@ impl PreparedRows {
         let checks = steps.iter().enumerate().filter(|(_, (s, _, _))| match s {
             Stage::Index(p) => p.op <= 5,
             Stage::Indexed(_, p) => p.checked != 0,
-            Stage::Embedding(_) => true,
+            Stage::Embedding(_, checked) => *checked,
             _ => false,
         });
         #[cfg(any(tensil_cuda, tensil_metal))]
@@ -603,7 +603,7 @@ impl PreparedRows {
         #[cfg(tensil_metal)]
         let lookup_inputs = checks
             .map(|(i, (s, src, _))| match s {
-                Stage::Embedding(w) if (*src as usize) < inputs.len() => {
+                Stage::Embedding(w, _) if (*src as usize) < inputs.len() => {
                     Some((i, *src as usize, w.widths().1))
                 }
                 _ => None,
@@ -654,7 +654,7 @@ impl PreparedRows {
                                     metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
                                 }
                                 Stage::Conv2d(spec, rhs) => metal::Stage::conv2d(*spec, *rhs)?,
-                                Stage::Embedding(w) => metal::Stage::embedding(w)?,
+                                Stage::Embedding(w, _) => metal::Stage::embedding(w)?,
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
@@ -785,7 +785,7 @@ impl PreparedRows {
                                     *rhs,
                                 ),
                                 Stage::Conv2d(spec, rhs) => cuda::BatchStep::conv2d(*spec, *rhs)?,
-                                Stage::Embedding(w) => cuda::BatchStep::embedding(w)?,
+                                Stage::Embedding(w, _) => cuda::BatchStep::embedding(w)?,
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
                                     c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
@@ -1683,7 +1683,7 @@ impl Stage {
             Self::Matmul(_) | Self::Conv2d(..) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
             Self::Project(layer) => (layer.widths().1, size_of::<f32>()),
-            Self::Embedding(layer) => (layer.widths().0, size_of::<f32>()),
+            Self::Embedding(layer, _) => (layer.widths().0, size_of::<f32>()),
             Self::Indexed(_, s) => ((s.routes * s.outputs) as usize, size_of::<f32>()),
             Self::Point(p) => (p.width, p.element_size()),
             Self::Scan { width, .. } => (*width, size_of::<f32>()),
@@ -1840,7 +1840,7 @@ impl Stage {
                     .scan_axis_into(1, *op, *reverse, *inclusive, elements_mut::<f32>(out))
                     .unwrap();
             }
-            Self::Embedding(table) => {
+            Self::Embedding(table, _checked) => {
                 let ids = &elements::<u32>(input)[..run.rows as usize];
                 table
                     .gather_rows_into(ids, elements_mut(out))
