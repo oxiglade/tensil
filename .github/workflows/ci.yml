@@ -20,6 +20,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
       - run: cargo test --locked --offline --release --all-features
+      - run: cargo check --locked --offline --manifest-path experiments/expert-mlp/Cargo.toml
 
   macos:
     name: macOS Metal
