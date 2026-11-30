@@ -438,9 +438,9 @@ impl<const R: usize, T: Element> Tensor<R, T> {
 
     /// Gather `u32` indices along `axis`, preserving order, repeats and element bits.
     /// The result has the indices' shape. Both selected extents must be fixed;
-    /// all other dimensions must match without broadcasting. Indices returned by
-    /// [`Tensor::argsort`] or [`Tensor::topk_indices`] from an axis no wider than
-    /// this one need no bounds check. Without that bound, GPU plans wait for completion
+    /// all other dimensions must match without broadcasting. Indices from [`Tensor::argmin`],
+    /// [`Tensor::argmax`], [`Tensor::argsort`] or [`Tensor::topk_indices`] need no bounds
+    /// check if their source axis fits this one at its maximum extent. Otherwise GPU plans wait
     /// to check the indices. An out-of-range index fails the run, clears ordinary
     /// outputs and preserves append prefixes.
     pub fn take_along(&self, axis: usize, indices: &Tensor<R, u32>) -> Result<Self> {
@@ -851,10 +851,20 @@ impl<const R: usize> Tensor<R> {
         self.reduce(axis, crate::Reduce::Sum)
     }
 
+    fn bounded_indices_along(
+        &self,
+        axis: usize,
+        f: impl FnOnce(&Self, Dim) -> Result<Tensor<R, u32>>,
+    ) -> Result<Tensor<R, u32>> {
+        let mut ids = self.along(axis, f)?;
+        ids.value.index_bound = Some(self.dims[axis].max());
+        Ok(ids)
+    }
+
     /// Lowest index of a minimum along `axis`, keeping that axis at extent one.
     /// Signed zeros compare equal. If any element is NaN, returns the lowest NaN index.
     pub fn argmin(&self, axis: usize) -> Result<Tensor<R, u32>> {
-        self.along(axis, |x, width| {
+        self.bounded_indices_along(axis, |x, width| {
             Ok(x.reduce_last_as(Reduction::ArgMin, width))
         })
     }
@@ -862,7 +872,7 @@ impl<const R: usize> Tensor<R> {
     /// Lowest index of a maximum along `axis`, keeping that axis at extent one.
     /// Signed zeros compare equal. If any element is NaN, returns the lowest NaN index.
     pub fn argmax(&self, axis: usize) -> Result<Tensor<R, u32>> {
-        self.along(axis, |x, width| {
+        self.bounded_indices_along(axis, |x, width| {
             Ok(x.reduce_last_as(Reduction::ArgMax, width))
         })
     }
@@ -888,7 +898,7 @@ impl<const R: usize> Tensor<R> {
         descending: bool,
         k: Option<usize>,
     ) -> Result<Tensor<R, u32>> {
-        let mut ids = self.along(axis, |x, width| {
+        self.bounded_indices_along(axis, |x, width| {
             let k = k.unwrap_or(width.max());
             if width.is_dynamic() || k == 0 || k > width.max() {
                 return Err(Error::Invalid("invalid sort width or dynamic axis"));
@@ -903,9 +913,7 @@ impl<const R: usize> Tensor<R> {
             } else {
                 ids.narrow(R - 1, 0, k)
             }
-        })?;
-        ids.value.index_bound = Some(self.dims[axis].max());
-        Ok(ids)
+        })
     }
 
     /// Like [`Self::argmax`], restricted to nonzero entries of `allowed` broadcast to
