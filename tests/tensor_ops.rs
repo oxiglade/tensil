@@ -1185,13 +1185,20 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
     let labels = Input::<3, u32>::new(scores.dims())?;
     let x = Tensor::input(&scores);
     let ids = x.topk_indices(1, 2)?;
+    assert!(x.argsort(0, false).is_err());
+    let asc = x.argsort(1, false)?;
     let mut outputs = Outputs::new();
     let routes = outputs.request(&ids);
     let selected = outputs.request(&Tensor::input(&labels).take_along(1, &ids)?);
+    let ascending = outputs.request(&asc);
+    let descending = outputs.request(&x.argsort(1, true)?);
+    let sorted = outputs.request(&x.take_along(1, &asc)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let (mut s, mut l) = (scores.reserve(device)?, labels.reserve(device)?);
     let (mut i, mut y) = (routes.reserve(device)?, selected.reserve(device)?);
+    let (mut a, mut d) = (ascending.reserve(device)?, descending.reserve(device)?);
+    let mut v = sorted.reserve(device)?;
     let values = [
         f32::NAN,
         -1.,
@@ -1217,10 +1224,48 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
         plan.run(
             &mut ws,
             [scores.bind(&s), labels.bind(&l)],
-            [routes.bind(&mut i), selected.bind(&mut y)],
+            [
+                routes.bind(&mut i),
+                selected.bind(&mut y),
+                ascending.bind(&mut a),
+                descending.bind(&mut d),
+                sorted.bind(&mut v),
+            ],
         )?;
         assert_eq!(i.shape(), Some([n, 2, 2]));
         assert_eq!(i.read()?, &[1, 3, 2, 1, 3, 0, 0, 1][..4 * n]);
+        assert_eq!(a.shape(), Some([n, 4, 2]));
+        assert_eq!(
+            a.read()?,
+            &[3, 0, 1, 2, 2, 1, 0, 3, 2, 0, 0, 1, 1, 2, 3, 3][..8 * n]
+        );
+        assert_eq!(
+            d.read()?,
+            &[1, 3, 2, 1, 3, 2, 0, 0, 3, 0, 0, 1, 1, 2, 2, 3][..8 * n]
+        );
+        let expected = [
+            2.,
+            -1.,
+            5.,
+            1.,
+            5.,
+            4.,
+            f32::NAN,
+            7.,
+            -1.,
+            6.,
+            0.,
+            6.,
+            -0.,
+            6.,
+            1.,
+            6.,
+        ];
+        assert!(v
+            .read()?
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected[..8 * n].iter().map(|x| x.to_bits())));
         let offsets = [2, 7, 4, 3, 14, 9, 8, 11];
         assert_eq!(y.read()?, &offsets.map(|j| u32::MAX - j)[..4 * n]);
     }
