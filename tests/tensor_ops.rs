@@ -1048,6 +1048,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let p = outputs.request(&probabilities);
     let s = outputs.request(&scores);
     let t = outputs.request(&sums);
+    let mean = outputs.request(&permuted.reduce(1, tensil::Reduce::Mean)?);
     let d = outputs.request(&(&Tensor::input(&a) - &Tensor::input(&b))?);
     let neg = outputs.request(&Tensor::input(&bias).sub(&scores)?);
     let mut ws = device.workspace()?;
@@ -1061,6 +1062,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         bias.reserve(device)?,
     );
     let (mut prob, mut raw, mut sum) = (p.reserve(device)?, s.reserve(device)?, t.reserve(device)?);
+    let mut avg = mean.reserve(device)?;
     let mut diff = d.reserve(device)?;
     let mut negated = neg.reserve(device)?;
     assert_eq!(raw.shape(), None);
@@ -1082,6 +1084,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
             [bias.bind(&z), b.bind(&y), a.bind(&x)],
             [
                 t.bind(&mut sum),
+                mean.bind(&mut avg),
                 s.bind(&mut raw),
                 p.bind(&mut prob),
                 d.bind(&mut diff),
@@ -1090,14 +1093,17 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
         )?;
         assert_eq!(raw.shape(), Some([m, n]));
         assert_eq!(sum.shape(), Some([n, 1, 1]));
+        assert_eq!(avg.shape(), Some([n, 1, 1]));
         assert_eq!(prob.shape(), Some([n, m, 1]));
         let raw = raw.read()?;
         let sum = sum.read()?;
+        let avg = avg.read()?;
         let prob = prob.read()?;
         let diff = diff.read()?;
         let negated = negated.read()?;
         for j in 0..n {
             assert_eq!(sum[j], ((j + 1) * m * (m + 1) / 2) as f32);
+            assert_eq!(avg[j], ((j + 1) * (m + 1)) as f32 / 2.);
             let denom: f64 = (1..=m).map(|i| (((j + 1) * i) as f64).exp()).sum();
             for i in 0..m {
                 let value = ((i + 1) * (j + 1)) as f64;
@@ -1117,6 +1123,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
                 p.bind(&mut prob),
                 s.bind(&mut raw),
                 t.bind(&mut sum),
+                mean.bind(&mut avg),
                 d.bind(&mut diff),
                 neg.bind(&mut negated)
             ]
