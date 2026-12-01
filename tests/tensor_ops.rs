@@ -1052,6 +1052,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let delta = (&Tensor::input(&a) - &Tensor::input(&b))?;
     let d = outputs.request(&delta);
     let peak = outputs.request(&delta.abs().max(1)?);
+    let rms = outputs.request(&delta.mul(&delta)?.reduce(1, tensil::Reduce::Mean)?.sqrt());
     let neg = outputs.request(&Tensor::input(&bias).sub(&scores)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
@@ -1067,6 +1068,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let mut avg = mean.reserve(device)?;
     let mut diff = d.reserve(device)?;
     let mut peaks = peak.reserve(device)?;
+    let mut error = rms.reserve(device)?;
     let mut negated = neg.reserve(device)?;
     assert_eq!(raw.shape(), None);
     let before = ALLOCS.get();
@@ -1092,12 +1094,18 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
                 p.bind(&mut prob),
                 d.bind(&mut diff),
                 peak.bind(&mut peaks),
+                rms.bind(&mut error),
                 neg.bind(&mut negated),
             ],
         )?;
         assert_eq!(peaks.shape(), Some([m, 1]));
         for (i, &v) in peaks.read()?.iter().enumerate() {
             assert_eq!(v, i.max(i.abs_diff(n - 1)) as f32);
+        }
+        assert_eq!(error.shape(), Some([m, 1]));
+        for (i, &got) in error.read()?.iter().enumerate() {
+            let squares = (0..n).map(|j| (i as f64 - j as f64).powi(2)).sum::<f64>();
+            assert!((f64::from(got) - (squares / n as f64).sqrt()).abs() < 1e-6);
         }
         assert_eq!(raw.shape(), Some([m, n]));
         assert_eq!(sum.shape(), Some([n, 1, 1]));
@@ -1134,6 +1142,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
                 mean.bind(&mut avg),
                 d.bind(&mut diff),
                 peak.bind(&mut peaks),
+                rms.bind(&mut error),
                 neg.bind(&mut negated)
             ]
         )
@@ -1141,6 +1150,17 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     assert_eq!(raw.shape(), Some([3, 4]));
     assert_eq!(&raw.read()?[8..], &[3., 6., 9., 12.]);
     assert_eq!(ALLOCS.get(), before);
+    let edges = [-0., f32::INFINITY, -1., f32::NAN, f32::from_bits(1 << 21)];
+    let mut outputs = Outputs::new();
+    let roots = outputs.request(&Tensor::constant([5], &edges)?.sqrt());
+    let plan = outputs.prepare(&mut ws)?;
+    let mut dst = roots.reserve(device)?;
+    plan.run(&mut ws, [], [roots.bind(&mut dst)])?;
+    let v = dst.read()?;
+    assert_eq!(v[0].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(v[1], f32::INFINITY);
+    assert!(v[2].is_nan() && v[3].is_nan());
+    assert!(v[4] == 2f32.powi(-64) || (device != tensil::Device::Scalar && v[4].to_bits() == 0));
     shaped_timestep_embedding(device)?;
     shaped_concat(device)?;
     shaped_geglu(device)?;
