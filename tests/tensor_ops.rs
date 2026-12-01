@@ -1049,7 +1049,9 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let s = outputs.request(&scores);
     let t = outputs.request(&sums);
     let mean = outputs.request(&permuted.reduce(1, tensil::Reduce::Mean)?);
-    let d = outputs.request(&(&Tensor::input(&a) - &Tensor::input(&b))?);
+    let delta = (&Tensor::input(&a) - &Tensor::input(&b))?;
+    let d = outputs.request(&delta);
+    let peak = outputs.request(&delta.abs().max(1)?);
     let neg = outputs.request(&Tensor::input(&bias).sub(&scores)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
@@ -1064,6 +1066,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let (mut prob, mut raw, mut sum) = (p.reserve(device)?, s.reserve(device)?, t.reserve(device)?);
     let mut avg = mean.reserve(device)?;
     let mut diff = d.reserve(device)?;
+    let mut peaks = peak.reserve(device)?;
     let mut negated = neg.reserve(device)?;
     assert_eq!(raw.shape(), None);
     let before = ALLOCS.get();
@@ -1088,9 +1091,14 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
                 s.bind(&mut raw),
                 p.bind(&mut prob),
                 d.bind(&mut diff),
+                peak.bind(&mut peaks),
                 neg.bind(&mut negated),
             ],
         )?;
+        assert_eq!(peaks.shape(), Some([m, 1]));
+        for (i, &v) in peaks.read()?.iter().enumerate() {
+            assert_eq!(v, i.max(i.abs_diff(n - 1)) as f32);
+        }
         assert_eq!(raw.shape(), Some([m, n]));
         assert_eq!(sum.shape(), Some([n, 1, 1]));
         assert_eq!(avg.shape(), Some([n, 1, 1]));
@@ -1125,6 +1133,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
                 t.bind(&mut sum),
                 mean.bind(&mut avg),
                 d.bind(&mut diff),
+                peak.bind(&mut peaks),
                 neg.bind(&mut negated)
             ]
         )

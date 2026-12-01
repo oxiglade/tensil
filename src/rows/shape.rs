@@ -543,6 +543,11 @@ impl<const R: usize> Tensor<R> {
         self.unary(Op::Unary(Unary::Exp))
     }
 
+    /// Elementwise absolute value, with the same shape as the input.
+    pub fn abs(&self) -> Self {
+        self.unary(Op::Unary(Unary::Abs))
+    }
+
     /// Elementwise cosine in radians. Precision depends on the backend.
     pub fn cos(&self) -> Self {
         self.unary(Op::Unary(Unary::Cos))
