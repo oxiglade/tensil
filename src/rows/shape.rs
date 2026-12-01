@@ -566,6 +566,11 @@ impl<const R: usize> Tensor<R> {
         self.unary(Op::Unary(Unary::Sigmoid))
     }
 
+    /// Elementwise FP32 square root. Negative inputs give NaN; subnormal handling depends on the backend.
+    pub fn sqrt(&self) -> Self {
+        self.unary(Op::Unary(Unary::Sqrt))
+    }
+
     /// Clip to ordered, non-NaN bounds, which may be infinite. An input NaN propagates.
     /// On a zero tie, take the lower bound's sign first, then the upper bound's.
     pub fn clamp(&self, min: f32, max: f32) -> Result<Self> {
