@@ -111,29 +111,46 @@ def generate(checkpoint, output, export_weights):
     values.update({'attention_probe.scores': scores, 'attention_probe.probabilities': probs})
     layouts.update({'attention_probe.scores': 'NHQT', 'attention_probe.probabilities': 'NHQT'})
 
-    uncond, cond = prediction[0:1], prediction[1:2]
-    guided = uncond + guidance * (cond - uncond)
-    next_latent = scheduler.step(guided, t, latent).prev_sample
-    assert scheduler.counter == 1 and len(scheduler.ets) == 1
-    alpha = float(scheduler.alphas_cumprod[t])
-    prev_alpha = float(scheduler.alphas_cumprod[prev_t])
-    clean = (latent.double() - (1 - alpha) ** .5 * guided.double()) / alpha ** .5
-    reconstructed = prev_alpha ** .5 * clean + (1 - prev_alpha) ** .5 * guided.double()
-    torch.testing.assert_close(next_latent.double(), reconstructed, atol=5e-7, rtol=5e-7)
-    final = {'prediction.unconditional': uncond, 'prediction.conditional': cond, 'prediction.guided': guided,
-             'scheduler.next_latent': next_latent}
+    errors = []
+
+    def trajectory(initial, embeddings, first=None):
+        scheduler.set_timesteps(5, device='cpu')
+        assert scheduler.timesteps.tolist()[:4] == [801, 601, 601, 401]
+        assert scheduler.counter == 0 and not scheduler.ets
+        sample = initial
+        result = {}
+        for i, prefix in enumerate(['', 'call2.', 'call3.']):
+            ts = int(scheduler.timesteps[i])
+            batch = scheduler.scale_model_input(sample.expand(2, -1, -1, -1).contiguous(), ts)
+            pred = first if i == 0 and first is not None else unet(batch, ts, encoder_hidden_states=embeddings).sample
+            u, c = pred.chunk(2)
+            guided = u + guidance * (c - u)
+            next_latent = scheduler.step(guided, ts, sample).prev_sample
+            assert (scheduler.counter, len(scheduler.ets)) == (i + 1, [1, 1, 2][i])
+            base, eps = sample, guided.double()
+            if i == 0:
+                first_eps = eps
+            elif i == 1:
+                base, eps = initial, (eps + first_eps) / 2
+            else:
+                eps = (3 * eps - first_eps) / 2
+            a, b = [float(scheduler.alphas_cumprod[j]) for j in ((801, 601) if i < 2 else (601, 401))]
+            clean = (base.double() - (1 - a) ** .5 * eps) / a ** .5
+            reconstructed = b ** .5 * clean + (1 - b) ** .5 * eps
+            torch.testing.assert_close(next_latent.double(), reconstructed, atol=5e-7, rtol=5e-7)
+            errors.append(float((next_latent.double() - reconstructed).abs().max()))
+            for name, value in [('prediction.unconditional', u), ('prediction.conditional', c),
+                                ('prediction.guided', guided), ('scheduler.next_latent', next_latent)]:
+                result[prefix + name] = value
+            sample = next_latent
+        return result
+
+    final = trajectory(latent, text, prediction)
     values.update(final)
     layouts.update({k: 'NCHW' for k in final})
 
-    scheduler.set_timesteps(5, device='cpu')
-    assert scheduler.counter == 0 and not scheduler.ets
     shifted, swapped = latent + 0.25, text.flip(0)
-    du, dc = unet(scheduler.scale_model_input(shifted.expand(2, -1, -1, -1).contiguous(), t),
-                  t, encoder_hidden_states=swapped).sample.chunk(2)
-    dg = du + guidance * (dc - du)
-    decoy = {'input.latent': shifted, 'input.text_embeddings': swapped,
-             'prediction.unconditional': du, 'prediction.conditional': dc, 'prediction.guided': dg,
-             'scheduler.next_latent': scheduler.step(dg, t, shifted).prev_sample}
+    decoy = {'input.latent': shifted, 'input.text_embeddings': swapped, **trajectory(shifted, swapped)}
     for name, value in decoy.items():
         assert float((value - values[name]).abs().max()) > 0.01, name
         values['decoy.' + name] = value
@@ -157,16 +174,16 @@ def generate(checkpoint, output, export_weights):
         'batch_order': ['unconditional', 'conditional'], 'guidance_scale': guidance,
         'attention_probe': {'module': ATTENTION, 'heads': heads, 'head_width': width,
                             'query_length': q_len, 'text_length': k_len},
-        'scheduler': {'class': 'PNDMScheduler', 'mode': 'first PLMS step with fresh state',
+        'scheduler': {'class': 'PNDMScheduler', 'mode': 'first three PLMS calls with fresh state',
                       'num_inference_steps': 5, 'timesteps': scheduler.timesteps.tolist(),
-                      'timestep': t, 'previous_timestep': prev_t, 'counter_before': 0, 'counter_after': 1,
-                      'prediction_type': 'epsilon', 'alpha_cumprod': alpha, 'prev_alpha_cumprod': prev_alpha},
+                      'counter_before': 0, 'counter_after': scheduler.counter, 'prediction_type': 'epsilon',
+                      'alphas_cumprod': {j: float(scheduler.alphas_cumprod[j]) for j in (801, 601, 401)}},
         'validation': {
             'strict_loaded_fp32_tensors': len(state),
-            'cfg_branch_max_abs_difference': float((cond - uncond).abs().max()),
+            'cfg_branch_max_abs_difference': float((prediction[1] - prediction[0]).abs().max()),
             'batched_vs_separate_max_abs_error': float((prediction - single).abs().max()),
             'attention_reconstruction_max_abs_error': float((mixed - values['attention_probe.mixed_values']).abs().max()),
-            'pndm_fp64_reconstruction_max_abs_error': float((next_latent.double() - reconstructed).abs().max()),
+            'pndm_fp64_reconstruction_max_abs_error': max(errors),
         },
         'tensors': tensors,
     }
