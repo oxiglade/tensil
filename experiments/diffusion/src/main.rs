@@ -83,8 +83,8 @@ fn main() -> Result<()> {
     let text = Input::new(context)?;
     let timestep = Input::new([1])?;
     let sample = Input::new(shape)?;
-    let history = Input::new(shape)?;
-    let mix = Input::new([2])?;
+    let history = [Input::new(shape)?, Input::new(shape)?, Input::new(shape)?];
+    let mix = Input::new([4])?;
     let scale = Input::new([2])?;
     let [u, c, guided] = predictions(
         weights(Path::new(&checkpoint))?,
@@ -93,9 +93,10 @@ fn main() -> Result<()> {
         &Tensor::input(&timestep),
     )?;
     let pair = |slot: &Input<1>, i| Tensor::input(slot).narrow(0, i, 1);
-    let noise = guided
-        .mul(&pair(&mix, 0)?)?
-        .add(&Tensor::input(&history).mul(&pair(&mix, 1)?)?)?;
+    let mut noise = guided.mul(&pair(&mix, 0)?)?;
+    for (i, slot) in history.iter().enumerate() {
+        noise = noise.add(&Tensor::input(slot).mul(&pair(&mix, i + 1)?)?)?;
+    }
     let next = Tensor::input(&sample)
         .mul(&pair(&scale, 0)?)?
         .sub(&noise.mul(&pair(&scale, 1)?)?)?;
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let (mut x, mut ctx) = (latent.reserve(device)?, text.reserve(device)?);
-    let mut zero = history.reserve(device)?;
+    let mut zero = history[0].reserve(device)?;
     zero.fill(shape, |_| 0.)?;
     let reserve = || -> Result<_> {
         Ok([
@@ -114,8 +115,16 @@ fn main() -> Result<()> {
             y.reserve(device)?,
         ])
     };
-    let mut states = [reserve()?, reserve()?, reserve()?];
-    let parameters = |t, a: f32, b: f32, weights: [f32; 2]| -> Result<_> {
+    let mut states = (0..6).map(|_| reserve()).collect::<Result<Vec<_>>>()?;
+    let (mut ub, mut cb) = (u.reserve(device)?, c.reserve(device)?);
+    let mut guided_ring = [
+        g.reserve(device)?,
+        g.reserve(device)?,
+        g.reserve(device)?,
+        g.reserve(device)?,
+    ];
+    let mut latents = [y.reserve(device)?, y.reserve(device)?];
+    let parameters = |t, a: f32, b: f32, weights: [f32; 4]| -> Result<_> {
         let denom = a * (1. - b).sqrt() + (a * (1. - a) * b).sqrt();
         let scales = [(b / a).sqrt(), (b - a) / denom];
         let (mut ts, mut m, mut s) = (
@@ -124,15 +133,20 @@ fn main() -> Result<()> {
             scale.reserve(device)?,
         );
         ts.fill([1], |_| t)?;
-        m.fill([2], |i| weights[i])?;
+        m.fill([4], |i| weights[i])?;
         s.fill([2], |i| scales[i])?;
         Ok((ts, m, s))
     };
     let (a801, a601, a401) = (0.036546495, 0.15981632, 0.4228813);
+    let (a201, a1, a0) = (0.7521431, 0.998296, 0.99915);
+    let four = [55. / 24., -59. / 24., 37. / 24., -9. / 24.];
     let schedule = [
-        parameters(801., a801, a601, [1., 0.])?,
-        parameters(601., a801, a601, [0.5, 0.5])?,
-        parameters(601., a601, a401, [1.5, -0.5])?,
+        parameters(801., a801, a601, [1., 0., 0., 0.])?,
+        parameters(601., a801, a601, [0.5, 0.5, 0., 0.])?,
+        parameters(601., a601, a401, [1.5, -0.5, 0., 0.])?,
+        parameters(401., a401, a201, [23. / 12., -16. / 12., 5. / 12., 0.])?,
+        parameters(201., a201, a1, four)?,
+        parameters(1., a1, a0, four)?,
     ];
     let names = [
         "prediction.unconditional",
@@ -141,6 +155,11 @@ fn main() -> Result<()> {
         "scheduler.next_latent",
     ];
     std::fs::create_dir_all(output)?;
+    let save = |name: &str, values: &[f32]| {
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(output.join(format!("{name}.f32")), bytes)
+    };
+    let mut passed = true;
     for prefix in ["decoy.", ""] {
         let load = |name: &str, shape: &[usize]| {
             fixture(dir, &manifest, &format!("{prefix}{name}"), shape)
@@ -156,16 +175,17 @@ fn main() -> Result<()> {
         let mut run = |i: usize,
                        input: &IoBuffer<4>,
                        base: &IoBuffer<4>,
-                       old: &IoBuffer<4>,
-                       dest: &mut [IoBuffer<4>; 4]| {
+                       old: [&IoBuffer<4>; 3],
+                       [ub, cb, gb, yb]: [&mut IoBuffer<4>; 4]| {
             let (ts, m, s) = &schedule[i];
-            let [ub, cb, gb, yb] = dest;
             plan.run(
                 &mut ws,
                 (
                     latent.bind(input),
                     sample.bind(base),
-                    history.bind(old),
+                    history[0].bind(old[0]),
+                    history[1].bind(old[1]),
+                    history[2].bind(old[2]),
                     &ctx,
                     ts,
                     mix.bind(m),
@@ -174,45 +194,114 @@ fn main() -> Result<()> {
                 [u.bind(ub), c.bind(cb), g.bind(gb), y.bind(yb)],
             )
         };
-        let [first, second, third] = &mut states;
-        run(0, &x, &x, &zero, first)?;
-        let [_, _, g0, trial] = first;
-        run(1, trial, &x, g0, second)?;
-        let [_, _, _, corrected] = second;
-        run(2, corrected, corrected, g0, third)?;
-        let mut actual = [[&[][..]; 4]; 3];
+        let prior: [&[usize]; 6] = [&[], &[0], &[0], &[2, 0], &[3, 2, 0], &[4, 3, 2]];
+        for (i, calls) in prior.iter().enumerate() {
+            let (done, rest) = states.split_at_mut(i);
+            let input = done.last().map_or(&x, |last| &last[3]);
+            let old = std::array::from_fn(|j| calls.get(j).map_or(&zero, |&k| &done[k][2]));
+            run(
+                i,
+                input,
+                if i == 1 { &x } else { input },
+                old,
+                rest[0].each_mut(),
+            )?;
+        }
+        let mut actual = [[&[][..]; 4]; 6];
         for (dest, buf) in actual.iter_mut().flatten().zip(states.iter_mut().flatten()) {
             *dest = buf.read()?;
         }
         let allocations = ALLOCS.get() - before;
-        println!("{prefix}hot Rust allocations: {allocations}");
-        assert_eq!(allocations, 0);
-        for (call, row) in ["", "call2.", "call3."].into_iter().zip(actual) {
-            for (name, actual) in names.into_iter().zip(row) {
+        println!("{prefix}fresh hot Rust allocations: {allocations}");
+        passed &= allocations == 0;
+        for (call, row) in ["", "call2.", "call3.", "call4.", "call5.", "call6."]
+            .into_iter()
+            .zip(actual)
+        {
+            for (name, values) in names.into_iter().zip(row) {
                 let name = format!("{call}{name}");
+                save(&format!("{prefix}{name}"), values)?;
                 let expected = load(&name, &shape)?;
-                assert_eq!(actual.len(), expected.len());
                 let (mut max, mut squared) = (0_f64, 0_f64);
-                for (&actual, expected) in actual.iter().zip(expected) {
-                    let err = (f64::from(actual) - f64::from(expected)).abs();
-                    assert!(err.is_finite(), "{name}: non-finite comparison");
-                    max = max.max(err);
+                for (&value, &reference) in values.iter().zip(&expected) {
+                    let err = (f64::from(value) - f64::from(reference)).abs();
+                    max = if err.is_finite() {
+                        max.max(err)
+                    } else {
+                        f64::INFINITY
+                    };
                     squared += err.powi(2);
                 }
+                let ok = values.len() == expected.len() && max <= 2e-5;
                 println!(
-                    "{prefix}{name}: max_abs={max:.8e} rmse={:.8e}",
-                    (squared / actual.len() as f64).sqrt()
+                    "{prefix}{name}: max_abs={max:.8e} rmse={:.8e} pass={ok}",
+                    (squared / values.len() as f64).sqrt()
                 );
-                assert!(max <= 2e-5, "{prefix}{name}: exceeds absolute tolerance");
-                if prefix.is_empty() {
-                    let bytes: Vec<_> = actual
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect();
-                    std::fs::write(output.join(format!("{name}.f32")), bytes)?;
-                }
+                passed &= ok;
             }
         }
+        let before = ALLOCS.get();
+        for buf in [&mut ub, &mut cb]
+            .into_iter()
+            .chain(&mut latents)
+            .chain(&mut guided_ring)
+        {
+            buf.fill(shape, |_| f32::NAN)?;
+        }
+        for (i, calls) in prior.iter().enumerate() {
+            let [prev, next] = &mut latents;
+            let input = if i == 0 { &x } else { &*prev };
+            let [h1, h2, h3, dest] = &mut guided_ring;
+            let saved = [&*h1, &*h2, &*h3];
+            let old = std::array::from_fn(|j| if j < calls.len() { saved[j] } else { &zero });
+            run(
+                i,
+                input,
+                if i == 1 { &x } else { input },
+                old,
+                [&mut ub, &mut cb, dest, next],
+            )?;
+            latents.swap(0, 1);
+            if i != 1 {
+                guided_ring.rotate_right(1);
+            }
+        }
+        let mut bounded = [&[][..]; 8];
+        for (buf, dest) in [&mut ub, &mut cb]
+            .into_iter()
+            .chain(&mut latents)
+            .chain(&mut guided_ring)
+            .zip(&mut bounded)
+        {
+            *dest = buf.read()?;
+        }
+        let allocations = ALLOCS.get() - before;
+        println!("{prefix}bounded hot Rust allocations: {allocations}");
+        passed &= allocations == 0;
+        for (values, (step, role)) in bounded.into_iter().zip([
+            (5, 0),
+            (5, 1),
+            (5, 3),
+            (4, 3),
+            (5, 2),
+            (4, 2),
+            (3, 2),
+            (2, 2),
+        ]) {
+            let name = format!("bounded.{prefix}call{}.{}", step + 1, names[role]);
+            save(&name, values)?;
+            let same = values
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(actual[step][role].iter().map(|v| v.to_bits()));
+            println!("{name}: matches_fresh_bits={same}");
+            passed &= same;
+        }
+    }
+    if !passed {
+        return Err(
+            "trajectory checks failed; see allocation counts and tensor comparisons".into(),
+        );
     }
     Ok(())
 }
