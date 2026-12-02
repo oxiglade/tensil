@@ -152,14 +152,15 @@ impl Unet {
     }
 }
 
-pub(crate) fn step(
+pub(crate) fn predictions(
     weights: Weights,
     latent: &Tensor<4>,
     text: &Tensor<3>,
-) -> Result<[Tensor<4>; 4]> {
+    timestep: &Tensor<1>,
+) -> Result<[Tensor<4>; 3]> {
     let mut net = Unet(weights);
     let indices = Tensor::constant([1, 1, 16], &std::array::from_fn::<_, 16, _>(|i| i as f32))?;
-    let angles = &(&indices * (-10000_f32.ln() / 16.)).exp() * 801.;
+    let angles = (&indices * (-10000_f32.ln() / 16.)).exp().mul(timestep)?;
     let time = Tensor::concat(&[&angles.cos(), &angles.sin()], 2)?;
     let time = net
         .linear(&time, "time_embedding.linear_1", 128, true)?
@@ -211,10 +212,5 @@ pub(crate) fn step(
     );
     let (u, c) = (x.narrow(0, 0, 1)?, x.narrow(0, 1, 1)?);
     let guided = u.add(&(&c.sub(&u)? * 3.5))?;
-
-    // Fresh first PNDM step at 801 → 601; no multistep history.
-    let (a, b) = (0.036546495_f32, 0.15981632_f32);
-    let denom = a * (1. - b).sqrt() + (a * (1. - a) * b).sqrt();
-    let next = (latent * (b / a).sqrt()).sub(&(&guided * ((b - a) / denom)))?;
-    Ok([u, c, guided, next])
+    Ok([u, c, guided])
 }
