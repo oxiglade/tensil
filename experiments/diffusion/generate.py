@@ -115,26 +115,28 @@ def generate(checkpoint, output, export_weights):
 
     def trajectory(initial, embeddings, first=None):
         scheduler.set_timesteps(5, device='cpu')
-        assert scheduler.timesteps.tolist()[:4] == [801, 601, 601, 401]
+        assert scheduler.timesteps.tolist() == [801, 601, 601, 401, 201, 1]
         assert scheduler.counter == 0 and not scheduler.ets
         sample = initial
         result = {}
-        for i, prefix in enumerate(['', 'call2.', 'call3.']):
-            ts = int(scheduler.timesteps[i])
+        predictions = []
+        for i, ts in enumerate(scheduler.timesteps.tolist()):
+            prefix = f'call{i+1}.' if i else ''
             batch = scheduler.scale_model_input(sample.expand(2, -1, -1, -1).contiguous(), ts)
             pred = first if i == 0 and first is not None else unet(batch, ts, encoder_hidden_states=embeddings).sample
             u, c = pred.chunk(2)
             guided = u + guidance * (c - u)
             next_latent = scheduler.step(guided, ts, sample).prev_sample
-            assert (scheduler.counter, len(scheduler.ets)) == (i + 1, [1, 1, 2][i])
-            base, eps = sample, guided.double()
-            if i == 0:
-                first_eps = eps
-            elif i == 1:
-                base, eps = initial, (eps + first_eps) / 2
-            else:
-                eps = (3 * eps - first_eps) / 2
-            a, b = [float(scheduler.alphas_cumprod[j]) for j in ((801, 601) if i < 2 else (601, 401))]
+            assert (scheduler.counter, len(scheduler.ets)) == (i + 1, [1, 1, 2, 3, 4, 4][i])
+            predictions.append(guided.double())
+            terms = [[(0, 1)], [(1, 1/2), (0, 1/2)], [(2, 3/2), (0, -1/2)],
+                     [(3, 23/12), (2, -16/12), (0, 5/12)], [(4, 55/24), (3, -59/24), (2, 37/24), (0, -9/24)],
+                     [(5, 55/24), (4, -59/24), (3, 37/24), (2, -9/24)]]
+            eps = sum(predictions[j] * w for j, w in terms[i])
+            base = initial if i == 1 else sample
+            start = 801 if i < 2 else ts
+            a, b = [float(scheduler.alphas_cumprod[j]) for j in (start, max(start - 200, 0))]
+            assert not scheduler.config.set_alpha_to_one
             clean = (base.double() - (1 - a) ** .5 * eps) / a ** .5
             reconstructed = b ** .5 * clean + (1 - b) ** .5 * eps
             torch.testing.assert_close(next_latent.double(), reconstructed, atol=5e-7, rtol=5e-7)
@@ -174,10 +176,10 @@ def generate(checkpoint, output, export_weights):
         'batch_order': ['unconditional', 'conditional'], 'guidance_scale': guidance,
         'attention_probe': {'module': ATTENTION, 'heads': heads, 'head_width': width,
                             'query_length': q_len, 'text_length': k_len},
-        'scheduler': {'class': 'PNDMScheduler', 'mode': 'first three PLMS calls with fresh state',
+        'scheduler': {'class': 'PNDMScheduler', 'mode': 'complete PLMS trajectory with fresh state',
                       'num_inference_steps': 5, 'timesteps': scheduler.timesteps.tolist(),
                       'counter_before': 0, 'counter_after': scheduler.counter, 'prediction_type': 'epsilon',
-                      'alphas_cumprod': {j: float(scheduler.alphas_cumprod[j]) for j in (801, 601, 401)}},
+                      'alphas_cumprod': {j: float(scheduler.alphas_cumprod[j]) for j in (801, 601, 401, 201, 1, 0)}},
         'validation': {
             'strict_loaded_fp32_tensors': len(state),
             'cfg_branch_max_abs_difference': float((prediction[1] - prediction[0]).abs().max()),

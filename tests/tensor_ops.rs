@@ -1081,8 +1081,18 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
             [bias.bind(&z), a.bind(&x)],
             [shifted.bind(&mut raw)],
         )?;
+        shift.run(
+            &mut ws,
+            [bias.bind(&raw), a.bind(&x)],
+            [shifted.bind(&mut negated)],
+        )?;
+        shift.run(
+            &mut ws,
+            [bias.bind(&negated), a.bind(&x)],
+            [shifted.bind(&mut raw)],
+        )?;
         for (i, &v) in raw.read()?.iter().enumerate() {
-            assert_eq!(v, (i / n + 1) as f32);
+            assert_eq!(v, (3 * (i / n + 1)) as f32);
         }
         plan.run(
             &mut ws,
