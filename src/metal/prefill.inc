@@ -155,8 +155,11 @@ static NSDictionary *prefillMacros(NSDictionary *macros) {
     return with;
 }
 
+static id<MTLComputePipelineState> flashF32Pipeline();
+
 extern "C" void *tensil_metal_prefill_pipeline() {
     @autoreleasepool {
+        flashF32Pipeline();
         static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
             if (!hasFamily(device, MTLGPUFamilyApple7)) return nil;

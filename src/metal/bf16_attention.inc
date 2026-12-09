@@ -25,10 +25,23 @@ struct FlashShape { uint queries, keys, qHeads, kvHeads, qStride, kvStride; floa
 
 constant constexpr uint BQ = 32, BK = 16, D = 128, LD = D + 4;
 
+// TENSIL_FLASH_F32 builds flash_f32 instead of the BF16 kernels: flash without the BF16 rounding,
+// which, like prefill8, gives NaN in every column whose V holds a non-finite value at a key past a
+// row's last visible one. Inside the tiles a zero weight times it does that, and bad covers the keys
+// past the last tile. It divides by the softmax sum only at the end, so finite inputs whose unnormalised
+// sum overflows, or a first tile whose scores are all -inf, can give Inf or NaN where prefill8 does not.
+#ifdef TENSIL_FLASH_F32
+#define ROUND(x) (x)
+#define BAD_PARAM , threadgroup bool *bad
+#else
+#define ROUND(x) bf16_round(x)
+#define BAD_PARAM
+#endif
+
 // Y is float, or ushort for a BF16 output.
 template <typename Y>
 void flash(device const float *q, device const float *k, device const float *v, device Y *y, constant FlashShape &s,
-           uint2 g, uint tid, ushort sg, ushort lane, threadgroup float *mem) {
+           uint2 g, uint tid, ushort sg, ushort lane, threadgroup float *mem BAD_PARAM) {
     threadgroup float *ks = mem, *vs = mem + BK*LD;
     const uint head = g.x, kh = head / (s.qHeads / s.kvHeads), q0 = g.y*BQ;
     const uint offset = s.keys - s.queries;
@@ -37,8 +50,15 @@ void flash(device const float *q, device const float *k, device const float *v, 
         uint r = t/(D/4), c = (t%(D/4))*4;
         float4 x = q0+r < s.queries ? *reinterpret_cast<device const float4 *>(q + (q0+r)*s.qStride + c) : float4(0.f);
         #pragma clang loop unroll(full)
-        for (uint j = 0; j < 4; ++j) mem[r*LD+c+j] = bf16_round(x[j]);
+        for (uint j = 0; j < 4; ++j) mem[r*LD+c+j] = ROUND(x[j]);
     }
+#ifdef TENSIL_FLASH_F32
+    {
+        bool finite = true;
+        for (uint t = min(s.keys, s.keys - s.queries + q0 + BQ); t < s.keys; ++t) finite &= isfinite(v[t*s.kvStride + tid]);
+        bad[tid] = !finite;
+    }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 qf[D/8];
     #pragma clang loop unroll(full)
@@ -63,7 +83,7 @@ void flash(device const float *q, device const float *k, device const float *v, 
             float4 a = live ? *reinterpret_cast<device const float4 *>(k + (kb+r)*s.kvStride + c) : float4(0.f);
             float4 b = live ? *reinterpret_cast<device const float4 *>(v + (kb+r)*s.kvStride + c) : float4(0.f);
             #pragma clang loop unroll(full)
-            for (uint j = 0; j < 4; ++j) { ks[r*LD+c+j] = bf16_round(a[j]); vs[r*LD+c+j] = bf16_round(b[j]); }
+            for (uint j = 0; j < 4; ++j) { ks[r*LD+c+j] = ROUND(a[j]); vs[r*LD+c+j] = ROUND(b[j]); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 sc[4];
@@ -120,7 +140,13 @@ void flash(device const float *q, device const float *k, device const float *v, 
     if (row >= s.queries) return;
     device Y *out = y + row*s.qStride + fn;
     #pragma clang loop unroll(full)
+#ifdef TENSIL_FLASH_F32
+    for (uint j = 0; j < D/8; ++j)
+        put(out + 8*j, select(float2(o[j].thread_elements()[0], o[j].thread_elements()[1]) / l, float2(NAN),
+                              bool2(bad[8*j+fn], bad[8*j+fn+1])));
+#else
     for (uint j = 0; j < D/8; ++j) put(out + 8*j, float2(o[j].thread_elements()[0], o[j].thread_elements()[1]) / l);
+#endif
 }
 
 #define FLASH_ARGS(Y) device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
@@ -128,6 +154,13 @@ void flash(device const float *q, device const float *k, device const float *v, 
     uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
 // mem holds Q while it stages, then K in its first half and V in its second.
+#ifdef TENSIL_FLASH_F32
+kernel void flash_f32(FLASH_ARGS(float)) {
+    threadgroup float mem[BQ*LD];
+    threadgroup bool bad[D];
+    flash(q, k, v, y, s, g, tid, sg, lane, mem, bad);
+}
+#else
 kernel void flash_bf16(FLASH_ARGS(float)) {
     threadgroup float mem[BQ*LD];
     flash(q, k, v, y, s, g, tid, sg, lane, mem);
@@ -136,6 +169,7 @@ kernel void flash_bf16_out(FLASH_ARGS(ushort)) {
     threadgroup float mem[BQ*LD];
     flash(q, k, v, y, s, g, tid, sg, lane, mem);
 }
+#endif
 
 // One simdgroup per row: x * gain / sqrt(mean(x^2) + eps), accumulated in FP32 as MLX does.
 template <typename Y>
@@ -348,6 +382,59 @@ static bool encodeBf16Attention(id<MTLComputeCommandEncoder> enc, const Bf16Stag
     return true;
 }
 
+// TENSIL_PREFILL_ATTN=flash runs FP32 prefill attention of 32 or more rows as flash_f32 on any Apple7
+// GPU; its online softmax changes the summation order. With the pipeline unavailable the stages run as
+// before and only flash_f32_dispatches shows it. Any other value makes every run fail.
+static bool prefillAttnInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_PREFILL_ATTN");
+        if (!mode || !strcmp(mode, "flash")) return false;
+        NSLog(@"invalid TENSIL_PREFILL_ATTN=%s: expected flash", mode);
+        return true;
+    }();
+    return invalid;
+}
+
+static std::atomic_uint flashF32Runs;
+
+// Built with the prefill pipeline at prepare, so no run compiles it.
+static id<MTLComputePipelineState> flashF32Pipeline() {
+    static const id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
+        auto device = sharedDevice();
+        if (!std::getenv("TENSIL_PREFILL_ATTN") || prefillAttnInvalid() || !hasFamily(device, MTLGPUFamilyApple7)) return nil;
+        auto options = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+        else options.fastMathEnabled = NO;
+        options.preprocessorMacros = @{@"TENSIL_FLASH_F32": @1};
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:bf16AttentionShader options:options error:&error];
+        auto fn = [lib newFunctionWithName:@"flash_f32"];
+        auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
+            NSLog(@"flash_f32 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+            return nil;
+        }
+        count(1);
+        return pso;
+    }();
+    return pipeline;
+}
+
+static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, const Prefill &p, uint32_t queries, uint32_t keys,
+                           const Slots &slots, uint32_t out) {
+    const auto pipeline = flashF32Pipeline();
+    if (!pipeline || queries < 32 || keys < queries) return false;
+    const uint32_t heads = p.heads*p.groups;
+    const FlashShape s{queries, keys, heads, p.heads, heads*128, p.heads*128, p.scale};
+    id<MTLBuffer> buffers[] = {slots[p.q], slots[p.k], slots[p.v], slots[out]};
+    const size_t counts[] = {size_t(queries)*s.qStride, size_t(keys)*s.kvStride, size_t(keys)*s.kvStride, size_t(queries)*s.qStride};
+    for (unsigned i = 0; i < 4; ++i)
+        if (buffers[i].length/sizeof(float) < counts[i]) return false;
+    dispatchBf16Attention(enc, pipeline, buffers[0], buffers[1], buffers[2], buffers[3], s);
+    ++flashF32Runs;
+    return true;
+}
+
 // JSON receipt of the BF16 route since the last reset; returns its length, writing at most cap bytes.
 extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
     @autoreleasepool {
@@ -422,6 +509,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"gemm_shapes_overflow": @(reset ? gemmOverflow.exchange(false) : gemmOverflow.load()),
             @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
+            @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),
             @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
             @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),
             @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
