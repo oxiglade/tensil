@@ -151,7 +151,7 @@ The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the bias
 | --- | --- | --- | --- |
 | `indexed_project`: select one `IndexedLinear` entry per token and route | All `Linear` weight formats | Homogeneous FP32 or MXFP4 bank | Homogeneous FP32 or MXFP4 bank |
 | `ids.embedding(&table)`: decode one FP32 row per `u32` ID | All `Linear` formats | All formats, subject to scale limits below | All formats, subject to scale limits below |
-| Grouped FP32 convolution (NCHW/OIHW) | `Tensor::conv2d` or eager views | `Tensor::conv2d` | `Tensor::conv2d` |
+| Grouped FP32 convolution (NCHW/OIHW, or NCL/OIK with `conv1d`) | `Tensor::conv2d` or eager views | `Tensor::conv2d` | `Tensor::conv2d` |
 | Affine GroupNorm | FP32 views or reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops | Reshape, LayerNorm and affine ops |
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation | `Tensor::concat` or eager views | `Tensor::concat` | `Tensor::concat` |

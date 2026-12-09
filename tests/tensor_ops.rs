@@ -1181,6 +1181,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d(device)?;
     shaped_pad(device)?;
     shaped_conv2d_sides(device)?;
+    shaped_conv1d(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_scatter(device)?;
@@ -1822,6 +1823,49 @@ fn shaped_pad(device: tensil::Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_conv1d(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv1d, Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=2)?, 2, 5))?;
+    let weights = Input::new([4, 1, 3])?;
+    let mut outs = Outputs::new();
+    let y = outs.request(&Tensor::input(&slot).conv1d(
+        &Tensor::input(&weights),
+        Conv1d {
+            stride: 1,
+            padding: [1, 2],
+            dilation: 2,
+            groups: 2,
+        },
+    )?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut filter) = (slot.reserve(device)?, weights.reserve(device)?);
+    let mut dst = y.reserve(device)?;
+    let sample = |b: usize, c: usize, i: usize| match i {
+        0..5 => ((b * 2 + c) * 5 + i) as i32 % 7 - 3,
+        _ => 0,
+    };
+    let tap = |o: usize, k: usize| (o * 3 + k) as i32 % 5 - 2;
+    filter.fill([4, 1, 3], |i| tap(i / 3, i % 3) as f32)?;
+    for n in [2, 1] {
+        src.fill([n, 2, 5], |i| sample(i / 10, i / 5 % 2, i % 5) as f32)?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src), weights.bind(&filter)],
+            [y.bind(&mut dst)],
+        )?;
+        assert_eq!(dst.shape(), Some([n, 4, 4]));
+        for (i, &v) in dst.read()?.iter().enumerate() {
+            let (b, o) = (i / 16, i / 4 % 4);
+            let want: i32 = (0..3)
+                .map(|k| sample(b, o / 2, (i % 4 + k * 2).wrapping_sub(1)) * tap(o, k))
+                .sum();
+            assert_eq!(v, want as f32);
+        }
+    }
     Ok(())
 }
 

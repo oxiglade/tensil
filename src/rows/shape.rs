@@ -1470,6 +1470,25 @@ impl Tensor<4> {
     }
 }
 
+impl Tensor<3> {
+    /// Cross-correlate NCL input with OIK filters: [`Self::conv2d`] with a height of one.
+    pub fn conv1d(&self, weight: &Self, params: crate::Conv1d) -> Result<Self> {
+        let [n, c, l] = self.dims;
+        let [o, i, k] = weight.dims;
+        let y = self.reshape([n, c, 1.into(), l])?.conv2d(
+            &weight.reshape([o, i, 1.into(), k])?,
+            crate::Conv2d {
+                stride: [1, params.stride],
+                padding: [[0; 2], params.padding],
+                dilation: [1, params.dilation],
+                groups: params.groups,
+            },
+        )?;
+        let [n, o, _, l] = y.dims;
+        y.reshape([n, o, l])
+    }
+}
+
 impl<const R: usize, const S: usize> Add<&Tensor<S>> for &Tensor<R> {
     type Output = Result<Tensor<R>>;
     fn add(self, rhs: &Tensor<S>) -> Self::Output {
