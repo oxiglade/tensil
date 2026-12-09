@@ -7,7 +7,7 @@ static POINT_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
 // The generated kernel bakes its block size into its index.
 #[cfg(tensil_cubecl)]
-const _: () = assert!(crate::broadcast_add::THREADS == 128);
+const _: () = assert!(crate::broadcast_binary::THREADS == 128);
 
 pub(crate) struct PointPlan {
     kernel: Arc<BatchKernel>,

@@ -81,7 +81,7 @@ fn lowers_to_the_checked_in_source() -> Result<()> {
         (2880, include_str!("../../tests/generated/mx-90-2880.cu")),
         (5760, include_str!("../../tests/generated/mx-90-5760.cu")),
     ] {
-        crate::broadcast_add::assert_source(&source(90, outputs)?, text);
+        crate::broadcast_binary::assert_source(&source(90, outputs)?, text);
     }
     Ok(())
 }

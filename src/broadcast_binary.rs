@@ -5,6 +5,38 @@ use std::ffi::CString;
 
 pub(crate) const THREADS: u32 = 128;
 
+// Orders FP32 by its bits, as the hand kernels do: Metal compares may flush a subnormal to zero.
+#[cube(no_debug_symbols)]
+fn order_key(x: f32) -> i32 {
+    let bits = u32::reinterpret(x);
+    let magnitude = i32::cast_from(bits & 0x7fffffff);
+    select(bits >> 31 != 0, -magnitude, magnitude)
+}
+
+#[cube(no_debug_symbols)]
+fn is_nan(x: f32) -> bool {
+    (u32::reinterpret(x) & 0x7fffffff) > 0x7f800000
+}
+
+// Propagates a NaN in `a`; otherwise a NaN in `b` or a tie, ±0 included, picks `b`.
+#[cube(no_debug_symbols)]
+fn extreme(a: f32, b: f32, #[comptime] max: bool) -> f32 {
+    let (ka, kb) = (order_key(a), order_key(b));
+    let wins = if comptime![max] { ka > kb } else { ka < kb };
+    select(is_nan(a) | (!is_nan(b) & wins), a, b)
+}
+
+#[cube(no_debug_symbols)]
+fn binary(a: f32, b: f32, #[comptime] op: u32) -> f32 {
+    match comptime![op] {
+        64 => a + b,
+        65 => a - b,
+        67 => a / b,
+        71 => extreme(a, b, true),
+        _ => extreme(a, b, false),
+    }
+}
+
 #[cube(no_debug_symbols)]
 fn broadcast_add(
     a: &[f32],
@@ -14,11 +46,12 @@ fn broadcast_add(
     #[comptime] width: u32,
     #[comptime] br: u32,
     #[comptime] bc: u32,
+    #[comptime] op: u32,
 ) {
     let i = ABSOLUTE_POS_X;
     if i < count {
         let bi = i / width * br + i % width * bc;
-        out[i as usize] = a[i as usize] + b[bi as usize];
+        out[i as usize] = binary(a[i as usize], b[bi as usize], op);
     }
 }
 
@@ -63,7 +96,9 @@ pub(crate) fn source(spec: PointSpec, target: Target) -> Result<CString> {
         #[cfg(any(tensil_metal, test))]
         Target::Metal => u32::MAX.into_expand(scope),
     };
-    broadcast_add::expand(scope, &a, &b, &mut out, count, spec.width, spec.br, spec.bc);
+    broadcast_add::expand(
+        scope, &a, &b, &mut out, count, spec.width, spec.br, spec.bc, spec.op,
+    );
     let def = builder.build();
     let options = Default::default();
     let kernel = match target {
@@ -95,7 +130,7 @@ pub(crate) fn assert_source(got: &std::ffi::CStr, want: &str) {
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let check = |width, br, bc, cuda: &str, metal: &str| {
         let spec = PointSpec {
-            op: 0,
+            op: 64,
             width,
             queries: 0,
             b: 0,

@@ -690,11 +690,11 @@ impl PreparedRows {
                                 Stage::Point(p) => {
                                     #[cfg(tensil_cubecl)]
                                     let source = extent
-                                        .specializes_add(p)
+                                        .specializes_binary(p)
                                         .then(|| {
-                                            crate::broadcast_add::source(
+                                            crate::broadcast_binary::source(
                                                 p.spec(),
-                                                crate::broadcast_add::Target::Metal,
+                                                crate::broadcast_binary::Target::Metal,
                                             )
                                         })
                                         .transpose()?;
@@ -833,11 +833,11 @@ impl PreparedRows {
                                 Stage::Point(p) => {
                                     #[cfg(tensil_cubecl)]
                                     let source = extent
-                                        .specializes_add(p)
+                                        .specializes_binary(p)
                                         .then(|| {
-                                            crate::broadcast_add::source(
+                                            crate::broadcast_binary::source(
                                                 p.spec(),
-                                                crate::broadcast_add::Target::Cuda,
+                                                crate::broadcast_binary::Target::Cuda,
                                             )
                                         })
                                         .transpose()?;
@@ -1005,6 +1005,71 @@ fn prepared_broadcast_add_matches_generic() -> Result<()> {
                 #[cfg(tensil_metal)]
                 Memory::Metal(buffer) => assert_eq!(&buffer.as_slice()[..expected.len()], expected),
                 _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
+
+// Every pair of these values meets in some row and column: 13 is prime to 17 and 5.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+#[cfg_attr(tensil_cuda, ignore = "requires CUDA and a Pascal-capable NVRTC")]
+fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    #[cfg(tensil_cuda)]
+    let device = Device::Cuda;
+    #[cfg(tensil_metal)]
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let values = [
+        f32::NAN,
+        0.,
+        -0.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e-40,
+        -3e-41,
+        f32::MIN_POSITIVE,
+        1.5,
+        -2.25,
+        3e38,
+        -7e-3,
+        1.,
+    ];
+    let rows = Dim::dynamic(1..=26)?;
+    for name in ["sub", "div", "maximum", "minimum"] {
+        let mut bits = Vec::new();
+        for (width, generated) in [(Dim::dynamic(1..=17)?, false), (17.into(), true)] {
+            let x = Input::new((rows, width))?;
+            let b = Input::new([width])?;
+            let mut outputs = Outputs::new();
+            let (x_t, b_t) = (Tensor::input(&x), Tensor::input(&b));
+            let y = outputs.request(&match name {
+                "sub" => x_t.sub(&b_t),
+                "div" => x_t.div(&b_t),
+                "maximum" => x_t.maximum(&b_t),
+                _ => x_t.minimum(&b_t),
+            }?);
+            let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+            let route = match &plan.backend {
+                #[cfg(tensil_cuda)]
+                Batch::Cuda(batch) => batch.single_point_generated(),
+                #[cfg(tensil_metal)]
+                Batch::Metal(batch) => batch.single_point_generated(),
+                _ => unreachable!(),
+            };
+            assert_eq!(route, Some(generated), "{name}");
+            let (mut a, mut rhs, mut out) =
+                (x.reserve(device)?, b.reserve(device)?, y.reserve(device)?);
+            a.fill([26, 17], |i| values[i % 13])?;
+            rhs.fill([17], |col| values[col * 5 % 13])?;
+            plan.run(&mut ws, [b.bind(&rhs), x.bind(&a)], [y.bind(&mut out)])?;
+            let got: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+            if generated {
+                assert_eq!(got, bits, "{name}");
+            } else {
+                bits = got;
             }
         }
     }
