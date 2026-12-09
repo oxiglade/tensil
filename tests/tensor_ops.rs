@@ -2216,7 +2216,7 @@ fn shaped_pointwise(device: tensil::Device) -> Result<(), Error> {
 }
 
 fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Comparison, Dim, Input, Outputs, Tensor};
+    use tensil::{Comparison, Dim, Input, Logical, Outputs, Tensor};
     let n = Dim::dynamic(1..=6)?;
     let (slot, marks) = (Input::new((n, 2))?, Input::<2, u8>::new((n, 1))?);
     let (pairs, marked) = (Tensor::input(&slot), Tensor::input(&marks));
@@ -2248,6 +2248,24 @@ fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
             ..
         })
     ));
+    let differ = x.compare(Comparison::NotEqual, &y)?;
+    type Joined = fn(bool, bool) -> bool;
+    let logic: [(Tensor<2, u8>, Joined); 4] = [
+        (marked.logical(Logical::And, &differ)?, |m, d| m && d),
+        (marked.logical(Logical::Or, &differ)?, |m, d| m || d),
+        (marked.logical(Logical::Xor, &differ)?, |m, d| m != d),
+        (marked.logical_not(), |m, _| !m),
+    ];
+    let low = pairs.compare(Comparison::Less, &Tensor::constant([2], &[2.; 2])?)?;
+    assert!(matches!(
+        low.logical(Logical::And, &Tensor::constant([3], &[1; 3])?),
+        Err(Error::Shape {
+            op: "logical",
+            axis: 1,
+            ..
+        })
+    ));
+    let second = low.logical(Logical::And, &Tensor::constant([2], &[0, 7])?)?;
     let floor = Tensor::constant([], &[f32::NEG_INFINITY])?;
     let (xi, yi) = (x.cast::<u32>(), y.cast::<u32>());
     type Chosen = fn(f32, f32) -> f32;
@@ -2271,6 +2289,8 @@ fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
     let ints = outputs.request(&less.select(&xi, &yi)?);
     let picked = outputs.request(&marked.select(&x, &y)?);
     let narrowed = outputs.request(&xi.cast::<u8>());
+    let logic = logic.map(|(t, f)| (outputs.request(&t), f));
+    let kept = outputs.request(&second);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut input = slot.reserve(device)?;
@@ -2285,6 +2305,11 @@ fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
     let mut whole = ints.reserve(device)?;
     let (mut flags, mut chosen) = (marks.reserve(device)?, picked.reserve(device)?);
     let mut wrapped = narrowed.reserve(device)?;
+    let mut joined = logic
+        .iter()
+        .map(|(o, _)| o.reserve(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut columns = kept.reserve(device)?;
     let nan = f32::NAN;
     let table = [
         [1f32, 2.],
@@ -2301,11 +2326,12 @@ fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
         flags.fill([rows, 1], |i| bytes_in[i])?;
         let m = masks.iter().zip(&mut bytes).map(|((o, _), b)| o.bind(b));
         let r = floats.iter().zip(&mut reals).map(|((o, _), b)| o.bind(b));
-        let bound: [_; 14] = {
+        let bound: [_; 19] = {
             let mut bound = m
                 .chain(r)
                 .chain([ints.bind(&mut whole), picked.bind(&mut chosen)])
-                .chain([narrowed.bind(&mut wrapped)]);
+                .chain([narrowed.bind(&mut wrapped), kept.bind(&mut columns)])
+                .chain(logic.iter().zip(&mut joined).map(|((o, _), b)| o.bind(b)));
             std::array::from_fn(|_| bound.next().unwrap())
         };
         plan.run(&mut ws, [slot.bind(&input), marks.bind(&flags)], bound)?;
@@ -2334,6 +2360,16 @@ fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
         }
         for (&got, [x, _]) in wrapped.read()?.iter().zip(table) {
             assert_eq!(got, x as u32 as u8);
+        }
+        for ((_, f), out) in logic.iter().zip(&mut joined) {
+            assert_eq!(out.shape(), shape);
+            for ((&got, [x, y]), byte) in out.read()?.iter().zip(table).zip(bytes_in) {
+                assert_eq!(got, u8::from(f(byte != 0, x != y)));
+            }
+        }
+        assert_eq!(columns.shape(), Some([rows, 2]));
+        for (i, (&got, &v)) in columns.read()?.iter().zip(table.as_flattened()).enumerate() {
+            assert_eq!(got, u8::from(i % 2 == 1 && v < 2.));
         }
     }
     assert_eq!(ALLOCS.get(), before);

@@ -567,6 +567,17 @@ impl<const R: usize, T: Element> Tensor<R, T> {
 }
 
 impl<const R: usize> Tensor<R, u8> {
+    /// Combine with `rhs` after broadcasting it to the rank of `self`. Any nonzero byte counts as
+    /// true and the result is 1 or 0.
+    pub fn logical<const S: usize>(&self, op: Logical, rhs: &Tensor<S, u8>) -> Result<Self> {
+        self.zip(Op::Logical(op), "logical", rhs)
+    }
+
+    /// 1 where the byte is zero and 0 elsewhere.
+    pub fn logical_not(&self) -> Self {
+        self.point(Op::Not)
+    }
+
     /// Take `yes` where the mask byte is nonzero and `no` where it is zero, keeping the chosen
     /// element's bits. Both broadcast to the mask's shape.
     pub fn select<U: Element, const A: usize, const B: usize>(
@@ -604,7 +615,7 @@ impl<const R: usize> Tensor<R, u8> {
     }
 }
 
-impl<const R: usize> Tensor<R> {
+impl<const R: usize, T: Element> Tensor<R, T> {
     fn point(&self, op: Op) -> Self {
         self.stage(
             Stage::Point(Point {
@@ -617,7 +628,9 @@ impl<const R: usize> Tensor<R> {
             Geometry::flat(&self.dims),
         )
     }
+}
 
+impl<const R: usize> Tensor<R> {
     /// Apply one elementwise function. Results that are not exact in FP32 depend on the backend.
     pub fn unary(&self, op: Unary) -> Self {
         self.point(Op::Unary(op))
@@ -795,12 +808,14 @@ impl<const R: usize> Tensor<R> {
     ) -> Result<Tensor<R, u8>> {
         self.zip(Op::Compare(op), "compare", rhs)
     }
+}
 
+impl<const R: usize, T: Element> Tensor<R, T> {
     fn zip<U: Element, const S: usize>(
         &self,
         op: Op,
         name: &'static str,
-        rhs: &Tensor<S>,
+        rhs: &Tensor<S, T>,
     ) -> Result<Tensor<R, U>> {
         let leading = R.checked_sub(S).ok_or(Error::Invalid(
             "broadcast the left operand to the result rank",
@@ -868,7 +883,9 @@ impl<const R: usize> Tensor<R> {
             dims,
         ))
     }
+}
 
+impl<const R: usize> Tensor<R> {
     fn scalar(&self, op: Binary, rhs: f32) -> Self {
         let stage = Stage::Point(Point {
             op: Op::Binary(op),
