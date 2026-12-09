@@ -1094,9 +1094,13 @@ fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
         3e38,
         -7e-3,
         f32::from_bits(0xffc00001),
+        // A subnormal times a normal whose product rounds from exactly halfway, with bits lost.
+        f32::from_bits(0x001e75a0),
+        f32::from_bits(0x4024c066),
+        f32::from_bits(0x004a595d),
     ];
     let rows = Dim::dynamic(1..=26)?;
-    for name in ["sub", "div", "maximum", "minimum"] {
+    for name in ["sub", "multiply", "div", "maximum", "minimum"] {
         let mut bits = Vec::new();
         for (width, generated) in [(Dim::dynamic(1..=17)?, false), (17.into(), true)] {
             let x = Input::new((rows, width))?;
@@ -1105,6 +1109,7 @@ fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
             let (x_t, b_t) = (Tensor::input(&x), Tensor::input(&b));
             let y = outputs.request(&match name {
                 "sub" => x_t.sub(&b_t),
+                "multiply" => x_t.mul(&b_t),
                 "div" => x_t.div(&b_t),
                 "maximum" => x_t.maximum(&b_t),
                 _ => x_t.minimum(&b_t),
@@ -1120,8 +1125,8 @@ fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
             assert_eq!(route, Some(generated), "{name}");
             let (mut a, mut rhs, mut out) =
                 (x.reserve(device)?, b.reserve(device)?, y.reserve(device)?);
-            a.fill([26, 17], |i| values[i % 13])?;
-            rhs.fill([17], |col| values[col * 5 % 13])?;
+            a.fill([26, 17], |i| values[i % 16])?;
+            rhs.fill([17], |col| values[col * 5 % 16])?;
             plan.run(&mut ws, [b.bind(&rhs), x.bind(&a)], [y.bind(&mut out)])?;
             let got: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
             if generated {
