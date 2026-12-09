@@ -1483,6 +1483,53 @@ fn shaped_scatter(device: tensil::Device) -> Result<(), Error> {
     )?;
     assert_eq!(out.shape(), Some([1, 3, 2]));
     assert_eq!(out.read()?, &[1., -1., -2., 4., 5., -3.]);
+
+    assert!(x.slice_update(0, Scatter::Add, 0, 1, &x).is_err());
+    assert!(x.slice_update(1, Scatter::Add, 2, -2, &x).is_err());
+    assert!(x.slice_update(2, Scatter::Add, 0, 1, &v).is_err());
+    for (axis, op, expected) in [
+        (
+            1,
+            Scatter::Add,
+            [-1., 10., 3., 4., 5.5, 5., 13., 8.25, 9., 10., 15., 15.],
+        ),
+        (
+            1,
+            Scatter::Replace,
+            [-2., 8., 3., 4., 0.5, -1., 6., 0.25, 9., 10., 4., 3.],
+        ),
+    ] {
+        let mut outputs = Outputs::new();
+        let updated = outputs.request(&x.slice_update(axis, op, 2, -2, &v)?);
+        let plan = outputs.prepare(&mut ws)?;
+        let mut out = updated.reserve(device)?;
+        let before = ALLOCS.get();
+        for n in [2, 1] {
+            s.fill([n, 3, 2], |j| 1. + j as f32)?;
+            u.fill([n, 2, 2], |j| [0.5, -1., -2., 8., 4., 3., 6., 0.25][j])?;
+            plan.run(
+                &mut ws,
+                [source.bind(&s), updates.bind(&u)],
+                [updated.bind(&mut out)],
+            )?;
+            assert_eq!(out.shape(), Some([n, 3, 2]));
+            assert_eq!(out.read()?, &expected[..6 * n]);
+        }
+        assert_eq!(ALLOCS.get(), before);
+    }
+    let mut outputs = Outputs::new();
+    let updated =
+        outputs.request(&x.slice_update(2, Scatter::Product, 1, 1, &Tensor::input(&values))?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut out = updated.reserve(device)?;
+    s.fill([1, 3, 2], |j| 1. + j as f32)?;
+    plan.run(
+        &mut ws,
+        [source.bind(&s), values.bind(&w)],
+        [updated.bind(&mut out)],
+    )?;
+    assert_eq!(out.shape(), Some([1, 3, 2]));
+    assert_eq!(out.read()?, &[1., -2., 3., -8., 5., -18.]);
     Ok(())
 }
 

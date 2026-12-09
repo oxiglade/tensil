@@ -1216,6 +1216,61 @@ impl<const R: usize> Tensor<R> {
         .permute(axes)
     }
 
+    /// Apply `updates` at `start + i * step` along `axis`, keeping every other element.
+    /// Both selected extents must be fixed; all other dimensions must match without
+    /// broadcasting. Checks the slice at setup.
+    pub fn slice_update(
+        &self,
+        axis: usize,
+        op: Scatter,
+        start: usize,
+        step: isize,
+        updates: &Self,
+    ) -> Result<Self> {
+        let axes = Self::axis_last(axis)?;
+        let (width, count) = (self.dims[axis], updates.dims[axis]);
+        if width.is_dynamic() || count.is_dynamic() {
+            return Err(Error::Invalid("slice_update needs fixed selected extents"));
+        }
+        for (i, (&left, &right)) in self.dims.iter().zip(&updates.dims).enumerate() {
+            if i != axis && left != right {
+                return Err(Error::Shape {
+                    op: "slice_update",
+                    axis: i,
+                    left,
+                    right,
+                });
+            }
+        }
+        Layout::contiguous([width.max()])?.slice(0, start, count.max(), step)?;
+        let src = self.permute(axes)?;
+        let updates = updates.permute(axes)?;
+        let mut inputs = src.value.inputs;
+        updates.value.merge_inputs(&mut inputs)?;
+        let spec = IndexSpec {
+            op: op as u32 + 8,
+            width: width.max() as u32,
+            count: count.max() as u32,
+            b: u32::MAX,
+            c: u32::MAX,
+            br: 0,
+            cr: count.max() as u32,
+            size: 4,
+            start: start as u32,
+            step: step as u32,
+        };
+        Self::from_value(
+            Value::shaped(
+                Stage::Index(spec),
+                [Some(src.value.node), None, Some(updates.value.node)],
+                inputs,
+                Geometry::lanes(&src.dims, width),
+            ),
+            src.dims,
+        )
+        .permute(axes)
+    }
+
     /// Maximum along `axis`, keeping that axis at extent one. Propagates NaNs.
     /// The sign of a zero result is unspecified.
     pub fn max(&self, axis: usize) -> Result<Self> {
