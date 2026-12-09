@@ -1291,6 +1291,7 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
     let x = Tensor::input(&scores);
     let ids = x.topk_indices(1, 2)?;
     assert!(x.argsort(0, false).is_err());
+    assert!(x.sort(0, false).is_err());
     let asc = x.argsort(1, false)?;
     let mut outputs = Outputs::new();
     let routes = outputs.request(&ids);
@@ -1298,12 +1299,13 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
     let ascending = outputs.request(&asc);
     let descending = outputs.request(&x.argsort(1, true)?);
     let sorted = outputs.request(&x.take_along(1, &asc)?);
+    let falling = outputs.request(&x.sort(1, true)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let (mut s, mut l) = (scores.reserve(device)?, labels.reserve(device)?);
     let (mut i, mut y) = (routes.reserve(device)?, selected.reserve(device)?);
     let (mut a, mut d) = (ascending.reserve(device)?, descending.reserve(device)?);
-    let mut v = sorted.reserve(device)?;
+    let (mut v, mut f) = (sorted.reserve(device)?, falling.reserve(device)?);
     let values = [
         f32::NAN,
         -1.,
@@ -1335,6 +1337,7 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
                 ascending.bind(&mut a),
                 descending.bind(&mut d),
                 sorted.bind(&mut v),
+                falling.bind(&mut f),
             ],
         )?;
         assert_eq!(i.shape(), Some([n, 2, 2]));
@@ -1367,6 +1370,30 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
             6.,
         ];
         assert!(v
+            .read()?
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected[..8 * n].iter().map(|x| x.to_bits())));
+        let expected = [
+            5.,
+            7.,
+            5.,
+            4.,
+            2.,
+            1.,
+            f32::NAN,
+            -1.,
+            1.,
+            6.,
+            0.,
+            6.,
+            -0.,
+            6.,
+            -1.,
+            6.,
+        ];
+        assert_eq!(f.shape(), Some([n, 4, 2]));
+        assert!(f
             .read()?
             .iter()
             .map(|x| x.to_bits())
