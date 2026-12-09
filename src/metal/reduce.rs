@@ -27,7 +27,7 @@ fn ilogb(x: f32) -> i32 {
 }
 
 #[cube(no_debug_symbols)]
-fn norm_scale(x: f32, shift: i32) -> f32 {
+pub(super) fn norm_scale(x: f32, shift: i32) -> f32 {
     let small = (u32::reinterpret(x) & 0x7fffffff) < 0x00800000;
     select(small, scale_small(x).ldexp(shift - 24), x.ldexp(shift))
 }
@@ -42,64 +42,122 @@ fn norm_delta(x: f32, anchor: f32, shift: i32) -> f32 {
     )
 }
 
-// Stock `row_dispersion`: variance or standard deviation of the row at `base`, scaled by the largest
-// magnitude, centred on a compensated mean, its squares summed with a compensated sum.
 #[cube(no_debug_symbols)]
-fn dispersion(src: &[f32], base: u64, width: u32, #[comptime] stddev: bool) -> f32 {
+pub(super) fn norm_largest(src: &[f32], base: u64, width: u32) -> u32 {
     let mut largest = 0u32;
     for i in 0..width {
         largest =
             largest.max(u32::reinterpret(src[(base + u64::cast_from(i)) as usize]) & 0x7fffffff);
     }
+    largest
+}
+
+#[cube(no_debug_symbols)]
+pub(super) fn norm_shift(bits: u32) -> i32 {
+    select(
+        bits < 0x00800000,
+        i32::cast_from(bits.leading_zeros()) + 118i32,
+        127i32 - i32::cast_from(bits >> 23),
+    )
+}
+
+// Stock `norm_center`: the anchor, kept only when every scaled value lies within a factor of two of it
+// on its side of zero, and the compensated mean of the deltas from it as `hi` plus `lo`.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+pub(super) struct Center {
+    pub(super) anchor: f32,
+    pub(super) hi: f32,
+    pub(super) lo: f32,
+}
+
+#[cube(no_debug_symbols)]
+pub(super) fn center(src: &[f32], base: u64, width: u32, shift: i32) -> Center {
+    let mut anchor = src[base as usize];
+    let scaled_anchor = norm_scale(anchor, shift);
+    let mut i = 1u32;
+    while i < width {
+        let x = norm_scale(src[(base + u64::cast_from(i)) as usize], shift);
+        if sign(x) != sign(scaled_anchor)
+            || f32::abs(x) * 2.0 < f32::abs(scaled_anchor)
+            || f32::abs(x) > f32::abs(scaled_anchor) * 2.0
+        {
+            anchor = f32::reinterpret(0u32);
+            i = width;
+        } else {
+            i += 1;
+        }
+    }
+    let mut sum = f32::reinterpret(0u32);
+    let mut correction = f32::reinterpret(0u32);
+    for i in 0..width {
+        let x = norm_delta(src[(base + u64::cast_from(i)) as usize], anchor, shift);
+        let next = sum + x;
+        correction += select(
+            f32::abs(sum) >= f32::abs(x),
+            (sum - next) + x,
+            (x - next) + sum,
+        );
+        sum = next;
+    }
+    let count = f32::cast_from(width);
+    let hi = sum / count;
+    Center {
+        anchor,
+        hi,
+        lo: (fma(-hi, count, sum) + correction) / count,
+    }
+}
+
+// Stock `norm_centered` when `centered`, else `norm_scale`.
+#[cube(no_debug_symbols)]
+pub(super) fn norm_value(x: f32, shift: i32, c: Center, #[comptime] centered: bool) -> f32 {
+    if comptime![centered] {
+        (norm_delta(x, c.anchor, shift) - c.hi) - c.lo
+    } else {
+        norm_scale(x, shift)
+    }
+}
+
+// Stock `norm_squares`: the squares summed in order with a compensated sum.
+#[cube(no_debug_symbols)]
+pub(super) fn squares(
+    src: &[f32],
+    base: u64,
+    width: u32,
+    shift: i32,
+    c: Center,
+    #[comptime] centered: bool,
+) -> f32 {
+    let mut squares = f32::reinterpret(0u32);
+    let mut correction = f32::reinterpret(0u32);
+    for i in 0..width {
+        let x = norm_value(
+            src[(base + u64::cast_from(i)) as usize],
+            shift,
+            c.clone(),
+            centered,
+        );
+        let y = x * x - correction;
+        let next = squares + y;
+        correction = (next - squares) - y;
+        squares = next;
+    }
+    squares
+}
+
+// Stock `row_dispersion`: variance or standard deviation of the row at `base`, scaled by the largest
+// magnitude, centred on a compensated mean, its squares summed with a compensated sum.
+#[cube(no_debug_symbols)]
+fn dispersion(src: &[f32], base: u64, width: u32, #[comptime] stddev: bool) -> f32 {
+    let largest = norm_largest(src, base, width);
     let mut result = f32::reinterpret(0x7fc00000u32);
     if largest == 0 {
         result = f32::reinterpret(0u32);
     } else if largest < 0x7f800000 {
-        let shift = select(
-            largest < 0x00800000,
-            i32::cast_from(largest.leading_zeros()) + 118i32,
-            127i32 - i32::cast_from(largest >> 23),
-        );
-        let mut anchor = src[base as usize];
-        let scaled_anchor = norm_scale(anchor, shift);
-        let mut i = 1u32;
-        while i < width {
-            let x = norm_scale(src[(base + u64::cast_from(i)) as usize], shift);
-            if sign(x) != sign(scaled_anchor)
-                || f32::abs(x) * 2.0 < f32::abs(scaled_anchor)
-                || f32::abs(x) > f32::abs(scaled_anchor) * 2.0
-            {
-                anchor = f32::reinterpret(0u32);
-                i = width;
-            } else {
-                i += 1;
-            }
-        }
-        let mut sum = f32::reinterpret(0u32);
-        let mut correction = f32::reinterpret(0u32);
-        for i in 0..width {
-            let x = norm_delta(src[(base + u64::cast_from(i)) as usize], anchor, shift);
-            let next = sum + x;
-            correction += select(
-                f32::abs(sum) >= f32::abs(x),
-                (sum - next) + x,
-                (x - next) + sum,
-            );
-            sum = next;
-        }
-        let count = f32::cast_from(width);
-        let hi = sum / count;
-        let lo = (fma(-hi, count, sum) + correction) / count;
-        let mut squares = f32::reinterpret(0u32);
-        let mut c = f32::reinterpret(0u32);
-        for i in 0..width {
-            let x = (norm_delta(src[(base + u64::cast_from(i)) as usize], anchor, shift) - hi) - lo;
-            let y = x * x - c;
-            let next = squares + y;
-            c = (next - squares) - y;
-            squares = next;
-        }
-        let scaled = squares / count;
+        let shift = norm_shift(largest);
+        let c = center(src, base, width, shift);
+        let scaled = squares(src, base, width, shift, c.clone(), true) / f32::cast_from(width);
         let value = if comptime![stddev] {
             f32::sqrt(scaled)
         } else {

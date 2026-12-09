@@ -16,6 +16,7 @@ mod index;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
+mod normalize;
 mod pending;
 #[cfg(tensil_cubecl)]
 mod qkv;
@@ -1022,6 +1023,9 @@ impl ScanPlan {
             NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
                 .map(Self)
                 .ok_or(Error::Device("could not prepare Metal row normalization"))?;
+        if let Some(pipeline) = generated_row(c"normalize_rows", || normalize::source(kind))? {
+            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_RMS.get();
         #[cfg(all(not(test), tensil_cubecl))]
@@ -2396,6 +2400,47 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
             runs.push(y.read()?.to_vec());
         }
         assert_eq!(runs[0], runs[1], "{name}");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+// Every row normalization against the stock kernel, in groups of 3 and whole rows, with normal, subnormal
+// and huge epsilons. Rows hold zeros, subnormals, infinities, NaN, and values close enough to keep the
+// centring anchor.
+#[test]
+fn generated_normalization_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Norm, RowInput, RowProgram};
+    let device = Device::Metal;
+    #[rustfmt::skip]
+    let rows = [
+        0., -0., 0., 1e-40, -1e-40, 2e-40, 3., 4., 5., 1e30, -2e30, 3e30,
+        1000.1, 1000.2, 1000.3, 1000.4, 999.9, 1000., 1e-45, 0., -1e-45, 7., 7., 7.,
+        f32::INFINITY, 1., 2., f32::NAN, 1., 2., f32::NEG_INFINITY, f32::INFINITY, 0., 1.5, 1.25, 1.75,
+        -3., -3.5, -2.5, 3e-39, 2e-39, 4e-39, 65504., 1., -1., 0.1, 0.2, 0.3,
+        -2., -1.63, -1.26, -0.89, -0.52, -0.15, 0.22, 0.59, 0.96, 1.33, 1.7, 2.07,
+    ];
+    let xs = RowInput::matrix(1..=5, 12)?;
+    let mut x = device.reserve_io(60)?;
+    x.fill(60, |i| rows[i])?;
+    for kind in [Norm::Rms, Norm::Centered, Norm::L2] {
+        for group in [3, 12] {
+            for eps in [1e-5, 1e-41, 1e30] {
+                let mut runs = Vec::new();
+                for stock in [true, false] {
+                    STOCK_COPY.set(stock);
+                    let mut ws = device.workspace()?;
+                    let plan = RowProgram::new(&xs)
+                        .and_then(|p| p.normalize(kind, group, eps)?.prepare(&mut ws, usize::MAX));
+                    STOCK_COPY.set(false);
+                    let plan = plan?;
+                    let mut y = device.reserve_io::<f32>(60)?;
+                    plan.run_bound_into(&mut ws, [xs.bind_arg(&x)], &mut y)?;
+                    runs.push(y.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                }
+                assert_eq!(runs[0], runs[1], "{kind:?} group {group} eps {eps}");
+            }
+        }
     }
     Ok(())
 }
