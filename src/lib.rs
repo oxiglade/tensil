@@ -3,6 +3,8 @@ use std::ops::{RangeInclusive, RangeTo};
 use std::sync::{Arc, Mutex};
 
 mod attention;
+#[cfg(tensil_cubecl)]
+mod broadcast_add;
 mod conv;
 #[cfg(tensil_cuda)]
 mod cuda;

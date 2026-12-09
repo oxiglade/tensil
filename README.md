@@ -1,6 +1,6 @@
 # Tensil
 
-Tensil is an experimental Rust tensor library with no crate dependencies. A `Tensor<R,T>` describes a computed value; `TensorView<'a,R,T>` borrows host storage. Rank is known at compile time. Prepare a plan once, then bind buffers for each run:
+Tensil is an experimental Rust tensor library. Its default build has no crate dependencies. A `Tensor<R,T>` describes a computed value; `TensorView<'a,R,T>` borrows host storage. Rank is known at compile time. Prepare a plan once, then bind buffers for each run:
 
 ```rust
 let tokens = Dim::dynamic(1..=512)?;
@@ -180,7 +180,7 @@ The dense CPU projection computes eight output columns together so the compiler 
 
 ## Prepare a projection
 
-Add `tensil = { path = "../tensil" }` to your crate's dependencies. `cargo run --offline --example residual` in this checkout runs the [3 → 2 FP32 residual](examples/residual.rs) at 7, 8, then 7 rows. On an Apple Silicon Mac, add `--features metal` to run it on Metal too; Metal uses the Xcode command-line tools at build time. On x86-64 Linux with an NVIDIA driver, add `--features cuda` to run it on `Device::Cuda`. No CUDA toolkit is needed.
+Add `tensil = { path = "../tensil" }` to your crate's dependencies. In a fresh checkout, run `cargo fetch --locked` before building offline: Cargo resolves the pinned optional compiler crates even though the default build compiles none of them. `cargo run --locked --offline --example residual` runs the [3 → 2 FP32 residual](examples/residual.rs) at 7, 8, then 7 rows. On an Apple Silicon Mac, add `--features metal` to run it on Metal too; Metal uses the Xcode command-line tools at build time. On x86-64 Linux with an NVIDIA driver, add `--features cuda` to run it on `Device::Cuda`. No CUDA toolkit is needed.
 
 ```rust
 let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
@@ -240,6 +240,10 @@ For prepared rank-two Metal tensors, one live row can join two 1,536 → 8,960 B
 ## CUDA buffers keep a host mirror
 
 The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. `Block::run_into` downloads its active output so `Rows::as_flat()` remains infallible. `ProjectionPlan::run_into` leaves its output on the device until `read()`. Host fills invalidate the device copy.
+
+With the experimental `cubecl` feature added to `metal` or `cuda`, a fixed-width FP32 pointwise add compiles the width and broadcast strides into the kernel during plan preparation. CubeCL's compiler reads its process-wide runtime configuration while lowering the Rust kernel. Tensil still owns the buffers, pipeline or module, and launch; it does not create a CubeCL device client. Runs bind the current buffers and row count. A width that varies between calls uses the generic pointwise kernel.
+
+Without `cubecl`, every add uses the hand-written kernels. On CUDA, preparing a specialized add needs NVRTC with `compute_61` support and its matching `libnvrtc-builtins`. A missing or incompatible compiler fails preparation. NVRTC compile failures print the compiler log to stderr when it fits in 8 KiB. The driver must also be able to load the PTX that compiler emits.
 
 CUDA keeps the packed codes and scales on the device and decodes weights during the dot product. For signed INT4 it loads each byte once, accumulating the low nibble before the high nibble and skipping the padding on odd-width rows. An NVFP4 plan also stores a 512-byte table of block scales multiplied by the tensor scale. Neither path expands the matrix into FP32 weights.
 

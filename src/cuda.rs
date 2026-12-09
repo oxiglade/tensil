@@ -17,6 +17,8 @@ mod gated;
 pub(crate) use gated::Gated;
 mod index;
 mod matmul;
+#[cfg(tensil_cubecl)]
+mod nvrtc;
 mod pointwise;
 mod scan;
 mod storage;
@@ -88,6 +90,12 @@ impl BatchKernel {
         if let Some(kernel) = cached.upgrade() {
             return Ok(kernel);
         }
+        let kernel = Self::load(source, entry)?;
+        *cached = Arc::downgrade(&kernel);
+        Ok(kernel)
+    }
+
+    fn load(source: &CStr, entry: &CStr) -> Result<Arc<Self>> {
         let mut kernel = Self {
             context: Context::retain()?,
             module: null_mut(),
@@ -107,9 +115,7 @@ impl BatchKernel {
                 )?;
             }
         }
-        let kernel = Arc::new(kernel);
-        *cached = Arc::downgrade(&kernel);
-        Ok(kernel)
+        Ok(Arc::new(kernel))
     }
 }
 
@@ -260,6 +266,14 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    #[cfg(all(test, tensil_cubecl))]
+    pub(crate) fn single_point_generated(&self) -> Option<bool> {
+        match self.steps.as_ref() {
+            [(BatchStep::Point(p), _, _)] => Some(p.generated_add),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reserve(
         &self,
         ws: &mut Workspace,

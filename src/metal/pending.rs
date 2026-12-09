@@ -368,7 +368,7 @@ fn empty_materializations_report_failed_submissions_before_resizing() -> Result<
             };
             if foreign {
                 copy(&mut other, &mut y)?;
-                assert_eq!(y.read()?, &[]);
+                assert!(y.read()?.is_empty());
                 assert_eq!(copy(&mut ws, &mut out), Err(error));
                 assert_eq!(out.read()?, &[99.]);
             } else {

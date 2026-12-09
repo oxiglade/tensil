@@ -1,6 +1,18 @@
-MIT License
+The following components carry the MIT license below:
 
+ggml
 Copyright (c) 2023-2026 The ggml authors
+
+CubeCL (https://github.com/tracel-ai/cubecl, MIT OR Apache-2.0)
+Copyright (c) 2022 Nathaniel Simard & CubeCL Framework Contributors
+
+CubeCL originated in Burn (https://github.com/tracel-ai/burn).
+Copyright (c) 2014 The Rust Project Developers
+
+CubeCL's IR type hashing derives from type_hash (https://github.com/peterjoel/type_hash).
+Copyright (c) 2021 Peter Hall
+
+MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

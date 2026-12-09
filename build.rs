@@ -10,15 +10,19 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
-    if env::var_os("CARGO_FEATURE_CUDA").is_some()
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
-    {
+    println!("cargo:rustc-check-cfg=cfg(tensil_cubecl)");
+    let os = env::var("CARGO_CFG_TARGET_OS");
+    let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some()
+        && os.as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+    if cuda {
         println!("cargo:rustc-cfg=tensil_cuda");
     }
-    if env::var_os("CARGO_FEATURE_METAL").is_none()
-        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
-    {
+    let metal = env::var_os("CARGO_FEATURE_METAL").is_some() && os.as_deref() == Ok("macos");
+    if (cuda || metal) && env::var_os("CARGO_FEATURE_CUBECL").is_some() {
+        println!("cargo:rustc-cfg=tensil_cubecl");
+    }
+    if !metal {
         return;
     }
     println!("cargo:rustc-cfg=tensil_metal");

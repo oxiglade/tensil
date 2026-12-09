@@ -9,3 +9,8 @@ publish = false
 [features]
 metal = []
 cuda = []
+cubecl = ["dep:cubecl-core", "dep:cubecl-cpp"]
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+cubecl-core = { git = "https://github.com/tracel-ai/cubecl", rev = "6e3e4f1dfea8810f76df3a9da1e30913bfb2fee7", optional = true, default-features = false, features = ["std"] }
+cubecl-cpp = { git = "https://github.com/tracel-ai/cubecl", rev = "6e3e4f1dfea8810f76df3a9da1e30913bfb2fee7", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
