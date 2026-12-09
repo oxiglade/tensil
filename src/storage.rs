@@ -575,7 +575,7 @@ impl Device {
     /// JSON describing the Metal device and the BF16 kernels encoded since the last
     /// reset: GEMM path, shapes and split-K, flash attention, and self-check results.
     /// Under `TENSIL_M5_PREFILL_GEMM=fp16x2`, `prefill_mlp_dispatches` counts `fp16x2_swiglu`
-    /// and `fp16x2_down` in stage runs only, gate/up only in plans whose rows include 512;
+    /// and `fp16x2_down` in 512-row stage runs only;
     /// `fp16x2_fallbacks` counts calls that kept default bits for a non-finite or near-overflow
     /// row, complete once the run's results are read; and `self_checks` reports `fp16x2` and
     /// whether its matrix unit kept or flushed a subnormal half, `fp16x2_subnormal_half`.
