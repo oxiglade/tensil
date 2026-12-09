@@ -1179,6 +1179,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_masks(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
+    shaped_pad(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_argmin(device)?;
@@ -1611,6 +1612,71 @@ fn shaped_conv2d(device: tensil::Device) -> Result<(), Error> {
         let want = expected[..n].as_flattened().as_flattened().as_flattened();
         for (&v, &w) in dst.read()?.iter().zip(want) {
             assert_eq!(v.to_bits(), ((w * n as i32) as f32).to_bits());
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_pad(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv2d, Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=2)?, 2, 3, 4))?;
+    let x = Tensor::input(&slot);
+    let weights = Input::new([1, 2, 3, 3])?;
+    let stride = Conv2d {
+        stride: [2, 2],
+        ..Conv2d::default()
+    };
+    assert!(matches!(
+        x.pad(4, 1, 1),
+        Err(Error::Invalid("invalid pad axis"))
+    ));
+    assert!(matches!(
+        x.pad(0, 0, 1),
+        Err(Error::Invalid("pad needs a fixed axis"))
+    ));
+    let mut outs = Outputs::new();
+    let padded = outs.request(&x.pad(3, 1, 2)?.pad(1, 0, 1)?);
+    let down = x.pad(2, 0, 2)?.pad(3, 0, 1)?;
+    let down = outs.request(&down.conv2d(&Tensor::input(&weights), stride)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut filter) = (slot.reserve(device)?, weights.reserve(device)?);
+    let (mut a, mut b) = (padded.reserve(device)?, down.reserve(device)?);
+    let pixel = |n: usize, c: usize, y: usize, x: isize| match usize::try_from(x) {
+        Ok(x) if c < 2 && y < 3 && x < 4 => (((n * 2 + c) * 3 + y) * 4 + x) as i32 % 7 - 3,
+        _ => 0,
+    };
+    let tap = |i: usize| i as i32 % 5 - 2;
+    filter.fill([1, 2, 3, 3], |i| tap(i) as f32)?;
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        src.fill([n, 2, 3, 4], |i| {
+            pixel(i / 24, i / 12 % 2, i / 4 % 3, (i % 4) as isize) as f32
+        })?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src), weights.bind(&filter)],
+            [padded.bind(&mut a), down.bind(&mut b)],
+        )?;
+        assert_eq!(a.shape(), Some([n, 3, 3, 7]));
+        for (i, &v) in a.read()?.iter().enumerate() {
+            let want = pixel(i / 63, i / 21 % 3, i / 7 % 3, (i % 7) as isize - 1);
+            assert_eq!(v.to_bits(), (want as f32).to_bits());
+        }
+        assert_eq!(b.shape(), Some([n, 1, 2, 2]));
+        for (i, &v) in b.read()?.iter().enumerate() {
+            let want: i32 = (0..18)
+                .map(|t| {
+                    pixel(
+                        i / 4,
+                        t / 9,
+                        i / 2 % 2 * 2 + t / 3 % 3,
+                        (i % 2 * 2 + t % 3) as isize,
+                    ) * tap(t)
+                })
+                .sum();
+            assert_eq!(v, want as f32);
         }
     }
     assert_eq!(ALLOCS.get(), before);

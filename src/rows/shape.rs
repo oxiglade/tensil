@@ -373,6 +373,31 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         )
     }
 
+    /// Add `before` and `after` zeros along a fixed `axis`.
+    pub fn pad(&self, axis: usize, before: usize, after: usize) -> Result<Self> {
+        let extent = self
+            .dims
+            .get(axis)
+            .ok_or(Error::Invalid("invalid pad axis"))?;
+        if extent.is_dynamic() {
+            return Err(Error::Invalid("pad needs a fixed axis"));
+        }
+        let zero = Self::constant([1; R], &[T::raw(0)])?;
+        let zeros = |len: usize| {
+            let mut dims = self.dims;
+            dims[axis] = len.into();
+            zero.broadcast_to(dims)
+        };
+        let mut parts = vec![self.clone()];
+        if before > 0 {
+            parts.insert(0, zeros(before)?);
+        }
+        if after > 0 {
+            parts.push(zeros(after)?);
+        }
+        Self::concat(&parts.iter().collect::<Vec<_>>(), axis)
+    }
+
     /// Regroup fixed axes without moving elements across a dynamic axis.
     pub fn reshape<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         fn boundaries(dims: &[Dim]) -> impl Iterator<Item = (usize, Dim)> + '_ {
