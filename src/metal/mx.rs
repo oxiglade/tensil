@@ -15,15 +15,27 @@ use std::ffi::CString;
 pub type Quad = Vector<f32, Const<4>>;
 pub type Pair = Vector<u16, Const<2>>;
 
+// Metal reads a decode table faster than it computes the value, and CubeCL cannot declare a
+// `constant` table, so lanes 0 to 15 fill one in threadgroup memory before the loop.
 #[cube(no_debug_symbols)]
-fn unpack(bits: u16, scale: f32) -> Quad {
+fn e2m1(lane: u32) -> Shared<[f32]> {
+    let mut table = Shared::<[f32]>::new_slice(16usize);
+    if lane < 16 {
+        let halves = (0xc8643210u32 >> ((lane & 7) * 4)) & 15;
+        let m = f32::cast_from(halves) * 0.5;
+        table[lane as usize] = select(lane >= 8, -m, m);
+    }
+    sync_cube();
+    table
+}
+
+#[cube(no_debug_symbols)]
+fn unpack(bits: u16, scale: f32, table: &mut [f32]) -> Quad {
     let mut values = Quad::empty();
     #[unroll]
     for i in 0..4usize {
         let code = (u32::cast_from(bits) >> (4 * i as u32)) & 15;
-        let halves = (0xc8643210u32 >> ((code & 7) * 4)) & 15;
-        let m = f32::cast_from(halves) * 0.5;
-        values.insert(i, select(code >= 8, -m, m) * scale);
+        values.insert(i, table[code as usize] * scale);
     }
     values
 }
@@ -37,13 +49,14 @@ pub fn one(
     lane: u32,
     #[comptime] groups: u32,
 ) {
+    let mut table = e2m1(lane);
     let col = CUBE_POS_X;
     let mut sum = 0.0f32;
     let mut k = lane;
     while k < groups * 8 {
         let pos = col * (groups * 8) + k;
         let scale = f32::reinterpret(u32::cast_from(scales[(pos / 8) as usize]) << 23);
-        sum += unpack(codes[pos as usize], scale).dot(x[k as usize]);
+        sum += unpack(codes[pos as usize], scale, &mut table).dot(x[k as usize]);
         k += 32;
     }
     let result = plane_sum(sum);
@@ -61,6 +74,7 @@ pub fn wide(
     lane: u32,
     #[comptime] groups: u32,
 ) {
+    let mut table = e2m1(lane);
     let col = CUBE_POS_X * 4;
     let mut sums = Quad::new(0.0);
     let mut k = lane * 2;
@@ -72,8 +86,8 @@ pub fn wide(
             let pos = (col + j as u32) * (groups * 8) + k;
             let pair = codes[(pos / 2) as usize];
             let scale = f32::reinterpret(u32::cast_from(scales[(pos / 8) as usize]) << 23);
-            let dots = unpack(pair.extract(0usize), scale).dot(a)
-                + unpack(pair.extract(1usize), scale).dot(b);
+            let dots = unpack(pair.extract(0usize), scale, &mut table).dot(a)
+                + unpack(pair.extract(1usize), scale, &mut table).dot(b);
             let value = sums.extract(j) + dots;
             sums.insert(j, value);
         }
