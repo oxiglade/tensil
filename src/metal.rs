@@ -22,6 +22,7 @@ mod qkv;
 mod reduce;
 mod scan;
 mod strided;
+mod unique;
 mod view;
 use pending::Pending;
 pub(crate) use pending::Usage;
@@ -1040,9 +1041,15 @@ impl ScanPlan {
     }
 
     pub(super) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_unique_prepare(width, capacity, fill, count.into()) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row unique"))
+        let plan = NonNull::new(unsafe {
+            tensil_metal_unique_prepare(width, capacity, fill, count.into())
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal row unique"))?;
+        if let Some(pipeline) = generated_row(c"unique_rows", || unique::source(count))? {
+            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 }
 
@@ -2395,7 +2402,8 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
 
 // Every row indexing operation against the stock kernel: checked and proven gathers of 4-, 2- and 1-byte
 // elements, sorted search both ways, the five scatters by index (with an out-of-range index too) and by
-// slice, masked scatter, and masked argmax, which meets masked NaNs of both signs after masked numbers.
+// slice, masked scatter, masked argmax, which meets masked NaNs of both signs after masked numbers, and
+// unique values and counts, truncated and not, on rows with three NaNs, a repeated 2 and both zero signs.
 // Values hold NaN, ±0, ±inf and subnormals.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
@@ -2483,6 +2491,25 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
                 f
             );
         }
+    }
+    let mut dup = device.reserve_io(36)?;
+    dup.fill(36, |i| values[[0, 5, 0, 2, 1, 5, 0, 4, 3][(i + i / 9) % 9]])?;
+    for capacity in [3, 9] {
+        let b = [xslot.bind_arg(&dup)];
+        case!(
+            format!("unique {capacity}"),
+            row()?.unique(capacity, 9.5).map(|p| p.0),
+            [b[0]],
+            f32,
+            f
+        );
+        case!(
+            "unique count",
+            row()?.unique(capacity, 9.5).map(|p| p.1),
+            [b[0]],
+            u32,
+            |&v: &u32| v
+        );
     }
     case!(
         "sort both ways",
