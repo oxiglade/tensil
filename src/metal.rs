@@ -5,6 +5,7 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
+mod argsort;
 mod copy;
 #[cfg(tensil_cubecl)]
 mod dense;
@@ -999,9 +1000,13 @@ impl ScanPlan {
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_argsort_prepare(width, descending.into()) })
+        let plan = NonNull::new(unsafe { tensil_metal_argsort_prepare(width, descending.into()) })
             .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row ordering"))
+            .ok_or(Error::Device("could not prepare Metal row ordering"))?;
+        if let Some(pipeline) = generated_row(c"argsort_rows", argsort::source)? {
+            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
@@ -2209,6 +2214,56 @@ fn generated_scan_matches_the_stock_kernel() -> Result<()> {
             }
             assert_eq!(runs[0], runs[1], "{op:?} {mode:?}");
         }
+    }
+    Ok(())
+}
+
+// Argsort both ways against the stock kernel, on rows full of ties, NaNs, -0 beside +0 and subnormals,
+// whose order Metal float compares can lose.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_argsort_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let values = [
+        f32::NAN,
+        -f32::NAN,
+        0.,
+        -0.,
+        1e-40,
+        -1e-40,
+        2e-40,
+        1.,
+        1.,
+        -1.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        3.5,
+        3.5,
+        -2.,
+        1e-45,
+    ];
+    let x = Input::new((Dim::dynamic(1..=6)?, 29))?;
+    for descending in [false, true] {
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&x).argsort(1, descending)?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+            let mut got = Vec::new();
+            for n in [6, 1, 4] {
+                xb.fill([n, 29], |i| values[(i * 7 + i / 29 * 3 + n) % values.len()])?;
+                plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                got.push(yb.read()?.to_vec());
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[0], runs[1], "descending {descending}");
     }
     Ok(())
 }
