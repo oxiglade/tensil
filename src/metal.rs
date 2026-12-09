@@ -8,6 +8,8 @@ use std::{
 #[cfg(tensil_cubecl)]
 mod dense;
 mod mx;
+#[cfg(tensil_cubecl)]
+mod norm;
 mod pending;
 use pending::Pending;
 pub(crate) use pending::Usage;
@@ -151,6 +153,9 @@ unsafe extern "C" {
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
     fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
     fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_install_rms_ordered(plan: *mut c_void, source: *const std::ffi::c_char)
+        -> bool;
     fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
         -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
@@ -905,9 +910,22 @@ impl ScanPlan {
     }
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row normalization"))
+        let plan =
+            NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
+                .map(Self)
+                .ok_or(Error::Device("could not prepare Metal row normalization"))?;
+        #[cfg(all(test, tensil_cubecl))]
+        let stock = STOCK_RMS.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let stock = false;
+        #[cfg(tensil_cubecl)]
+        if kind == 0 && width == 1536 && group_width == width && !stock {
+            let source = norm::source()?;
+            if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
+                return Err(Error::Device("could not prepare Metal RMSNorm"));
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
@@ -1443,6 +1461,103 @@ impl Drop for Attention {
     fn drop(&mut self) {
         unsafe { tensil_metal_attention_drop(self.0.as_ptr()) }
     }
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// Multi-row 1536-wide RMSNorm against the stock kernel the route picks: normalize_rows, or rms_ordered
+// under TENSIL_PREFILL_RMS=ordered or a route that has it by default. Run it on a route with Apple7
+// families, such as TENSIL_METAL_ROUTE=m1, so the stock ordered kernel is available.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_rms_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
+    let stock_ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some()
+        || route
+            .split('+')
+            .any(|p| ["m5max", "m1max", "capability"].contains(&p));
+    let counter = |route: &str| {
+        let name = "\"rms_ordered_dispatches\":";
+        let at = route.find(name).expect(name) + name.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 512.;
+    // "floor" rows sit below sqrt(eps), so eps and the mean square both reach the denominator.
+    let kinds = [
+        "ordinary",
+        "tiny",
+        "subnormal",
+        "large",
+        "zero",
+        "+inf",
+        "-inf",
+        "nan",
+        "floor",
+    ];
+    let gain: Vec<f32> = (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect();
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    for (n, gained, eps) in [
+        (2, false, 1e-6f32),
+        (9, false, 1e-6),
+        (9, false, 1e-40),
+        (32, false, 1e-6),
+        (32, false, 1e-40),
+        (512, true, 1e-6),
+        (512, true, 1e-40),
+    ] {
+        input.fill([n, 1536], |i| {
+            let (r, i) = (i / 1536, i % 1536);
+            match kinds[r % kinds.len()] {
+                "floor" => sample(i + r) * f32::sqrt(eps) * (0.02 + r as f32 / 300.),
+                "tiny" => sample(i) * 1e-30,
+                "subnormal" => sample(i) * 1e-40,
+                "large" => sample(i) * 1e30,
+                "zero" => 0.,
+                "+inf" if i == 700 => f32::INFINITY,
+                "-inf" if i == 3 => f32::NEG_INFINITY,
+                "nan" if i == 1535 => f32::NAN,
+                _ => sample(i + r),
+            }
+        })?;
+        let mut bits = Vec::new();
+        for stock in [true, false] {
+            STOCK_RMS.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let normed = Tensor::input(&x).rms_norm(1, eps)?;
+            let y = outputs.request(&if gained {
+                (&normed * &Tensor::constant_owned([1536], gain.clone())?)?
+            } else {
+                normed
+            });
+            let plan = outputs.prepare(&mut ws);
+            STOCK_RMS.set(false);
+            let plan = plan?;
+            let mut out = y.reserve(device)?;
+            device.bf16_route(true);
+            plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+            let runs = counter(&device.bf16_route(true).unwrap());
+            let want = usize::from(stock_ordered);
+            assert_eq!(runs, want, "{n} rows, eps {eps}, stock {stock} route");
+            bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        for (r, (a, b)) in bits[0].chunks(1536).zip(bits[1].chunks(1536)).enumerate() {
+            let at = a.iter().zip(b).position(|(a, b)| a != b);
+            let got = at.map(|j| (j, f32::from_bits(a[j]), f32::from_bits(b[j])));
+            assert_eq!(
+                got,
+                None,
+                "{n} rows, eps {eps}, row {r} ({}) bits: (index, stock, generated)",
+                kinds[r % kinds.len()]
+            );
+        }
+    }
+    Ok(())
 }
 
 fn generated_by_default(cols: u32) -> bool {

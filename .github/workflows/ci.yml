@@ -58,6 +58,9 @@ jobs:
           cargo test --release --locked --offline --features metal --test decode_split
           TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal --test decode_split
           cargo test --release --locked --offline --features metal --test decode_rms
+          grep -Fx 'test metal::norm::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
+          TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_rms_matches_the_stock_kernel -- --exact
+          TENSIL_METAL_ROUTE=m1 TENSIL_PREFILL_RMS=ordered cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_rms_matches_the_stock_kernel -- --exact
           cargo test --release --locked --offline --features metal --test decode_folds
           cargo test --release --locked --offline --features metal --test prefill_fp16x2
           cargo test --release --locked --offline --features metal --test decode_one_cb

@@ -2942,6 +2942,30 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
+// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated one; every plan shares its
+// text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
+extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source) {
+    @autoreleasepool {
+        if (!plan->ordered) return true;
+        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:@"rms_ordered"];
+            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                NSLog(@"generated rms_ordered unavailable: %@", err);
+                return nil;
+            }
+            count(1);
+            return p;
+        }();
+        if (!pipeline) return false;
+        plan->ordered = pipeline;
+        return true;
+    }
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }
