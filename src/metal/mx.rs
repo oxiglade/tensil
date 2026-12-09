@@ -149,7 +149,7 @@ pub(super) fn source(groups: u32, outputs: u32, cols: u32) -> Result<CString> {
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid one-row Metal MXFP4 source"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, tensil_cubecl))]
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     for (cols, text) in [

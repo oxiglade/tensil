@@ -2297,6 +2297,16 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(cons
     return plan->one != nil;
 }
 
+extern "C" bool tensil_metal_apple8_only(void) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+    if (@available(macOS 14.0, *)) {
+        auto device = sharedDevice();
+        return hasFamily(device, MTLGPUFamilyApple8) && !hasFamily(device, MTLGPUFamilyApple9);
+    }
+#endif
+    return false;
+}
+
 static NSString *const strictSwiGluShader = @R"msl(
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
