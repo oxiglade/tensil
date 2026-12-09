@@ -7,7 +7,7 @@ exclude = ["/experiments"]
 publish = false
 
 [features]
-metal = []
+metal = ["dep:cubecl-core", "dep:cubecl-cpp"]
 cuda = []
 cubecl = ["dep:cubecl-core", "dep:cubecl-cpp"]
 

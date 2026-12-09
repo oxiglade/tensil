@@ -5,7 +5,6 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
-#[cfg(tensil_cubecl)]
 mod mx;
 mod pending;
 use pending::Pending;
@@ -67,8 +66,8 @@ unsafe extern "C" {
         bf16_inputs: bool,
         one_cols: *mut u32,
     ) -> *mut c_void;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
+    fn tensil_metal_apple8_only() -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
         plan: *mut c_void,
@@ -474,7 +473,6 @@ impl Plan {
         Self::with_storage(layer, rows, false, None, bf16_inputs, can_run_one)
     }
 
-    #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
     fn with_storage(
         layer: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
@@ -514,10 +512,13 @@ impl Plan {
             handle,
             _weights: weights,
         };
-        #[cfg(tensil_cubecl)]
-        if cols != 0 && can_run_one {
+        // The one-column text has qualified only on the M2 family (Apple8); elsewhere it needs `cubecl`.
+        // Without `cubecl`, a failed install keeps the stock kernel this build used before.
+        if can_run_one && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0) {
             let source = mx::source(inputs as u32 / 32, width as u32, cols)?;
-            if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) } {
+            if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) }
+                && cfg!(tensil_cubecl)
+            {
                 return Err(Error::Device("could not prepare one-row Metal MXFP4"));
             }
         }
@@ -1429,7 +1430,11 @@ impl Drop for Attention {
     }
 }
 
-#[cfg(all(test, tensil_cubecl))]
+fn generated_by_default(cols: u32) -> bool {
+    cols == 1 && unsafe { tensil_metal_apple8_only() }
+}
+
+#[cfg(test)]
 #[test]
 fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
     unsafe extern "C" {
@@ -1459,7 +1464,10 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
             let mut cols = 0;
             let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
             // The generated shader replaces the stock one-row kernel, which needs Apple7.
-            assert_eq!(installed, generated && cols != 0);
+            assert_eq!(
+                installed,
+                generated && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0)
+            );
             if generated {
                 // Passing tests capture print!, and a receipt has to show which kernel ran.
                 use std::io::Write;
