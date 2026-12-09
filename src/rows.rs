@@ -1737,17 +1737,18 @@ impl Stage {
                 let [c, h, w] = s.input.map(|v| v as usize);
                 let [oh, ow] = s.output.map(|v| v as usize);
                 let n = run.rows as usize / oh / ow / s.filter[0] as usize;
-                crate::conv2d_into(
+                crate::conv::correlate(
                     &TensorView::row_major(elements(input), [n, c, h, w]),
                     &TensorView::row_major(elements(read(*rhs)), s.filter.map(|v| v as usize)),
                     crate::Conv2d {
                         stride: s.stride.map(|v| v as usize),
-                        padding: s.padding.map(|v| v as usize),
+                        padding: s.padding.map(|v| [v as usize, 0]),
                         dilation: s.dilation.map(|v| v as usize),
                         groups: s.groups as usize,
                     },
-                    elements_mut(out),
-                )?;
+                    [oh, ow],
+                    &mut elements_mut(out)[..run.rows as usize],
+                );
             }
             Self::Matmul(rhs) => {
                 let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));

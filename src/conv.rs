@@ -5,8 +5,8 @@ use crate::{Error, Result, TensorView};
 #[derive(Clone, Copy, Debug)]
 pub struct Conv2d {
     pub stride: [usize; 2],
-    /// Zero padding applied on both sides of each spatial axis.
-    pub padding: [usize; 2],
+    /// Zero padding as `[[top, bottom], [left, right]]`.
+    pub padding: [[usize; 2]; 2],
     pub dilation: [usize; 2],
     pub groups: usize,
 }
@@ -15,7 +15,7 @@ impl Default for Conv2d {
     fn default() -> Self {
         Self {
             stride: [1, 1],
-            padding: [0, 0],
+            padding: [[0; 2]; 2],
             dilation: [1, 1],
             groups: 1,
         }
@@ -60,7 +60,7 @@ pub(crate) struct ConvSpec {
 /// divide both channel counts and each group uses consecutive channels.
 ///
 /// The row-major output has shape `[N, O, Oh, Ow]`. On each spatial axis the
-/// output length is `(input + 2 * padding - (1 + (kernel - 1) * dilation)) / stride + 1`,
+/// output length is `(input + before + after - (1 + (kernel - 1) * dilation)) / stride + 1`,
 /// rounding down. The kernel and all channel counts, strides, dilations, and
 /// group counts must be positive. The effective kernel must fit the padded input.
 /// Out-of-bounds taps are skipped. Accumulation starts at +0 in input channel,
@@ -76,17 +76,31 @@ pub fn conv2d_into<'out>(
     out: &'out mut [f32],
 ) -> Result<TensorView<'out, 4>> {
     let [batches, channels, height, width] = input.shape();
-    let [outputs, group_channels, kh, kw] = weights.shape();
-    let [oh, ow] = params.spatial_output([channels, height, width], weights.shape())?;
-    let [sh, sw] = params.stride;
-    let [ph, pw] = params.padding;
-    let [dh, dw] = params.dilation;
-    let shape = [batches, outputs, oh, ow];
+    let output = params.spatial_output([channels, height, width], weights.shape())?;
+    let shape = [batches, weights.shape()[0], output[0], output[1]];
     let active = output_prefix(out, &shape)?;
+    correlate(input, weights, params, output, active);
+    Ok(TensorView::row_major(active, shape))
+}
+
+/// Fill `out`, which holds exactly the `[N, O, oh, ow]` output. Only the leading padding is read:
+/// trailing zeros show only in `[oh, ow]`, because taps past an edge are skipped.
+pub(crate) fn correlate(
+    input: &TensorView<'_, 4>,
+    weights: &TensorView<'_, 4>,
+    params: Conv2d,
+    [oh, ow]: [usize; 2],
+    out: &mut [f32],
+) {
+    let [_, _, height, width] = input.shape();
+    let [outputs, group_channels, kh, kw] = weights.shape();
+    let [sh, sw] = params.stride;
+    let [[ph, _], [pw, _]] = params.padding;
+    let [dh, dw] = params.dilation;
     let group_outputs = outputs / params.groups;
     let input_y = ph..ph + height;
     let input_x = pw..pw + width;
-    for (i, dst) in active.iter_mut().enumerate() {
+    for (i, dst) in out.iter_mut().enumerate() {
         let plane = i / ow / oh;
         let (n, o) = (plane / outputs, plane % outputs);
         let (y, x) = (i / ow % oh * sh, i % ow * sw);
@@ -109,14 +123,13 @@ pub fn conv2d_into<'out>(
         }
         *dst = sum;
     }
-    Ok(TensorView::row_major(active, shape))
 }
 
 fn output_len(
     input: usize,
     kernel: usize,
     stride: usize,
-    pad: usize,
+    [before, after]: [usize; 2],
     dilation: usize,
 ) -> Result<usize> {
     if kernel == 0 || stride == 0 || dilation == 0 {
@@ -124,7 +137,8 @@ fn output_len(
             "conv2d kernel, stride and dilation must be positive",
         ));
     }
-    pad.checked_mul(2)
+    before
+        .checked_add(after)
         .and_then(|p| input.checked_add(p))
         .zip(
             (kernel - 1)

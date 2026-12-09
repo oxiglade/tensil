@@ -50,7 +50,7 @@ impl Unet {
             &filter,
             Conv2d {
                 stride: [stride; 2],
-                padding: [kernel / 2; 2],
+                padding: [[kernel / 2; 2]; 2],
                 ..Conv2d::default()
             },
         )?
