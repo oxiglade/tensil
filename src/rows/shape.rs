@@ -1152,6 +1152,70 @@ impl<const R: usize> Tensor<R> {
         .permute(axes)
     }
 
+    /// Apply `updates` at `u32` `indices` along `axis`, keeping every other element.
+    /// Indices and updates share one shape. Both selected extents must be fixed; all other
+    /// dimensions must match without broadcasting. Duplicate indices apply in order along
+    /// `axis`; [`Scatter::Replace`] keeps the last. An out-of-range index fails the run as in
+    /// [`Tensor::take_along`].
+    pub fn scatter(
+        &self,
+        axis: usize,
+        op: Scatter,
+        indices: &Tensor<R, u32>,
+        updates: &Self,
+    ) -> Result<Self> {
+        let axes = Self::axis_last(axis)?;
+        let (width, count) = (self.dims[axis], indices.dims[axis]);
+        if width.is_dynamic() || count.is_dynamic() {
+            return Err(Error::Invalid("scatter needs fixed selected extents"));
+        }
+        if indices.dims != updates.dims {
+            return Err(Error::Invalid("scatter update and index shapes differ"));
+        }
+        for (i, (&left, &right)) in self.dims.iter().zip(&indices.dims).enumerate() {
+            if i != axis && left != right {
+                return Err(Error::Shape {
+                    op: "scatter",
+                    axis: i,
+                    left,
+                    right,
+                });
+            }
+        }
+        let src = self.permute(axes)?;
+        let ids = indices.permute(axes)?;
+        let updates = updates.permute(axes)?;
+        let mut inputs = src.value.inputs;
+        ids.value.merge_inputs(&mut inputs)?;
+        updates.value.merge_inputs(&mut inputs)?;
+        let spec = IndexSpec {
+            op: op as u32,
+            width: width.max() as u32,
+            count: count.max() as u32,
+            b: u32::MAX,
+            c: u32::MAX,
+            br: count.max() as u32,
+            cr: count.max() as u32,
+            size: 4,
+            start: 0,
+            step: 0,
+        };
+        Self::from_value(
+            Value::shaped(
+                Stage::Index(spec),
+                [
+                    Some(src.value.node),
+                    Some(ids.value.node),
+                    Some(updates.value.node),
+                ],
+                inputs,
+                Geometry::lanes(&src.dims, width),
+            ),
+            src.dims,
+        )
+        .permute(axes)
+    }
+
     /// Maximum along `axis`, keeping that axis at extent one. Propagates NaNs.
     /// The sign of a zero result is unspecified.
     pub fn max(&self, axis: usize) -> Result<Self> {
