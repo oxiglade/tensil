@@ -1507,6 +1507,63 @@ impl Tensor<4> {
             dims,
         ))
     }
+
+    /// Resize the spatial axes of NCHW input to `size`, given as `[height, width]`.
+    /// Both input spatial extents must be fixed. Each output reads two inputs per axis and
+    /// no others. An output whose source coordinate is a whole number, such as the first
+    /// output of an upscaled axis or every third output at a ratio of three, multiplies its
+    /// second tap by zero, so an infinity there gives NaN. An axis already at its size is
+    /// not resampled.
+    pub fn interpolate(&self, mode: crate::Interpolation, size: [usize; 2]) -> Result<Self> {
+        let crate::Interpolation::Bilinear = mode;
+        self.blend_axis(3, size[1])?.blend_axis(2, size[0])
+    }
+
+    fn blend_axis(&self, axis: usize, to: usize) -> Result<Self> {
+        if self.dims[axis].is_dynamic() {
+            return Err(Error::Invalid("interpolate requires fixed spatial axes"));
+        }
+        let from = self.dims[axis].max();
+        if from == to {
+            return Ok(self.clone());
+        }
+        let at = |o: usize| ((o as f32 + 0.5) * (from as f32 / to as f32) - 0.5).max(0.);
+        let mut dims = self.dims;
+        dims[axis] = to.into();
+        max_elements(&dims)?;
+        let mut shape = [1; 4];
+        shape[axis] = to;
+        let tap = |next: usize| {
+            let ids = (0..to).map(|o| (at(o) as usize + next).min(from - 1) as u32);
+            let mut ids =
+                Tensor::<4, u32>::constant_owned(shape, ids.collect())?.broadcast_to(dims)?;
+            ids.value.index_bound = Some(from);
+            let weights = (0..to).map(|o| match next {
+                0 => 1. - at(o).fract(),
+                _ => at(o).fract(),
+            });
+            &self.take_along(axis, &ids)? * &Self::constant_owned(shape, weights.collect())?
+        };
+        &tap(0)? + &tap(1)?
+    }
+
+    /// Average each [`crate::Pool2d`] window of NCHW input: an FP32 sum divided by the
+    /// window size. Windows lie inside the input; [`Self::pad`] first to count zeros
+    /// around it. Only the batch extent may be dynamic.
+    pub fn avg_pool2d(&self, params: crate::Pool2d) -> Result<Self> {
+        let [kh, kw] = params.kernel;
+        let channels = self.dims[1].max();
+        let ones = Self::constant([1; 4], &[1.])?.broadcast_to([channels, 1, kh, kw])?;
+        let sum = self.conv2d(
+            &ones,
+            crate::Conv2d {
+                stride: params.stride,
+                groups: channels,
+                ..Default::default()
+            },
+        )?;
+        Ok(&sum / (kh * kw) as f32)
+    }
 }
 
 impl Tensor<3> {
