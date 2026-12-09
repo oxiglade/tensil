@@ -5,7 +5,6 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
-#[cfg(tensil_cubecl)]
 mod copy;
 #[cfg(tensil_cubecl)]
 mod dense;
@@ -17,6 +16,7 @@ mod norm;
 mod pending;
 #[cfg(tensil_cubecl)]
 mod qkv;
+mod view;
 use pending::Pending;
 pub(crate) use pending::Usage;
 
@@ -715,23 +715,22 @@ pub(super) struct Bf16Stages {
     rms_out: *mut c_void,
 }
 
-// Append (`bytes` 0) or concat of `bytes`-wide elements: the generated copy under `cubecl`, else `stock`.
-fn copy_pipeline(bytes: u32, stock: *mut c_void) -> Result<*mut c_void> {
+// The generated row kernel `name` under `cubecl`, else `stock`.
+#[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
+fn row_pipeline(
+    stock: *mut c_void,
+    name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+) -> Result<*mut c_void> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        let name = if bytes == 0 {
-            c"append_f32"
-        } else {
-            c"concat_part"
-        };
-        let source = copy::source(bytes)?;
+        let source = source()?;
         return Ok(unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) });
     }
-    let _ = bytes;
     Ok(stock)
 }
 
@@ -886,10 +885,9 @@ impl Stage {
     }
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
-        let pipeline = NonNull::new(copy_pipeline(bytes, unsafe {
-            tensil_metal_concat_pipeline()
-        })?)
-        .ok_or(Error::Device("could not prepare Metal concat"))?;
+        let stock = unsafe { tensil_metal_concat_pipeline() };
+        let pipeline = NonNull::new(row_pipeline(stock, c"concat_part", || copy::source(bytes))?)
+            .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
     }
 }
@@ -905,8 +903,11 @@ impl ViewPlan {
             return Err(Error::Invalid("invalid Metal view element size"));
         }
         // The native row pipeline cache retains this pipeline for the process lifetime.
-        let pipeline = NonNull::new(unsafe { tensil_metal_view_pipeline() })
-            .ok_or(Error::Device("could not prepare Metal view"))?;
+        let stock = unsafe { tensil_metal_view_pipeline() };
+        let pipeline = NonNull::new(row_pipeline(stock, c"copy_view", || {
+            view::source(element_bytes)
+        })?)
+        .ok_or(Error::Device("could not prepare Metal view"))?;
         Ok(Self {
             pipeline,
             element_bytes,
@@ -918,7 +919,8 @@ pub(super) struct MatmulPlan(NonNull<c_void>);
 
 impl MatmulPlan {
     pub(super) fn new() -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_matmul_pipeline() })
+        let stock = unsafe { tensil_metal_matmul_pipeline() };
+        NonNull::new(row_pipeline(stock, c"matmul_dense", || view::source(0))?)
             .map(Self)
             .ok_or(Error::Device("could not prepare Metal matmul"))
     }
@@ -1182,8 +1184,12 @@ impl Batch {
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
                     Stage::Append => (
-                        NonNull::new(copy_pipeline(0, unsafe { tensil_metal_append_pipeline() })?)
-                            .ok_or(Error::Device("could not prepare Metal append"))?,
+                        NonNull::new(row_pipeline(
+                            unsafe { tensil_metal_append_pipeline() },
+                            c"append_f32",
+                            || copy::source(0),
+                        )?)
+                        .ok_or(Error::Device("could not prepare Metal append"))?,
                         8,
                         0,
                     ),
@@ -1927,6 +1933,91 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
     run(f32::from_bits, |v| v.to_bits())?;
     run(|b| b as u16, |&v| v.into())?;
     run(|b| b as u8, |&v| v.into())
+}
+
+// Strided views (permutes) of 4-, 2- and 1-byte elements and dense matmuls of odd and even widths against
+// the stock kernels. Random bits make NaN payloads, and -0 weights make -0 products.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_views_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    fn views<T: crate::Element + Copy>(
+        value: impl Fn(u32) -> T,
+        key: impl Fn(&T) -> u32,
+    ) -> Result<()> {
+        let device = Device::Metal;
+        let x = Input::<3, T>::new((Dim::dynamic(1..=9)?, 5, 7))?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let t = Tensor::input(&x);
+            let a = outputs.request(&t.permute([2, 0, 1])?);
+            let b = outputs.request(&t.permute([1, 2, 0])?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut xb, mut ab, mut bb) =
+                (x.reserve(device)?, a.reserve(device)?, b.reserve(device)?);
+            let mut got = Vec::new();
+            for n in [9u32, 1, 4] {
+                xb.fill([n as usize, 5, 7], |i| {
+                    value((i as u32 + 3 * n).wrapping_mul(2654435761))
+                })?;
+                plan.run(&mut ws, [x.bind(&xb)], [a.bind(&mut ab), b.bind(&mut bb)])?;
+                for v in [ab.read()?, bb.read()?] {
+                    got.push(v.iter().map(&key).collect::<Vec<_>>());
+                }
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[0], runs[1], "{}", std::any::type_name::<T>());
+        Ok(())
+    }
+    views(f32::from_bits, |v| v.to_bits())?;
+    views(|b| b as u16, |&v| v.into())?;
+    views(|b| b as u8, |&v| v.into())?;
+
+    let device = Device::Metal;
+    for width in [1usize, 2, 7, 128] {
+        let (lhs, rhs) = (
+            Input::new((3, Dim::dynamic(1..=6)?, width))?,
+            Input::new((3, width, 5))?,
+        );
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&lhs).matmul(&Tensor::input(&rhs))?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut lb, mut rb, mut yb) = (
+                lhs.reserve(device)?,
+                rhs.reserve(device)?,
+                y.reserve(device)?,
+            );
+            let mut got = Vec::new();
+            for n in [6, 1] {
+                let v = |i: usize, k: usize| ((i * 2654435761 + k) % 4093) as f32 / 512. - 4.;
+                lb.fill([3, n, width], |i| v(i, n))?;
+                rb.fill([3, width, 5], |i| {
+                    if i % 11 == 0 {
+                        -0.
+                    } else {
+                        v(i, 7) * 1e-3
+                    }
+                })?;
+                plan.run(&mut ws, (lhs.bind(&lb), rhs.bind(&rb)), [y.bind(&mut yb)])?;
+                got.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[0], runs[1], "matmul width {width}");
+    }
+    Ok(())
 }
 
 fn generated_by_default(cols: u32) -> bool {
