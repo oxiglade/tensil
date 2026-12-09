@@ -25,6 +25,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
       - run: cargo test --locked --offline --release --all-features
+      - name: Check that a debug build lowers the same kernel text
+        run: cargo test --locked --offline --all-features --lib lowers_to_the_checked_in_source
       - run: cargo check --locked --offline --manifest-path experiments/expert-mlp/Cargo.toml
 
   macos:

@@ -12,5 +12,5 @@ cuda = []
 cubecl = ["dep:cubecl-core", "dep:cubecl-cpp"]
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
-cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "0b9c4098ef51365912bfbf4131642adca8a201dd", optional = true, default-features = false, features = ["std"] }
-cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "0b9c4098ef51365912bfbf4131642adca8a201dd", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
+cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "225b8056fb91e780c6c7a7b3e13d438c0db5a440", optional = true, default-features = false, features = ["std"] }
+cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "225b8056fb91e780c6c7a7b3e13d438c0db5a440", optional = true, default-features = false, features = ["std", "cuda", "metal"] }

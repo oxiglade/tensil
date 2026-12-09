@@ -46,6 +46,7 @@ pub(super) fn source(groups: u32, outputs: u32) -> Result<CString> {
             AddressType::U32,
         )
         .no_contraction()
+        .no_debug_info()
         .kernel_name("mx_raw_row"),
     );
     let s = &b.scope;

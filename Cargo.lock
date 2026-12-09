@@ -348,7 +348,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -372,7 +372,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -402,7 +402,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -424,7 +424,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "async-channel",
  "backtrace",
@@ -458,7 +458,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -488,7 +488,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "darling",
  "derive-new",
@@ -505,7 +505,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "darling",
  "inflections",
@@ -517,7 +517,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -526,7 +526,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "cubecl-common",
  "cubecl-environment",
@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -578,7 +578,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/oxiglade/cubecl?rev=0b9c4098ef51365912bfbf4131642adca8a201dd#0b9c4098ef51365912bfbf4131642adca8a201dd"
+source = "git+https://github.com/oxiglade/cubecl?rev=225b8056fb91e780c6c7a7b3e13d438c0db5a440#225b8056fb91e780c6c7a7b3e13d438c0db5a440"
 dependencies = [
  "serde",
  "smallvec",
