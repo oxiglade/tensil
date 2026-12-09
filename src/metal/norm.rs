@@ -105,7 +105,65 @@ fn rms(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
     }
 }
 
-pub(super) fn source() -> Result<CString> {
+// The stock one-row `rms_single`: 32 lanes each keep a compensated sum of their strided squares, then
+// one `simd_sum`.
+#[cube(no_debug_symbols)]
+fn single(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
+    let mut largest = 0u32;
+    let mut i = lane;
+    while i < WIDTH {
+        largest = largest.max(u32::reinterpret(src[i as usize]) & 0x7fffffff);
+        i += 32;
+    }
+    largest = plane_max(largest);
+    if largest == 0 || largest >= 0x7f800000 {
+        let mut i = lane;
+        while i < WIDTH {
+            let x = src[i as usize];
+            let special = select(
+                largest > 0x7f800000,
+                f32::reinterpret(0x7fc00000u32),
+                x / f32::reinterpret(0x7f800000u32),
+            );
+            dst[i as usize] = select(largest == 0, x, special);
+            i += 32;
+        }
+    } else {
+        let bits = dims[3];
+        let eps = f32::reinterpret(bits);
+        let floor = select(
+            bits < 0x00800000,
+            f32::sqrt(scale_small(eps)) * f32::reinterpret(0x39800000u32),
+            f32::sqrt(eps),
+        );
+        let scale_bits = largest.max(u32::reinterpret(floor));
+        let shift = select(
+            scale_bits < 0x00800000,
+            i32::cast_from(scale_bits.leading_zeros()) + 118,
+            127 - i32::cast_from(scale_bits >> 23),
+        );
+        let mut sum = 0.0f32;
+        let mut correction = 0.0f32;
+        let mut i = lane;
+        while i < WIDTH {
+            let x = norm_scale(src[i as usize], shift);
+            let y = x * x - correction;
+            let next = sum + y;
+            correction = (next - sum) - y;
+            sum = next;
+            i += 32;
+        }
+        let limit = norm_scale(floor, shift);
+        let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
+        let mut i = lane;
+        while i < WIDTH {
+            dst[i as usize] = norm_scale(src[i as usize], shift) / den;
+            i += 32;
+        }
+    }
+}
+
+pub(super) fn source(one_row: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -114,7 +172,7 @@ pub(super) fn source() -> Result<CString> {
         )
         .no_contraction()
         .no_debug_info()
-        .kernel_name("rms_ordered"),
+        .kernel_name(if one_row { "rms_single" } else { "rms_ordered" }),
     );
     let scope = &builder.scope;
     macro_rules! buffer {
@@ -134,7 +192,12 @@ pub(super) fn source() -> Result<CString> {
     let func = scope.state().entry_func;
     let id = func.push_argument(scope.ctx(), attr.ty(scope.ctx()));
     func.set_arg_attr(scope.ctx(), id, &ATTR_BUILTIN_ATTRIBUTE, Box::new(attr));
-    rms::expand(scope, &src, &mut dst, &dims, scope.kernel_arg(id).into());
+    let lane = scope.kernel_arg(id).into();
+    if one_row {
+        single::expand(scope, &src, &mut dst, &dims, lane);
+    } else {
+        rms::expand(scope, &src, &mut dst, &dims, lane);
+    }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal RMSNorm"))?;
@@ -145,6 +208,6 @@ pub(super) fn source() -> Result<CString> {
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let text = include_str!("../../tests/generated/rms-1536.metal");
-    crate::broadcast_binary::assert_source(&source()?, text);
+    crate::broadcast_binary::assert_source(&source(false)?, text);
     Ok(())
 }

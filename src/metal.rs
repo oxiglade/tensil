@@ -156,6 +156,8 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_ordered(plan: *mut c_void, source: *const std::ffi::c_char)
         -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
         -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
@@ -920,9 +922,13 @@ impl ScanPlan {
         let stock = false;
         #[cfg(tensil_cubecl)]
         if kind == 0 && width == 1536 && group_width == width && !stock {
-            let source = norm::source()?;
+            let source = norm::source(false)?;
             if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
+            }
+            let source = norm::source(true)?;
+            if !unsafe { tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr()) } {
+                return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
             }
         }
         Ok(plan)
@@ -1502,7 +1508,9 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
     let mut input = x.reserve(device)?;
     for (n, gained, eps) in [
-        (2, false, 1e-6f32),
+        (1, false, 1e-6f32),
+        (1, false, 1e-40),
+        (2, false, 1e-6),
         (9, false, 1e-6),
         (9, false, 1e-40),
         (32, false, 1e-6),
@@ -1541,8 +1549,19 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             let mut out = y.reserve(device)?;
             device.bf16_route(true);
             plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
-            let runs = counter(&device.bf16_route(true).unwrap());
-            let want = usize::from(stock_ordered);
+            let route = device.bf16_route(true).unwrap();
+            let runs = counter(&route);
+            let want = usize::from(n > 1 && stock_ordered);
+            // Without Apple7 no one-row kernel is prepared, and TENSIL_DECODE_RMS=staged keeps the stock
+            // staged kernel.
+            if n == 1 && !route.contains("\"decode_rms_fn\":null") {
+                let kernel = match std::env::var_os("TENSIL_DECODE_RMS") {
+                    Some(_) => "rms_single_staged",
+                    None => "rms_single",
+                };
+                let want = format!("\"decode_rms_fn\":\"{kernel}\"");
+                assert!(route.contains(&want), "{eps}: {route}");
+            }
             assert_eq!(runs, want, "{n} rows, eps {eps}, stock {stock} route");
             bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         }
@@ -1556,6 +1575,36 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
                 kinds[r % kinds.len()]
             );
         }
+    }
+    // One-row runs take rms_single, whose per-lane compensated sums differ from a fused `x*x - c` on
+    // about 2% of these rows, so the sweep catches a contracted accumulate.
+    let mut plans = Vec::new();
+    for stock in [true, false] {
+        STOCK_RMS.set(stock);
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_RMS.set(false);
+        plans.push((plan?, ws, y));
+    }
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    for t in 0..400 {
+        let scale = [1.0f32, 1e-4, 1e-3, 3e-4][t % 4];
+        input.fill([1, 1536], |_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (((seed >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * scale * (1.0 + (seed % 7) as f32)
+        })?;
+        let mut bits = Vec::new();
+        for (plan, ws, y) in plans.iter_mut() {
+            let mut out = y.reserve(device)?;
+            plan.run(ws, [x.bind(&input)], [y.bind(&mut out)])?;
+            bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        let at = bits[0].iter().zip(&bits[1]).position(|(a, b)| a != b);
+        assert_eq!(at, None, "one-row sweep {t} bits");
     }
     Ok(())
 }

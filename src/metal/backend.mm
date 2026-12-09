@@ -2966,6 +2966,30 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
     }
 }
 
+// Replaces a 1536-wide RMSNorm plan's one-row rms_single with the generated one. A plan without it (no
+// Apple7) or with rms_single_staged keeps what it has.
+extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source) {
+    @autoreleasepool {
+        if (!plan->single || plan->staged) return true;
+        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:@"rms_single"];
+            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                NSLog(@"generated rms_single unavailable: %@", err);
+                return nil;
+            }
+            count(1);
+            return p;
+        }();
+        if (!pipeline) return false;
+        plan->single = pipeline;
+        return true;
+    }
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }
