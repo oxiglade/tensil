@@ -680,7 +680,19 @@ impl PreparedRows {
                                     metal::Stage::Indexed(metal::BankPlan::new(w, *s)?)
                                 }
                                 Stage::Point(p) => {
-                                    metal::Stage::Point(metal::PointPlan::new(p.spec())?)
+                                    #[cfg(tensil_cubecl)]
+                                    let source = extent
+                                        .specializes_add(p)
+                                        .then(|| {
+                                            crate::broadcast_add::source(
+                                                p.spec(),
+                                                crate::broadcast_add::Target::Metal,
+                                            )
+                                        })
+                                        .transpose()?;
+                                    #[cfg(not(tensil_cubecl))]
+                                    let source = None;
+                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source)?)
                                 }
                                 Stage::Scan {
                                     width,
@@ -805,7 +817,19 @@ impl PreparedRows {
                                     cuda::BatchStep::Indexed(cuda::BankPlan::new(w, *s)?)
                                 }
                                 Stage::Point(p) => {
-                                    cuda::BatchStep::Point(cuda::PointPlan::new(p.spec())?)
+                                    #[cfg(tensil_cubecl)]
+                                    let source = extent
+                                        .specializes_add(p)
+                                        .then(|| {
+                                            crate::broadcast_add::source(
+                                                p.spec(),
+                                                crate::broadcast_add::Target::Cuda,
+                                            )
+                                        })
+                                        .transpose()?;
+                                    #[cfg(not(tensil_cubecl))]
+                                    let source = None;
+                                    cuda::BatchStep::Point(cuda::PointPlan::new(p.spec(), source)?)
                                 }
                                 Stage::Scan {
                                     width,
@@ -904,6 +928,73 @@ enum Batch {
     Metal(crate::metal::Batch),
     #[cfg(tensil_cuda)]
     Cuda(crate::cuda::Batch),
+}
+
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+#[cfg_attr(tensil_cuda, ignore = "requires CUDA and a Pascal-capable NVRTC")]
+fn prepared_broadcast_add_matches_generic() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    #[cfg(tensil_cuda)]
+    let device = Device::Cuda;
+    #[cfg(tensil_metal)]
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let rows = Dim::dynamic(1..=128)?;
+    let mut oracle = Vec::new();
+    for (width, generated) in [(Dim::dynamic(1..=19)?, false), (17.into(), true)] {
+        let x = Input::new((rows, width))?;
+        let b = Input::new([width])?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).add(&Tensor::input(&b))?);
+        let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+        let route = match &plan.backend {
+            #[cfg(tensil_cuda)]
+            Batch::Cuda(batch) => batch.single_point_generated(),
+            #[cfg(tensil_metal)]
+            Batch::Metal(batch) => batch.single_point_generated(),
+            _ => unreachable!(),
+        };
+        assert_eq!(route, Some(generated));
+        let (mut a, mut bias, mut out) =
+            (x.reserve(device)?, b.reserve(device)?, y.reserve(device)?);
+        // Fill complete blocks first: a padded lane in a later launch must leave its old value.
+        let mut expected = [0.; 128 * 17];
+        for (pass, rows) in [128, 7, 8, 7].into_iter().enumerate() {
+            a.fill([rows, 17], |i| -0.5 * (i + pass) as f32)?;
+            bias.fill([17], |col| 2. * col as f32 + 0.25 + pass as f32)?;
+            plan.run(&mut ws, [b.bind(&bias), x.bind(&a)], [y.bind(&mut out)])?;
+            let values = out.read()?;
+            assert_eq!(values.len(), rows * 17);
+            for (row, chunk) in expected[..rows * 17]
+                .as_chunks_mut::<17>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (col, value) in chunk.iter_mut().enumerate() {
+                    *value = 0.25 + 0.5 * pass as f32 - 8.5 * row as f32 + 1.5 * col as f32;
+                }
+            }
+            if generated {
+                assert_eq!(values, &oracle[pass]);
+            } else {
+                oracle.push(values.to_vec());
+            }
+            match &out.memory {
+                #[cfg(tensil_cuda)]
+                Memory::Cuda { allocation, .. } => {
+                    let mut full = [0f32; 128 * 17];
+                    allocation.download(bytes_mut(&mut full))?;
+                    assert_eq!(full.as_slice(), expected);
+                }
+                #[cfg(tensil_metal)]
+                Memory::Metal(buffer) => assert_eq!(&buffer.as_slice()[..expected.len()], expected),
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

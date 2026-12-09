@@ -1884,6 +1884,7 @@ kernel void project_indexed(device const float *src [[buffer(0)]], device float 
 struct PointPlan {
     id<MTLComputePipelineState> pipeline;
     PointSpec spec;
+    bool generatedAdd;
 };
 
 static MTLCompileOptions *rowMathOptions() {
@@ -2049,11 +2050,24 @@ extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
     return pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 256 : 0;
 }
 
-extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec) {
+extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source) {
     @autoreleasepool {
-        auto pipeline = rowPipeline(0);
-        return pipeline ? new PointPlan{pipeline, *spec} : nullptr;
+        id<MTLComputePipelineState> pipeline;
+        if (source) {
+            auto device = sharedDevice();
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&error];
+            auto fn = [lib newFunctionWithName:@"broadcast_add"];
+            pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!pipeline) { NSLog(@"broadcast_add unavailable: %@", error); return nullptr; }
+            count(1);
+        } else pipeline = rowPipeline(0);
+        return pipeline ? new PointPlan{pipeline, *spec, source != nullptr} : nullptr;
     }
+}
+
+extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_point_generated(const PointPlan *plan) {
+    return plan->generatedAdd;
 }
 
 extern "C" void tensil_metal_point_drop(PointPlan *plan) {
@@ -2083,6 +2097,10 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
+    if (plan->generatedAdd) {
+        [enc dispatchThreads:MTLSizeMake(size_t(s.width)*size.rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
+        return;
+    }
     [enc setBuffer:s.c == UINT32_MAX ? src : slots[s.c] offset:0 atIndex:3];
     [enc setBytes:&s length:sizeof(s) atIndex:4];
     [enc dispatchThreads:MTLSizeMake(s.width,size.rows,1) threadsPerThreadgroup:MTLSizeMake(MIN(s.width,plan->pipeline.threadExecutionWidth),1,1)];

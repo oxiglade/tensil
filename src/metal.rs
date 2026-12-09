@@ -102,7 +102,10 @@ unsafe extern "C" {
     fn tensil_metal_conv2d_pipeline() -> *mut c_void;
     fn tensil_metal_embedding_pipeline() -> *mut c_void;
     fn tensil_metal_append_pipeline() -> *mut c_void;
-    fn tensil_metal_point_prepare(spec: *const crate::pointwise::PointSpec) -> *mut c_void;
+    fn tensil_metal_point_prepare(
+        spec: *const crate::pointwise::PointSpec,
+        source: *const std::ffi::c_char,
+    ) -> *mut c_void;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
@@ -728,10 +731,18 @@ impl MatmulPlan {
 pub(super) struct PointPlan(NonNull<c_void>);
 
 impl PointPlan {
-    pub(super) fn new(spec: crate::pointwise::PointSpec) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_point_prepare(&spec) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal pointwise operation"))
+    pub(super) fn new(
+        spec: crate::pointwise::PointSpec,
+        source: Option<std::ffi::CString>,
+    ) -> Result<Self> {
+        NonNull::new(unsafe {
+            tensil_metal_point_prepare(
+                &spec,
+                source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            )
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal pointwise operation"))
     }
 }
 
@@ -888,6 +899,19 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
+    #[cfg(all(test, tensil_cubecl))]
+    pub(crate) fn single_point_generated(&self) -> Option<bool> {
+        unsafe extern "C" {
+            fn tensil_metal_point_generated(plan: *const c_void) -> bool;
+        }
+        match self._stages.as_slice() {
+            [(Stage::Point(p), _, _)] => {
+                Some(unsafe { tensil_metal_point_generated(p.0.as_ptr()) })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn new<'a>(
         stages: Vec<(Stage, u32, u32)>,
         data: impl Iterator<Item = &'a [u8]>,

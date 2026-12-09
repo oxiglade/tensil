@@ -2,6 +2,8 @@ use super::{
     shape::{Dim, Geometry},
     Error, Input, Result, Stage,
 };
+#[cfg(tensil_cubecl)]
+use super::{Binary, Op, Point};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) trait ConstantData: Send + Sync {
@@ -58,6 +60,12 @@ pub(super) enum Extent<S> {
 }
 
 impl Extent<Arc<Geometry>> {
+    #[cfg(tensil_cubecl)]
+    pub(super) fn specializes_add(&self, point: &Point) -> bool {
+        matches!(point.op, Op::Binary(Binary::Add))
+            && !matches!(self, Self::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()))
+    }
+
     pub(super) fn rows(&self, inputs: &[(Input, u32)]) -> std::ops::RangeInclusive<usize> {
         match self {
             Self::InputRows(i) => inputs[*i as usize].0.rows.clone(),
@@ -662,4 +670,70 @@ impl Value {
             equal_rows,
         })
     }
+}
+
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn broadcast_add_specializes_the_width_not_the_row_count() -> Result<()> {
+    use crate::{
+        broadcast_add::{source, Target},
+        Input, Tensor,
+    };
+    let rows = Dim::dynamic(1..=8)?;
+    for (width, fixed) in [(Dim::from(17), true), (Dim::dynamic(1..=17)?, false)] {
+        let x = Tensor::input(&Input::new((rows, width))?);
+        let b = Tensor::input(&Input::new([width])?);
+        for (tensor, add) in [(x.add(&b)?, true), (x.sub(&b)?, false)] {
+            let Node::Apply(Stage::Point(p), _, Some(g)) = &*tensor.value.node else {
+                panic!()
+            };
+            let eligible = Extent::Shaped(g.clone()).specializes_add(p);
+            assert_eq!(eligible, fixed && add);
+            if eligible {
+                for (target, qualifier, expected) in [
+                    (
+                        Target::Cuda,
+                        "extern \"C\" __global__",
+                        [
+                            "floatconst*const",
+                            "float*const",
+                            "floatconst*const",
+                            "uint32_tconst",
+                        ],
+                    ),
+                    (
+                        Target::Metal,
+                        "[[kernel]]",
+                        [
+                            "devicefloatconst*const[[buffer(0)]]",
+                            "devicefloat*const[[buffer(1)]]",
+                            "devicefloatconst*const[[buffer(2)]]",
+                            "uint3const[[thread_position_in_grid]]",
+                        ],
+                    ),
+                ] {
+                    let text = source(p.spec(), target)?;
+                    let (prefix, entry) =
+                        text.to_str().unwrap().split_once("broadcast_add(").unwrap();
+                    assert!(prefix.lines().last().unwrap().contains(qualifier));
+                    let (params, _) = entry.split_once('{').unwrap();
+                    let abi: Vec<_> = params
+                        .trim_end()
+                        .strip_suffix(')')
+                        .unwrap()
+                        .split(',')
+                        .map(|arg| {
+                            let (decl, slot) = arg.split_at(arg.find("[[").unwrap_or(arg.len()));
+                            let mut words: Vec<_> = decl.split_whitespace().collect();
+                            words.pop(); // The compiler assigns the parameter names.
+                            words.retain(|&w| w != "__restrict__");
+                            words.concat() + slot.trim()
+                        })
+                        .collect();
+                    assert_eq!(abi, expected);
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,77 @@
+use crate::{pointwise::PointSpec, Error, Result};
+use cubecl_core::{self as cubecl, prelude::*, Compiler};
+use cubecl_cpp::{shared::CppCompiler, target};
+use std::ffi::CString;
+
+pub(crate) const THREADS: u32 = 128;
+
+#[cube(no_debug_symbols)]
+fn broadcast_add(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    count: u32,
+    #[comptime] width: u32,
+    #[comptime] br: u32,
+    #[comptime] bc: u32,
+) {
+    let i = ABSOLUTE_POS_X;
+    if i < count {
+        let bi = i / width * br + i % width * bc;
+        out[i as usize] = a[i as usize] + b[bi as usize];
+    }
+}
+
+pub(crate) enum Target {
+    #[cfg(any(tensil_cuda, test))]
+    Cuda,
+    #[cfg(any(tensil_metal, test))]
+    Metal,
+}
+
+pub(crate) fn source(spec: PointSpec, target: Target) -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(THREADS).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .kernel_name("broadcast_add"),
+    );
+    let scope = &builder.scope;
+    // Tensil binds device pointers, not CubeCL's slice metadata. The launch bounds all accesses.
+    let buffer = |slot| {
+        let ptr = scope.global(slot, None, f32::__expand_as_type(scope));
+        slice::from_raw_parts::<f32>(
+            scope,
+            ptr,
+            0usize.into_expand(scope),
+            (u32::MAX as usize).into_expand(scope),
+        )
+    };
+    let (a, mut out, b) = (buffer(0), buffer(1), buffer(2));
+    let count = match target {
+        #[cfg(any(tensil_cuda, test))]
+        Target::Cuda => {
+            use cubecl::ir::FuncOpExt;
+            let ty = u32::__expand_as_type(scope);
+            let id = scope.state().entry_func.push_argument(scope.ctx(), ty);
+            scope.kernel_arg(id).into()
+        }
+        // dispatchThreads covers exactly the live elements.
+        #[cfg(any(tensil_metal, test))]
+        Target::Metal => u32::MAX.into_expand(scope),
+    };
+    broadcast_add::expand(scope, &a, &b, &mut out, count, spec.width, spec.br, spec.bc);
+    let def = builder.build();
+    let options = Default::default();
+    let kernel = match target {
+        #[cfg(any(tensil_cuda, test))]
+        Target::Cuda => CppCompiler::<target::Cuda>::default().compile(def, &options),
+        #[cfg(any(tensil_metal, test))]
+        Target::Metal => CppCompiler::<target::Metal>::default().compile(def, &options),
+    }
+    .map_err(|_| Error::Device("could not lower broadcast add"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid broadcast add source"))
+}

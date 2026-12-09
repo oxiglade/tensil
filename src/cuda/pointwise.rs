@@ -8,12 +8,21 @@ static POINT_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 pub(crate) struct PointPlan {
     kernel: Arc<BatchKernel>,
     spec: PointSpec,
+    pub(super) generated_add: bool,
 }
 
 impl PointPlan {
-    pub(crate) fn new(spec: PointSpec) -> Result<Self> {
-        let kernel = BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?;
-        Ok(Self { kernel, spec })
+    pub(crate) fn new(spec: PointSpec, source: Option<std::ffi::CString>) -> Result<Self> {
+        let kernel = match &source {
+            #[cfg(tensil_cubecl)]
+            Some(source) => BatchKernel::load(&nvrtc::compile(source)?, c"broadcast_add")?,
+            _ => BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?,
+        };
+        Ok(Self {
+            kernel,
+            spec,
+            generated_add: source.is_some(),
+        })
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
@@ -99,7 +108,11 @@ impl PointPlan {
         let [x, y, b, c] = pointers.each_mut().map(|v| ptr::from_mut(v).cast());
         let [n, w, queries, op, br, bc, cr, cc, p, q, r, t] =
             scalars.each_mut().map(|v| ptr::from_mut(v).cast());
-        let mut params = [x, y, b, c, n, w, queries, op, br, bc, cr, cc, p, q, r, t];
+        let params: &mut [_] = if self.generated_add {
+            &mut [x, y, b, n]
+        } else {
+            &mut [x, y, b, c, n, w, queries, op, br, bc, cr, cc, p, q, r, t]
+        };
         check(
             unsafe {
                 (ws.context.api.launch)(
