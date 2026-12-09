@@ -1307,12 +1307,13 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
     let (mut i, mut y) = (routes.reserve(device)?, selected.reserve(device)?);
     let (mut a, mut d) = (ascending.reserve(device)?, descending.reserve(device)?);
     let (mut v, mut f) = (sorted.reserve(device)?, falling.reserve(device)?);
+    let nans = [0x7fc01234, 0xffc0abcd].map(f32::from_bits);
     let values = [
-        f32::NAN,
+        nans[0],
         -1.,
-        5.,
+        nans[1],
         4.,
-        5.,
+        f32::NAN,
         1.,
         2.,
         7.,
@@ -1342,22 +1343,22 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
             ],
         )?;
         assert_eq!(i.shape(), Some([n, 2, 2]));
-        assert_eq!(i.read()?, &[1, 3, 2, 1, 3, 0, 0, 1][..4 * n]);
+        assert_eq!(i.read()?, &[3, 3, 0, 1, 3, 0, 0, 1][..4 * n]);
         assert_eq!(a.shape(), Some([n, 4, 2]));
         assert_eq!(
             a.read()?,
-            &[3, 0, 1, 2, 2, 1, 0, 3, 2, 0, 0, 1, 1, 2, 3, 3][..8 * n]
+            &[3, 0, 0, 2, 1, 1, 2, 3, 2, 0, 0, 1, 1, 2, 3, 3][..8 * n]
         );
         assert_eq!(
             d.read()?,
-            &[1, 3, 2, 1, 3, 2, 0, 0, 3, 0, 0, 1, 1, 2, 2, 3][..8 * n]
+            &[3, 3, 0, 1, 1, 2, 2, 0, 3, 0, 0, 1, 1, 2, 2, 3][..8 * n]
         );
         let expected = [
             2.,
             -1.,
-            5.,
+            nans[0],
             1.,
-            5.,
+            nans[1],
             4.,
             f32::NAN,
             7.,
@@ -1376,11 +1377,11 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
             .map(|x| x.to_bits())
             .eq(expected[..8 * n].iter().map(|x| x.to_bits())));
         let expected = [
-            5.,
-            7.,
-            5.,
-            4.,
             2.,
+            7.,
+            nans[0],
+            4.,
+            nans[1],
             1.,
             f32::NAN,
             -1.,
@@ -1399,7 +1400,7 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
             .iter()
             .map(|x| x.to_bits())
             .eq(expected[..8 * n].iter().map(|x| x.to_bits())));
-        let offsets = [2, 7, 4, 3, 14, 9, 8, 11];
+        let offsets = [6, 7, 0, 3, 14, 9, 8, 11];
         assert_eq!(y.read()?, &offsets.map(|j| u32::MAX - j)[..4 * n]);
     }
     assert_eq!(ALLOCS.get(), before);
