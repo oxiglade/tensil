@@ -1175,6 +1175,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_concat(device)?;
     shaped_geglu(device)?;
     shaped_gate(device)?;
+    shaped_pointwise(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
     shaped_embedding(device)?;
@@ -1768,6 +1769,109 @@ fn shaped_gate(device: tensil::Device) -> Result<(), Error> {
                 assert_eq!(actual.to_bits(), (expected as f32).to_bits());
             } else {
                 assert!((f64::from(actual) - expected).abs() < expected.abs() * 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_pointwise(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Binary, Dim, Input, Outputs, Tensor, Unary};
+    let n = Dim::dynamic(1..=4)?;
+    let slot = Input::new((n, 2))?;
+    let pairs = Tensor::input(&slot);
+    let (x, y) = (pairs.narrow(1, 0, 1)?, pairs.narrow(1, 1, 1)?);
+    type Near = fn(f64, f64) -> f64;
+    type Same = fn(f32, f32) -> f32;
+    let approx: [(Tensor<2>, Near); 9] = [
+        (x.tanh(), |x, _| x.tanh()),
+        (x.log(), |x, _| x.ln()),
+        (x.rsqrt(), |x, _| 1. / x.sqrt()),
+        (x.unary(Unary::GeluTanh), |x, _| {
+            0.5 * x * (1. + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+        }),
+        (x.unary(Unary::GeluQuick), |x, _| {
+            x / (1. + (-1.702 * x).exp())
+        }),
+        (x.pow(&y)?, |x, y| x.powf(y)),
+        (x.binary(Binary::LogAddExp, &y)?, |x, y| {
+            x.max(y) + (-(x - y).abs()).exp().ln_1p()
+        }),
+        (x.erf(), |x, _| {
+            let erf: f64 = match x.abs() {
+                0. => 0.,
+                0.25 => 0.2763263901682369,
+                0.5 => 0.5204998778130465,
+                1. => 0.8427007929497149,
+                2. => 0.9953222650189527,
+                3. => 0.9999779095030014,
+                _ => 1.,
+            };
+            erf.copysign(x)
+        }),
+        ((&x / &y)?.reciprocal(), |x, y| y / x),
+    ];
+    let exact: [(Tensor<2>, Same); 6] = [
+        (x.relu(), |x, _| if x < 0. { 0. } else { x }),
+        (x.neg(), |x, _| -x),
+        (x.square(), |x, _| x * x),
+        (x.div(&y)?, |x, y| x / y),
+        (x.maximum(&y)?, |x, y| if x > y { x } else { y }),
+        (x.minimum(&y)?, |x, y| if x < y { x } else { y }),
+    ];
+    let three = Tensor::constant([3], &[1.; 3])?;
+    for (op, name) in [
+        (Binary::Div, "div"),
+        (Binary::Pow, "pow"),
+        (Binary::Maximum, "maximum"),
+        (Binary::Minimum, "minimum"),
+    ] {
+        assert!(matches!(
+            pairs.binary(op, &three),
+            Err(Error::Shape { op, axis: 1, .. }) if op == name
+        ));
+    }
+    let mut outputs = Outputs::new();
+    let approx = approx.map(|(t, f)| (outputs.request(&t), f));
+    let exact = exact.map(|(t, f)| (outputs.request(&t), f));
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut near = approx
+        .iter()
+        .map(|(o, _)| o.reserve(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut same = exact
+        .iter()
+        .map(|(o, _)| o.reserve(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let values = [[0.5f32, 3.], [2., -1.5], [0.25, 0.5], [3., 2.]];
+    let signed = [[-0f32, 2.], [-3., -3.], [f32::INFINITY, 1.], [1., 0.]];
+    let before = ALLOCS.get();
+    for (rows, table) in [(4, values), (2, values), (4, signed)] {
+        input.fill([rows, 2], |i| table.as_flattened()[i])?;
+        let bound = approx.iter().zip(&mut near).map(|((o, _), b)| o.bind(b));
+        let bound = bound.chain(exact.iter().zip(&mut same).map(|((o, _), b)| o.bind(b)));
+        let mut bound = bound;
+        let bound: [_; 15] = std::array::from_fn(|_| bound.next().unwrap());
+        plan.run(&mut ws, &input, bound)?;
+        for ((_, f), out) in exact.iter().zip(&mut same) {
+            assert_eq!(out.shape(), Some([rows, 1]));
+            for (&got, [x, y]) in out.read()?.iter().zip(table) {
+                assert_eq!(got.to_bits(), f(x, y).to_bits());
+            }
+        }
+        for ((_, f), out) in approx.iter().zip(&mut near) {
+            for (&got, [x, y]) in out.read()?.iter().zip(table) {
+                let want = f(x.into(), y.into());
+                if want.is_nan() {
+                    assert!(got.is_nan());
+                } else if want == 0. || want.is_infinite() {
+                    assert_eq!(got.to_bits(), (want as f32).to_bits());
+                } else {
+                    assert!((f64::from(got) - want).abs() <= 1e-6 + 1e-5 * want.abs());
+                }
             }
         }
     }
