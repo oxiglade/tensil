@@ -12,6 +12,7 @@ mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
 mod fp;
+mod index;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
@@ -181,6 +182,7 @@ unsafe extern "C" {
     fn tensil_metal_scan_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
     fn tensil_metal_index_drop(plan: *mut c_void);
+    fn tensil_metal_index_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_bank_prepare(
         spec: *const crate::rows::BankSpec,
         weights: *mut c_void,
@@ -1054,9 +1056,14 @@ pub(super) struct IndexPlan(NonNull<c_void>);
 
 impl IndexPlan {
     pub(super) fn new(spec: crate::rows::IndexSpec) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
+        let plan = NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
             .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row indexing"))
+            .ok_or(Error::Device("could not prepare Metal row indexing"))?;
+        if let Some(pipeline) = generated_row(c"index_rows", || index::source(spec.op, spec.size))?
+        {
+            unsafe { tensil_metal_index_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 }
 
@@ -2383,6 +2390,174 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
         }
         assert_eq!(runs[0], runs[1], "{name}");
     }
+    Ok(())
+}
+
+// Every row indexing operation against the stock kernel: checked and proven gathers of 4-, 2- and 1-byte
+// elements, sorted search both ways, the five scatters by index (with an out-of-range index too) and by
+// slice, masked scatter, and masked argmax, which meets masked NaNs of both signs after masked numbers.
+// Values hold NaN, ±0, ±inf and subnormals.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, RowInput, RowProgram, Scatter, Tensor};
+    let device = Device::Metal;
+    let values = [
+        f32::NAN,
+        0.,
+        -0.,
+        1e-40,
+        -1e-40,
+        2.,
+        2.,
+        -3.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        7.5,
+        1e30,
+    ];
+    let xslot = RowInput::matrix(1..=4, 9)?;
+    let j = RowInput::matrix(1..=4, 5)?;
+    let v = RowInput::matrix(1..=4, 5)?;
+    let m = RowInput::matrix(1..=4, 9)?;
+    let mut x = device.reserve_io(36)?;
+    x.fill(36, |i| values[(i * 5 + i / 9) % values.len()])?;
+    let mut good = device.reserve_io(20)?;
+    good.fill(20, |i| [3u32, 0, 8, 3, 5][i % 5] ^ ((i as u32 / 5) & 1))?;
+    let mut bad = device.reserve_io(20)?;
+    bad.fill(20, |i| if i == 13 { 9 } else { (i % 9) as u32 })?;
+    let mut updates = device.reserve_io(20)?;
+    updates.fill(20, |i| {
+        values[(i * 7 + 3) % values.len()] * if i % 3 == 0 { -1. } else { 0.5 }
+    })?;
+    let mut masks = device.reserve_io(36)?;
+    masks.fill(36, |i| u8::from(i % 4 == 1 || i % 7 == 0))?;
+    macro_rules! case {
+        ($what:expr, $prog:expr, [$($b:expr),*], $out:ty, $key:expr) => {{
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let plan = (|| -> Result<_> { $prog?.prepare(&mut ws, usize::MAX) })();
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let mut y = device.reserve_io::<$out>(36)?;
+                let run = plan.run_bound_into(&mut ws, [$($b),*], &mut y);
+                runs.push(run.and_then(|()| Ok(y.read()?.iter().map($key).collect::<Vec<u32>>())));
+            }
+            assert_eq!(runs[0], runs[1], "{}", $what);
+        }};
+    }
+    let row = || RowProgram::new(&xslot);
+    let f = |v: &f32| v.to_bits();
+    for ids in [&good, &bad] {
+        let b = [xslot.bind_arg(&x), j.bind_arg(ids)];
+        case!("gather f32", row()?.take_along(&j), [b[0], b[1]], f32, f);
+        case!(
+            "gather u16",
+            row()?.cast::<u16>().take_along(&j),
+            [b[0], b[1]],
+            u16,
+            |&v: &u16| v.into()
+        );
+        case!(
+            "gather u8",
+            row()?.cast::<u8>().take_along(&j),
+            [b[0], b[1]],
+            u8,
+            |&v: &u8| v.into()
+        );
+        for op in [
+            Scatter::Replace,
+            Scatter::Add,
+            Scatter::Product,
+            Scatter::Minimum,
+            Scatter::Maximum,
+        ] {
+            let three = [b[0], b[1], v.bind_arg(&updates)];
+            case!(
+                format!("scatter {op:?}"),
+                row()?.scatter(op, &j, &v),
+                [three[0], three[1], three[2]],
+                f32,
+                f
+            );
+        }
+    }
+    case!(
+        "sort both ways",
+        row()?.sort(true),
+        [xslot.bind_arg(&x)],
+        f32,
+        f
+    );
+    for right in [false, true] {
+        let b = [xslot.bind_arg(&x), v.bind_arg(&updates)];
+        case!(
+            format!("searchsorted {right}"),
+            row()?.sort(false)?.searchsorted(&v, right),
+            [b[0], b[1]],
+            u32,
+            |&v: &u32| v
+        );
+    }
+    for (start, step) in [(0, 2), (8, -2), (3, 1)] {
+        for op in [
+            Scatter::Replace,
+            Scatter::Add,
+            Scatter::Product,
+            Scatter::Minimum,
+            Scatter::Maximum,
+        ] {
+            let b = [xslot.bind_arg(&x), v.bind_arg(&updates)];
+            case!(
+                format!("slice {op:?} {start} {step}"),
+                row()?.slice_update(op, start, step, &v),
+                [b[0], b[1]],
+                f32,
+                f
+            );
+        }
+    }
+    let b = [xslot.bind_arg(&x), m.bind_arg(&masks), v.bind_arg(&updates)];
+    case!(
+        "masked scatter",
+        row()?.masked_scatter(&m, &v),
+        [b[0], b[1], b[2]],
+        f32,
+        f
+    );
+
+    let rows = Dim::dynamic(1..=4)?;
+    let scores = Input::new((rows, 9))?;
+    let allowed = Input::<2, u8>::new((rows, 9))?;
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&scores).argmax_where(1, &Tensor::input(&allowed))?);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let (mut sb, mut ab, mut yb) = (
+            scores.reserve(device)?,
+            allowed.reserve(device)?,
+            y.reserve(device)?,
+        );
+        sb.fill([4, 9], |i| match (i * 7 + 1) % values.len() {
+            0 if i / 9 == 3 => -f32::NAN,
+            k => values[k],
+        })?;
+        ab.fill([4, 9], |i| u8::from(i % 4 == 1 || i % 7 == 0 || i >= 27))?;
+        plan.run(
+            &mut ws,
+            (scores.bind(&sb), allowed.bind(&ab)),
+            [y.bind(&mut yb)],
+        )?;
+        runs.push(yb.read()?.to_vec());
+    }
+    assert_eq!(runs[0], runs[1], "argmax_where");
     Ok(())
 }
 

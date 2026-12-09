@@ -3106,6 +3106,10 @@ extern "C" IndexPlan *tensil_metal_index_prepare(const IndexSpec *spec) {
     }
 }
 
+extern "C" void tensil_metal_index_use(IndexPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_index_drop(IndexPlan *plan) {
     @autoreleasepool { delete plan; }
 }
