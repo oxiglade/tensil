@@ -127,15 +127,7 @@ impl Workspace {
     pub(super) fn reserve_blas(&mut self, bytes: usize) -> Result<()> {
         if self.blas.get().is_none() {
             let _current = self.context.push()?;
-            let mut major = 0;
-            let mut minor = 0;
-            for (p, attr) in [(&mut major, 75), (&mut minor, 76)] {
-                check(
-                    unsafe { (self.context.api.attribute)(p, attr, self.context.device) },
-                    "cuDeviceGetAttribute",
-                )?;
-            }
-            let value = if (major, minor) == (6, 1) {
+            let value = if self.context.is_sm61()? {
                 blas::Blas::open(self.stream)?
             } else {
                 None

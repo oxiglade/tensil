@@ -15,7 +15,7 @@ impl PointPlan {
     pub(crate) fn new(spec: PointSpec, source: Option<std::ffi::CString>) -> Result<Self> {
         let kernel = match &source {
             #[cfg(tensil_cubecl)]
-            Some(source) => BatchKernel::load(&nvrtc::compile(source)?, c"broadcast_add")?,
+            Some(source) => nvrtc::load(source, c"broadcast_add")?,
             _ => BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?,
         };
         Ok(Self {

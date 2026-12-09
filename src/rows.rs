@@ -673,7 +673,15 @@ impl PreparedRows {
                                         Some((first, _, up)) if i == *first + 2 => {
                                             up.take().unwrap()
                                         }
-                                        _ => metal::Plan::new(w, &range, false)?,
+                                        _ => {
+                                            let can_run_one = match extent {
+                                                Extent::InputRows(_) => range.contains(&1),
+                                                Extent::Shaped(g) => {
+                                                    g.rows.iter().all(|d| d.min() == 1)
+                                                }
+                                            };
+                                            metal::Plan::raw_stage(w, &range, can_run_one)?
+                                        }
                                     })
                                 }
                                 Stage::Indexed(w, s) => {
@@ -809,7 +817,13 @@ impl PreparedRows {
                                     cuda::BatchStep::concat(*bytes as u32, *sides)?
                                 }
                                 Stage::Project(w) => {
-                                    let mut p = cuda::Plan::new(w)?;
+                                    let one_row = match extent {
+                                        Extent::InputRows(i) => {
+                                            inputs[*i as usize].0.rows.contains(&1)
+                                        }
+                                        Extent::Shaped(g) => g.rows.iter().all(|d| d.min() == 1),
+                                    };
+                                    let mut p = cuda::Plan::new(w, one_row)?;
                                     p.allow_workspace_gemm = limit == usize::MAX;
                                     cuda::BatchStep::Projection(p)
                                 }

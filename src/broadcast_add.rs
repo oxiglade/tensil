@@ -75,3 +75,60 @@ pub(crate) fn source(spec: PointSpec, target: Target) -> Result<CString> {
     .map_err(|_| Error::Device("could not lower broadcast add"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid broadcast add source"))
 }
+
+#[cfg(test)]
+pub(crate) fn assert_source(got: &std::ffi::CStr, want: &str) {
+    let got = got.to_str().unwrap();
+    let lines = got.split('\n').zip(want.split('\n'));
+    let same = lines.take_while(|(got, want)| got == want).count();
+    assert!(
+        got == want,
+        "line {}: got {:?}, want {:?}",
+        same + 1,
+        got.split('\n').nth(same),
+        want.split('\n').nth(same)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn lowers_to_the_checked_in_source() -> Result<()> {
+    let check = |width, br, bc, cuda: &str, metal: &str| {
+        let spec = PointSpec {
+            op: 0,
+            width,
+            queries: 0,
+            b: 0,
+            c: 0,
+            br,
+            bc,
+            cr: 0,
+            cc: 0,
+            p: 0.,
+            q: 0.,
+            r: 0.,
+            t: 0.,
+        };
+        assert_source(&source(spec, Target::Cuda)?, cuda);
+        assert_source(&source(spec, Target::Metal)?, metal);
+        Ok(())
+    };
+    let cuda = include_str!("../tests/generated/add-17-0-1.cu");
+    let metal = include_str!("../tests/generated/add-17-0-1.metal");
+    check(17, 0, 1, cuda, metal)?;
+    check(
+        1,
+        1,
+        0,
+        include_str!("../tests/generated/add-1-1-0.cu"),
+        include_str!("../tests/generated/add-1-1-0.metal"),
+    )?;
+    // Width reaches the text as one literal, so Qwen's bias widths are the 17-wide text with
+    // that literal replaced.
+    for width in [256, 1536] {
+        let literal = |width: u32| format!("uint32_t const v16 = {width};");
+        let wide = |text: &str| text.replace(&literal(17), &literal(width));
+        check(width, 0, 1, &wide(cuda), &wide(metal))?;
+    }
+    Ok(())
+}

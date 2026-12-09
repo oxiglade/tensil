@@ -5,6 +5,8 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
+#[cfg(tensil_cubecl)]
+mod mx;
 mod pending;
 use pending::Pending;
 pub(crate) use pending::Usage;
@@ -52,7 +54,10 @@ unsafe extern "C" {
         fused: bool,
         shared: *mut c_void,
         offset: usize,
+        one_cols: *mut u32,
     ) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
         plan: *mut c_void,
@@ -409,14 +414,24 @@ impl Plan {
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
     ) -> Result<Self> {
-        Self::with_storage(layer, rows, fused, None)
+        Self::with_storage(layer, rows, fused, None, true)
     }
 
+    pub(super) fn raw_stage(
+        layer: &Linear,
+        rows: &std::ops::RangeInclusive<usize>,
+        can_run_one: bool,
+    ) -> Result<Self> {
+        Self::with_storage(layer, rows, false, None, can_run_one)
+    }
+
+    #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
     fn with_storage(
         layer: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
         storage: Option<(&Buffer<u16>, usize)>,
+        can_run_one: bool,
     ) -> Result<Self> {
         let (inputs, width) = layer.widths();
         let weights = storage
@@ -426,7 +441,8 @@ impl Plan {
         let (shared, offset) = storage.map_or((std::ptr::null_mut(), 0), |(buf, offset)| {
             (buf.handle().as_ptr(), offset)
         });
-        NonNull::new(unsafe {
+        let mut cols = 0;
+        let handle = NonNull::new(unsafe {
             tensil_metal_prepare(
                 weights
                     .as_ref()
@@ -439,13 +455,22 @@ impl Plan {
                 fused,
                 shared,
                 offset,
+                &mut cols,
             )
         })
-        .map(|handle| Self {
+        .ok_or(Error::Device("could not prepare Metal residual"))?;
+        let plan = Self {
             handle,
             _weights: weights,
-        })
-        .ok_or(Error::Device("could not prepare Metal residual"))
+        };
+        #[cfg(tensil_cubecl)]
+        if cols != 0 && can_run_one {
+            let source = mx::source(inputs as u32 / 32, width as u32, cols)?;
+            if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) } {
+                return Err(Error::Device("could not prepare one-row Metal MXFP4"));
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn gate_up(
@@ -465,8 +490,14 @@ impl Plan {
         first.copy_from_slice(g);
         second.copy_from_slice(u);
         Ok(Some([
-            Self::with_storage(gate, rows, false, Some((&weights, 0)))?,
-            Self::with_storage(up, rows, false, Some((&weights, size_of_val(g.as_slice()))))?,
+            Self::with_storage(gate, rows, false, Some((&weights, 0)), false)?,
+            Self::with_storage(
+                up,
+                rows,
+                false,
+                Some((&weights, size_of_val(g.as_slice()))),
+                false,
+            )?,
         ]))
     }
     pub(super) fn run(

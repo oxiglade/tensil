@@ -12,8 +12,8 @@ impl Gated {
         static PAIR: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         static ACT: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         Ok(Self {
-            gate: Plan::new(g)?,
-            up: Plan::new(u)?,
+            gate: Plan::new(g, false)?,
+            up: Plan::new(u, false)?,
             pair: BatchKernel::get(&PAIR, PTX, c"gated32")?,
             act: BatchKernel::get(&ACT, PTX, c"actmul")?,
         })
