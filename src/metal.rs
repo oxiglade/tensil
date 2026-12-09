@@ -12,6 +12,7 @@ mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
 mod fp;
+mod gate;
 mod index;
 mod mx;
 #[cfg(tensil_cubecl)]
@@ -832,7 +833,9 @@ impl SwiGlu {
 
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
-        NonNull::new(unsafe { tensil_metal_gate_up_pipeline() }).map(|pipeline| Self {
+        let stock = NonNull::new(unsafe { tensil_metal_gate_up_pipeline() })?;
+        let pipeline = row_pipeline(stock.as_ptr(), c"gate_up_direct", gate::source).ok()?;
+        NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
             scratch,
@@ -2401,6 +2404,55 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
         }
         assert_eq!(runs[0], runs[1], "{name}");
     }
+    Ok(())
+}
+
+// The one-row fused SiLU-times-up against the stock kernel, on 1536-to-8960 BF16 gate and up
+// projections whose outputs span the exp tail below -80, the plain sigmoid and large positives.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_gate_up_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    const H: usize = 1536;
+    const M: usize = 8960;
+    let device = Device::Metal;
+    let weights = |seed: u32| {
+        let data = (0..M * H)
+            .map(|i| {
+                let h = (i as u32 ^ seed).wrapping_mul(0x9e37_79b1);
+                (0x3c00 + ((h >> 20) % 0x400) as u16) | (h & 0x8000) as u16
+            })
+            .collect();
+        Linear::dense_bf16([M, H], data)
+    };
+    let slot = Input::new((Dim::dynamic(1..=4)?, H))?;
+    let x = Tensor::input(&slot);
+    let (gw, uw) = (weights(1)?, weights(2)?);
+    let product = (&x.project(&gw)?.silu() * &x.project(&uw)?)?;
+    let mut xb = slot.reserve(device)?;
+    xb.fill([1, H], |i| (i * 37 % 61) as f32 - 30.)?;
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&product);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut yb = y.reserve(device)?;
+        plan.run(&mut ws, [slot.bind(&xb)], [y.bind(&mut yb)])?;
+        runs.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    let tail = runs[0]
+        .iter()
+        .filter(|&&v| f32::from_bits(v).abs() < 1e-20)
+        .count();
+    assert!(
+        tail > 100 && tail < M - 100,
+        "{tail} outputs in the exp tail"
+    );
+    assert_eq!(runs[0], runs[1]);
     Ok(())
 }
 
