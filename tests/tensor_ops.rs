@@ -1183,6 +1183,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d_sides(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
+    shaped_scatter(device)?;
     shaped_argmin(device)?;
     shaped_argmax(device)?;
     shaped_argmax_where(device)?;
@@ -1389,6 +1390,99 @@ fn shaped_routes(device: tensil::Device) -> Result<(), Error> {
     s.fill([1, 4, 2], |j| -(j as f32))?;
     run(&mut out, &mut ws, &s)?;
     assert_eq!(out.read()?, &l.read()?[..4]);
+    Ok(())
+}
+
+fn shaped_scatter(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Scatter, Tensor};
+    let n = Dim::dynamic(1..=2)?;
+    let source = Input::new((n, 3, 2))?;
+    let indices = Input::<3, u32>::new((n, 2, 2))?;
+    let updates = Input::new((n, 2, 2))?;
+    let x = Tensor::input(&source);
+    let (ids, v) = (Tensor::input(&indices), Tensor::input(&updates));
+    assert!(x.scatter(0, Scatter::Add, &ids, &v).is_err());
+    assert!(x.scatter(2, Scatter::Add, &ids, &v).is_err());
+    assert!(x.scatter(1, Scatter::Add, &ids, &x).is_err());
+    let whole = Tensor::input(&Input::<3, u32>::new(source.dims())?);
+    assert!(x.scatter(0, Scatter::Add, &whole, &x).is_err());
+    let mut ws = device.workspace()?;
+    let (mut s, mut i) = (source.reserve(device)?, indices.reserve(device)?);
+    let mut u = updates.reserve(device)?;
+    for (op, expected) in [
+        (
+            Scatter::Replace,
+            [1., 3., 3., -1., 4., 6., -2., 8., 6., 10., 11., 0.25],
+        ),
+        (
+            Scatter::Add,
+            [1., 5., 3., 3., 9.5, 6., 5., 8., 15., 10., 11., 20.25],
+        ),
+        (
+            Scatter::Product,
+            [1., 6., 3., -4., 10., 6., -14., 8., 54., 10., 11., 24.],
+        ),
+        (
+            Scatter::Minimum,
+            [1., 2., 3., -1., 0.5, 6., -2., 8., 6., 10., 11., 0.25],
+        ),
+        (
+            Scatter::Maximum,
+            [1., 3., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        ),
+    ] {
+        let mut outputs = Outputs::new();
+        let scattered = outputs.request(&x.scatter(1, op, &ids, &v)?);
+        let plan = outputs.prepare(&mut ws)?;
+        let mut out = scattered.reserve(device)?;
+        let before = ALLOCS.get();
+        for n in [2, 1] {
+            s.fill([n, 3, 2], |j| 1. + j as f32)?;
+            i.fill([n, 2, 2], |j| [2, 1, 2, 0, 0, 2, 1, 2][j])?;
+            u.fill([n, 2, 2], |j| [0.5, -1., 4., 3., -2., 8., 6., 0.25][j])?;
+            plan.run(
+                &mut ws,
+                [source.bind(&s), indices.bind(&i), updates.bind(&u)],
+                [scattered.bind(&mut out)],
+            )?;
+            assert_eq!(out.shape(), Some([n, 3, 2]));
+            assert_eq!(out.read()?, &expected[..6 * n]);
+        }
+        assert_eq!(ALLOCS.get(), before);
+        i.fill([1, 2, 2], |j| [2, 1, 3, 0][j])?;
+        assert_eq!(
+            plan.run(
+                &mut ws,
+                [source.bind(&s), indices.bind(&i), updates.bind(&u)],
+                [scattered.bind(&mut out)],
+            ),
+            Err(Error::Invalid("row index out of bounds"))
+        );
+        assert_eq!(out.shape(), None);
+    }
+
+    let columns = Input::<3, u32>::new((n, 3, 1))?;
+    let values = Input::new((n, 3, 1))?;
+    let mut outputs = Outputs::new();
+    let scattered = outputs.request(&x.scatter(
+        2,
+        Scatter::Replace,
+        &Tensor::input(&columns),
+        &Tensor::input(&values),
+    )?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut c, mut w) = (columns.reserve(device)?, values.reserve(device)?);
+    let mut out = scattered.reserve(device)?;
+    s.fill([1, 3, 2], |j| 1. + j as f32)?;
+    c.fill([1, 3, 1], |j| [1, 0, 1][j])?;
+    w.fill([1, 3, 1], |j| -1. - j as f32)?;
+    plan.run(
+        &mut ws,
+        [source.bind(&s), columns.bind(&c), values.bind(&w)],
+        [scattered.bind(&mut out)],
+    )?;
+    assert_eq!(out.shape(), Some([1, 3, 2]));
+    assert_eq!(out.read()?, &[1., -1., -2., 4., 5., -3.]);
     Ok(())
 }
 
