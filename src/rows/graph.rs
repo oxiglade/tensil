@@ -64,7 +64,14 @@ impl Extent<Arc<Geometry>> {
     pub(super) fn specializes_binary(&self, point: &Point) -> bool {
         matches!(
             point.op,
-            Op::Binary(Binary::Add | Binary::Sub | Binary::Div | Binary::Maximum | Binary::Minimum)
+            Op::Binary(
+                Binary::Add
+                    | Binary::Sub
+                    | Binary::Mul
+                    | Binary::Div
+                    | Binary::Maximum
+                    | Binary::Minimum
+            )
         ) && !matches!(self, Self::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()))
     }
 
@@ -899,7 +906,7 @@ fn broadcast_binary_specializes_the_width_not_the_row_count() -> Result<()> {
             (x.div(&b)?, true),
             (x.maximum(&b)?, true),
             (x.minimum(&b)?, true),
-            (x.mul(&b)?, false),
+            (x.mul(&b)?, true),
         ] {
             let Node::Apply(Stage::Point(p), _, Some(g)) = &*tensor.value.node else {
                 panic!()

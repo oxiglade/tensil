@@ -26,14 +26,72 @@ fn extreme(a: f32, b: f32, #[comptime] max: bool) -> f32 {
     select(is_nan(a) | (!is_nan(b) & wins), a, b)
 }
 
+// The mantissa in [0.5, 1) of a positive normal float's bits, as frexp gives it.
 #[cube(no_debug_symbols)]
-fn binary(a: f32, b: f32, #[comptime] op: u32) -> f32 {
+fn mantissa(bits: u32) -> f32 {
+    f32::reinterpret((bits & 0x007fffff) | 0x3f000000)
+}
+
+#[cube(no_debug_symbols)]
+fn exponent(bits: u32) -> i32 {
+    i32::cast_from(bits >> 23) - 126
+}
+
+// The hand kernel's multiply(): Metal may flush a subnormal operand or product, so those are
+// rounded here from the exact mantissa product.
+#[cube(no_debug_symbols)]
+fn multiply(a: f32, b: f32) -> f32 {
+    let (ua, ub) = (u32::reinterpret(a), u32::reinterpret(b));
+    let (aa, bb) = (ua & 0x7fffffff, ub & 0x7fffffff);
+    let sign = (ua ^ ub) & 0x80000000;
+    let mut out = a * b;
+    if aa != 0 && bb != 0 && (aa < 0x00800000 || bb < 0x00800000 || (aa >> 23) + (bb >> 23) < 128) {
+        if is_nan(a) | is_nan(b) {
+            out = f32::reinterpret(0x7fc00000u32);
+        } else if a.is_inf() | b.is_inf() {
+            out = f32::reinterpret(sign | 0x7f800000);
+        } else {
+            let (sa, sb) = (aa < 0x00800000, bb < 0x00800000);
+            let na = select(sa, u32::reinterpret(f32::cast_from(aa)), aa);
+            let nb = select(sb, u32::reinterpret(f32::cast_from(bb)), bb);
+            let (ma, mb) = (mantissa(na), mantissa(nb));
+            let e = exponent(na) + exponent(nb) - select(sa, 149, 0) - select(sb, 149, 0);
+            let product = ma * mb;
+            if e > -125 {
+                out = f32::reinterpret(sign | u32::reinterpret(f32::ldexp(product, e)));
+            } else {
+                let units = f32::ldexp(product, e + 149);
+                let mut rounded = f32::round(units);
+                if f32::abs(units - rounded) == 0.5 {
+                    // A halfway case is resolved by the bits the mantissa multiply lost.
+                    let error = fma(ma, mb, -product);
+                    if error != 0.0 {
+                        rounded = f32::floor(units) + select(error > 0.0, 1.0, 0.0);
+                    }
+                }
+                out = f32::reinterpret(sign | u32::cast_from(rounded));
+            }
+        }
+    }
+    out
+}
+
+#[cube(no_debug_symbols)]
+fn binary(a: f32, b: f32, #[comptime] op: u32, #[comptime] metal: bool) -> f32 {
     match comptime![op] {
         64 => a + b,
         65 => a - b,
+        66 => {
+            if comptime![metal] {
+                multiply(a, b)
+            } else {
+                a * b
+            }
+        }
         67 => a / b,
         71 => extreme(a, b, true),
-        _ => extreme(a, b, false),
+        72 => extreme(a, b, false),
+        _ => unreachable!(),
     }
 }
 
@@ -47,11 +105,12 @@ fn broadcast_add(
     #[comptime] br: u32,
     #[comptime] bc: u32,
     #[comptime] op: u32,
+    #[comptime] metal: bool,
 ) {
     let i = ABSOLUTE_POS_X;
     if i < count {
         let bi = i / width * br + i % width * bc;
-        out[i as usize] = binary(a[i as usize], b[bi as usize], op);
+        out[i as usize] = binary(a[i as usize], b[bi as usize], op, metal);
     }
 }
 
@@ -97,8 +156,14 @@ pub(crate) fn source(spec: PointSpec, target: Target) -> Result<CString> {
         #[cfg(any(tensil_metal, test))]
         Target::Metal => u32::MAX.into_expand(scope),
     };
+    let metal = match target {
+        #[cfg(any(tensil_cuda, test))]
+        Target::Cuda => false,
+        #[cfg(any(tensil_metal, test))]
+        Target::Metal => true,
+    };
     broadcast_add::expand(
-        scope, &a, &b, &mut out, count, spec.width, spec.br, spec.bc, spec.op,
+        scope, &a, &b, &mut out, count, spec.width, spec.br, spec.bc, spec.op, metal,
     );
     let def = builder.build();
     let options = Default::default();
