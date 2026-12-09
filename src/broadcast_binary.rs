@@ -33,7 +33,8 @@ fn binary(a: f32, b: f32, #[comptime] op: u32) -> f32 {
         65 => a - b,
         67 => a / b,
         71 => extreme(a, b, true),
-        _ => extreme(a, b, false),
+        72 => extreme(a, b, false),
+        _ => unreachable!(),
     }
 }
 

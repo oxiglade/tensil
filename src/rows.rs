@@ -1093,7 +1093,7 @@ fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
         -2.25,
         3e38,
         -7e-3,
-        1.,
+        f32::from_bits(0xffc00001),
     ];
     let rows = Dim::dynamic(1..=26)?;
     for name in ["sub", "div", "maximum", "minimum"] {
