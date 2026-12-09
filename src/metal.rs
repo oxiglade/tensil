@@ -1336,7 +1336,11 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
             // The generated shader replaces the stock one-row kernel, which needs Apple7.
             assert_eq!(installed, generated && cols != 0);
             if generated {
-                println!("{outputs}x2880 one-row MXFP4: generated={installed} cols={cols}");
+                // Passing tests capture print!, and a receipt has to show which kernel ran.
+                use std::io::Write;
+                let line =
+                    format!("{outputs}x2880 one-row MXFP4: generated={installed} cols={cols}\n");
+                std::io::stderr().write_all(line.as_bytes()).unwrap();
             }
             let mut out = Buffer::new(outputs)?;
             plan.run(&mut ws, &x, None, &mut out, 1)?;
