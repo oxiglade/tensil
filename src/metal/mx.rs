@@ -112,6 +112,7 @@ pub(super) fn source(groups: u32, outputs: u32, cols: u32) -> Result<CString> {
             AddressType::U32,
         )
         .no_contraction()
+        .no_debug_info()
         .kernel_name("project_mx_vec"),
     );
     let scope = &builder.scope;

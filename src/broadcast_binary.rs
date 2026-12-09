@@ -70,6 +70,7 @@ pub(crate) fn source(spec: PointSpec, target: Target) -> Result<CString> {
             AddressType::U32,
         )
         .no_contraction()
+        .no_debug_info()
         .kernel_name("broadcast_add"),
     );
     let scope = &builder.scope;
