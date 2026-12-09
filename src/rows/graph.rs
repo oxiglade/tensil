@@ -61,9 +61,11 @@ pub(super) enum Extent<S> {
 
 impl Extent<Arc<Geometry>> {
     #[cfg(tensil_cubecl)]
-    pub(super) fn specializes_add(&self, point: &Point) -> bool {
-        matches!(point.op, Op::Binary(Binary::Add))
-            && !matches!(self, Self::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()))
+    pub(super) fn specializes_binary(&self, point: &Point) -> bool {
+        matches!(
+            point.op,
+            Op::Binary(Binary::Add | Binary::Sub | Binary::Div | Binary::Maximum | Binary::Minimum)
+        ) && !matches!(self, Self::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()))
     }
 
     pub(super) fn rows(&self, inputs: &[(Input, u32)]) -> std::ops::RangeInclusive<usize> {
@@ -674,21 +676,28 @@ impl Value {
 
 #[cfg(all(test, tensil_cubecl))]
 #[test]
-fn broadcast_add_specializes_the_width_not_the_row_count() -> Result<()> {
+fn broadcast_binary_specializes_the_width_not_the_row_count() -> Result<()> {
     use crate::{
-        broadcast_add::{source, Target},
+        broadcast_binary::{source, Target},
         Input, Tensor,
     };
     let rows = Dim::dynamic(1..=8)?;
     for (width, fixed) in [(Dim::from(17), true), (Dim::dynamic(1..=17)?, false)] {
         let x = Tensor::input(&Input::new((rows, width))?);
         let b = Tensor::input(&Input::new([width])?);
-        for (tensor, add) in [(x.add(&b)?, true), (x.sub(&b)?, false)] {
+        for (tensor, lowered) in [
+            (x.add(&b)?, true),
+            (x.sub(&b)?, true),
+            (x.div(&b)?, true),
+            (x.maximum(&b)?, true),
+            (x.minimum(&b)?, true),
+            (x.mul(&b)?, false),
+        ] {
             let Node::Apply(Stage::Point(p), _, Some(g)) = &*tensor.value.node else {
                 panic!()
             };
-            let eligible = Extent::Shaped(g.clone()).specializes_add(p);
-            assert_eq!(eligible, fixed && add);
+            let eligible = Extent::Shaped(g.clone()).specializes_binary(p);
+            assert_eq!(eligible, fixed && lowered);
             if eligible {
                 for (target, qualifier, expected) in [
                     (

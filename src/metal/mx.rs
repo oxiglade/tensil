@@ -143,7 +143,7 @@ fn lowers_to_the_checked_in_source() -> Result<()> {
     ] {
         // Buffer lengths stay out of unchecked Metal text, so both output counts share one text.
         for outputs in [2880, 5760] {
-            crate::broadcast_add::assert_source(&source(90, outputs, cols)?, text);
+            crate::broadcast_binary::assert_source(&source(90, outputs, cols)?, text);
         }
     }
     Ok(())

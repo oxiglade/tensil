@@ -46,6 +46,7 @@ jobs:
           cargo test --release --locked --offline --features metal --test prefill
           cargo test --release --locked --offline --features metal,cubecl --lib | tee "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test rows::prepared_broadcast_add_matches_generic ... ok' "$RUNNER_TEMP/cubecl.log"
+          grep -Fx 'test rows::prepared_binary_ops_match_the_hand_kernel_bits ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::mx::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
 
   arm64:
