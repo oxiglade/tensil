@@ -1303,3 +1303,47 @@ impl Drop for Attention {
         unsafe { tensil_metal_attention_drop(self.0.as_ptr()) }
     }
 }
+
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
+    unsafe extern "C" {
+        fn tensil_metal_mx_route(plan: *const c_void, cols: *mut u32) -> bool;
+    }
+    let mut ws = Workspace::new()?;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for outputs in [5760, 2880] {
+        let codes = (0..outputs * 2880 / 2).map(|_| next() as u8).collect();
+        let scales = (0..outputs * 90)
+            .map(|_| 120 + (next() % 10) as u8)
+            .collect();
+        let layer = Linear::from(crate::MxFp4::from_parts([outputs, 2880], codes, scales)?);
+        let mut x = Buffer::new(2880)?;
+        for v in x.as_mut_slice() {
+            *v = ((next() % 2001) as f32 - 1000.) / 997.;
+        }
+        let mut results = Vec::new();
+        for generated in [false, true] {
+            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated)?;
+            let mut cols = 0;
+            let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
+            // The generated shader replaces the stock one-row kernel, which needs Apple7.
+            assert_eq!(installed, generated && cols != 0);
+            if generated {
+                println!("{outputs}x2880 one-row MXFP4: generated={installed} cols={cols}");
+            }
+            let mut out = Buffer::new(outputs)?;
+            plan.run(&mut ws, &x, None, &mut out, 1)?;
+            results.push(out.as_slice().to_vec());
+        }
+        let same = results[0].iter().zip(&results[1]);
+        assert!(same.clone().all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    Ok(())
+}

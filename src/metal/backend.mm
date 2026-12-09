@@ -1921,6 +1921,11 @@ extern "C" bool tensil_metal_install_mx_one(ResidualPlan *plan, const char *sour
     }
 }
 
+extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(const ResidualPlan *plan, unsigned *cols) {
+    *cols = plan->vec ? plan->vecCols : 0;
+    return plan->one != nil;
+}
+
 static NSString *const strictSwiGluShader = @R"msl(
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
