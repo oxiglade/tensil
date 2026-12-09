@@ -1330,7 +1330,7 @@ impl Tensor<4> {
             output: output.map(|v| v as u32),
             groups: params.groups as u32,
             stride: params.stride.map(|v| v as u64),
-            padding: params.padding.map(|v| v as u64),
+            padding: params.padding.map(|[before, _]| before as u64),
             dilation: params.dilation.map(|v| v as u64),
         };
         let mut inputs = self.value.inputs.clone();

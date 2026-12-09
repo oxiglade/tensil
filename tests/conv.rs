@@ -29,7 +29,7 @@ fn grouped_correlation_matches_scatter_reference() -> Result<(), Error> {
         .permute([0, 3, 2, 1])?;
     let params = Conv2d {
         stride: [2, 3],
-        padding: [1, 2],
+        padding: [[1, 1], [2, 2]],
         dilation: [2, 1],
         groups: 2,
     };
@@ -123,7 +123,11 @@ fn convolution_validates_before_touching_output() -> Result<(), Error> {
             ..params
         },
         Conv2d {
-            padding: [0, usize::MAX],
+            padding: [[0, 0], [usize::MAX, usize::MAX]],
+            ..params
+        },
+        Conv2d {
+            padding: [[1, usize::MAX], [0, 0]],
             ..params
         },
     ] {
@@ -149,5 +153,48 @@ fn convolution_validates_before_touching_output() -> Result<(), Error> {
     );
     assert_eq!(out, [-999.; 5]);
     assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn one_sided_padding_matches_an_explicitly_padded_input() -> Result<(), Error> {
+    let x: [f32; 24] = std::array::from_fn(|i| (i * 7 % 11) as f32 - 5.);
+    let w: [f32; 16] = std::array::from_fn(|i| (i * 5 % 7) as f32 - 3.);
+    let weights = TensorView::view(&w, [2, 2, 2, 2])?;
+    // Rows gain two zeros below; columns gain one zero on the left.
+    let mut padded = [0f32; 50];
+    for (i, &v) in x.iter().enumerate() {
+        padded[(i / 12 * 5 + i / 4 % 3) * 5 + 1 + i % 4] = v;
+    }
+    let params = Conv2d {
+        stride: [2, 1],
+        ..Conv2d::default()
+    };
+    let sides = Conv2d {
+        padding: [[0, 2], [1, 0]],
+        ..params
+    };
+    let (mut got, mut want) = ([-9f32; 16], [-9f32; 16]);
+    let got = conv2d_into(
+        &TensorView::view(&x, [1, 2, 3, 4])?,
+        &weights,
+        sides,
+        &mut got,
+    )?;
+    let want = conv2d_into(
+        &TensorView::view(&padded, [1, 2, 5, 5])?,
+        &weights,
+        params,
+        &mut want,
+    )?;
+    assert_eq!(got.shape(), [1, 2, 2, 4]);
+    assert_eq!(got.shape(), want.shape());
+    let mut bits = [[0u32; 16]; 2];
+    for (dst, view) in bits.iter_mut().zip([got, want]) {
+        let mut flat = [0f32; 16];
+        view.copy_into(&mut flat)?;
+        *dst = flat.map(f32::to_bits);
+    }
+    assert_eq!(bits[0], bits[1]);
     Ok(())
 }
