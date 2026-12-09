@@ -1182,6 +1182,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_pad(device)?;
     shaped_conv2d_sides(device)?;
     shaped_conv1d(device)?;
+    shaped_window_mask(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_scatter(device)?;
@@ -2818,6 +2819,52 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
                     .sum();
                 assert!((f64::from(result.read()?[row * 2 + d]) - want).abs() < 1e-6);
                 assert_eq!(product.read()?[row * 2 + d], values[row][d] * [-2., 3.][d]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shaped_window_mask(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::new((2, Dim::dynamic(1..=3)?, Dim::dynamic(1..=4)?))?;
+    let x = Tensor::input(&slot);
+    assert!(x.mask_window(0).is_err());
+    let mut outs = Outputs::new();
+    let masks = [
+        (outs.request(&x.mask_window(1)?), 1),
+        (outs.request(&x.mask_window(2)?), 2),
+        (outs.request(&x.mask_window(4)?), 4),
+    ];
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let mut src = slot.reserve(device)?;
+    let mut dst = [
+        masks[0].0.reserve(device)?,
+        masks[1].0.reserve(device)?,
+        masks[2].0.reserve(device)?,
+    ];
+    for (q, k) in [(3, 4), (3, 3), (2, 2), (1, 4)] {
+        src.fill([2, q, k], |i| i as f32 + 1.)?;
+        let [a, b, c] = &mut dst;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src)],
+            [masks[0].0.bind(a), masks[1].0.bind(b), masks[2].0.bind(c)],
+        )?;
+        for (out, (_, width)) in dst.iter_mut().zip(&masks) {
+            assert_eq!(out.shape(), Some([2, q, k]));
+            for (i, &v) in out.read()?.iter().enumerate() {
+                let (row, key) = (i / k % q, i % k);
+                let seen = (k - q + row)
+                    .checked_sub(key)
+                    .is_some_and(|back| back < *width);
+                let want = if seen {
+                    i as f32 + 1.
+                } else {
+                    f32::NEG_INFINITY
+                };
+                assert_eq!(v, want, "width {width}, {q} queries, {k} keys, element {i}");
             }
         }
     }

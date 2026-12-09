@@ -167,6 +167,11 @@ extern "C" __global__ void pointwise(
                                    : (expm1f(extreme(a, t, false)) - a) * p + r * a; break;
             case 43: z = a * p; break;
             case 44: z = col <= width - queries + row % queries ? a : -INFINITY; break;
+            case 45: {
+                uint32_t last = width - queries + row % queries;
+                z = col <= last && last - col < uint32_t(p) ? a : -INFINITY;
+                break;
+            }
         }
     }
     write(y, i, z);
