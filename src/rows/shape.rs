@@ -1123,6 +1123,11 @@ impl<const R: usize> Tensor<R> {
         self.ordered_indices(axis, descending, None)
     }
 
+    /// Values in numeric order along a fixed axis, ordered as [`Self::argsort`] orders them.
+    pub fn sort(&self, axis: usize, descending: bool) -> Result<Self> {
+        self.take_along(axis, &self.argsort(axis, descending)?)
+    }
+
     fn ordered_indices(
         &self,
         axis: usize,
