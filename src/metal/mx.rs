@@ -15,8 +15,8 @@ use std::ffi::CString;
 pub type Quad = Vector<f32, Const<4>>;
 pub type Pair = Vector<u16, Const<2>>;
 
-// Metal reads a decode table faster than it computes the value, and CubeCL cannot declare a
-// `constant` table, so lanes 0 to 15 fill one in threadgroup memory before the loop.
+// On the M2, Metal reads a decode table faster than it computes the value, and CubeCL cannot
+// declare a `constant` table, so lanes 0 to 15 fill one in threadgroup memory before the loop.
 #[cube(no_debug_symbols)]
 fn e2m1(lane: u32) -> Shared<[f32]> {
     let mut table = Shared::<[f32]>::new_slice(16usize);
