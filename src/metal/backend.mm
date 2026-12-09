@@ -2835,12 +2835,13 @@ struct ScanPlan {
     id<MTLComputePipelineState> single;
     id<MTLComputePipelineState> ordered;
     bool staged = false;
-    // A norm plan prepared under an invalid TENSIL_DECODE_RMS; runs that encode it fail.
+    // A norm plan prepared under an invalid TENSIL_DECODE_RMS or TENSIL_PREFILL_RMS; runs that encode it
+    // fail.
     bool invalid = false;
 };
 
-// One-row 1536-wide RMSNorm dispatches by kernel, for the route record.
-static std::atomic_uint rmsSingleRuns, rmsStagedRuns;
+// 1536-wide RMSNorm dispatches by kernel, for the route record.
+static std::atomic_uint rmsSingleRuns, rmsStagedRuns, rmsOrderedRuns;
 
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
@@ -2878,12 +2879,19 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         if (invalid) NSLog(@"invalid TENSIL_DECODE_RMS=%s: expected staged", mode);
         auto staged = single && mode && !invalid ? rowPipeline(18) : nil;
         if (staged.threadExecutionWidth == 32 && staged.maxTotalThreadsPerThreadgroup >= 512) single = staged;
+        // TENSIL_PREFILL_RMS=ordered gives any Apple7 GPU rms_ordered for multi-row 1536-wide RMSNorm,
+        // as M1 Max, M5 Max and the capability route have by default. Any other value makes every run
+        // of the plan fail.
+        const char *rms = std::getenv("TENSIL_PREFILL_RMS");
+        const bool rmsInvalid = rms && strcmp(rms,"ordered");
+        if (rmsInvalid) NSLog(@"invalid TENSIL_PREFILL_RMS=%s: expected ordered", rms);
         id<MTLComputePipelineState> ordered = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             auto device = pipeline.device;
             if (kind == 0 && width == 1536 && groupWidth == width && hasFamily(device, MTLGPUFamilyApple7) &&
-                (tensil_metal_capability() || tensil_metal_m5_max() || isGpu(device, @"Apple M1 Max", @"applegpu_g13s"))) {
+                ((rms && !rmsInvalid) || tensil_metal_capability() || tensil_metal_m5_max() ||
+                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s"))) {
                 static id<MTLComputePipelineState> p = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto options = rowMathOptions();
@@ -2902,7 +2910,8 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
             }
         }
 #endif
-        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered, single && single == staged, invalid} : nullptr;
+        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered, single && single == staged,
+                                       invalid || rmsInvalid} : nullptr;
     }
 }
 
@@ -2932,6 +2941,7 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     const bool ordered = plan->ordered && size.rows > 1 && groups == 1 && dims[1] == 1536;
     auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
     if (parallel) ++(plan->staged ? rmsStagedRuns : rmsSingleRuns);
+    if (ordered) ++rmsOrderedRuns;
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
@@ -2973,6 +2983,7 @@ static bool encodeRmsGain(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
     [enc setBuffer:gain offset:0 atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(512,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    ++rmsOrderedRuns;
     return true;
 }
 
