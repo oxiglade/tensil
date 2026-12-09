@@ -3129,6 +3129,10 @@ extern "C" BankPlan *tensil_metal_bank_prepare(const BankSpec *spec, void *weigh
     }
 }
 
+extern "C" void tensil_metal_bank_use(BankPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_bank_drop(BankPlan *plan) {
     @autoreleasepool { delete plan; }
 }

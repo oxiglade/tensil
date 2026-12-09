@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod argsort;
+mod bank;
 mod copy;
 #[cfg(tensil_cubecl)]
 mod dense;
@@ -191,6 +192,7 @@ unsafe extern "C" {
         weights: *mut c_void,
         scales: *mut c_void,
     ) -> *mut c_void;
+    fn tensil_metal_bank_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_bank_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
@@ -1143,9 +1145,17 @@ impl BankPlan {
         let scales = scales
             .as_ref()
             .map_or(std::ptr::null_mut(), |s| s.handle().as_ptr());
-        NonNull::new(unsafe { tensil_metal_bank_prepare(&spec, packed.handle().as_ptr(), scales) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal indexed projection"))
+        let plan = NonNull::new(unsafe {
+            tensil_metal_bank_prepare(&spec, packed.handle().as_ptr(), scales)
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal indexed projection"))?;
+        if let Some(pipeline) =
+            generated_row(c"project_indexed", || bank::source(mx, spec.checked != 0))?
+        {
+            unsafe { tensil_metal_bank_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 }
 
@@ -2403,6 +2413,98 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
             runs.push(y.read()?.to_vec());
         }
         assert_eq!(runs[0], runs[1], "{name}");
+    }
+    Ok(())
+}
+
+// The expert-bank projection against the stock kernel: FP32 and MXFP4 banks (every E2M1 code, scales either
+// side of one), a shared input row and one per route, checked IDs with one past the bank, and proven IDs.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_bank_projection_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, IndexedLinear, Linear, MxFp4, RowInput, RowProgram};
+    let device = Device::Metal;
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
+    let dense = IndexedLinear::prepare(
+        (0..3)
+            .map(|e| {
+                let data = (0..5 * 64)
+                    .map(|i| match hash(i, e) % 23 {
+                        0 => -0.,
+                        k => (k as f32 - 11.) * 0.37,
+                    })
+                    .collect();
+                Linear::dense([5, 64], data)
+            })
+            .collect::<Result<_>>()?,
+    )?;
+    let mx = IndexedLinear::prepare(
+        (0..3)
+            .map(|e| {
+                let codes = (0..5 * 32).map(|i| hash(i, e + 7) as u8).collect();
+                let scales = (0..10).map(|i| 120 + (hash(i, e + 3) % 15) as u8).collect();
+                MxFp4::from_parts([5, 64], codes, scales).map(Linear::from)
+            })
+            .collect::<Result<_>>()?,
+    )?;
+    let shared = RowInput::matrix(1..=3, 64)?;
+    let routed = RowInput::matrix(1..=3, 128)?;
+    let j = RowInput::matrix(1..=3, 2)?;
+    let f = RowInput::matrix(1..=3, 3)?;
+    let mut x = device.reserve_io(384)?;
+    x.fill(384, |i| (hash(i, 99) % 41) as f32 * 0.25 - 5.)?;
+    let mut row = device.reserve_io(192)?;
+    row.fill(192, |i| (hash(i, 98) % 41) as f32 * 0.25 - 5.)?;
+    let mut scores = device.reserve_io(9)?;
+    scores.fill(9, |i| [0.5f32, -1., 2.][(i + i / 3) % 3])?;
+    let mut good = device.reserve_io(6)?;
+    good.fill(6, |i| [2u32, 0, 1, 1, 0, 2][i])?;
+    let mut bad = device.reserve_io(6)?;
+    bad.fill(6, |i| [2u32, 0, 1, 3, 0, 2][i])?;
+    for (name, bank) in [("dense", &dense), ("mx", &mx)] {
+        for ids in [&good, &bad] {
+            for (slot, input, routes) in [(&shared, &row, false), (&routed, &x, true)] {
+                let mut runs = Vec::new();
+                for stock in [true, false] {
+                    STOCK_COPY.set(stock);
+                    let mut ws = device.workspace()?;
+                    let plan = RowProgram::new(slot)
+                        .and_then(|p| p.indexed_project(bank, &j)?.prepare(&mut ws, usize::MAX));
+                    STOCK_COPY.set(false);
+                    let plan = plan?;
+                    let mut y = device.reserve_io::<f32>(30)?;
+                    let run = plan.run_bound_into(
+                        &mut ws,
+                        [slot.bind_arg(input), j.bind_arg(ids)],
+                        &mut y,
+                    );
+                    runs.push(run.and_then(|()| {
+                        Ok(y.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+                    }));
+                }
+                assert_eq!(runs[0], runs[1], "{name} routed {routes}");
+            }
+        }
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let plan = RowProgram::new(&shared).and_then(|p| {
+                let order = RowProgram::new(&f)?.argsort(true);
+                p.indexed_project(bank, &order)?
+                    .prepare(&mut ws, usize::MAX)
+            });
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut y = device.reserve_io::<f32>(45)?;
+            plan.run_bound_into(
+                &mut ws,
+                [shared.bind_arg(&row), f.bind_arg(&scores)],
+                &mut y,
+            )?;
+            runs.push(y.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(runs[0], runs[1], "{name} proven");
     }
     Ok(())
 }
