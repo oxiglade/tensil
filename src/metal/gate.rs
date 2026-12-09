@@ -5,7 +5,7 @@ use cubecl_cpp::{shared::CppCompiler, target::Metal};
 use std::ffi::CString;
 
 #[cube(no_debug_symbols)]
-fn sigmoid(x: f32) -> f32 {
+pub(super) fn sigmoid(x: f32) -> f32 {
     if x < -80.0f32 {
         exp_tail(x, 1.0f32)
     } else {
@@ -15,7 +15,7 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 #[cube(no_debug_symbols)]
-fn gated(x: f32, t: f32) -> f32 {
+pub(super) fn gated(x: f32, t: f32) -> f32 {
     if t < -80.0f32 && !(x.is_nan() || x.is_inf()) {
         exp_tail(t, x)
     } else {

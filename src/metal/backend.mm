@@ -2844,6 +2844,10 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_point_generat
     return plan->generatedAdd;
 }
 
+extern "C" void tensil_metal_point_use(PointPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_point_drop(PointPlan *plan) {
     @autoreleasepool { delete plan; }
 }

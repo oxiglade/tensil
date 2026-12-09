@@ -20,6 +20,7 @@ mod mx;
 mod norm;
 mod normalize;
 mod pending;
+mod point;
 #[cfg(tensil_cubecl)]
 mod qkv;
 mod reduce;
@@ -165,6 +166,7 @@ unsafe extern "C" {
         spec: *const crate::pointwise::PointSpec,
         source: *const std::ffi::c_char,
     ) -> *mut c_void;
+    fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
@@ -971,14 +973,21 @@ impl PointPlan {
         spec: crate::pointwise::PointSpec,
         source: Option<std::ffi::CString>,
     ) -> Result<Self> {
-        NonNull::new(unsafe {
+        let generic = source.is_none();
+        let plan = NonNull::new(unsafe {
             tensil_metal_point_prepare(
                 &spec,
                 source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             )
         })
         .map(Self)
-        .ok_or(Error::Device("could not prepare Metal pointwise operation"))
+        .ok_or(Error::Device("could not prepare Metal pointwise operation"))?;
+        if generic {
+            if let Some(pipeline) = generated_row(c"pointwise", || point::source(spec.op))? {
+                unsafe { tensil_metal_point_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+            }
+        }
+        Ok(plan)
     }
 }
 
@@ -2413,6 +2422,391 @@ fn generated_reductions_match_the_stock_kernel() -> Result<()> {
             runs.push(y.read()?.to_vec());
         }
         assert_eq!(runs[0], runs[1], "{name}");
+    }
+    Ok(())
+}
+
+// Every generic pointwise op against the stock kernel, on rows holding NaNs of both signs, ±0, subnormals,
+// ±inf, values either side of ±1, inside the expm1 series and past -80, ±0 ties, and full-width and
+// column-broadcast operands.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
+    use crate::{
+        Binary, Bitwise, Classify, Comparison, Device, Dim, Input, Logical, Outputs, RowInput,
+        RowProgram, Tensor, Unary,
+    };
+    let device = Device::Metal;
+    #[rustfmt::skip]
+    let values = [
+        f32::NAN, -f32::NAN, 0., -0., 1e-40, -1e-40, 1e-45, f32::INFINITY, f32::NEG_INFINITY, 1., -1.,
+        0.5, -0.5, 2.25, -3.75, 0.999, -0.9999999, 1e-8, -80.5, 85., 100., 1e30, -7.25, 3., 0.1, -0.06,
+    ];
+    let slot = RowInput::matrix(1..=4, 16)?;
+    let other = RowInput::matrix(1..=4, 16)?;
+    let column = RowInput::matrix(1..=4, 1)?;
+    let third = RowInput::matrix(1..=4, 16)?;
+    let mut x = device.reserve_io(64)?;
+    x.fill(64, |i| values[(i * 7 + i / 16) % values.len()])?;
+    let mut y = device.reserve_io(64)?;
+    y.fill(64, |i| match (i * 7 + i / 16) % values.len() {
+        2 => -0.,
+        3 => 0.,
+        _ => values[(i * 11 + 5) % values.len()],
+    })?;
+    let mut z = device.reserve_io(64)?;
+    z.fill(64, |i| values[(i * 5 + 3) % values.len()])?;
+    let mut col = device.reserve_io(4)?;
+    col.fill(4, |i| [2.5f32, -0., 0.75, -3.][i])?;
+    let mut bytes = device.reserve_io(64)?;
+    bytes.fill(64, |i| [0u8, 1, 2, 0, 255][(i * 3 + i / 16) % 5])?;
+    let mut flags = device.reserve_io(64)?;
+    flags.fill(64, |i| [1u8, 0, 0, 7][(i * 5 + 1) % 4])?;
+    let mut words = device.reserve_io(64)?;
+    words.fill(64, |i| (i as u32).wrapping_mul(0x9e37_79b1))?;
+    let mut shifts = device.reserve_io(64)?;
+    shifts.fill(64, |i| [0u32, 1, 5, 31, 32, 33, 200, 7][i % 8])?;
+    let mut halves = device.reserve_io(64)?;
+    halves.fill(64, |i| (i as u16).wrapping_mul(0x9e37))?;
+    let mut halves2 = device.reserve_io(64)?;
+    halves2.fill(64, |i| (i as u16).wrapping_mul(0x4f1b) ^ 0x8000)?;
+    macro_rules! case {
+        ($what:expr, $prog:expr, [$($b:expr),*], $out:ty, $key:expr) => {{
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let plan = (|| -> Result<_> { $prog?.prepare(&mut ws, usize::MAX) })();
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let mut out = device.reserve_io::<$out>(64)?;
+                plan.run_bound_into(&mut ws, [$($b),*], &mut out)?;
+                runs.push(out.read()?.iter().map($key).collect::<Vec<u32>>());
+            }
+            assert_eq!(runs[0], runs[1], "{}", $what);
+        }};
+    }
+    let row = || RowProgram::new(&slot);
+    let f = |v: &f32| v.to_bits();
+    let byte = |&v: &u8| u32::from(v);
+    let xb = slot.bind_arg(&x);
+    for op in [
+        Unary::Exp,
+        Unary::Sin,
+        Unary::Cos,
+        Unary::Silu,
+        Unary::Gelu,
+        Unary::Abs,
+        Unary::Ceil,
+        Unary::Floor,
+        Unary::Round,
+        Unary::Trunc,
+        Unary::Sign,
+        Unary::Neg,
+        Unary::Reciprocal,
+        Unary::Sqrt,
+        Unary::Rsqrt,
+        Unary::Square,
+        Unary::Expm1,
+        Unary::Log,
+        Unary::Log1p,
+        Unary::Tan,
+        Unary::Sinh,
+        Unary::Cosh,
+        Unary::Tanh,
+        Unary::Asin,
+        Unary::Acos,
+        Unary::Atan,
+        Unary::Asinh,
+        Unary::Acosh,
+        Unary::Atanh,
+        Unary::Erf,
+        Unary::ErfInv,
+        Unary::Sigmoid,
+        Unary::NanToNum,
+        Unary::Relu,
+        Unary::GeluTanh,
+        Unary::GeluQuick,
+        Unary::Step,
+        Unary::Elu,
+        Unary::HardSigmoid,
+        Unary::HardSwish,
+        Unary::Softplus,
+    ] {
+        case!(
+            format!("{op:?}"),
+            Ok::<_, crate::Error>(row()?.unary(op)),
+            [xb],
+            f32,
+            f
+        );
+    }
+    case!(
+        "nan_to_num",
+        Ok::<_, crate::Error>(row()?.nan_to_num(1.5, 7., -7.)),
+        [xb],
+        f32,
+        f
+    );
+    case!(
+        "leaky_relu",
+        Ok::<_, crate::Error>(row()?.leaky_relu(0.1)),
+        [xb],
+        f32,
+        f
+    );
+    case!(
+        "xielu",
+        Ok::<_, crate::Error>(row()?.xielu(0.8, 0.8, 0.5, -1e-6)),
+        [xb],
+        f32,
+        f
+    );
+    let pair = [xb, other.bind_arg(&y)];
+    for op in [
+        Binary::Add,
+        Binary::Sub,
+        Binary::Mul,
+        Binary::Div,
+        Binary::FloorDiv,
+        Binary::Remainder,
+        Binary::Pow,
+        Binary::Maximum,
+        Binary::Minimum,
+        Binary::Atan2,
+        Binary::LogAddExp,
+    ] {
+        case!(
+            format!("{op:?}"),
+            row()?.binary(op, &other),
+            [pair[0], pair[1]],
+            f32,
+            f
+        );
+        let b = [xb, column.bind_arg(&col)];
+        case!(
+            format!("{op:?} by column"),
+            row()?.binary(op, &column),
+            [b[0], b[1]],
+            f32,
+            f
+        );
+    }
+    let three = [xb, other.bind_arg(&y), third.bind_arg(&z)];
+    case!(
+        "clip",
+        row()?.clip(&other, &third),
+        [three[0], three[1], three[2]],
+        f32,
+        f
+    );
+    case!(
+        "clamped_swiglu",
+        row()?.clamped_swiglu(&other, 7., 1.702, 1.),
+        [pair[0], pair[1]],
+        f32,
+        f
+    );
+    for op in [
+        Comparison::Equal,
+        Comparison::NotEqual,
+        Comparison::Less,
+        Comparison::LessEqual,
+        Comparison::Greater,
+        Comparison::GreaterEqual,
+    ] {
+        case!(
+            format!("{op:?}"),
+            row()?.compare(op, &other),
+            [pair[0], pair[1]],
+            u8,
+            byte
+        );
+    }
+    for nan in [false, true] {
+        case!(
+            format!("is_close {nan}"),
+            row()?.is_close(&other, 1e-3, 1e-30, nan),
+            [pair[0], pair[1]],
+            u8,
+            byte
+        );
+    }
+    for op in [
+        Classify::IsNan,
+        Classify::IsInf,
+        Classify::IsFinite,
+        Classify::IsNegInf,
+        Classify::IsPosInf,
+    ] {
+        case!(
+            format!("{op:?}"),
+            Ok::<_, crate::Error>(row()?.classify(op)),
+            [xb],
+            u8,
+            byte
+        );
+    }
+    let mask = || RowProgram::<u8>::typed(&slot);
+    let logic = [slot.bind_arg(&bytes), other.bind_arg(&flags)];
+    for op in [Logical::And, Logical::Or, Logical::Xor] {
+        case!(
+            format!("{op:?}"),
+            mask()?.logical(op, &other),
+            [logic[0], logic[1]],
+            u8,
+            byte
+        );
+    }
+    case!(
+        "not",
+        Ok::<_, crate::Error>(mask()?.logical_not()),
+        [logic[0]],
+        u8,
+        byte
+    );
+    let word = || RowProgram::<u32>::typed(&slot);
+    let bits = [slot.bind_arg(&words), other.bind_arg(&shifts)];
+    for op in [
+        Bitwise::And,
+        Bitwise::Or,
+        Bitwise::Xor,
+        Bitwise::LeftShift,
+        Bitwise::RightShift,
+    ] {
+        case!(
+            format!("{op:?}"),
+            word()?.bitwise(op, &other),
+            [bits[0], bits[1]],
+            u32,
+            |&v| v
+        );
+    }
+    case!(
+        "invert",
+        Ok::<_, crate::Error>(word()?.bitwise_not()),
+        [bits[0]],
+        u32,
+        |&v| v
+    );
+    let pick = [
+        slot.bind_arg(&flags),
+        other.bind_arg(&y),
+        third.bind_arg(&z),
+    ];
+    case!(
+        "select f32",
+        mask()?.select::<f32>(&other, &third),
+        [pick[0], pick[1], pick[2]],
+        f32,
+        f
+    );
+    let pick = [
+        slot.bind_arg(&flags),
+        other.bind_arg(&y),
+        column.bind_arg(&col),
+    ];
+    case!(
+        "select f32 by column",
+        mask()?.select::<f32>(&other, &column),
+        [pick[0], pick[1], pick[2]],
+        f32,
+        f
+    );
+    let pick = [
+        slot.bind_arg(&flags),
+        other.bind_arg(&halves),
+        third.bind_arg(&halves2),
+    ];
+    case!(
+        "select u16",
+        mask()?.select::<u16>(&other, &third),
+        [pick[0], pick[1], pick[2]],
+        u16,
+        |&v: &u16| v.into()
+    );
+    let pick = [
+        slot.bind_arg(&flags),
+        other.bind_arg(&bytes),
+        third.bind_arg(&flags),
+    ];
+    case!(
+        "select u8",
+        mask()?.select::<u8>(&other, &third),
+        [pick[0], pick[1], pick[2]],
+        u8,
+        byte
+    );
+    // These six reach the generic kernel only with an operand broadcast across a dynamic width; otherwise
+    // they take the generated broadcast kernel in both arms.
+    let (rows, width) = (Dim::dynamic(1..=4)?, Dim::dynamic(1..=16)?);
+    let lhs = Input::new((rows, width))?;
+    for rhs in [Input::new((rows, 1))?, Input::new((1, width))?] {
+        for op in [
+            Binary::Add,
+            Binary::Sub,
+            Binary::Mul,
+            Binary::Div,
+            Binary::Maximum,
+            Binary::Minimum,
+        ] {
+            let value = Tensor::input(&lhs).binary(op, &Tensor::input(&rhs))?;
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let out = outputs.request(&value);
+                let plan = outputs.prepare(&mut ws);
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let (mut lb, mut rb) = (lhs.reserve(device)?, rhs.reserve(device)?);
+                let mut ob = out.reserve(device)?;
+                let mut got = Vec::new();
+                for (n, w) in [(4, 16), (3, 9)] {
+                    lb.fill([n, w], |i| values[(i * 7 + i / w) % values.len()])?;
+                    let shape = if rhs.dims()[1] == 1.into() {
+                        [n, 1]
+                    } else {
+                        [1, w]
+                    };
+                    rb.fill(shape, |i| {
+                        [-0., 0., f32::NAN, 1e-40, 2.25, -3.75, 0.5, 1e30][i % 8]
+                    })?;
+                    plan.run(&mut ws, [lhs.bind(&lb), rhs.bind(&rb)], [out.bind(&mut ob)])?;
+                    got.push(ob.read()?.iter().map(f).collect::<Vec<_>>());
+                }
+                runs.push(got);
+            }
+            assert_eq!(runs[0], runs[1], "{op:?} broadcast across a dynamic width");
+        }
+    }
+    let scores = Input::new((Dim::dynamic(1..=4)?, 16))?;
+    let t = Tensor::input(&scores);
+    for (what, value) in [
+        ("scale", &t * 0.37),
+        ("mask_causal", t.mask_causal()?),
+        ("mask_window", t.mask_window(3)?),
+    ] {
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let out = outputs.request(&value);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut sb, mut ob) = (scores.reserve(device)?, out.reserve(device)?);
+            let mut got = Vec::new();
+            for n in [4, 1, 3] {
+                sb.fill([n, 16], |i| values[(i * 7 + n) % values.len()])?;
+                plan.run(&mut ws, [scores.bind(&sb)], [out.bind(&mut ob)])?;
+                got.push(ob.read()?.iter().map(f).collect::<Vec<_>>());
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[0], runs[1], "{what}");
     }
     Ok(())
 }

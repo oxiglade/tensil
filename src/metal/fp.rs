@@ -28,7 +28,7 @@ pub fn minimum(a: f32, b: f32) -> f32 {
 }
 
 #[cube(no_debug_symbols)]
-fn with_sign(magnitude: f32, sign: u32) -> f32 {
+pub fn with_sign(magnitude: f32, sign: u32) -> f32 {
     f32::reinterpret((u32::reinterpret(magnitude) & 0x7fffffff) | sign)
 }
 
