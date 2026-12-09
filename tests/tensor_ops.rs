@@ -1812,13 +1812,19 @@ fn shaped_pointwise(device: tensil::Device) -> Result<(), Error> {
         }),
         ((&x / &y)?.reciprocal(), |x, y| y / x),
     ];
-    let exact: [(Tensor<2>, Same); 6] = [
+    let exact: [(Tensor<2>, Same); 12] = [
         (x.relu(), |x, _| if x < 0. { 0. } else { x }),
         (x.neg(), |x, _| -x),
         (x.square(), |x, _| x * x),
         (x.div(&y)?, |x, y| x / y),
         (x.maximum(&y)?, |x, y| if x > y { x } else { y }),
         (x.minimum(&y)?, |x, y| if x < y { x } else { y }),
+        (&x + 1.5, |x, _| x + 1.5),
+        (1.5 + &x, |x, _| 1.5 + x),
+        (&x - 0.25, |x, _| x - 0.25),
+        (1. - &x, |x, _| 1. - x),
+        (&x / 3., |x, _| x / 3.),
+        (3. * &x, |x, _| 3. * x),
     ];
     let three = Tensor::constant([3], &[1.; 3])?;
     for (op, name) in [
@@ -1854,7 +1860,7 @@ fn shaped_pointwise(device: tensil::Device) -> Result<(), Error> {
         let bound = approx.iter().zip(&mut near).map(|((o, _), b)| o.bind(b));
         let bound = bound.chain(exact.iter().zip(&mut same).map(|((o, _), b)| o.bind(b)));
         let mut bound = bound;
-        let bound: [_; 15] = std::array::from_fn(|_| bound.next().unwrap());
+        let bound: [_; 21] = std::array::from_fn(|_| bound.next().unwrap());
         plan.run(&mut ws, &input, bound)?;
         for ((_, f), out) in exact.iter().zip(&mut same) {
             assert_eq!(out.shape(), Some([rows, 1]));

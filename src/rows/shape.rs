@@ -754,6 +754,29 @@ impl<const R: usize> Tensor<R> {
         ))
     }
 
+    fn scalar(&self, op: Binary, rhs: f32) -> Self {
+        let stage = Stage::Point(Point {
+            op: Op::Binary(op),
+            width: 1,
+            b: Arg {
+                row: 0,
+                col: 1,
+                ..Arg::NONE
+            },
+            c: Arg::NONE,
+        });
+        let rhs = Arc::new(graph::Node::Constant(Arc::new(vec![rhs])));
+        Self::from_value(
+            Value::shaped(
+                stage,
+                [Some(self.value.node.clone()), Some(rhs), None],
+                self.value.inputs.clone(),
+                Geometry::flat(&self.dims),
+            ),
+            self.dims,
+        )
+    }
+
     /// Add values after broadcasting to the rank of `self`.
     pub fn add<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
         self.binary(Binary::Add, rhs)
@@ -1262,5 +1285,48 @@ impl<const R: usize> Mul<f32> for &Tensor<R> {
     type Output = Tensor<R>;
     fn mul(self, rhs: f32) -> Self::Output {
         self.point(Op::Scale(rhs))
+    }
+}
+
+impl<const R: usize> Mul<&Tensor<R>> for f32 {
+    type Output = Tensor<R>;
+    fn mul(self, rhs: &Tensor<R>) -> Self::Output {
+        rhs * self
+    }
+}
+
+impl<const R: usize> Add<f32> for &Tensor<R> {
+    type Output = Tensor<R>;
+    fn add(self, rhs: f32) -> Self::Output {
+        self.scalar(Binary::Add, rhs)
+    }
+}
+
+impl<const R: usize> Add<&Tensor<R>> for f32 {
+    type Output = Tensor<R>;
+    fn add(self, rhs: &Tensor<R>) -> Self::Output {
+        rhs.scalar(Binary::Add, self)
+    }
+}
+
+impl<const R: usize> Sub<f32> for &Tensor<R> {
+    type Output = Tensor<R>;
+    fn sub(self, rhs: f32) -> Self::Output {
+        self.scalar(Binary::Sub, rhs)
+    }
+}
+
+/// `-x + c`, which equals `c - x` except in the sign of a NaN.
+impl<const R: usize> Sub<&Tensor<R>> for f32 {
+    type Output = Tensor<R>;
+    fn sub(self, rhs: &Tensor<R>) -> Self::Output {
+        rhs.neg().scalar(Binary::Add, self)
+    }
+}
+
+impl<const R: usize> Div<f32> for &Tensor<R> {
+    type Output = Tensor<R>;
+    fn div(self, rhs: f32) -> Self::Output {
+        self.scalar(Binary::Div, rhs)
     }
 }
