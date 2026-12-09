@@ -394,10 +394,10 @@ struct ResidualPlan {
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
 enum MlpKernel { MlpExpansion, MlpExpand16, MlpK64, MlpGate32, MlpTile, MlpProject, MlpGateUpPrefill, MlpVec, MlpBf16Gemm,
-                 MlpBf16SwiGlu, MlpStrictSwiGlu, MlpP512Limbs, MlpKernels };
+                 MlpBf16SwiGlu, MlpStrictSwiGlu, MlpP512Limbs, MlpFp16x2SwiGlu, MlpFp16x2Down, MlpKernels };
 static const char *const mlpKernelNames[MlpKernels] = {"expansion", "expand16", "mlp_k64", "gate_p32_tile32", "project_tile",
                                                        "project", "gate_up_prefill", "project_vec", "bf16_gemm", "bf16_swiglu",
-                                                       "strict_swiglu", "p512_swiglu_limbs"};
+                                                       "strict_swiglu", "p512_swiglu_limbs", "fp16x2_swiglu", "fp16x2_down"};
 static std::atomic_uint mlpKernelRuns[MlpKernels];
 static std::atomic_uint qkvTileRuns;
 
@@ -602,6 +602,7 @@ struct Workspace {
     id<MTLComputePipelineState> tagWriter, tagAttention;
     id<MTLBuffer> split;
     id<MTLCommandBuffer> open;
+    id<MTLBuffer> halves;
 };
 
 // TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
@@ -945,10 +946,28 @@ static bool fuseQkv() {
     return on;
 }
 
+// TENSIL_M5_PREFILL_GEMM=fp16x2 runs the 32- and 512-row MLP projections of stage runs on M5 Max as two
+// FP16 activation planes, each with a power-of-two scale per row, times the BF16 weights. Gate/up takes it
+// only at strict_swiglu's site, which the planner marks in plans whose row range includes 512, so a
+// 32-row gate/up uses it only in such plans; tensil_metal_run never does. Any other value makes every
+// stage run fail.
+static bool prefillGemmInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_M5_PREFILL_GEMM");
+        if (!mode || !strcmp(mode, "fp16x2")) return false;
+        NSLog(@"invalid TENSIL_M5_PREFILL_GEMM=%s: expected fp16x2", mode);
+        return true;
+    }();
+    return invalid;
+}
+
 static id<MTLComputePipelineState> fusedQkvGemv(id<MTLDevice> device) {
     static const id<MTLComputePipelineState> qkv = wideKernel(device, @"decode_gemv_qkv");
     return qkv;
 }
+
+struct Fp16x2;
+static const Fp16x2 *fp16x2();
 
 extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols) {
     @autoreleasepool {
@@ -1022,6 +1041,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             uint64_t(width)*inputs <= INT32_MAX) {
             expansion = expansionPipeline(device);
             if (expansion) count(1);
+            if (expansion && !bf16Inputs && ((inputs == 1536 && width == 8960) || multirowDown)) fp16x2();
         }
         id<MTLComputePipelineState> singleDown = nil;
         if (bf16 && !fused && tile && minRows <= 1 && inputs >= 4096 && inputs/4 >= width && uint64_t(inputs)*width <= INT32_MAX) {
@@ -2358,6 +2378,316 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
     return nullptr;
 }
 
+// Each row of x splits into hi = fp16(x*2^-e)*2^e, with e = floor(log2 max|x|) - 14, and lo, the same
+// rounding of x - hi with its own row exponent. A half times a BF16 weight is exact in FP32, so hi and lo
+// run against the BF16 weights directly; each product is unscaled and the two added in FP32. A row with a
+// non-finite element, or one so large that hi rounds to 2^15 and unscales to Inf (|x| >= 0x1.ffep127), has
+// no row scale: then the whole call runs the default kernel's code instead, expansion or strict_swiglu,
+// for its bits. A finite row's bits therefore depend on whether another
+// row in the same call is non-finite.
+static NSString *const fp16x2Shader = @R"msl(
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+static int fp16x2_exponent(float m, threadgroup float *part, uint lane, uint group) {
+    m = simd_max(m);
+    if (lane == 0) part[group] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (uint i = 1; i < 8; ++i) m = max(m, part[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return m > 0.f ? ilogb(m) - 14 : 0;
+}
+
+// Whether any of the call's rows is non-finite, for a threadgroup of 128 threads.
+static bool fp16x2_any(device const uint *bad, uint rows, uint t, uint lane, uint group, threadgroup uint *part) {
+    uint b = 0;
+    for (uint i = t; i < rows; i += 128) b |= bad[i];
+    b = simd_or(b);
+    if (lane == 0) part[group] = b;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return part[0] | part[1] | part[2] | part[3];
+}
+
+kernel void fp16x2_split(device const float *x [[buffer(0)]], device half *planes [[buffer(1)]],
+                         device int *exps [[buffer(2)]], constant uint2 &d [[buffer(3)]], device uint *bad [[buffer(4)]],
+                         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    const uint k = d.x, rows = d.y;
+    device const float *src = x + row*k;
+    device half *hi = planes + row*k, *lo = planes + (rows+row)*k;
+    threadgroup float part[8];
+    threadgroup uint flags[8];
+    float m = 0.f;
+    uint nonfinite = 0;
+    for (uint i = t; i < k; i += 256) {
+        m = max(m, abs(src[i]));
+        nonfinite |= !(abs(src[i]) < 0x1.ffep127f);
+    }
+    nonfinite = simd_or(nonfinite);
+    if (lane == 0) flags[group] = nonfinite;
+    const int e = fp16x2_exponent(m, part, lane, group);
+    m = 0.f;
+    for (uint i = t; i < k; i += 256) {
+        hi[i] = half(ldexp(src[i], -e));
+        m = max(m, abs(src[i] - ldexp(float(hi[i]), e)));
+    }
+    const int f = fp16x2_exponent(m, part, lane, group);
+    for (uint i = t; i < k; i += 256) lo[i] = half(ldexp(src[i] - ldexp(float(hi[i]), e), -f));
+    if (t == 0) {
+        exps[row] = e;
+        exps[rows+row] = f;
+        uint any = 0;
+        for (uint i = 0; i < 8; ++i) any |= flags[i];
+        bad[row] = any;
+    }
+}
+
+template <typename W>
+static void fp16x2_tile(device half *planes, device W *w, int rows, int k, int n, uint2 g, threadgroup float *hiTile,
+                        threadgroup float *loTile) {
+    auto hi = tensor(planes, dextents<int,2>{k,rows}, array<int,2>{1,k});
+    auto lo = tensor(planes+rows*k, dextents<int,2>{k,rows}, array<int,2>{1,k});
+    auto b = tensor(w, dextents<int,2>{k,n}, array<int,2>{1,k});
+    auto rhs = b.slice(0,32*g.x);
+    auto hiRows = hi.slice(0,32*g.y);
+    auto loRows = lo.slice(0,32*g.y);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    using A = remove_addrspace_t<decltype(hiRows)>;
+    using B = remove_addrspace_t<decltype(rhs)>;
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(hiRows,rhs,acc);
+        auto tile = tensor(hiTile,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(loRows,rhs,acc);
+        auto tile = tensor(loTile,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+}
+
+kernel void fp16x2_swiglu(device half *planes [[buffer(0)]], device const int *exps [[buffer(1)]],
+                          device bfloat *gate [[buffer(2)]], device bfloat *up [[buffer(3)]], device float *out [[buffer(4)]],
+                          constant uint4 &d [[buffer(5)]], device const uint *bad [[buffer(6)]],
+                          uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    const int rows = d.x, k = d.y, n = d.z;
+    threadgroup uint part[4];
+    if (fp16x2_any(bad, rows, t, lane, group, part)) return;
+    threadgroup float tiles[4][32*32];
+    fp16x2_tile(planes,gate,rows,k,n,g,tiles[0],tiles[1]);
+    fp16x2_tile(planes,up,rows,k,n,g,tiles[2],tiles[3]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32*32; i += 128) {
+        const uint r = 32*g.y+i/32;
+        const float gv = ldexp(tiles[0][i],exps[r])+ldexp(tiles[1][i],exps[rows+r]);
+        const float uv = ldexp(tiles[2][i],exps[r])+ldexp(tiles[3][i],exps[rows+r]);
+        out[r*n+32*g.x+i%32] = ::multiply(gated(gv,gv),uv);
+    }
+}
+
+kernel void fp16x2_project(device half *planes [[buffer(0)]], device const int *exps [[buffer(1)]],
+                           device bfloat *w [[buffer(2)]], device float *out [[buffer(3)]],
+                           constant uint4 &d [[buffer(4)]], device const uint *bad [[buffer(5)]],
+                           uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    const int rows = d.x, k = d.y, n = d.z;
+    threadgroup uint part[4];
+    if (fp16x2_any(bad, rows, t, lane, group, part)) return;
+    threadgroup float tiles[2][32*32];
+    fp16x2_tile(planes,w,rows,k,n,g,tiles[0],tiles[1]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32*32; i += 128) {
+        const uint r = 32*g.y+i/32;
+        out[r*n+32*g.x+i%32] = ldexp(tiles[0][i],exps[r])+ldexp(tiles[1][i],exps[rows+r]);
+    }
+}
+
+// strict_swiglu's code at any multiple of 32 rows, run only when the call has a non-finite row.
+kernel void fp16x2_swiglu_default(device float *x [[buffer(0)]], device const uint *bad [[buffer(1)]],
+                                  device bfloat *gate [[buffer(2)]], device bfloat *up [[buffer(3)]],
+                                  device float *out [[buffer(4)]], constant uint4 &d [[buffer(5)]],
+                                  device atomic_uint *fallbacks [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                                  uint t [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    const int rows = d.x, k = d.y, n = d.z;
+    threadgroup uint part[4];
+    if (!fp16x2_any(bad, rows, t, lane, group, part)) return;
+    if (t == 0 && g.x == 0 && g.y == 0) atomic_fetch_add_explicit(fallbacks,1u,memory_order_relaxed);
+    auto a = tensor(x,dextents<int,2>{k,rows},array<int,2>{1,k});
+    auto b = tensor(gate,dextents<int,2>{k,n},array<int,2>{1,k});
+    auto c = tensor(up,dextents<int,2>{k,n},array<int,2>{1,k});
+    auto lhs = a.slice(0,32*g.y);
+    auto wg = b.slice(0,32*g.x);
+    auto wu = c.slice(0,32*g.x);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    using A = remove_addrspace_t<decltype(lhs)>;
+    using B = remove_addrspace_t<decltype(wg)>;
+    threadgroup float gt[32*32], ut[32*32];
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(lhs,wg,acc);
+        auto tile = tensor(gt,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+    {
+        auto acc = op.get_destination_cooperative_tensor<A,B,float>();
+        op.run(lhs,wu,acc);
+        auto tile = tensor(ut,dextents<int,2>{32,32},array<int,2>{1,32});
+        acc.store(tile);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < 32*32; i += 128) out[(32*g.y+i/32)*n+32*g.x+i%32] = ::multiply(gated(gt[i],gt[i]),ut[i]);
+}
+
+// The expansion kernel's code, run only when the call has a non-finite row.
+kernel void fp16x2_project_default(device float *x [[buffer(0)]], device const uint *bad [[buffer(1)]],
+                                   device bfloat *w [[buffer(2)]], device float *y [[buffer(3)]],
+                                   constant uint4 &d [[buffer(4)]], device atomic_uint *fallbacks [[buffer(5)]],
+                                   uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]) {
+    const int m = d.x, k = d.y, n = d.z;
+    threadgroup uint part[4];
+    if (!fp16x2_any(bad, m, t, lane, group, part)) return;
+    if (t == 0 && g.x == 0 && g.y == 0) atomic_fetch_add_explicit(fallbacks,1u,memory_order_relaxed);
+    auto a = tensor(x, dextents<int,2>{k,m}, array<int,2>{1,k});
+    auto b = tensor(w, dextents<int,2>{k,n}, array<int,2>{1,k});
+    auto c = tensor(y, dextents<int,2>{n,m}, array<int,2>{1,n});
+    auto at = a.slice(0,32*g.y);
+    auto bt = b.slice(0,32*g.x);
+    auto ct = c.slice(32*g.x,32*g.y);
+    constexpr auto shape = matmul2d_descriptor(32,32,int(dynamic_extent),false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    op.run(at,bt,ct);
+}
+)msl";
+
+struct Fp16x2 {
+    id<MTLComputePipelineState> split, swiglu, project, swigluDefault, projectDefault;
+};
+static std::atomic_int fp16x2Check;
+// Whether the self-check's matrix unit kept a subnormal half (1) or read it as zero (2); 0 before it runs.
+static std::atomic_int fp16x2Subnormal;
+// Calls whose input had a non-finite row and so ran the default kernel's code, counted on the GPU: a
+// run's count is complete once its results are read.
+static id<MTLBuffer> fp16x2Fallbacks;
+
+static unsigned fp16x2FallbackRuns(bool reset) {
+    if (!fp16x2Fallbacks) return 0;
+    auto n = static_cast<uint32_t *>(fp16x2Fallbacks.contents);
+    return reset ? __atomic_exchange_n(n, 0u, __ATOMIC_RELAXED) : __atomic_load_n(n, __ATOMIC_RELAXED);
+}
+
+// The planes skip an FP16 weight copy only if half x BF16 products are exact: one nonzero product per
+// output, with weight exponents from 2^-4 down to 2^-43, must come back bit for bit. Row 31 instead
+// holds a subnormal half in its low plane, which a device may keep or flush; either is recorded.
+static bool checkFp16x2(const Fp16x2 &p) {
+    constexpr unsigned K = 32;
+    struct Tile { uint16_t x[2][32][K]; int exps[64]; uint16_t w[32][K]; float y[32][32]; uint32_t bad[32]; };
+    auto device = p.project.device;
+    auto buffer = [device newBufferWithLength:sizeof(Tile) options:MTLResourceStorageModeShared];
+    if (!buffer) return false;
+    count(0);
+    auto tile = static_cast<Tile *>(buffer.contents);
+    std::memset(tile, 0, sizeof(Tile));
+    for (unsigned i = 0; i < 32; ++i) {
+        const _Float16 a = _Float16(std::ldexp(1.f + float(i*37 % 1024)/1024.f, 14));
+        std::memcpy(&tile->x[0][i][i], &a, sizeof(a));
+        for (unsigned j = 0; j < 32; ++j) {
+            const float v = std::ldexp(1.f + float((i*7+j*13) % 128)/128.f, -4 - int((i+3*j) % 40));
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            tile->w[j][i] = bits >> 16;
+        }
+    }
+    tile->x[0][31][31] = 0;
+    tile->x[1][31][0] = 0x0010;
+    auto queue = [device newCommandQueue];
+    auto cb = [queue commandBuffer];
+    if (!cb) return false;
+    count(2);
+    auto enc = [cb computeCommandEncoder];
+    if (!enc) return false;
+    count(3);
+    [enc setComputePipelineState:p.project];
+    [enc setBuffer:buffer offset:offsetof(Tile, x) atIndex:0];
+    [enc setBuffer:buffer offset:offsetof(Tile, exps) atIndex:1];
+    [enc setBuffer:buffer offset:offsetof(Tile, w) atIndex:2];
+    [enc setBuffer:buffer offset:offsetof(Tile, y) atIndex:3];
+    const unsigned dims[] = {32, K, 32, 0};
+    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+    [enc setBuffer:buffer offset:offsetof(Tile, bad) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    unsigned kept = 0, flushed = 0;
+    for (unsigned i = 0; i < 32; ++i) for (unsigned j = 0; j < 32; ++j) {
+        const uint32_t bits = uint32_t(tile->w[j][i == 31 ? 0 : i]) << 16;
+        float w;
+        std::memcpy(&w, &bits, sizeof(w));
+        if (i == 31) {
+            kept += tile->y[i][j] == std::ldexp(w, -20);
+            flushed += tile->y[i][j] == 0.f;
+            continue;
+        }
+        _Float16 a;
+        std::memcpy(&a, &tile->x[0][i][i], sizeof(a));
+        if (tile->y[i][j] != float(a)*w) return false;
+    }
+    if (kept != 32 && flushed != 32) return false;
+    fp16x2Subnormal = kept == 32 ? 1 : 2;
+    return true;
+}
+
+static const Fp16x2 *fp16x2() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        static const Fp16x2 pipelines = []() -> Fp16x2 {
+            auto device = sharedDevice();
+            if (!std::getenv("TENSIL_M5_PREFILL_GEMM") || prefillGemmInvalid() || !tensil_metal_m5_max() ||
+                !hasFamily(device, MTLGPUFamilyApple10)) return {};
+            fp16x2Check = Unavailable;
+            auto options = rowMathOptions();
+            options.languageVersion = MTLLanguageVersion4_0;
+            options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:fp16x2Shader] options:options error:&error];
+            auto pipeline = [&](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
+                auto fn = [lib newFunctionWithName:name];
+                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads ||
+                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nil;
+                count(1);
+                return p;
+            };
+            const Fp16x2 p{pipeline(@"fp16x2_split", 256), pipeline(@"fp16x2_swiglu", 128), pipeline(@"fp16x2_project", 128),
+                           pipeline(@"fp16x2_swiglu_default", 128), pipeline(@"fp16x2_project_default", 128)};
+            fp16x2Fallbacks = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (fp16x2Fallbacks) count(0);
+            if (!p.split || !p.swiglu || !p.project || !p.swigluDefault || !p.projectDefault || !fp16x2Fallbacks) {
+                NSLog(@"M5 fp16x2 prefill GEMM unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return {};
+            }
+            if (!checkFp16x2(p)) {
+                NSLog(@"M5 fp16x2 prefill GEMM failed its half x BF16 exactness check");
+                fp16x2Check = Failed;
+                return {};
+            }
+            fp16x2Check = Passed;
+            return p;
+        }();
+        return pipelines.split ? &pipelines : nullptr;
+    }
+#endif
+    return nullptr;
+}
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
@@ -2778,6 +3108,115 @@ static unsigned encodeStrictSwiGlu(id<MTLComputeCommandEncoder> enc, const Stric
     return 4;
 }
 
+constexpr size_t fp16x2Planes = 2*512*8960*sizeof(uint16_t), fp16x2Bad = fp16x2Planes+2*512*sizeof(int32_t);
+
+// The default path of these plans runs expansion, whose code the fallback kernels repeat.
+static bool fp16x2Weights(const ResidualPlan *plan, unsigned inputs, unsigned width) {
+    return plan->expansion && !plan->mlpP512 && !plan->bf16Wanted && plan->groups == inputs && plan->width == width &&
+        plan->weightOffset <= plan->weights.length && size_t(inputs)*width*sizeof(uint16_t) <= plan->weights.length-plan->weightOffset;
+}
+
+static bool encodeFp16x2Split(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, Workspace &ws, id<MTLBuffer> x,
+                              unsigned rows, unsigned k) {
+    if (!ws.halves || x.length < size_t(rows)*k*sizeof(float)) return false;
+    const uint32_t dims[] = {k, rows};
+    [enc setComputePipelineState:p.split];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:ws.halves offset:0 atIndex:1];
+    [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:2];
+    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+    [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return true;
+}
+
+// Gate, SiLU, up and their product at 32 or 512 rows. The fallback reads x while the products write,
+// so an output in x's slot is written to gate's or up's slot first and copied, as strict_swiglu does.
+static bool encodeFp16x2SwiGlu(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, const StrictSwiGlu &strict, Workspace &ws,
+                               const Stage *s, const Slots &slots, unsigned rows) {
+    const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
+    const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
+    const size_t bytes = size_t(rows)*8960*sizeof(float);
+    auto x = slots[s[0].src], out = slots[s[3].dst], dst = out;
+    if (out == x)
+        for (auto candidate : {slots[s[1].dst], slots[s[2].dst]})
+            if (dst == out && candidate != x && candidate != gate->weights && candidate != up->weights &&
+                candidate.length >= bytes) dst = candidate;
+    if (!fp16x2Weights(gate, 1536, 8960) || !fp16x2Weights(up, 1536, 8960) || dst == x || out.length < bytes ||
+        out == gate->weights || out == up->weights ||
+        !encodeFp16x2Split(enc, p, ws, x, rows, 1536)) return false;
+    const unsigned dims[] = {rows, 1536, 8960, 0};
+    [enc setComputePipelineState:p.swiglu];
+    [enc setBuffer:ws.halves offset:0 atIndex:0];
+    [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:1];
+    [enc setBuffer:gate->weights offset:gate->weightOffset atIndex:2];
+    [enc setBuffer:up->weights offset:up->weightOffset atIndex:3];
+    [enc setBuffer:dst offset:0 atIndex:4];
+    [enc setBytes:dims length:sizeof(dims) atIndex:5];
+    [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(8960/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc setComputePipelineState:p.swigluDefault];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:1];
+    [enc setBuffer:fp16x2Fallbacks offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(8960/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    if (dst != out) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:strict.copy];
+        [enc setBuffer:dst offset:0 atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(rows*8960,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    }
+    return true;
+}
+
+static bool encodeFp16x2Down(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, Workspace &ws, const ResidualPlan *plan,
+                             id<MTLBuffer> x, id<MTLBuffer> out, unsigned rows) {
+    if (!fp16x2Weights(plan, 8960, 1536) || out == x || out.length < size_t(rows)*1536*sizeof(float) ||
+        !encodeFp16x2Split(enc, p, ws, x, rows, 8960)) return false;
+    const unsigned dims[] = {rows, 8960, 1536, 0};
+    [enc setComputePipelineState:p.project];
+    [enc setBuffer:ws.halves offset:0 atIndex:0];
+    [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:1];
+    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
+    [enc setBuffer:out offset:0 atIndex:3];
+    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+    [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1536/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc setComputePipelineState:p.projectDefault];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:1];
+    [enc setBuffer:fp16x2Fallbacks offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1536/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    return true;
+}
+
+// Bytes of the planes, or 0 when fp16x2 is off or unavailable; a plan counts them against its scratch limit.
+extern "C" size_t tensil_metal_fp16x2_bytes() {
+    return fp16x2() ? fp16x2Bad+512*sizeof(uint32_t) : 0;
+}
+
+// The planes for a workspace that may run a plan with an fp16x2 site, made before its first run: a
+// down projection, or with strict a matched gate and up.
+extern "C" void tensil_metal_reserve_fp16x2(Workspace *ws, const Stage *stages, size_t len, const P512SwiGlu *swiglu,
+                                           size_t swigluLen, bool strict) {
+    @autoreleasepool {
+        if (ws->halves || !fp16x2()) return;
+        auto weights = [&](size_t i, unsigned k, unsigned n) {
+            return stages[i].kind == 1 && fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), k, n);
+        };
+        bool site = false;
+        for (size_t i = 0; i < len; ++i) site |= weights(i, 8960, 1536);
+        for (size_t j = 0; j < swigluLen; ++j)
+            site |= strict && weights(swiglu[j].first, 1536, 8960) && weights(swiglu[j].first+2, 1536, 8960);
+        if (!site) return;
+        ws->halves = [ws->queue.device newBufferWithLength:tensil_metal_fp16x2_bytes()
+                                                   options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked];
+        if (ws->halves) count(0);
+    }
+}
+
 static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const Stage *s, const Slots &slots) {
     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
     const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
@@ -2928,7 +3367,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
                                        const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict,
-                                       const Bf16Stages *bf16, void **submitted, bool idle) {
+                                       bool fp16x2Plan, const Bf16Stages *bf16, void **submitted, bool idle) {
     @autoreleasepool {
         auto &ws = *static_cast<Workspace *>(workspace);
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
@@ -2959,7 +3398,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             count(2);
         }
         if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
-            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() ||
+            prefillGemmInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
             if (stages[i].kind == 8 && sizes[i].rows && (sizes[i].rows > slots[stages[i].src].length/sizeof(float) ||
@@ -3157,6 +3597,18 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             while (nextSwiGlu < p512SwiGluLen && p512SwiGlu[nextSwiGlu].first < i) ++nextSwiGlu;
             if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu].first) {
                 const auto &match = p512SwiGlu[nextSwiGlu++];
+                const unsigned rows = sizes[i].rows;
+                if (fp16x2Plan && strict && (rows == 32 || rows == 512) && sizes[i+2].rows == rows &&
+                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 1536, 8960) &&
+                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && fp16x2()) {
+                    h.opaque();
+                    if (encodeFp16x2SwiGlu(enc,*fp16x2(),*strict,ws,stages+i,slots,rows)) {
+                        ++mlpKernelRuns[MlpFp16x2SwiGlu];
+                        i += 3;
+                        h.after(i != len-1);
+                        continue;
+                    }
+                }
                 if (sizes[i].rows == 512 && sizes[i+2].rows == 512) {
                     h.opaque();
                     const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && (stages[i+4].kind == 1 || stages[i+4].param == 0)
@@ -3171,6 +3623,16 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                         h.after(i != len-1);
                         continue;
                     }
+                }
+            }
+            if (fp16x2Plan && stages[i].kind == 1 && (sizes[i].rows == 32 || sizes[i].rows == 512) &&
+                fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && fp16x2()) {
+                h.opaque();
+                if (encodeFp16x2Down(enc,*fp16x2(),ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
+                                     slots[stages[i].dst],sizes[i].rows)) {
+                    ++mlpKernelRuns[MlpFp16x2Down];
+                    h.after(i != len-1);
+                    continue;
                 }
             }
             if (gateUp && i == gateUp->first && sizes[i].rows == 512) {
@@ -3417,7 +3879,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -3434,7 +3896,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;

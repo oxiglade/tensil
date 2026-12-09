@@ -243,12 +243,29 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
     Ok(())
 }
 
+// Whether the runs since the last route reset took TENSIL_M5_PREFILL_GEMM=fp16x2, which claims
+// accuracy, not bits.
+#[cfg(tensil_metal)]
+fn fp16x2_ran(device: Device) -> bool {
+    device.bf16_route(false).is_some_and(|route| {
+        let count = |name: &str| {
+            route
+                .split(&format!("\"{name}\":"))
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+                .unwrap_or(0u32)
+        };
+        route.contains("\"fp16x2\":\"passed\"") && count("fp16x2_swiglu") + count("fp16x2_down") > 0
+    })
+}
+
 #[cfg(any(tensil_cuda, tensil_metal))]
 fn check_gate_up_prefill(
     row_counts: &[usize],
     weight_row: impl Fn(bool, usize, &mut [u16]),
     sample: impl Fn(usize, usize) -> f32,
     expected_gate: impl Fn(usize, usize) -> f32,
+    inexact: bool,
 ) -> Result<(), Error> {
     use tensil::{Dim, Input, Outputs, Tensor};
 
@@ -280,9 +297,17 @@ fn check_gate_up_prefill(
     let g = outputs.request(&gate);
     let plan = outputs.prepare(&mut ws)?;
     let (mut split, mut raw) = (y.reserve(device)?, g.reserve(device)?);
+    #[cfg(tensil_metal)]
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     for &rows in row_counts {
         input.fill([rows, H], |i| sample(i / H, i % H))?;
+        #[cfg(tensil_metal)]
+        device.bf16_route(true);
         fused_plan.run(&mut ws, [slot.bind(&input)], [fused_y.bind(&mut fused)])?;
+        #[cfg(tensil_metal)]
+        let fp16x2 = fp16x2_ran(device);
+        #[cfg(not(tensil_metal))]
+        let fp16x2 = false;
         plan.run(
             &mut ws,
             [slot.bind(&input)],
@@ -295,7 +320,16 @@ fn check_gate_up_prefill(
         );
         for i in 0..rows * M {
             assert_eq!(raw[i].to_bits(), expected_gate(i / M, i % M).to_bits());
-            assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
+            // Only an input the two planes cannot hold leaves fp16x2's bits.
+            if inexact && fp16x2 {
+                let (f, s) = (f64::from(fused[i]), f64::from(split[i]));
+                assert!(
+                    (f - s).abs() <= s.abs() * 2f64.powi(-20),
+                    "output {i}: {f:e} vs {s:e}"
+                );
+            } else {
+                assert_eq!(fused[i].to_bits(), split[i].to_bits(), "output {i}");
+            }
         }
     }
     Ok(())
@@ -314,11 +348,12 @@ fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
         },
         sample,
         |r, c| sample(r, c % H) * (1 + c / H) as f32,
+        false,
     )
 }
 
 #[cfg(tensil_metal)]
-fn check_gate_up_pair(values: [f32; 4]) -> Result<(), Error> {
+fn check_gate_up_pair(values: [f32; 4], inexact: bool) -> Result<(), Error> {
     check_gate_up_prefill(
         &[512],
         |up, c, row| {
@@ -341,6 +376,7 @@ fn check_gate_up_pair(values: [f32; 4]) -> Result<(), Error> {
                 values[1] - values[0]
             }
         },
+        inexact,
     )
 }
 
@@ -348,13 +384,13 @@ fn check_gate_up_pair(values: [f32; 4]) -> Result<(), Error> {
 #[test]
 fn gate_up_prefill_preserves_third_limb() -> Result<(), Error> {
     let (a, b) = (f32::from_bits(0x3f812345), f32::from_bits(0x3f81234b));
-    check_gate_up_pair([a, b, b, a])
+    check_gate_up_pair([a, b, b, a], false)
 }
 
 #[cfg(tensil_metal)]
 #[test]
 fn gate_up_prefill_rejects_inexact_input() -> Result<(), Error> {
-    check_gate_up_pair([f32::from_bits(0x087fffff), 0., 4., 1.])
+    check_gate_up_pair([f32::from_bits(0x087fffff), 0., 4., 1.], true)
 }
 
 #[cfg(tensil_metal)]
@@ -371,6 +407,7 @@ fn gate_up_prefill_down_preserves_other_readers() -> Result<(), Error> {
         }
         Linear::dense_bf16([rows, cols], w)
     };
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     let input = Input::new((512, H))?;
     let x = Tensor::input(&input);
     let x = (&x + &x)?;
@@ -402,11 +439,13 @@ fn gate_up_prefill_down_preserves_other_readers() -> Result<(), Error> {
         let o = outputs.request(other);
         let plan = outputs.prepare(&mut ws)?;
         let (mut db, mut ob) = (d.reserve(device)?, o.reserve(device)?);
+        device.bf16_route(true);
         plan.run(
             &mut ws,
             [input.bind(&xb)],
             [d.bind(&mut db), o.bind(&mut ob)],
         )?;
+        let fp16x2 = fp16x2_ran(device);
         for (expected, actual) in observed.read()?.iter().zip(db.read()?) {
             assert_eq!(expected.to_bits(), actual.to_bits());
         }
@@ -425,7 +464,15 @@ fn gate_up_prefill_down_preserves_other_readers() -> Result<(), Error> {
         if which == 3 {
             let product = ob.read()?;
             for (i, &v) in db.read()?.iter().enumerate() {
-                assert_eq!(v, product[i / H * M + 5 * (i % H) + 3]);
+                let p = product[i / H * M + 5 * (i % H) + 3];
+                if fp16x2 {
+                    // Two 11-bit planes keep each input to 2^-22 of its row's largest magnitude.
+                    let row = &product[i / H * M..][..M];
+                    let max = row.iter().fold(0f32, |m, x| m.max(x.abs()));
+                    assert!((v - p).abs() <= max * 2f32.powi(-21) + p.abs() * f32::EPSILON);
+                } else {
+                    assert_eq!(v, p);
+                }
             }
         }
     }

@@ -682,12 +682,18 @@ impl PreparedRows {
                         .collect()
                 };
                 let mut p512_swiglu = p512_swiglu;
+                let mut available =
+                    limit.saturating_sub(scratch.iter().sum::<usize>() * size_of::<f32>());
                 if p512_swiglu.uses_limbs() {
-                    let available = limit - scratch.iter().sum::<usize>() * size_of::<f32>();
-                    if available < 3 * 512 * 1536 * size_of::<u16>() + size_of::<u32>() {
+                    let limbs = 3 * 512 * 1536 * size_of::<u16>() + size_of::<u32>();
+                    if available < limbs {
                         p512_swiglu.stages.clear();
+                    } else {
+                        available -= limbs;
                     }
                 }
+                let planes = metal::tensil_metal_fp16x2_bytes();
+                p512_swiglu.fp16x2 = !bf16 && planes != 0 && planes <= available;
                 let stages: Result<Vec<_>> = steps
                     .iter()
                     .zip(&geometry)

@@ -54,6 +54,7 @@ jobs:
           TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal --test decode_split
           cargo test --release --locked --offline --features metal --test decode_rms
           cargo test --release --locked --offline --features metal --test decode_folds
+          cargo test --release --locked --offline --features metal --test prefill_fp16x2
           cargo test --release --locked --offline --features metal --test decode_one_cb
           TENSIL_DECODE_ONE_CB=1 cargo test --release --locked --offline --features metal --lib metal::pending
 
