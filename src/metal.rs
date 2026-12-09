@@ -13,6 +13,8 @@ mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
 mod pending;
+#[cfg(tensil_cubecl)]
+mod qkv;
 use pending::Pending;
 pub(crate) use pending::Usage;
 
@@ -161,9 +163,9 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_generated_embedding(
-        format: u32,
+    fn tensil_metal_generated_pipeline(
         source: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
         -> *mut c_void;
@@ -711,12 +713,25 @@ pub(super) struct Bf16Stages {
     rms_out: *mut c_void,
 }
 
+// The generated kernel takes stock's place wherever a route has it. Should it fail to compile, the plan runs
+// the bias, RoPE and append as separate stages, as on routes without it.
 pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
-    if bf16 {
+    let stock = if bf16 {
         tensil_metal_post_qkv_any()
     } else {
         tensil_metal_post_qkv_pipeline()
+    };
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_POST_QKV.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && !stock.is_null() {
+        return qkv::source().map_or(std::ptr::null_mut(), |source| unsafe {
+            tensil_metal_generated_pipeline(source.as_ptr(), c"post_qkv".as_ptr())
+        });
     }
+    stock
 }
 
 #[repr(C)]
@@ -817,7 +832,7 @@ impl Stage {
             unsafe { tensil_metal_embedding_pipeline() }
         } else {
             let source = embed::source(format)?;
-            unsafe { tensil_metal_generated_embedding(format, source.as_ptr()) }
+            unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"embedding".as_ptr()) }
         };
         #[cfg(not(tensil_cubecl))]
         let pipeline = unsafe { tensil_metal_embedding_pipeline() };
@@ -1490,6 +1505,10 @@ impl Drop for Attention {
     }
 }
 
+// Held by tests that read the process-wide dispatch counters, which `bf16_route(true)` resets.
+#[cfg(all(test, tensil_cubecl))]
+static COUNTERS: Mutex<()> = Mutex::new(());
+
 #[cfg(all(test, tensil_cubecl))]
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
@@ -1500,6 +1519,7 @@ thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell:
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
     let stock_ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some()
@@ -1716,6 +1736,107 @@ fn generated_embedding_matches_the_stock_kernel() -> Result<()> {
         }
         assert_eq!(runs[0], runs[1], "format {}", table.encoded_parts().0);
     }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static STOCK_POST_QKV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// Q/K/V bias, RoPE and append, run by post_qkv, against the stock kernel. Run it where post_qkv serves FP32
+// prefill, such as TENSIL_METAL_ROUTE=m1 TENSIL_POST_QKV=prefill; elsewhere both runs take the unfused
+// stages, as on M1 Max, or the pipeline is absent and it checks nothing. Zero
+// rotation entries make -0 products, which stock's `0 + m*a` turns into +0.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_post_qkv_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const IN: usize = 64;
+    const D: usize = 128;
+    if tensil_metal_post_qkv_pipeline().is_null() {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut random = |n: usize, zeros: bool| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.;
+                if zeros && seed.is_multiple_of(5) {
+                    0.
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
+    let width = 2 * D;
+    let (wk, bk, wv, bv) = (
+        random(width * IN, false),
+        random(width, false),
+        random(width * IN, false),
+        random(width, false),
+    );
+    let tokens = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=1024)?;
+    let slot = Input::new((tokens, IN))?;
+    let rot_slot = Input::new((tokens, 1, D / 2, 2, 2))?;
+    let inputs: Vec<_> = [32, 512]
+        .map(|n| (n, random(n * IN, false), random(n * D * 2, true)))
+        .into();
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        STOCK_POST_QKV.set(stock);
+        let x = Tensor::input(&slot);
+        let project = |w: &[f32], b: &[f32]| -> Result<Tensor<2>> {
+            let p = x.project(&Linear::dense([width, IN], w.to_vec())?)?;
+            &p + &Tensor::constant_owned([width], b.to_vec())?
+        };
+        let pairs = project(&wk, &bk)?
+            .reshape((tokens, 2, 2, D / 2, 1))?
+            .permute([0, 1, 3, 2, 4])?;
+        let k = Tensor::input(&rot_slot)
+            .matmul(&pairs)?
+            .permute([0, 1, 3, 2, 4])?
+            .reshape((tokens, width))?;
+        let mut outputs = Outputs::new();
+        let (_, key) = k.append_rows(keys, &mut outputs)?;
+        let (_, value) = project(&wv, &bv)?.append_rows(keys, &mut outputs)?;
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare(&mut ws);
+        STOCK_POST_QKV.set(false);
+        let plan = plan?;
+        let (mut kc, mut vc) = (key.reserve(device)?, value.reserve(device)?);
+        let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+        device.bf16_route(true);
+        for (n, xs, rot) in &inputs {
+            let n = *n;
+            xb.fill([n, IN], |i| xs[i])?;
+            rb.fill([n, 1, D / 2, 2, 2], |i| rot[i])?;
+            plan.run(
+                &mut ws,
+                (slot.bind(&xb), rot_slot.bind(&rb)),
+                [key.bind(&mut kc), value.bind(&mut vc)],
+            )?;
+        }
+        let route = device.bf16_route(true).unwrap();
+        let fused = route.contains("\"post_qkv_dispatches\":4,");
+        assert!(
+            fused
+                || std::env::var_os("TENSIL_POST_QKV").is_none()
+                    && route.contains("\"post_qkv_dispatches\":0,"),
+            "stock {stock}: {route}"
+        );
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        runs.push((bits(kc.read()?), bits(vc.read()?), fused));
+    }
+    let at = runs[0].0.iter().zip(&runs[1].0).position(|(a, b)| a != b);
+    assert_eq!(at, None, "K bits");
+    assert_eq!(runs[0].1, runs[1].1, "V bits");
+    assert_eq!(runs[0].2, runs[1].2, "post_qkv dispatches");
     Ok(())
 }
 

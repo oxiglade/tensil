@@ -2789,21 +2789,23 @@ extern "C" void *tensil_metal_embedding_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(17); }
 }
 
-// Plans borrow their embedding pipeline, so each weight format's generated text compiles once and lives
-// as long as the process, like rowPipeline's.
-extern "C" void *tensil_metal_generated_embedding(uint32_t format, const char *source) {
+// Compiles a generated kernel's text once and keeps its pipeline for the process, like rowPipeline's, because
+// plans borrow it.
+extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
     @autoreleasepool {
         static std::mutex mutex;
-        static id<MTLComputePipelineState> pipelines[11];
+        static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary new];
         std::lock_guard lock(mutex);
-        auto &pipeline = pipelines[format];
+        auto text = [NSString stringWithUTF8String:source];
+        id<MTLComputePipelineState> pipeline = pipelines[text];
         if (!pipeline) {
             auto device = sharedDevice();
             NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:@"embedding"];
+            auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
             pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-            if (!pipeline) { NSLog(@"generated embedding unavailable: %@", err); return nullptr; }
+            if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
+            pipelines[text] = pipeline;
             count(1);
         }
         return (__bridge void *)pipeline;
