@@ -53,6 +53,8 @@ jobs:
           grep -Fx 'test rows::prepared_binary_ops_match_the_hand_kernel_bits ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::mx::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
           cargo test --release --locked --offline --features metal --lib metal::generated_one_row_mx_matches_the_stock_kernel -- --exact
+          grep -Fx 'test metal::dense::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
+          TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_one_row_dense_matches_the_stock_kernel -- --exact
           cargo test --release --locked --offline --features metal --test decode_split
           TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal --test decode_split
           cargo test --release --locked --offline --features metal --test decode_rms

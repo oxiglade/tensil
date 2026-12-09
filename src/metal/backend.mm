@@ -2292,6 +2292,33 @@ extern "C" bool tensil_metal_install_mx_one(ResidualPlan *plan, const char *sour
     }
 }
 
+// Whether an unfused one-row run dispatches singleDown; gemv and decode come first.
+extern "C" bool tensil_metal_runs_single_down(const ResidualPlan *plan) {
+    return plan->singleDown && !plan->gemv && !plan->decode;
+}
+
+extern "C" bool tensil_metal_install_dense_one(ResidualPlan *plan, const char *source) {
+    @autoreleasepool {
+        auto device = sharedDevice();
+        NSError *err = nil;
+        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+        auto fn = [lib newFunctionWithName:@"project_dense_vec"];
+        id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) return false;
+        plan->singleDown = p;
+        count(1);
+        return true;
+    }
+}
+
+extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_apple7(void) {
+    return hasFamily(sharedDevice(), MTLGPUFamilyApple7);
+}
+
+extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) {
+    return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
+}
+
 extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(const ResidualPlan *plan, unsigned *cols) {
     *cols = plan->vec ? plan->vecCols : 0;
     return plan->one != nil;
