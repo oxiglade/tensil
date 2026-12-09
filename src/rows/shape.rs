@@ -1,6 +1,6 @@
 use super::*;
 use std::borrow::Cow;
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, Div, Mul, Sub};
 
 /// An index reduction found no eligible element in this slice.
 pub const NO_INDEX: u32 = u32::MAX;
@@ -526,7 +526,7 @@ impl<const R: usize, T: Element> Tensor<R, T> {
 }
 
 impl<const R: usize> Tensor<R> {
-    fn unary(&self, op: Op) -> Self {
+    fn point(&self, op: Op) -> Self {
         self.stage(
             Stage::Point(Point {
                 op,
@@ -539,36 +539,77 @@ impl<const R: usize> Tensor<R> {
         )
     }
 
+    /// Apply one elementwise function. Results that are not exact in FP32 depend on the backend.
+    pub fn unary(&self, op: Unary) -> Self {
+        self.point(Op::Unary(op))
+    }
+
     pub fn exp(&self) -> Self {
-        self.unary(Op::Unary(Unary::Exp))
+        self.unary(Unary::Exp)
+    }
+
+    /// Natural logarithm. Negative inputs give NaN and zero gives −∞.
+    pub fn log(&self) -> Self {
+        self.unary(Unary::Log)
+    }
+
+    pub fn tanh(&self) -> Self {
+        self.unary(Unary::Tanh)
+    }
+
+    pub fn erf(&self) -> Self {
+        self.unary(Unary::Erf)
+    }
+
+    /// Negative inputs give zero; −0 stays −0.
+    pub fn relu(&self) -> Self {
+        self.unary(Unary::Relu)
+    }
+
+    pub fn neg(&self) -> Self {
+        self.unary(Unary::Neg)
+    }
+
+    pub fn square(&self) -> Self {
+        self.unary(Unary::Square)
+    }
+
+    /// `1 / x`.
+    pub fn reciprocal(&self) -> Self {
+        self.unary(Unary::Reciprocal)
+    }
+
+    /// `1 / sqrt(x)`.
+    pub fn rsqrt(&self) -> Self {
+        self.unary(Unary::Rsqrt)
     }
 
     /// Elementwise absolute value, with the same shape as the input.
     pub fn abs(&self) -> Self {
-        self.unary(Op::Unary(Unary::Abs))
+        self.unary(Unary::Abs)
     }
 
     /// Elementwise cosine in radians. Precision depends on the backend.
     pub fn cos(&self) -> Self {
-        self.unary(Op::Unary(Unary::Cos))
+        self.unary(Unary::Cos)
     }
 
     /// Elementwise sine in radians. Precision depends on the backend.
     pub fn sin(&self) -> Self {
-        self.unary(Op::Unary(Unary::Sin))
+        self.unary(Unary::Sin)
     }
 
     pub fn silu(&self) -> Self {
-        self.unary(Op::Unary(Unary::Silu))
+        self.unary(Unary::Silu)
     }
 
     pub fn sigmoid(&self) -> Self {
-        self.unary(Op::Unary(Unary::Sigmoid))
+        self.unary(Unary::Sigmoid)
     }
 
     /// Elementwise FP32 square root. Negative inputs give NaN; subnormal handling depends on the backend.
     pub fn sqrt(&self) -> Self {
-        self.unary(Op::Unary(Unary::Sqrt))
+        self.unary(Unary::Sqrt)
     }
 
     /// Clip to ordered, non-NaN bounds, which may be infinite. An input NaN propagates.
@@ -601,8 +642,9 @@ impl<const R: usize> Tensor<R> {
 
     /// Elementwise `x * Φ(x)` (erf form, not the tanh approximation).
     /// Tail accuracy depends on the backend. At negative infinity the result is NaN.
+    /// The tanh and quick forms are `unary(Unary::GeluTanh)` and `unary(Unary::GeluQuick)`.
     pub fn gelu(&self) -> Self {
-        self.unary(Op::Unary(Unary::Gelu))
+        self.unary(Unary::Gelu)
     }
 
     /// On the trailing [Q, K] axes, replace score (i, j) with −∞ when j > K − Q + i.
@@ -630,7 +672,8 @@ impl<const R: usize> Tensor<R> {
         ))
     }
 
-    fn zip<const S: usize>(&self, op: Binary, rhs: &Tensor<S>) -> Result<Self> {
+    /// Apply one elementwise binary operation after broadcasting `rhs` to the rank of `self`.
+    pub fn binary<const S: usize>(&self, op: Binary, rhs: &Tensor<S>) -> Result<Self> {
         let leading = R.checked_sub(S).ok_or(Error::Invalid(
             "broadcast the left operand to the result rank",
         ))?;
@@ -643,9 +686,16 @@ impl<const R: usize> Tensor<R> {
             } else if d != 1.into() && d != dims[axis] {
                 let name = match op {
                     Binary::Add => "add",
-                    Binary::Mul => "mul",
                     Binary::Sub => "sub",
-                    _ => "div",
+                    Binary::Mul => "mul",
+                    Binary::Div => "div",
+                    Binary::FloorDiv => "floor_div",
+                    Binary::Remainder => "remainder",
+                    Binary::Pow => "pow",
+                    Binary::Maximum => "maximum",
+                    Binary::Minimum => "minimum",
+                    Binary::Atan2 => "atan2",
+                    Binary::LogAddExp => "log_add_exp",
                 };
                 return Err(Error::Shape {
                     op: name,
@@ -706,15 +756,31 @@ impl<const R: usize> Tensor<R> {
 
     /// Add values after broadcasting to the rank of `self`.
     pub fn add<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
-        self.zip(Binary::Add, rhs)
+        self.binary(Binary::Add, rhs)
     }
     /// Subtract `rhs` after broadcasting to the rank of `self`.
     pub fn sub<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
-        self.zip(Binary::Sub, rhs)
+        self.binary(Binary::Sub, rhs)
     }
     /// Multiply values after broadcasting to the rank of `self`.
     pub fn mul<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
-        self.zip(Binary::Mul, rhs)
+        self.binary(Binary::Mul, rhs)
+    }
+    /// Divide by `rhs` after broadcasting to the rank of `self`.
+    pub fn div<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        self.binary(Binary::Div, rhs)
+    }
+    /// Raise to the power `rhs` after broadcasting to the rank of `self`.
+    pub fn pow<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        self.binary(Binary::Pow, rhs)
+    }
+    /// The larger value. A NaN in either operand gives NaN; a tie takes `rhs`.
+    pub fn maximum<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        self.binary(Binary::Maximum, rhs)
+    }
+    /// The smaller value, with the NaN and tie rules of [`Self::maximum`].
+    pub fn minimum<const S: usize>(&self, rhs: &Tensor<S>) -> Result<Self> {
+        self.binary(Binary::Minimum, rhs)
     }
 
     fn matrix_operand(&self, dims: &[Dim]) -> (Arc<graph::Node>, ViewAxes) {
@@ -974,9 +1040,9 @@ impl<const R: usize> Tensor<R> {
     pub fn softmax(&self, axis: usize) -> Result<Self> {
         self.along(axis, |x, width| {
             let e = x
-                .zip(Binary::Sub, &x.reduce_last(crate::Reduce::Maximum, width))?
+                .binary(Binary::Sub, &x.reduce_last(crate::Reduce::Maximum, width))?
                 .exp();
-            e.zip(Binary::Div, &e.reduce_last(crate::Reduce::Sum, width))
+            e.binary(Binary::Div, &e.reduce_last(crate::Reduce::Sum, width))
         })
     }
 
@@ -1185,9 +1251,16 @@ impl<const R: usize, const S: usize> Mul<&Tensor<S>> for &Tensor<R> {
     }
 }
 
+impl<const R: usize, const S: usize> Div<&Tensor<S>> for &Tensor<R> {
+    type Output = Result<Tensor<R>>;
+    fn div(self, rhs: &Tensor<S>) -> Self::Output {
+        Tensor::div(self, rhs)
+    }
+}
+
 impl<const R: usize> Mul<f32> for &Tensor<R> {
     type Output = Tensor<R>;
     fn mul(self, rhs: f32) -> Self::Output {
-        self.unary(Op::Scale(rhs))
+        self.point(Op::Scale(rhs))
     }
 }
