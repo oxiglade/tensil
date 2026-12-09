@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 #[cfg(tensil_cubecl)]
+mod copy;
+#[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
@@ -713,6 +715,26 @@ pub(super) struct Bf16Stages {
     rms_out: *mut c_void,
 }
 
+// Append (`bytes` 0) or concat of `bytes`-wide elements: the generated copy under `cubecl`, else `stock`.
+fn copy_pipeline(bytes: u32, stock: *mut c_void) -> Result<*mut c_void> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated {
+        let name = if bytes == 0 {
+            c"append_f32"
+        } else {
+            c"concat_part"
+        };
+        let source = copy::source(bytes)?;
+        return Ok(unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) });
+    }
+    let _ = bytes;
+    Ok(stock)
+}
+
 // The generated kernel takes stock's place wherever a route has it. Should it fail to compile, the plan runs
 // the bias, RoPE and append as separate stages, as on routes without it.
 pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
@@ -864,8 +886,10 @@ impl Stage {
     }
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
-        let pipeline = NonNull::new(unsafe { tensil_metal_concat_pipeline() })
-            .ok_or(Error::Device("could not prepare Metal concat"))?;
+        let pipeline = NonNull::new(copy_pipeline(bytes, unsafe {
+            tensil_metal_concat_pipeline()
+        })?)
+        .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
     }
 }
@@ -1158,7 +1182,7 @@ impl Batch {
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
                     Stage::Append => (
-                        NonNull::new(unsafe { tensil_metal_append_pipeline() })
+                        NonNull::new(copy_pipeline(0, unsafe { tensil_metal_append_pipeline() })?)
                             .ok_or(Error::Device("could not prepare Metal append"))?,
                         8,
                         0,
@@ -1838,6 +1862,71 @@ fn generated_post_qkv_matches_the_stock_kernel() -> Result<()> {
     assert_eq!(runs[0].1, runs[1].1, "V bits");
     assert_eq!(runs[0].2, runs[1].2, "post_qkv dispatches");
     Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// Concat of 4-, 2- and 1-byte parts of uneven widths, two and three parts at once, and F32 appends past
+// rows already held, against the stock kernels.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_copies_match_the_stock_kernels() -> Result<()> {
+    fn run<T: crate::Element + Copy>(
+        value: impl Fn(u32) -> T,
+        key: impl Fn(&T) -> u32,
+    ) -> Result<()> {
+        use crate::{Device, Dim, Input, Outputs, Tensor};
+        let device = Device::Metal;
+        let tokens = Dim::dynamic(1..=40)?;
+        let (a, b, c) = (
+            Input::<2, T>::new((tokens, 3))?,
+            Input::<2, T>::new((tokens, 17))?,
+            Input::<2, T>::new((tokens, 6))?,
+        );
+        let f = Input::new((tokens, 5))?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let (x, y, z) = (Tensor::input(&a), Tensor::input(&b), Tensor::input(&c));
+            let y2 = outputs.request(&Tensor::concat(&[&x, &y], 1)?);
+            let y3 = outputs.request(&Tensor::concat(&[&y, &z, &x], 1)?);
+            let (_, history) =
+                Tensor::input(&f).append_rows(Dim::dynamic(1..=80)?, &mut outputs)?;
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut ab, mut bb, mut cb) =
+                (a.reserve(device)?, b.reserve(device)?, c.reserve(device)?);
+            let mut fb = f.reserve(device)?;
+            let (mut o2, mut o3) = (y2.reserve(device)?, y3.reserve(device)?);
+            let mut h = history.reserve(device)?;
+            let mut got = Vec::new();
+            for (n, salt) in [(40, 1u32), (1, 7), (39, 3)] {
+                let bits = |i: usize, k: u32| (i as u32 ^ salt).wrapping_mul(2654435761 ^ k);
+                ab.fill([n, 3], |i| value(bits(i, 1)))?;
+                bb.fill([n, 17], |i| value(bits(i, 2)))?;
+                cb.fill([n, 6], |i| value(bits(i, 3)))?;
+                fb.fill([n, 5], |i| f32::from_bits(bits(i, 4)))?;
+                plan.run(
+                    &mut ws,
+                    (a.bind(&ab), b.bind(&bb), c.bind(&cb), f.bind(&fb)),
+                    [y2.bind(&mut o2), y3.bind(&mut o3), history.bind(&mut h)],
+                )?;
+                let keys = |v: &[T]| v.iter().map(&key).collect::<Vec<_>>();
+                got.push((keys(o2.read()?), keys(o3.read()?)));
+            }
+            let h: Vec<u32> = h.read()?.iter().map(|v| v.to_bits()).collect();
+            runs.push((got, h));
+        }
+        assert_eq!(runs[0], runs[1], "{}", std::any::type_name::<T>());
+        Ok(())
+    }
+    run(f32::from_bits, |v| v.to_bits())?;
+    run(|b| b as u16, |&v| v.into())?;
+    run(|b| b as u8, |&v| v.into())
 }
 
 fn generated_by_default(cols: u32) -> bool {
