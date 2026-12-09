@@ -1176,6 +1176,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_geglu(device)?;
     shaped_gate(device)?;
     shaped_pointwise(device)?;
+    shaped_masks(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
     shaped_embedding(device)?;
@@ -1879,6 +1880,131 @@ fn shaped_pointwise(device: tensil::Device) -> Result<(), Error> {
                     assert!((f64::from(got) - want).abs() <= 1e-6 + 1e-5 * want.abs());
                 }
             }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_masks(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Comparison, Dim, Input, Outputs, Tensor};
+    let n = Dim::dynamic(1..=6)?;
+    let (slot, marks) = (Input::new((n, 2))?, Input::<2, u8>::new((n, 1))?);
+    let (pairs, marked) = (Tensor::input(&slot), Tensor::input(&marks));
+    let (x, y) = (pairs.narrow(1, 0, 1)?, pairs.narrow(1, 1, 1)?);
+    type Holds = fn(f32, f32) -> bool;
+    let compared: [(Comparison, Holds); 6] = [
+        (Comparison::Equal, |x, y| x == y),
+        (Comparison::NotEqual, |x, y| x != y),
+        (Comparison::Less, |x, y| x < y),
+        (Comparison::LessEqual, |x, y| x <= y),
+        (Comparison::Greater, |x, y| x > y),
+        (Comparison::GreaterEqual, |x, y| x >= y),
+    ];
+    let three = Tensor::constant([3], &[1.; 3])?;
+    assert!(matches!(
+        pairs.compare(Comparison::Less, &three),
+        Err(Error::Shape {
+            op: "compare",
+            axis: 1,
+            ..
+        })
+    ));
+    let less = x.compare(Comparison::Less, &y)?;
+    assert!(matches!(
+        less.select(&pairs, &y),
+        Err(Error::Shape {
+            op: "broadcast",
+            axis: 1,
+            ..
+        })
+    ));
+    let floor = Tensor::constant([], &[f32::NEG_INFINITY])?;
+    let (xi, yi) = (x.cast::<u32>(), y.cast::<u32>());
+    type Chosen = fn(f32, f32) -> f32;
+    let floats: [(Tensor<2>, Chosen); 5] = [
+        (less.select(&x, &y)?, |x, y| if x < y { x } else { y }),
+        (less.select(&x, &floor)?, |x, y| {
+            if x < y {
+                x
+            } else {
+                f32::NEG_INFINITY
+            }
+        }),
+        (less.cast(), |x, y| f32::from(x < y)),
+        (xi.cast(), |x, _| x as u32 as f32),
+        (y.cast::<i32>().cast(), |_, y| y as i32 as f32),
+    ];
+    let mut outputs = Outputs::new();
+    let masks = compared.map(|(op, f)| x.compare(op, &y).map(|m| (outputs.request(&m), f)));
+    let masks = masks.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let floats = floats.map(|(t, f)| (outputs.request(&t), f));
+    let ints = outputs.request(&less.select(&xi, &yi)?);
+    let picked = outputs.request(&marked.select(&x, &y)?);
+    let narrowed = outputs.request(&xi.cast::<u8>());
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut bytes = masks
+        .iter()
+        .map(|(o, _)| o.reserve(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut reals = floats
+        .iter()
+        .map(|(o, _)| o.reserve(device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut whole = ints.reserve(device)?;
+    let (mut flags, mut chosen) = (marks.reserve(device)?, picked.reserve(device)?);
+    let mut wrapped = narrowed.reserve(device)?;
+    let nan = f32::NAN;
+    let table = [
+        [1f32, 2.],
+        [300.7, 1.],
+        [3.7, 3.7],
+        [nan, -5.9],
+        [5e9, nan],
+        [-0., 0.],
+    ];
+    let bytes_in = [0u8, 1, 2, 128, 255, 0];
+    let before = ALLOCS.get();
+    for rows in [6, 3] {
+        input.fill([rows, 2], |i| table.as_flattened()[i])?;
+        flags.fill([rows, 1], |i| bytes_in[i])?;
+        let m = masks.iter().zip(&mut bytes).map(|((o, _), b)| o.bind(b));
+        let r = floats.iter().zip(&mut reals).map(|((o, _), b)| o.bind(b));
+        let bound: [_; 14] = {
+            let mut bound = m
+                .chain(r)
+                .chain([ints.bind(&mut whole), picked.bind(&mut chosen)])
+                .chain([narrowed.bind(&mut wrapped)]);
+            std::array::from_fn(|_| bound.next().unwrap())
+        };
+        plan.run(&mut ws, [slot.bind(&input), marks.bind(&flags)], bound)?;
+        for ((_, f), out) in masks.iter().zip(&mut bytes) {
+            assert_eq!(out.shape(), Some([rows, 1]));
+            for (&got, [x, y]) in out.read()?.iter().zip(table) {
+                assert_eq!(got, u8::from(f(x, y)));
+            }
+        }
+        for ((_, f), out) in floats.iter().zip(&mut reals) {
+            assert_eq!(out.shape(), Some([rows, 1]));
+            for (&got, [x, y]) in out.read()?.iter().zip(table) {
+                assert_eq!(got.to_bits(), f(x, y).to_bits());
+            }
+        }
+        let shape = Some([rows, 1]);
+        assert_eq!(
+            (whole.shape(), chosen.shape(), wrapped.shape()),
+            (shape, shape, shape)
+        );
+        for (&got, [x, y]) in whole.read()?.iter().zip(table) {
+            assert_eq!(got, if x < y { x as u32 } else { y as u32 });
+        }
+        for ((&got, [x, y]), byte) in chosen.read()?.iter().zip(table).zip(bytes_in) {
+            assert_eq!(got.to_bits(), if byte != 0 { x } else { y }.to_bits());
+        }
+        for (&got, [x, _]) in wrapped.read()?.iter().zip(table) {
+            assert_eq!(got, x as u32 as u8);
         }
     }
     assert_eq!(ALLOCS.get(), before);

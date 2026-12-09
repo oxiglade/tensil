@@ -357,6 +357,22 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         ))
     }
 
+    /// Convert each element to `U` as Rust's `as` does: a float truncates toward zero and
+    /// saturates, a NaN becomes zero, and an integer narrows by wrapping.
+    pub fn cast<U: Element>(&self) -> Tensor<R, U> {
+        self.stage(
+            Stage::Copy(CopyRow {
+                row: Layout::row_major(1, [1]),
+                #[cfg(any(tensil_metal, tensil_cuda))]
+                from: T::CODE,
+                to: U::CODE,
+                scalar: copy_rows::<T, U>,
+            }),
+            self.dims,
+            Geometry::flat(&self.dims),
+        )
+    }
+
     /// Regroup fixed axes without moving elements across a dynamic axis.
     pub fn reshape<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         fn boundaries(dims: &[Dim]) -> impl Iterator<Item = (usize, Dim)> + '_ {
@@ -525,6 +541,44 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     }
 }
 
+impl<const R: usize> Tensor<R, u8> {
+    /// Take `yes` where the mask byte is nonzero and `no` where it is zero, keeping the chosen
+    /// element's bits. Both broadcast to the mask's shape.
+    pub fn select<U: Element, const A: usize, const B: usize>(
+        &self,
+        yes: &Tensor<A, U>,
+        no: &Tensor<B, U>,
+    ) -> Result<Tensor<R, U>> {
+        let (yes, no) = (yes.broadcast_to(self.dims)?, no.broadcast_to(self.dims)?);
+        let mut inputs = self.value.inputs.clone();
+        yes.value.merge_inputs(&mut inputs)?;
+        no.value.merge_inputs(&mut inputs)?;
+        let each = Arg {
+            row: 1,
+            col: 0,
+            ..Arg::NONE
+        };
+        Ok(Tensor::from_value(
+            Value::shaped(
+                Stage::Point(Point {
+                    op: Op::Select(U::CODE),
+                    width: 1,
+                    b: each,
+                    c: each,
+                }),
+                [
+                    Some(self.value.node.clone()),
+                    Some(yes.value.node),
+                    Some(no.value.node),
+                ],
+                inputs,
+                Geometry::flat(&self.dims),
+            ),
+            self.dims,
+        ))
+    }
+}
+
 impl<const R: usize> Tensor<R> {
     fn point(&self, op: Op) -> Self {
         self.stage(
@@ -674,6 +728,38 @@ impl<const R: usize> Tensor<R> {
 
     /// Apply one elementwise binary operation after broadcasting `rhs` to the rank of `self`.
     pub fn binary<const S: usize>(&self, op: Binary, rhs: &Tensor<S>) -> Result<Self> {
+        let name = match op {
+            Binary::Add => "add",
+            Binary::Sub => "sub",
+            Binary::Mul => "mul",
+            Binary::Div => "div",
+            Binary::FloorDiv => "floor_div",
+            Binary::Remainder => "remainder",
+            Binary::Pow => "pow",
+            Binary::Maximum => "maximum",
+            Binary::Minimum => "minimum",
+            Binary::Atan2 => "atan2",
+            Binary::LogAddExp => "log_add_exp",
+        };
+        self.zip(Op::Binary(op), name, rhs)
+    }
+
+    /// Compare with `rhs` after broadcasting it to the rank of `self`. A byte is 1 where the
+    /// comparison holds and 0 elsewhere; a NaN on either side holds only under `NotEqual`.
+    pub fn compare<const S: usize>(
+        &self,
+        op: Comparison,
+        rhs: &Tensor<S>,
+    ) -> Result<Tensor<R, u8>> {
+        self.zip(Op::Compare(op), "compare", rhs)
+    }
+
+    fn zip<U: Element, const S: usize>(
+        &self,
+        op: Op,
+        name: &'static str,
+        rhs: &Tensor<S>,
+    ) -> Result<Tensor<R, U>> {
         let leading = R.checked_sub(S).ok_or(Error::Invalid(
             "broadcast the left operand to the result rank",
         ))?;
@@ -684,19 +770,6 @@ impl<const R: usize> Tensor<R> {
             if dims[axis] == 1.into() {
                 dims[axis] = d;
             } else if d != 1.into() && d != dims[axis] {
-                let name = match op {
-                    Binary::Add => "add",
-                    Binary::Sub => "sub",
-                    Binary::Mul => "mul",
-                    Binary::Div => "div",
-                    Binary::FloorDiv => "floor_div",
-                    Binary::Remainder => "remainder",
-                    Binary::Pow => "pow",
-                    Binary::Maximum => "maximum",
-                    Binary::Minimum => "minimum",
-                    Binary::Atan2 => "atan2",
-                    Binary::LogAddExp => "log_add_exp",
-                };
                 return Err(Error::Shape {
                     op: name,
                     axis,
@@ -734,7 +807,7 @@ impl<const R: usize> Tensor<R> {
         let mut inputs = lhs.value.inputs;
         rhs.value.merge_inputs(&mut inputs)?;
         let stage = Stage::Point(Point {
-            op: Op::Binary(op),
+            op,
             width,
             b: Arg {
                 row,
@@ -743,7 +816,7 @@ impl<const R: usize> Tensor<R> {
             },
             c: Arg::NONE,
         });
-        Ok(Self::from_value(
+        Ok(Tensor::from_value(
             Value::shaped(
                 stage,
                 [Some(lhs.value.node), Some(rhs_node), None],
