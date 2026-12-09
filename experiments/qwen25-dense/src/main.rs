@@ -14,6 +14,32 @@ use tensil::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Counts heap allocations so timing records can show that a warm call makes none.
+struct Counting;
+
+static ALLOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn allocations() -> u64 {
+    ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Deserialize)]
 struct Config {
     model_type: String,
@@ -143,10 +169,12 @@ struct Model {
 }
 
 impl Model {
+    #[allow(clippy::too_many_arguments)]
     fn load(
         dir: &Path,
         cfg: Config,
         device: Device,
+        precision: WorkingPrecision,
         cap: usize,
         context: usize,
         token_only: bool,
@@ -157,7 +185,7 @@ impl Model {
         let m = cfg.intermediate_size;
         let kv = cfg.kv_width();
         let d = cfg.head_dim();
-        let mut workspace = device.workspace()?;
+        let mut workspace = device.workspace_with(precision)?;
         let embedding_key = "model.embed_tokens.weight";
         let embedding = w.linear(embedding_key, [cfg.vocab_size, h])?;
         let embedding_bytes = w.bytes(embedding_key);
@@ -403,7 +431,9 @@ fn time_pairs(
     req: &Request,
     logits: &mut [f32],
     precision: &str,
+    device: Device,
 ) -> Result<()> {
+    device.bf16_route(true);
     if req.decode_steps != 1 || req.continuation.len() != 1 {
         return Err("timing requires one forced continuation token per prompt".into());
     }
@@ -429,32 +459,103 @@ fn time_pairs(
         pair(false)?;
         warm_pairs += 1;
     }
-    let mut samples = [[0.; 2]; 21];
-    for (i, sample) in samples.iter_mut().enumerate() {
-        let check = i == 0 || i == 20;
-        let (ms, top) = pair(check)?;
+    // TENSIL_PAIR_JUDGE=KEEP,ATTEMPTS: after each timed pair, print its CLOCK_UPTIME_RAW bracket
+    // and read keep or drop from stdin, until KEEP pairs are kept or ATTEMPTS have run.
+    let (keep, attempts, judged) = match std::env::var("TENSIL_PAIR_JUDGE") {
+        Ok(v) => match v.split_once(',').map(|(k, a)| (k.parse(), a.parse())) {
+            Some((Ok(k), Ok(a))) if 0 < k && k <= a => (k, a, true),
+            _ => return Err(format!("invalid TENSIL_PAIR_JUDGE={v}: expected KEEP,ATTEMPTS").into()),
+        },
+        Err(_) => (21, 21, false),
+    };
+    let mut verdict = String::new();
+    // The first pair and the warm-up run before this reset; each timed call gets its own receipt.
+    let warm_route = route(device, true)?;
+    let mut samples: Vec<[f64; 2]> = Vec::with_capacity(keep);
+    let mut routes: [Vec<Option<serde_json::Value>>; 2] = Default::default();
+    let mut allocs = [0u64; 2];
+    let mut attempted = 0;
+    while samples.len() < keep && attempted < attempts {
+        let check = attempted == 0 || samples.len() + 1 == keep;
+        let start = uptime_ns()?;
+        seq.reset();
+        let mut sample = [0.; 2];
+        let mut top = [0; 2];
+        for (step, ids) in [&req.prompt, &req.continuation].into_iter().enumerate() {
+            let before = allocations();
+            sample[step] = model.host_logits(seq, ids, logits)?;
+            allocs[step] += allocations() - before;
+            routes[step].push(route(device, true)?);
+            if check {
+                if !logits.iter().all(|x| x.is_finite()) {
+                    return Err("nonfinite timing logits".into());
+                }
+                topk_into(logits, &mut top[step..=step], &mut [0.])?;
+            }
+        }
+        let end = uptime_ns()?;
         if check && top != top1 {
             return Err("timing top-1 changed from first pair".into());
         }
-        *sample = ms;
+        attempted += 1;
+        if judged {
+            println!(
+                "{}",
+                json!({"pair": attempted - 1, "prompt": req.prompt.len(), "start_ns": start, "end_ns": end, "ms": sample})
+            );
+            verdict.clear();
+            std::io::stdin().read_line(&mut verdict)?;
+            match verdict.trim() {
+                "keep" => {}
+                "drop" => continue,
+                other => return Err(format!("expected keep or drop, got {other:?}").into()),
+            }
+        }
+        samples.push(sample);
     }
     let n = req.prompt.len();
     let phase = footprint();
     for (step, operation) in ["prefill", "decode"].into_iter().enumerate() {
-        let raw = samples.map(|ms| ms[step]);
-        let mut sorted = raw;
+        let route = &routes[step][0];
+        let same = routes[step].iter().all(|r| r == route);
+        let raw: Vec<f64> = samples.iter().map(|ms| ms[step]).collect();
+        let mut sorted = raw.clone();
         sorted.sort_by(f64::total_cmp);
+        let at = |q: usize| sorted.get((sorted.len() * q / 20).min(sorted.len().saturating_sub(1)));
         println!(
             "{}",
             json!({"case": format!("{operation}-{n}"), "first_ms": first[step],
-            "working_precision": precision,
-            "raw_ms": raw, "median_ms": sorted[10], "p90_ms": sorted[18],
+            "working_precision": precision, "attempted_pairs": attempted, "kept_pairs": raw.len(),
+            "raw_ms": raw, "median_ms": at(10), "p90_ms": at(18),
             "chunks": if step == 0 { n.div_ceil(model.cap) } else { 1 },
             "warm_pairs": warm_pairs, "teacher_id": req.continuation[0], "argmax": top1[step],
-            "position": n + step, "case_end_footprint_bytes": phase})
+            "position": n + step, "case_end_footprint_bytes": phase,
+            "bf16_route": route, "bf16_route_same_every_pair": same,
+            "warm_bf16_route": warm_route, "timed_heap_allocations": allocs[step]})
         );
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn uptime_ns() -> Result<u64> {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    // CLOCK_UPTIME_RAW, which the kit's stock.py also reads for MLX pairs.
+    Ok(unsafe { clock_gettime_nsec_np(8) })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uptime_ns() -> Result<u64> {
+    Ok(0)
+}
+
+fn route(device: Device, reset: bool) -> Result<Option<serde_json::Value>> {
+    Ok(device
+        .bf16_route(reset)
+        .map(|r| serde_json::from_str(&r))
+        .transpose()?)
 }
 
 #[cfg(target_os = "macos")]
@@ -484,7 +585,7 @@ fn main() -> Result<()> {
     };
     if !(4..=5).contains(&args.len()) {
         return Err(
-            "usage: qwen25-dense [--working-precision fp32] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse|--token-only]"
+            "usage: qwen25-dense [--working-precision fp32|bf16-inputs] scalar|metal|cuda CHECKPOINT REQUEST.json ROW_CAP [LOGITS.jsonl|forward|reverse|--token-only]"
                 .into(),
         );
     }
@@ -553,11 +654,16 @@ fn main() -> Result<()> {
     cfg.validate(context, cap)?;
     let before = (args.len() == 5).then(footprint).flatten();
     let started = Instant::now();
-    let mut model = match precision {
-        WorkingPrecision::F32 => {
-            Model::load(dir, cfg, device, cap, context, token_only, constrained)?
-        }
-    };
+    let mut model = Model::load(
+        dir,
+        cfg,
+        device,
+        precision,
+        cap,
+        context,
+        token_only,
+        constrained,
+    )?;
     let mut seq = model.sequence(device)?;
     let load_s = started.elapsed().as_secs_f64();
     let precision = precision.to_string();
@@ -576,7 +682,7 @@ fn main() -> Result<()> {
     let mut logits = vec![0.; host_logits_len];
     if timed {
         for req in &reqs {
-            time_pairs(&mut model, &mut seq, req, &mut logits, &precision)?;
+            time_pairs(&mut model, &mut seq, req, &mut logits, &precision, device)?;
         }
         return Ok(());
     }
@@ -611,6 +717,7 @@ fn main() -> Result<()> {
                 &req.continuation[step - 1..step]
             };
             let n = ids.len();
+            device.bf16_route(true);
             let seconds = if token_only {
                 let start = Instant::now();
                 next[0] = model.next_token(&mut seq, ids)?;
@@ -624,7 +731,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({"case": case, "step": step, "input_rows": n, "chunks": n.div_ceil(cap),
-                    "working_precision": precision,
+                    "working_precision": precision, "bf16_route": route(device, false)?,
                     "position": seq.position, "phase_footprint_bytes": phase,
                     "seconds": seconds, "argmax": next[0]})
             );

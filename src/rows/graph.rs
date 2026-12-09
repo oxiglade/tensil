@@ -95,7 +95,18 @@ pub(super) struct Schedule {
     #[cfg(tensil_metal)]
     pub rms_gain: Vec<usize>,
     #[cfg(tensil_metal)]
+    pub residual: Vec<(usize, u32)>,
+    #[cfg(tensil_metal)]
     pub gate_up: Option<(usize, usize)>,
+    /// Groups of three BF16-input projections of one input, and the scratch words they share.
+    #[cfg(tensil_metal)]
+    pub joined: (Vec<[usize; 3]>, usize),
+    /// BF16-input projections whose following residual add runs in their epilogue.
+    #[cfg(tensil_metal)]
+    pub bf16_residual: Vec<usize>,
+    /// Stages whose output only BF16 GEMMs read, so it is stored as BF16, and those readers.
+    #[cfg(tensil_metal)]
+    pub bf16_scratch: (Vec<usize>, Vec<usize>),
     #[cfg(tensil_metal)]
     pub p512_swiglu: crate::metal::SwiGlu,
     pub constants: Vec<Arc<dyn ConstantData>>,
@@ -153,6 +164,7 @@ impl Value {
         inputs: &[(Input, u32)],
         limit: usize,
         _queue: &super::Queue,
+        _bf16: bool,
     ) -> Result<Schedule> {
         let n = inputs.len();
         let mut constants = Vec::new();
@@ -281,7 +293,7 @@ impl Value {
                 || heads_count > 32
                 || groups_count > 32
                 || queries.min().div_ceil(8) > queries.max() / 8
-                || keys.max() > 513
+                || (!_bf16 && keys.max() > 513)
                 || qk.width.as_ref() != [w]
                 || pv.width.as_ref() != [*keys]
                 || causal.causal_queries != Some(*queries)
@@ -314,18 +326,63 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut gate_up = None;
         #[cfg(tensil_metal)]
+        let mut joined = (Vec::new(), 0);
+        #[cfg(tensil_metal)]
+        let mut bf16_residual = Vec::new();
+        #[cfg(tensil_metal)]
+        let mut bf16_values: Vec<(usize, Vec<usize>)> = Vec::new();
+        #[cfg(tensil_metal)]
+        let mut gate_input = None;
+        #[cfg(tensil_metal)]
         let mut post_bias = Vec::new();
         #[cfg(tensil_metal)]
         let mut rms_gain = Vec::new();
+        #[cfg(tensil_metal)]
+        let mut residual = Vec::new();
         #[cfg(tensil_metal)]
         let mut p512_swiglu = crate::metal::SwiGlu::default();
         #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
             use Source::Stage as S;
+            // A one-row projection whose only reader is the next stage, a same-shape add, writes the
+            // sum itself: param 1 when the projection is the add's second operand, 2 when first.
+            let fuse_residual = crate::metal::tensil_metal_fuse_residual();
+            for (p, pair) in stages.windows(2).enumerate().filter(|_| fuse_residual) {
+                let [(Stage::Project(w), [Some(x), None, None], Some(_)), (Stage::Point(add), [Some(a), Some(b), None], Some(sum))] =
+                    pair
+                else {
+                    continue;
+                };
+                let width = w.widths().1;
+                let side = match (a, b) {
+                    (_, S(j)) if *j == p && *a != S(p) => 1,
+                    (S(j), _) if *j == p && *b != S(p) => 2,
+                    _ => continue,
+                };
+                if matches!(add.op, Op::Binary(Binary::Add))
+                    && ((add.width, add.b.row, add.b.col) == (1, 1, 0)
+                        || (add.width == width && (add.b.row, add.b.col) == (width as u32, 1))
+                        // A sum of one static row, such as the last layer's tail, has row stride 0;
+                        // a constant other operand is a bias, not a residual.
+                        || (add.width == width
+                            && (add.b.row, add.b.col) == (0, 1)
+                            && matches!(&*sum.rows, [r] if r.max() == 1)
+                            && !matches!(if side == 1 { a } else { b }, Source::Leaf(k) if *k >= n)))
+                    && last[p] == p + 1
+                    && !roots.contains(&p)
+                    && matches!(w.0.host, Weights::DenseBf16 { .. })
+                {
+                    // The fused kernel reads x while writing the sum, so the sum must not reuse x's slot.
+                    if let S(x) = x {
+                        last[*x] = last[*x].max(p + 1);
+                    }
+                    residual.push((p, side));
+                }
+            }
             let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             let strict = !limbs && crate::metal::tensil_metal_m5_max();
-            if strict {
+            if strict || _bf16 {
                 for (i, pair) in stages.windows(2).enumerate() {
                     let [(
                         Stage::Normalize {
@@ -349,15 +406,29 @@ impl Value {
                         && last[i] == i + 1
                         && !roots.contains(&i)
                         && norm.out == out.out
-                        && matches!(&*norm.rows, [r] if r.min() <= 512 && r.max() >= 512)
+                        && matches!(&*norm.rows, [r] if _bf16 || (r.min() <= 512 && r.max() >= 512))
                         && matches!(mul.op, Op::Binary(Binary::Mul))
                         && (mul.width, mul.b.row, mul.b.col) == (1536, 0, 1)
                     {
+                        // A BF16 output row overlaps other rows' FP32 input, so the fused kernel
+                        // must not write into its input's slot.
+                        if let (true, Some(S(x))) = (_bf16, stages[i].1[0]) {
+                            last[x] = last[x].max(i + 1);
+                        }
                         rms_gain.push(i);
                     }
                 }
             }
-            if strict || cfg!(tensil_post_qkv) {
+            // On the capability route the fused bias/RoPE/append kernel also runs on one-row decode
+            // elsewhere (param bit 4): it needs nothing beyond Apple7, but its prefill use is tuned for M5.
+            let prefill_post_qkv = strict
+                || _bf16
+                || cfg!(tensil_post_qkv)
+                || crate::metal::tensil_metal_post_qkv_prefill();
+            if prefill_post_qkv
+                || (crate::metal::tensil_metal_capability()
+                    && !crate::metal::post_qkv_pipeline(false).is_null())
+            {
                 for i in 0..stages.len() {
                     let (Stage::Point(add), [Some(S(producer)), Some(_), None], Some(_)) =
                         stages[i]
@@ -393,15 +464,17 @@ impl Value {
                         }
                         _ => continue,
                     };
-                    if post_bias.is_empty()
-                        && crate::metal::tensil_metal_post_qkv_pipeline().is_null()
-                    {
+                    if post_bias.is_empty() && crate::metal::post_qkv_pipeline(_bf16).is_null() {
                         break;
                     }
-                    post_bias.push((i, skip));
+                    // Bit 8: the add is the projection's only reader and the projection is not an
+                    // output, so a kernel that fuses the two need not write the projection.
+                    let sole = last[producer] == i && !roots.contains(&producer);
+                    let skip = if prefill_post_qkv { skip } else { skip | 4 };
+                    post_bias.push((i, if sole { skip | 8 } else { skip }));
                 }
             }
-            let mut try_p512 = strict || limbs;
+            let mut try_p512 = (strict || limbs) && !_bf16;
             for (i, group) in stages.windows(4).enumerate() {
                 let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
                     group
@@ -446,6 +519,88 @@ impl Value {
                         break;
                     }
                 }
+            }
+            // Three dense BF16 projections of one input, such as Q, K and V, run as one GEMM
+            // at the first; the other two copy their results from scratch at their own stages.
+            if _bf16 {
+                let gate = gate_up.map(|(first, _)| [first, first + 2]);
+                let key = |i: usize| match &stages[i] {
+                    (Stage::Project(w), [Some(x), None, None], Some(g))
+                        if matches!(w.0.host, Weights::DenseBf16 { .. })
+                            && w.widths().0 % 16 == 0
+                            && w.widths().1 % 64 == 0
+                            && matches!(&*g.rows, [_])
+                            && !gate.is_some_and(|g| g.contains(&i)) =>
+                    {
+                        Some((x, w.widths().0, g.rows[0], w.widths().1))
+                    }
+                    _ => None,
+                };
+                let mut i = 0;
+                while i < stages.len() {
+                    let Some((x, inputs, rows, _)) = key(i) else {
+                        i += 1;
+                        continue;
+                    };
+                    let members: Vec<_> = (i + 1..stages.len())
+                        .filter_map(|j| {
+                            key(j)
+                                .filter(|&(y, k, r, _)| y == x && k == inputs && r == rows)
+                                .map(|(.., width)| (j, width))
+                        })
+                        .take(2)
+                        .collect();
+                    let [(j, a), (k, b)] = members[..] else {
+                        i += 1;
+                        continue;
+                    };
+                    joined.0.push([i, j, k]);
+                    joined.1 = joined.1.max((a + b) * rows.max());
+                    i = k + 1;
+                }
+                for (p, stage) in stages.iter().enumerate().skip(1).map(|(i, s)| (i - 1, s)) {
+                    let i = p + 1;
+                    let (Stage::Point(add), [Some(a), Some(b), None], Some(_)) = stage else {
+                        continue;
+                    };
+                    if key(p).is_some()
+                        && matches!(add.op, Op::Binary(Binary::Add))
+                        && (*a == S(p)) != (*b == S(p))
+                        && add.b.row as usize == add.width
+                        && (add.width == 1 || add.b.col == 1)
+                        && last[p] == i
+                        && !roots.contains(&p)
+                        && !joined.0.iter().any(|g| g.contains(&p))
+                    {
+                        // The GEMM reads x while writing the sum, so the sum must not reuse x's slot.
+                        if let Some(S(x)) = stages[p].1[0] {
+                            last[x] = last[x].max(i);
+                        }
+                        bf16_residual.push(p);
+                    }
+                }
+                let readers = |v: usize| {
+                    let r: Vec<_> = (v + 1..stages.len())
+                        .filter(|&j| stages[j].1.contains(&Some(S(v))))
+                        .collect();
+                    let gemm = |j: &usize| {
+                        joined.0.iter().any(|g| g.contains(j))
+                            || gate.is_some_and(|g| g.contains(j))
+                            || bf16_residual.contains(j)
+                    };
+                    (!r.is_empty() && !roots.contains(&v) && r.iter().all(gemm)).then_some(r)
+                };
+                gate_input = gate.and_then(|[first, _]| match stages[first].1[0] {
+                    Some(S(v)) => Some(v),
+                    _ => None,
+                });
+                bf16_values = rms_gain
+                    .iter()
+                    .map(|&i| i + 1)
+                    .chain(gate.map(|[first, _]| first + 3))
+                    .chain(prefill.iter().map(|p| p.1))
+                    .filter_map(|v| readers(v).map(|r| (v, r)))
+                    .collect();
             }
         }
         #[cfg(tensil_cuda)]
@@ -611,9 +766,11 @@ impl Value {
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Invalid("row scratch too large"))?;
         if bytes > limit {
+            // Under Bf16Inputs this keeps the BF16 GEMMs and drops flash attention,
+            // post-QKV and RMS fusion.
             #[cfg(tensil_metal)]
             if !prefill.is_empty() {
-                return Self::schedule(outputs, inputs, limit, &super::Queue::Scalar);
+                return Self::schedule(outputs, inputs, limit, &super::Queue::Scalar, false);
             }
             return Err(Error::Capacity {
                 needed: bytes,
@@ -621,7 +778,50 @@ impl Value {
             });
         }
         #[cfg(tensil_metal)]
+        let gate_before = gate_up.map(|(first, _)| first);
+        #[cfg(tensil_metal)]
         let gate_up = gate_up.filter(|&(_, words)| words <= (limit - bytes) / size_of::<f32>());
+        #[cfg(tensil_metal)]
+        let joined = if joined.1 + gate_up.map_or(0, |(_, words)| words)
+            <= (limit - bytes) / size_of::<f32>()
+        {
+            joined
+        } else {
+            (Vec::new(), 0)
+        };
+        // A BF16 value stays BF16 only while every reader still runs a BF16 GEMM, and a
+        // SwiGLU output only while its gate/up GEMM still writes it.
+        #[cfg(tensil_metal)]
+        let bf16_scratch = {
+            let gemm = |j: &usize| {
+                joined.0.iter().any(|g| g.contains(j))
+                    || gate_up.is_some_and(|(first, _)| *j == first || *j == first + 2)
+                    || bf16_residual.contains(j)
+            };
+            let mut kept: Vec<_> = bf16_values
+                .iter()
+                .filter(|(v, r)| {
+                    (gate_before.is_none_or(|first| *v != first + 3) || gate_up.is_some())
+                        && r.iter().all(gemm)
+                })
+                .collect();
+            // The SwiGLU kernel loads BF16 only when it also stores BF16.
+            if let Some(first) = gate_before {
+                let has = |v: usize| kept.iter().any(|(w, _)| *w == v);
+                if gate_input.is_some_and(has) != has(first + 3) {
+                    kept.retain(|(v, _)| Some(*v) != gate_input && *v != first + 3);
+                }
+            }
+            let mut marks = (Vec::new(), Vec::new());
+            for (v, r) in kept {
+                marks.0.push(*v);
+                marks.1.extend(r);
+            }
+            marks.0.sort_unstable();
+            marks.1.sort_unstable();
+            marks.1.dedup();
+            marks
+        };
         equal_rows.sort_unstable();
         equal_rows.dedup();
         let output_extents = outputs
@@ -646,6 +846,8 @@ impl Value {
             #[cfg(tensil_metal)]
             rms_gain,
             #[cfg(tensil_metal)]
+            residual,
+            #[cfg(tensil_metal)]
             prefill: prefill
                 .into_iter()
                 .map(
@@ -663,6 +865,12 @@ impl Value {
                 .collect(),
             #[cfg(tensil_metal)]
             gate_up,
+            #[cfg(tensil_metal)]
+            joined,
+            #[cfg(tensil_metal)]
+            bf16_residual,
+            #[cfg(tensil_metal)]
+            bf16_scratch,
             #[cfg(tensil_metal)]
             p512_swiglu,
             constants,

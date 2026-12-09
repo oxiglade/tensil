@@ -1,4 +1,4 @@
-use crate::{Device, Error, Layout, Result, TensorView};
+use crate::{Device, Error, Layout, Result, TensorView, WorkingPrecision};
 #[cfg(tensil_cuda)]
 use std::slice;
 use std::{cell::Cell, marker::PhantomData};
@@ -340,6 +340,7 @@ pub struct Workspace(
     pub(super) Scratch,
     pub(super) Vec<crate::rows::RunSize>,
     PhantomData<Cell<()>>,
+    pub(super) WorkingPrecision,
 );
 
 pub(super) enum Scratch {
@@ -540,6 +541,22 @@ impl Device {
     }
 
     pub fn workspace(self) -> Result<Workspace> {
+        self.workspace_with(WorkingPrecision::F32)
+    }
+
+    /// A workspace whose graph plans use `precision`. Only Metal supports
+    /// `WorkingPrecision::Bf16Inputs`. Layer plans from `Device::prepare` and
+    /// `Device::prepare_projection`, and gpt-oss expert plans, ignore it and stay FP32.
+    pub fn workspace_with(self, precision: WorkingPrecision) -> Result<Workspace> {
+        #[cfg(tensil_metal)]
+        let metal = matches!(self, Device::Metal);
+        #[cfg(not(tensil_metal))]
+        let metal = false;
+        if precision == WorkingPrecision::Bf16Inputs && !metal {
+            return Err(Error::Unsupported(
+                "BF16-input working precision requires Metal",
+            ));
+        }
         Ok(Workspace(
             match self {
                 Device::Scalar => Queue::Scalar,
@@ -551,7 +568,22 @@ impl Device {
             Scratch::Empty,
             Vec::new(),
             PhantomData,
+            precision,
         ))
+    }
+
+    /// JSON describing the Metal device and the BF16 kernels encoded since the last
+    /// reset: GEMM path, shapes and split-K, flash attention, and self-check results.
+    #[doc(hidden)]
+    pub fn bf16_route(self, reset: bool) -> Option<String> {
+        match self {
+            #[cfg(tensil_metal)]
+            Device::Metal => Some(crate::metal::bf16_route(reset)),
+            _ => {
+                let _ = reset;
+                None
+            }
+        }
     }
 
     pub fn prepare_copy<const R: usize, T: Element>(

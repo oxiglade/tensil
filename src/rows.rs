@@ -520,6 +520,14 @@ impl PreparedRows {
         for row in rest {
             row.merge_inputs(&mut inputs)?;
         }
+        #[cfg(tensil_metal)]
+        if ws.4 == crate::WorkingPrecision::Bf16Inputs
+            && !crate::metal::tensil_metal_bf16_inputs_available()
+        {
+            return Err(Error::Unsupported(
+                "BF16-input kernels are unavailable or failed their load checks",
+            ));
+        }
         let graph::Schedule {
             #[cfg(tensil_cuda)]
             softmax,
@@ -533,7 +541,15 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             rms_gain,
             #[cfg(tensil_metal)]
+            residual,
+            #[cfg(tensil_metal)]
             gate_up,
+            #[cfg(tensil_metal)]
+            joined,
+            #[cfg(tensil_metal)]
+            bf16_residual,
+            #[cfg(tensil_metal)]
+            bf16_scratch,
             #[cfg(tensil_metal)]
             p512_swiglu,
             geometry,
@@ -541,10 +557,16 @@ impl PreparedRows {
             scratch,
             outputs,
             equal_rows,
-        } = Value::schedule(outputs, &inputs, limit, &ws.0)?;
+        } = Value::schedule(
+            outputs,
+            &inputs,
+            limit,
+            &ws.0,
+            ws.4 == crate::WorkingPrecision::Bf16Inputs,
+        )?;
         #[cfg(tensil_metal)]
         let v_tags = post_bias.iter().any(|&(i, skip)| {
-            if skip != 1 {
+            if skip & !8 != 1 || ws.4 == crate::WorkingPrecision::Bf16Inputs {
                 return false;
             }
             let end = i + 1;
@@ -616,8 +638,9 @@ impl PreparedRows {
             #[cfg(tensil_metal)]
             Queue::Metal(_) => {
                 use crate::metal;
+                let bf16 = ws.4 == crate::WorkingPrecision::Bf16Inputs;
                 let mut split = None;
-                let joined = if let Some((first, words, joined)) =
+                let gate_up_plan = if let Some((first, words, plan)) =
                     gate_up.and_then(|(first, words)| {
                         metal::GateUp::new(first, scratch.len()).map(|plan| (first, words, plan))
                     }) {
@@ -626,13 +649,37 @@ impl PreparedRows {
                     else {
                         unreachable!()
                     };
-                    metal::Plan::gate_up(g, u, &geometry[first].rows(&inputs))?.map(|[g, u]| {
-                        split = Some((first, Some(g), Some(u)));
-                        scratch.push(words);
-                        joined
-                    })
+                    metal::Plan::gate_up(g, u, &geometry[first].rows(&inputs), bf16)?.map(
+                        |[g, u]| {
+                            split = Some((first, Some(g), Some(u)));
+                            scratch.push(words);
+                            plan
+                        },
+                    )
                 } else {
                     None
+                };
+                // Without the gate/up plan, its BF16 readers and SwiGLU writer fall back to FP32.
+                let bf16_scratch = if gate_up.is_some() && gate_up_plan.is_none() {
+                    Default::default()
+                } else {
+                    bf16_scratch
+                };
+                let joined: Vec<_> = if joined.0.is_empty() {
+                    Vec::new()
+                } else {
+                    scratch.push(joined.1);
+                    let scratch = scratch.len() - 1;
+                    joined
+                        .0
+                        .into_iter()
+                        .map(|[first, second, third]| metal::Joined {
+                            first,
+                            second,
+                            third,
+                            scratch,
+                        })
+                        .collect()
                 };
                 let mut p512_swiglu = p512_swiglu;
                 if p512_swiglu.uses_limbs() {
@@ -680,7 +727,7 @@ impl PreparedRows {
                                                     g.rows.iter().all(|d| d.min() == 1)
                                                 }
                                             };
-                                            metal::Plan::raw_stage(w, &range, can_run_one)?
+                                            metal::Plan::raw_stage(w, &range, can_run_one, bf16)?
                                         }
                                     })
                                 }
@@ -750,15 +797,20 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
-                Batch::Metal(metal::Batch::new(
+                Batch::Metal(Box::new(metal::Batch::new(
                     stages?,
                     payloads,
                     prefill,
+                    gate_up_plan,
                     joined,
+                    bf16_residual,
+                    bf16_scratch,
                     post_bias,
                     rms_gain,
+                    residual,
                     p512_swiglu,
-                )?)
+                    bf16,
+                )?))
             }
             #[cfg(tensil_cuda)]
             Queue::Cuda(_) => {
@@ -939,7 +991,7 @@ impl CopyRow {
 enum Batch {
     Scalar(Box<[Step]>, Box<[Arc<dyn ConstantData>]>),
     #[cfg(tensil_metal)]
-    Metal(crate::metal::Batch),
+    Metal(Box<crate::metal::Batch>),
     #[cfg(tensil_cuda)]
     Cuda(crate::cuda::Batch),
 }
@@ -1220,6 +1272,7 @@ pub struct PreparedRows {
 }
 
 impl PreparedRows {
+    /// The plan keeps the working precision it was prepared with, whatever `ws` uses.
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         if ws.2.len() < self.geometry.len() {
             ws.2.resize(self.geometry.len(), RunSize::default());

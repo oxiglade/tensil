@@ -29,10 +29,18 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
     k += size_t(kh)*s.k.head;
     v += size_t(kh)*s.v.head;
     y += size_t(g.x)*s.y.head;
+#ifdef TENSIL_PREFILL_REG
+    simdgroup_float8x8 qa[16];
+    for (uint d=0; d<16; ++d) simdgroup_load(qa[d],q+size_t(row)*s.q.row+8*d,s.q.row);
+#endif
     for (uint t=sg*8; t<end8; t+=32) {
         simdgroup_float8x8 a, b, c(0.f), c1(0.f);
         for (uint d=0; d<128; d+=8) {
+#ifdef TENSIL_PREFILL_REG
+            a = qa[d/8];
+#else
             simdgroup_load(a,q+size_t(row)*s.q.row+d,s.q.row);
+#endif
             simdgroup_load(b,k+size_t(t)*s.k.row+d,s.k.row,ulong2(0),true);
             if (d < 64) simdgroup_multiply_accumulate(c,a,b,c);
             else simdgroup_multiply_accumulate(c1,a,b,c1);
@@ -66,6 +74,18 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Only multiply V tiles visible to all eight rows: zero times a masked NaN is still NaN.
     uint common = min(s.keys,s.causalOffset+row+1) & ~7u;
+#ifdef TENSIL_PREFILL_REG
+    {
+        simdgroup_float8x8 a, b[4], c[4];
+        for (uint j=0; j<4; ++j) c[j]=simdgroup_float8x8(0.f);
+        for (uint t=0; t<common; t+=8) {
+            simdgroup_load(a,p+t,pitch);
+            for (uint j=0; j<4; ++j) simdgroup_load(b[j],v+size_t(t)*s.v.row+sg*8+32*j,s.v.row);
+            for (uint j=0; j<4; ++j) simdgroup_multiply_accumulate(c[j],a,b[j],c[j]);
+        }
+        for (uint j=0; j<4; ++j) simdgroup_store(c[j],y+size_t(row)*s.y.row+sg*8+32*j,s.y.row);
+    }
+#else
     for (uint d=sg*8; d<128; d+=32) {
         simdgroup_float8x8 a,b,c(0.f);
         for (uint t=0; t<common; t+=8) {
@@ -75,6 +95,7 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
         }
         simdgroup_store(c,y+size_t(row)*s.y.row+d,s.y.row);
     }
+#endif
     threadgroup_barrier(mem_flags::mem_device);
     uint d=sg*32+lane;
     uint latestPlusOne=0;
@@ -108,21 +129,49 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
 }
 )msl";
 
+// Whether prefill8 was built with the four-column V scan, and prefill8 dispatches by the scan that ran
+// (prefill8_vtags always scans four), for the route record.
+static std::atomic_bool prefillScanFour;
+static std::atomic_uint prefillScanRuns[2];
+static std::atomic_bool prefillReg;
+
+// TENSIL_PREFILL8=reg keeps Q in registers and loads each P tile once for all four V columns;
+// every output keeps its summation order. Any other value makes every run fail.
+static bool prefill8Invalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_PREFILL8");
+        if (!mode || !strcmp(mode, "reg")) return false;
+        NSLog(@"invalid TENSIL_PREFILL8=%s: expected reg", mode);
+        return true;
+    }();
+    return invalid;
+}
+
+static NSDictionary *prefillMacros(NSDictionary *macros) {
+    if (!std::getenv("TENSIL_PREFILL8") || prefill8Invalid()) return macros;
+    NSMutableDictionary *with = macros ? [macros mutableCopy] : [NSMutableDictionary dictionary];
+    with[@"TENSIL_PREFILL_REG"] = @1;
+    prefillReg = true;
+    return with;
+}
+
 extern "C" void *tensil_metal_prefill_pipeline() {
     @autoreleasepool {
         static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
-            if (![device supportsFamily:MTLGPUFamilyApple7]) return nil;
+            if (!hasFamily(device, MTLGPUFamilyApple7)) return nil;
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
             else options.fastMathEnabled = NO;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
             if (@available(macOS 14.0, *)) {
-                if (([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]) ||
-                    ([device.name isEqualToString:@"Apple M5 Max"] && [device.architecture.name isEqualToString:@"applegpu_g17s"]))
+                if ((isGpu(device, @"Apple M1 Max", @"applegpu_g13s")) ||
+                    (isGpu(device, @"Apple M5 Max", @"applegpu_g17s")) || m1Prefill(device, "scan4"))
                     options.preprocessorMacros = @{@"TENSIL_SCAN_FOUR": @1};
             }
 #endif
+            prefillScanFour = options.preprocessorMacros[@"TENSIL_SCAN_FOUR"] != nil;
+            options.preprocessorMacros = prefillMacros(options.preprocessorMacros);
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:prefillSource options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];
@@ -153,11 +202,13 @@ extern "C" void *tensil_metal_decode_attention() {
         if (@available(macOS 14.0, *)) {
             static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
                 auto device = sharedDevice();
-                if (![device supportsFamily:MTLGPUFamilyApple7]) return nil;
-                const bool m1 = [device.name isEqualToString:@"Apple M1 Max"] &&
-                    [device.architecture.name isEqualToString:@"applegpu_g13s"];
+                if (!hasFamily(device, MTLGPUFamilyApple7)) return nil;
+                // Needs only Apple7's simdgroup ops and 2 KB of threadgroup memory per 513 keys; the
+                // capability route runs it on any Apple7 GPU. On M5 TENSIL_M5_D513_ATTENTION=direct
+                // keeps the unfused stages for A/B runs.
                 const auto route = tensil_metal_m5_max() ? d513Attention() : D513Attention::Direct;
-                if (!m1 && route == D513Attention::Direct) return nil;
+                const bool m1 = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
+                if (tensil_metal_m5_max() ? route == D513Attention::Direct : !m1 && !tensil_metal_capability()) return nil;
                 const bool partition = route == D513Attention::Partitioned;
                 auto options = rowMathOptions();
                 if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
@@ -338,7 +389,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
                           uint32_t out, id<MTLBuffer> tags=nil) {
     const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
     const bool m5Decode = decode && single && tensil_metal_m5_max();
-    if (m5Decode && keys != 513) return false;
+    if (m5Decode && keys != 513 && !tensil_metal_capability()) return false;
     const bool partition = m5Decode && d513Attention() == D513Attention::Partitioned;
     if (decode) pipeline = single;
     if (!pipeline || (!decode && (queries < 8 || queries % 8)) || keys < queries) return false;
@@ -358,6 +409,262 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     if (tags) [enc setBuffer:tags offset:0 atIndex:5];
     [enc setBytes:&shape length:sizeof(shape) atIndex:4];
     [enc setThreadgroupMemoryLength:scratch atIndex:0];
-    [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(partition ? 256 : 128,1,1)];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(partition && keys == 513 ? 256 : 128,1,1)];
+    if (!decode) ++prefillScanRuns[tags || prefillScanFour];
+    return true;
+}
+
+// Split-key (flash-decoding) attention for one query row: a heads x splits grid of threadgroups each
+// reduces a contiguous slice of keys to (max, sum, unnormalized output), then a combine merges the
+// slices in split order. Off unless TENSIL_DECODE_SPLIT is on (16 keys per split), vector (one pass,
+// decode_vector below) or a target number of keys per split from 16 to 128; any other value makes
+// every run fail. Pipelines and scratch are built when a plan is prepared and its workspace reserved.
+struct SplitShape { uint32_t keys, splits, chunk, kvWidth, groups; float scale; };
+
+static NSString *const splitAttentionShader = @R"msl(
+struct SplitShape { uint keys, splits, chunk, kvWidth, groups; float scale; };
+
+kernel void decode_split_partial(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                                 device const float *v [[buffer(2)]], device float *part [[buffer(3)]],
+                                 constant SplitShape &s [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                                 uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float p[128];
+    threadgroup float stats[2];
+    const uint h = g.x, split = g.y, first = split*s.chunk, count = min(s.chunk, s.keys-first);
+    q += h*128; k += h/s.groups*128; v += h/s.groups*128;
+    const float4 x = reinterpret_cast<device const float4 *>(q)[lane];
+    for (uint i = sg; i < count; i += 4) {
+        const float4 y = reinterpret_cast<device const float4 *>(k + ulong(first+i)*s.kvWidth)[lane];
+        const float dot = simd_sum((x.x*y.x + x.y*y.y) + (x.z*y.z + x.w*y.w));
+        if (!lane) p[i] = multiply(dot, s.scale);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float m = p[lane < count ? lane : 0];
+        for (uint i = lane+32; i < count; i += 32) m = maximum(m, p[i]);
+        for (ushort step = 1; step < 32; step *= 2) m = maximum(m, simd_shuffle_xor(m, step));
+        if (!lane) stats[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = stats[0];
+    // A split whose keys all score -inf gets zero weights, not -inf - -inf.
+    if (t < count) { const float d = p[t]-m; p[t] = m == -INFINITY ? 0.f : d < -80.f ? exp_tail(d,1.f) : exp(d); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float sum = 0.f;
+        for (uint i = lane; i < count; i += 32) sum += p[i];
+        sum = simd_sum(sum);
+        if (!lane) stats[1] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float even = 0.f, odd = 0.f;
+    uint i = 0;
+    for (; i+1 < count; i += 2) {
+        even += p[i]*v[ulong(first+i)*s.kvWidth+t];
+        odd += p[i+1]*v[ulong(first+i+1)*s.kvWidth+t];
+    }
+    if (i < count) even += p[i]*v[ulong(first+i)*s.kvWidth+t];
+    device float *out = part + (ulong(h)*s.splits+split)*130;
+    out[t] = even+odd;
+    if (t == 0) { out[128] = m; out[129] = stats[1]; }
+}
+
+kernel void decode_split_combine(device float *y [[buffer(0)]], device const float *part [[buffer(3)]],
+                                 constant SplitShape &s [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
+                                 uint t [[thread_index_in_threadgroup]]) {
+    device const float *b = part + ulong(h)*s.splits*130;
+    float peak = b[128];
+    for (uint j = 1; j < s.splits; ++j) peak = maximum(peak, b[j*130+128]);
+    float total = 0.f, acc = 0.f;
+    for (uint j = 0; j < s.splits; ++j) {
+        const float d = b[j*130+128]-peak, w = b[j*130+128] == -INFINITY ? 0.f : d < -80.f ? exp_tail(d,1.f) : exp(d);
+        total += w*b[j*130+129];
+        acc += w*b[j*130+t];
+    }
+    y[h*128+t] = acc/total;
+}
+
+// TENSIL_DECODE_SPLIT=vector: one pass per head in the sdpa_vector shape (32 simdgroups, simdgroup
+// sg taking keys sg, sg+32, ...). Up to 32 keys per simdgroup form a block with one score per lane,
+// so a block needs one max, one exp per lane and one rescale; the combine computes the 32
+// simdgroup weights once.
+kernel void decode_vector(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                          device const float *v [[buffer(2)]], device float *y [[buffer(5)]],
+                          constant SplitShape &s [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
+                          uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float peaks[32], sums[32], weights[32], denominator;
+    threadgroup float4 outs[32][32];
+    q += h*128; k += h/s.groups*128; v += h/s.groups*128;
+    const float4 x = reinterpret_cast<device const float4 *>(q)[lane];
+    float m = -INFINITY, sum = 0.f;
+    float4 acc = 0.f;
+    for (uint base = sg; base < s.keys; base += 32*32) {
+        const uint n = min(32u, (s.keys-base+31)/32);
+        float score = -INFINITY;
+        for (uint j = 0; j < n; ++j) {
+            const float4 key = reinterpret_cast<device const float4 *>(k + ulong(base+32*j)*s.kvWidth)[lane];
+            const float dot = multiply(simd_sum((x.x*key.x + x.y*key.y) + (x.z*key.z + x.w*key.w)), s.scale);
+            if (lane == j) score = dot;
+        }
+        float block = score;
+        for (ushort step = 1; step < 32; step *= 2) block = maximum(block, simd_shuffle_xor(block, step));
+        const float peak = maximum(m, block), d = score-peak, e = m-peak;
+        // Until a score is finite or NaN, -inf keys add nothing: weight 0, rescale 1.
+        const bool none = peak == -INFINITY;
+        const float w = lane < n && !none ? (d < -80.f ? exp_tail(d,1.f) : exp(d)) : 0.f;
+        const float old = none ? 1.f : e < -80.f ? exp_tail(e,1.f) : exp(e);
+        sum = sum*old + simd_sum(w);
+        acc *= old;
+        for (uint j = 0; j < n; ++j)
+            acc += simd_shuffle(w, ushort(j))*reinterpret_cast<device const float4 *>(v + ulong(base+32*j)*s.kvWidth)[lane];
+        m = peak;
+    }
+    if (!lane) { peaks[sg] = m; sums[sg] = sum; }
+    outs[sg][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float peak = peaks[lane];
+        for (ushort step = 1; step < 32; step *= 2) peak = maximum(peak, simd_shuffle_xor(peak, step));
+        const float d = peaks[lane]-peak, w = peaks[lane] == -INFINITY ? 0.f : d < -80.f ? exp_tail(d,1.f) : exp(d);
+        weights[lane] = w;
+        const float total = simd_sum(w*sums[lane]);
+        if (!lane) denominator = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t >= 128) return;
+    float out = 0.f;
+    for (uint g = 0; g < 32; ++g) out += weights[g]*outs[g][t/4][t%4];
+    y[h*128+t] = out/denominator;
+}
+)msl";
+
+struct SplitPipelines { id<MTLComputePipelineState> partial, combine, vector; };
+
+// TENSIL_DECODE_SPLIT=vector runs decode_vector, one pass per head, instead of split keys.
+static bool splitVector() {
+    static const bool vector = [] {
+        const char *mode = std::getenv("TENSIL_DECODE_SPLIT");
+        return mode && !strcmp(mode,"vector");
+    }();
+    return vector;
+}
+
+// Set once splitPipelines has run: whether its pipelines are unavailable, because they failed to
+// build or the GPU lacks the Apple7 family, for the route record.
+static std::atomic_bool splitFailed;
+
+static const SplitPipelines *splitPipelines() {
+    static const SplitPipelines pipelines = []() -> SplitPipelines {
+        @autoreleasepool {
+            auto device = sharedDevice();
+            if (!hasFamily(device, MTLGPUFamilyApple7)) return {};
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:splitAttentionShader]
+                                            options:rowMathOptions() error:&error];
+            auto partial = [lib newFunctionWithName:@"decode_split_partial"], combine = [lib newFunctionWithName:@"decode_split_combine"];
+            auto vector = splitVector() ? [lib newFunctionWithName:@"decode_vector"] : nil;
+            SplitPipelines p{partial ? [device newComputePipelineStateWithFunction:partial error:&error] : nil,
+                             combine ? [device newComputePipelineStateWithFunction:combine error:&error] : nil,
+                             vector ? [device newComputePipelineStateWithFunction:vector error:&error] : nil};
+            if (p.partial.threadExecutionWidth != 32 || p.partial.maxTotalThreadsPerThreadgroup < 128 ||
+                p.combine.maxTotalThreadsPerThreadgroup < 128 ||
+                (splitVector() && (p.vector.threadExecutionWidth != 32 || p.vector.maxTotalThreadsPerThreadgroup < 1024))) {
+                NSLog(@"decode_split unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return {};
+            }
+            count(1); count(1);
+            if (p.vector) count(1);
+            return p;
+        }
+    }();
+    if (!pipelines.partial) splitFailed = true;
+    return pipelines.partial ? &pipelines : nullptr;
+}
+
+static uint32_t splitChunk(bool *invalid = nullptr) {
+    static bool bad = false;
+    static const uint32_t chunk = [] {
+        const char *mode = std::getenv("TENSIL_DECODE_SPLIT");
+        if (!mode || !strcmp(mode,"off")) return 0u;
+        if (!strcmp(mode,"on") || splitVector()) return 16u;
+        char *end = nullptr;
+        const long n = strtol(mode,&end,10);
+        if (*mode && !*end && n >= 16 && n <= 128) return uint32_t(n);
+        NSLog(@"invalid TENSIL_DECODE_SPLIT=%s: expected off, on, vector or 16 to 128", mode);
+        bad = true;
+        return 0u;
+    }();
+    if (invalid) *invalid = bad;
+    return chunk;
+}
+
+// An invalid TENSIL_DECODE_SPLIT makes every run fail.
+static bool splitInvalid() {
+    bool invalid;
+    splitChunk(&invalid);
+    return invalid;
+}
+
+// One-row attention calls by kernel.
+static std::atomic_uint splitRuns, vectorRuns, unsplitRuns;
+
+// At prepare: whether split decode is on and its pipelines built.
+extern "C" bool tensil_metal_decode_split() { return splitChunk() && splitPipelines(); }
+
+// Every split decode fits 192 threadgroups of 130 floats, so one buffer serves any plan.
+static constexpr size_t splitScratchBytes = 192*130*sizeof(float);
+
+extern "C" void tensil_metal_reserve_split(Workspace *ws) {
+    @autoreleasepool {
+        if (ws->split || !tensil_metal_decode_split()) return;
+        ws->split = [ws->queue.device newBufferWithLength:splitScratchBytes options:MTLResourceStorageModePrivate];
+        if (ws->split) count(0);
+    }
+}
+
+// Splits for one decode row: about chunk keys each, at most 192 threadgroups in all, and at most
+// 128 keys per split to fit the partial kernel's scores. Runs only on a workspace reserved for it.
+static SplitShape decodeSplit(const Workspace &ws, const Prefill &p, uint32_t keys) {
+    const uint32_t chunk = splitChunk(), heads = p.heads*p.groups;
+    if (!chunk || !heads || !ws.split) return {};
+    // Like split keys, the single pass leaves rows of at most one chunk to the unsplit kernel.
+    if (splitVector()) return keys > chunk ? SplitShape{keys, 1, keys, p.heads*128, p.groups, p.scale} : SplitShape{};
+    const uint32_t splits = std::min((keys+chunk-1)/chunk, std::max(1u, 192/heads));
+    if (splits < 2) return {};
+    const uint32_t size = (keys+splits-1)/splits;
+    if (size > 128) return {};
+    const SplitShape shape{keys, (keys+size-1)/size, size, p.heads*128, p.groups, p.scale};
+    if (size_t(heads)*shape.splits*130*sizeof(float) > ws.split.length) return {};
+    return shape;
+}
+
+static bool encodeDecodeSplit(id<MTLComputeCommandEncoder> enc, const SplitShape &s, const Prefill &p,
+                              const Slots &slots, uint32_t out, id<MTLBuffer> scratch) {
+    const auto *pipes = splitPipelines();
+    const uint32_t heads = p.heads*p.groups;
+    id<MTLBuffer> q = slots[p.q], k = slots[p.k], v = slots[p.v], y = slots[out];
+    if (!scratch || q.length/4 < heads*128 || y.length/4 < heads*128 ||
+        k.length/4 < size_t(s.keys)*s.kvWidth || v.length/4 < size_t(s.keys)*s.kvWidth) return false;
+    if (s.splits == 1) {
+        ++vectorRuns;
+        [enc setComputePipelineState:pipes->vector];
+        [enc setBuffer:q offset:0 atIndex:0]; [enc setBuffer:k offset:0 atIndex:1];
+        [enc setBuffer:v offset:0 atIndex:2]; [enc setBuffer:y offset:0 atIndex:5];
+        [enc setBytes:&s length:sizeof(s) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(heads,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
+        return true;
+    }
+    ++splitRuns;
+    [enc setComputePipelineState:pipes->partial];
+    [enc setBuffer:q offset:0 atIndex:0]; [enc setBuffer:k offset:0 atIndex:1];
+    [enc setBuffer:v offset:0 atIndex:2]; [enc setBuffer:scratch offset:0 atIndex:3];
+    [enc setBytes:&s length:sizeof(s) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,s.splits,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:pipes->combine];
+    [enc setBuffer:y offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     return true;
 }

@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn tensil_metal_workspace_new() -> *mut c_void;
     fn tensil_metal_reserve_mlp(workspace: *mut c_void);
     fn tensil_metal_reserve_vtags(workspace: *mut c_void);
+    fn tensil_metal_reserve_split(workspace: *mut c_void);
+    safe fn tensil_metal_decode_split() -> bool;
     fn tensil_metal_workspace_drop(workspace: *mut c_void);
     fn tensil_metal_copy_prepare(
         rank: u32,
@@ -54,6 +56,7 @@ unsafe extern "C" {
         fused: bool,
         shared: *mut c_void,
         offset: usize,
+        bf16_inputs: bool,
         one_cols: *mut u32,
     ) -> *mut c_void;
     #[cfg(tensil_cubecl)]
@@ -88,16 +91,33 @@ unsafe extern "C" {
         post_qkv_p512_lanes: u32,
         rms_gain: *mut c_void,
         gate_up: *const GateUp,
+        joined: *const Joined,
+        joined_len: usize,
+        bf16_residual: *const usize,
+        bf16_residual_len: usize,
+        bf16_out: *const usize,
+        bf16_out_len: usize,
+        bf16_in: *const usize,
+        bf16_in_len: usize,
         p512_swiglu: *const P512SwiGlu,
         p512_swiglu_len: usize,
         strict_swiglu: *const c_void,
+        bf16: *const Bf16Stages,
         submitted: *mut *mut c_void,
+        idle: bool,
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
+    pub(super) safe fn tensil_metal_capability() -> bool;
+    pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
+    pub(super) safe fn tensil_metal_fuse_residual() -> bool;
     fn tensil_metal_strict_swiglu() -> *mut c_void;
     pub(super) safe fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
     safe fn tensil_metal_post_qkv_p512_lanes() -> u32;
     safe fn tensil_metal_rms_gain_pipeline() -> *mut c_void;
+    safe fn tensil_metal_bf16_stages() -> *const Bf16Stages;
+    safe fn tensil_metal_post_qkv_any() -> *mut c_void;
+    fn tensil_metal_route(out: *mut u8, cap: usize, reset: bool) -> usize;
+    pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
@@ -199,7 +219,9 @@ impl<T> Drop for Buffer<T> {
 }
 
 pub(super) struct Workspace(NonNull<c_void>, Option<Buffer<u32>>, Arc<Mutex<Pending>>);
-// SAFETY: Only the workspace submits. Other threads can drain its locked pending list.
+// SAFETY: Only the workspace submits. Other threads can drain its locked pending list, which also
+// commits a command buffer left open by TENSIL_DECODE_ONE_CB; the workspace encodes into that buffer
+// only under the same lock, and runs outside it start only after their caller drained the list.
 unsafe impl Send for Workspace {}
 
 impl Workspace {
@@ -225,6 +247,9 @@ impl Workspace {
         }
         if v_tags && batch.prefill_pipeline.is_some() && batch.post_qkv.is_some() {
             unsafe { tensil_metal_reserve_vtags(self.0.as_ptr()) }
+        }
+        if batch.decode_split {
+            unsafe { tensil_metal_reserve_split(self.0.as_ptr()) }
         }
     }
 
@@ -413,16 +438,18 @@ impl Plan {
         layer: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
+        bf16_inputs: bool,
     ) -> Result<Self> {
-        Self::with_storage(layer, rows, fused, None, true)
+        Self::with_storage(layer, rows, fused, None, bf16_inputs, true)
     }
 
     pub(super) fn raw_stage(
         layer: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
         can_run_one: bool,
+        bf16_inputs: bool,
     ) -> Result<Self> {
-        Self::with_storage(layer, rows, false, None, can_run_one)
+        Self::with_storage(layer, rows, false, None, bf16_inputs, can_run_one)
     }
 
     #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
@@ -431,6 +458,7 @@ impl Plan {
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
         storage: Option<(&Buffer<u16>, usize)>,
+        bf16_inputs: bool,
         can_run_one: bool,
     ) -> Result<Self> {
         let (inputs, width) = layer.widths();
@@ -455,6 +483,7 @@ impl Plan {
                 fused,
                 shared,
                 offset,
+                bf16_inputs,
                 &mut cols,
             )
         })
@@ -477,6 +506,7 @@ impl Plan {
         gate: &Linear,
         up: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
+        bf16_inputs: bool,
     ) -> Result<Option<[Self; 2]>> {
         let (Weights::DenseBf16 { data: g, .. }, Weights::DenseBf16 { data: u, .. }) =
             (&gate.0.host, &up.0.host)
@@ -490,12 +520,13 @@ impl Plan {
         first.copy_from_slice(g);
         second.copy_from_slice(u);
         Ok(Some([
-            Self::with_storage(gate, rows, false, Some((&weights, 0)), false)?,
+            Self::with_storage(gate, rows, false, Some((&weights, 0)), bf16_inputs, false)?,
             Self::with_storage(
                 up,
                 rows,
                 false,
                 Some((&weights, size_of_val(g.as_slice()))),
+                bf16_inputs,
                 false,
             )?,
         ]))
@@ -619,11 +650,38 @@ pub(super) struct Prefill {
     pub scale: f32,
 }
 
+/// Native pipelines for `WorkingPrecision::Bf16Inputs`: fused attention and RMSNorm with gain.
+#[repr(C)]
+pub(super) struct Bf16Stages {
+    attention: *mut c_void,
+    rms: *mut c_void,
+    attention_out: *mut c_void,
+    rms_out: *mut c_void,
+}
+
+pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
+    if bf16 {
+        tensil_metal_post_qkv_any()
+    } else {
+        tensil_metal_post_qkv_pipeline()
+    }
+}
+
 #[repr(C)]
 pub(super) struct GateUp {
     pipeline: NonNull<c_void>,
     first: usize,
     scratch: usize,
+}
+
+/// Stage indices of three projections that run as one GEMM at `first`, and the scratch slot
+/// that holds the second and third results until their own stages copy them out.
+#[repr(C)]
+pub(super) struct Joined {
+    pub first: usize,
+    pub second: usize,
+    pub third: usize,
+    pub scratch: usize,
 }
 
 #[repr(C)]
@@ -917,11 +975,16 @@ pub(super) struct Batch {
     prefill: Vec<Prefill>,
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
+    decode_split: bool,
     post_qkv: Option<NonNull<c_void>>,
     post_qkv_p512_lanes: u32,
     rms_gain: Option<NonNull<c_void>>,
     gate_up: Option<GateUp>,
+    joined: Vec<Joined>,
+    bf16_residual: Vec<usize>,
+    bf16_scratch: (Vec<usize>, Vec<usize>),
     p512_swiglu: SwiGlu,
+    bf16: Option<NonNull<Bf16Stages>>,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -943,15 +1006,24 @@ impl Batch {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new<'a>(
         stages: Vec<(Stage, u32, u32)>,
         data: impl Iterator<Item = &'a [u8]>,
         prefill: Vec<Prefill>,
         gate_up: Option<GateUp>,
+        joined: Vec<Joined>,
+        bf16_residual: Vec<usize>,
+        bf16_scratch: (Vec<usize>, Vec<usize>),
         post_bias: Vec<(usize, u32)>,
         rms_gain: Vec<usize>,
+        residual: Vec<(usize, u32)>,
         p512_swiglu: SwiGlu,
+        bf16: bool,
     ) -> Result<Self> {
+        let bf16 = bf16
+            .then(|| NonNull::new(tensil_metal_bf16_stages().cast_mut()))
+            .flatten();
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
@@ -962,6 +1034,7 @@ impl Batch {
         } else {
             None
         };
+        let decode_split = !prefill.is_empty() && tensil_metal_decode_split();
         let constants = data
             .map(|bytes| {
                 let mut buffer = Buffer::new(bytes.len())?;
@@ -1003,18 +1076,21 @@ impl Batch {
         let post_qkv = if post_bias.is_empty() {
             None
         } else {
-            NonNull::new(tensil_metal_post_qkv_pipeline())
+            NonNull::new(post_qkv_pipeline(bf16.is_some()))
         };
         let post_qkv_p512_lanes = post_qkv.map_or(0, |_| tensil_metal_post_qkv_p512_lanes());
         for (first, skip) in post_bias {
             descriptors[first].param = skip;
         }
-        let rms_gain_pipeline = if rms_gain.is_empty() {
+        let rms_gain_pipeline = if rms_gain.is_empty() || bf16.is_some() {
             None
         } else {
             NonNull::new(tensil_metal_rms_gain_pipeline())
         };
-        if rms_gain_pipeline.is_some() {
+        for (projection, side) in residual {
+            descriptors[projection].param = side;
+        }
+        if rms_gain_pipeline.is_some() || bf16.is_some() {
             for first in rms_gain {
                 descriptors[first].param = 1;
             }
@@ -1027,11 +1103,16 @@ impl Batch {
             prefill,
             prefill_pipeline,
             decode_attention,
+            decode_split,
             post_qkv,
             post_qkv_p512_lanes,
             rms_gain: rms_gain_pipeline,
             gate_up,
+            joined,
+            bf16_residual,
+            bf16_scratch,
             p512_swiglu,
+            bf16,
         })
     }
 
@@ -1080,6 +1161,7 @@ impl Batch {
                 })
             });
         pending.check(!submit, O)?;
+        let idle = pending.is_idle();
         let (queue, mut error_word) = ws.batch_parts(!matches!(lookup_inputs, Some([])))?;
         if self.descriptors.is_empty() {
             return Ok(());
@@ -1117,16 +1199,27 @@ impl Batch {
                 self.gate_up
                     .as_ref()
                     .map_or(std::ptr::null(), std::ptr::from_ref),
+                self.joined.as_ptr(),
+                self.joined.len(),
+                self.bf16_residual.as_ptr(),
+                self.bf16_residual.len(),
+                self.bf16_scratch.0.as_ptr(),
+                self.bf16_scratch.0.len(),
+                self.bf16_scratch.1.as_ptr(),
+                self.bf16_scratch.1.len(),
                 self.p512_swiglu.stages.as_ptr(),
                 self.p512_swiglu.stages.len(),
                 self.p512_swiglu
                     .strict
+                    .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
+                self.bf16
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 if submit {
                     &mut command
                 } else {
                     std::ptr::null_mut()
                 },
+                idle,
             )
         } {
             if submit {
@@ -1163,8 +1256,8 @@ impl Expert {
         b2: &[f32],
         rows: &std::ops::RangeInclusive<usize>,
     ) -> Result<Self> {
-        let up = Plan::new(up, rows, false)?;
-        let down = Plan::new(down, rows, false)?;
+        let up = Plan::new(up, rows, false, false)?;
+        let down = Plan::new(down, rows, false, false)?;
         let steps = NonNull::new(unsafe {
             tensil_metal_expert_steps(
                 b1.as_ptr(),
@@ -1208,6 +1301,13 @@ impl Expert {
             Err(Error::Device("Metal expert dispatch failed"))
         }
     }
+}
+
+pub(crate) fn bf16_route(reset: bool) -> String {
+    let mut out = vec![0; 4096];
+    let len = unsafe { tensil_metal_route(out.as_mut_ptr(), out.len(), reset) };
+    out.truncate(len);
+    String::from_utf8(out).unwrap()
 }
 
 impl Drop for Expert {
@@ -1330,7 +1430,7 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
         }
         let mut results = Vec::new();
         for generated in [false, true] {
-            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated)?;
+            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated, false)?;
             let mut cols = 0;
             let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
             // The generated shader replaces the stock one-row kernel, which needs Apple7.
