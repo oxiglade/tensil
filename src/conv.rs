@@ -43,6 +43,22 @@ impl Default for Conv1d {
     }
 }
 
+/// Sampling rule for [`Tensor::interpolate`](crate::Tensor::interpolate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interpolation {
+    /// Blend the two nearest inputs on each axis. Output centres map to input
+    /// coordinates as `(o + 0.5) * input / output - 0.5`, clamped to the edges.
+    /// Shrinking does not antialias.
+    Bilinear,
+}
+
+/// Window for [`Tensor::avg_pool2d`](crate::Tensor::avg_pool2d). Pairs are in height, width order.
+#[derive(Clone, Copy, Debug)]
+pub struct Pool2d {
+    pub kernel: [usize; 2],
+    pub stride: [usize; 2],
+}
+
 impl Conv2d {
     pub(crate) fn spatial_output(
         self,

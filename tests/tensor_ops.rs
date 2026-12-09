@@ -1182,6 +1182,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_pad(device)?;
     shaped_conv2d_sides(device)?;
     shaped_conv1d(device)?;
+    shaped_resample(device)?;
     shaped_window_mask(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
@@ -1894,6 +1895,74 @@ fn shaped_conv1d(device: tensil::Device) -> Result<(), Error> {
             assert_eq!(v, want as f32);
         }
     }
+    Ok(())
+}
+
+fn shaped_resample(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Interpolation, Outputs, Pool2d, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=2)?, 2, 4, 3))?;
+    let x = Tensor::input(&slot);
+    assert!(x
+        .interpolate(Interpolation::Bilinear, [usize::MAX, 6])
+        .is_err());
+    let mut outs = Outputs::new();
+    let resized = outs.request(&x.interpolate(Interpolation::Bilinear, [2, 6])?);
+    let taller = outs.request(&x.interpolate(Interpolation::Bilinear, [8, 3])?);
+    let pooled = outs.request(&x.avg_pool2d(Pool2d {
+        kernel: [2, 2],
+        stride: [2, 1],
+    })?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let mut src = slot.reserve(device)?;
+    let (mut big, mut small) = (resized.reserve(device)?, pooled.reserve(device)?);
+    let mut tall = taller.reserve(device)?;
+    let pixel = |i: usize| match i {
+        2 => f32::NEG_INFINITY,
+        _ => (i * 5 % 13) as f32 - 6.,
+    };
+    // Output `o` of a doubled axis: its first input, its second (before clamping to the last)
+    // and the second's weight in quarters.
+    let tap = |o: usize| match o {
+        0 => (0, 1, 0.),
+        _ => ((o - 1) / 2, o.div_ceil(2), [3., 1.][o % 2]),
+    };
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        src.fill([n, 2, 4, 3], pixel)?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src)],
+            [
+                resized.bind(&mut big),
+                taller.bind(&mut tall),
+                pooled.bind(&mut small),
+            ],
+        )?;
+        assert_eq!(big.shape(), Some([n, 2, 2, 6]));
+        for (i, &v) in big.read()?.iter().enumerate() {
+            let (plane, y, (left, right, t)) = (i / 12, i / 6 % 2, tap(i % 6));
+            let row = |h: usize| {
+                let at = |w: usize| pixel((plane * 4 + 2 * y + h) * 3 + w);
+                (1. - t / 4.) * at(left) + t / 4. * at(right.min(2))
+            };
+            assert_eq!(v, 0.5 * row(0) + 0.5 * row(1));
+        }
+        assert_eq!(tall.shape(), Some([n, 2, 8, 3]));
+        for (i, &v) in tall.read()?.iter().enumerate() {
+            let (top, bottom, t) = tap(i / 3 % 8);
+            let at = |h: usize| pixel((i / 24 * 4 + h) * 3 + i % 3);
+            assert_eq!(v, (1. - t / 4.) * at(top) + t / 4. * at(bottom.min(3)));
+        }
+        assert_eq!(small.shape(), Some([n, 2, 2, 2]));
+        for (i, &v) in small.read()?.iter().enumerate() {
+            let sum: f32 = (0..4)
+                .map(|k| pixel(i / 4 * 12 + (i / 2 % 2 * 2 + k / 2) * 3 + i % 2 + k % 2))
+                .sum();
+            assert_eq!(v, sum / 4.);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 

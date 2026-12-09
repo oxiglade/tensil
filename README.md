@@ -156,6 +156,7 @@ The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the bias
 | Strided copy and numeric cast | Prepared; eager typed copy | Prepared | Prepared |
 | Axis concatenation | `Tensor::concat` or eager views | `Tensor::concat` | `Tensor::concat` |
 | NCHW nearest-neighbor resize | Eager views; reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling | Reshape and broadcast for integer upscaling |
+| NCHW bilinear resize (half-pixel centres, output size) and unpadded average pooling | `Tensor::interpolate`, `Tensor::avg_pool2d` | `Tensor::interpolate`, `Tensor::avg_pool2d` | `Tensor::interpolate`, `Tensor::avg_pool2d` |
 | Elementwise math, comparisons, selection, logical and bitwise ops | Prepared row nodes; eager FP32 unary and selected binary ops | Prepared row nodes | Prepared row nodes |
 | FP32 prefix sum, product, minimum, maximum and log-add-exp | `Tensor::scan` or `TensorView::scan_axis_into` on any axis | `Tensor::scan` on any axis | `Tensor::scan` on any axis |
 | Sum, product, extrema, log-sum-exp, mean, population variance and standard deviation | FP32 strided axis or prepared row | Prepared, across columns | Prepared, across columns |
