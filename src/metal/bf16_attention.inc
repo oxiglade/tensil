@@ -511,6 +511,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
             @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),
             @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
+            @"rms_ordered_dispatches": @(reset ? rmsOrderedRuns.exchange(0) : rmsOrderedRuns.load()),
             @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),
             @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
             @"fp16x2_fallbacks": @(fp16x2FallbackRuns(reset)),
