@@ -3015,6 +3015,11 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
     }
 }
 
+// Gives a scan, reduce or argsort plan a generated pipeline in place of its stock row pipeline.
+extern "C" void tensil_metal_scan_use(ScanPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }

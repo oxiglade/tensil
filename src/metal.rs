@@ -10,12 +10,14 @@ mod copy;
 mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
+mod fp;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
 mod pending;
 #[cfg(tensil_cubecl)]
 mod qkv;
+mod scan;
 mod strided;
 mod view;
 use pending::Pending;
@@ -174,6 +176,7 @@ unsafe extern "C" {
     fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
         -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
+    fn tensil_metal_scan_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
     fn tensil_metal_index_drop(plan: *mut c_void);
     fn tensil_metal_bank_prepare(
@@ -729,12 +732,20 @@ pub(super) struct Bf16Stages {
 }
 
 // The generated row kernel `name` under `cubecl`, else `stock`.
-#[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
 fn row_pipeline(
     stock: *mut c_void,
     name: &std::ffi::CStr,
     source: impl FnOnce() -> Result<std::ffi::CString>,
 ) -> Result<*mut c_void> {
+    Ok(generated_row(name, source)?.map_or(stock, NonNull::as_ptr))
+}
+
+// The generated row kernel `name` under `cubecl`, compiled once for the process; None without `cubecl`.
+#[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
+fn generated_row(
+    name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+) -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
@@ -742,9 +753,12 @@ fn row_pipeline(
     #[cfg(tensil_cubecl)]
     if generated {
         let source = source()?;
-        return Ok(unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) });
+        let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
+        return NonNull::new(pipeline)
+            .map(Some)
+            .ok_or(Error::Device("could not prepare a generated Metal kernel"));
     }
-    Ok(stock)
+    Ok(None)
 }
 
 // The generated kernel takes stock's place wherever a route has it. Should it fail to compile, the plan runs
@@ -967,11 +981,15 @@ pub(super) struct ScanPlan(NonNull<c_void>);
 
 impl ScanPlan {
     pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
-        NonNull::new(unsafe {
+        let plan = NonNull::new(unsafe {
             tensil_metal_scan_prepare(width, op.opcode(), reverse.into(), inclusive.into())
         })
         .map(Self)
-        .ok_or(Error::Device("could not prepare Metal row scan"))
+        .ok_or(Error::Device("could not prepare Metal row scan"))?;
+        if let Some(pipeline) = generated_row(c"scan_rows", || scan::source(op.opcode()))? {
+            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 
     pub(super) fn reduce(width: u32, op: u32) -> Result<Self> {
@@ -2123,6 +2141,76 @@ fn generated_strided_copy_matches_the_stock_kernel() -> Result<()> {
     casts(|i| i.wrapping_mul(2654435761) as i32)?;
     casts(|i| i.wrapping_mul(40503) as u16)?;
     casts(|i| i.wrapping_mul(157) as u8)
+}
+
+// Every scan operation and mode against the stock kernel. Subnormals, values near 2^-100 and products
+// that land in the subnormal range take the stock helpers' slow paths, and NaN, ±inf and -0 their edges.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_scan_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Scan::*, ScanMode::*, Tensor};
+    let device = Device::Metal;
+    let special = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.,
+        0.,
+        1e-40,
+        -3e-41,
+        7e-39,
+        f32::MIN_POSITIVE,
+        f32::from_bits(0x0d800000),
+        -f32::from_bits(0x0d7fffff),
+        3e-20,
+        -2.5e-20,
+        1e30,
+        -1e30,
+        88.5,
+        -90.,
+    ];
+    let x = Input::new((Dim::dynamic(1..=8)?, 37))?;
+    let mut seed = 0x853c49e6748fea9bu64;
+    let mut data = Vec::new();
+    for i in 0..8 * 37 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        data.push(match seed % 4 {
+            0 => special[i % special.len()],
+            1 => f32::from_bits((seed >> 32) as u32 & 0x80ffffff),
+            _ => ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 6.,
+        });
+    }
+    for mode in [
+        ForwardInclusive,
+        ForwardExclusive,
+        ReverseInclusive,
+        ReverseExclusive,
+    ] {
+        for op in [Sum, Product, Minimum, Maximum, LogAddExp] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let y = outputs.request(&Tensor::input(&x).scan(1, op, mode)?);
+                let plan = outputs.prepare(&mut ws);
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+                let mut got = Vec::new();
+                for n in [8, 1, 5] {
+                    xb.fill([n, 37], |i| data[i + 37 * (8 - n)])?;
+                    plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                    got.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                }
+                runs.push(got);
+            }
+            assert_eq!(runs[0], runs[1], "{op:?} {mode:?}");
+        }
+    }
+    Ok(())
 }
 
 fn generated_by_default(cols: u32) -> bool {

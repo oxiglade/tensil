@@ -65,6 +65,7 @@ jobs:
           grep -Fx 'test metal::generated_copies_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_views_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_strided_copy_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
+          grep -Fx 'test metal::generated_scan_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
           TENSIL_METAL_ROUTE=m1 TENSIL_POST_QKV=prefill cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_post_qkv_matches_the_stock_kernel -- --exact
           cargo test --release --locked --offline --features metal --test decode_folds
           cargo test --release --locked --offline --features metal --test prefill_fp16x2
