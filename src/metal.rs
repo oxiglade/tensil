@@ -7,6 +7,8 @@ use std::{
 };
 #[cfg(tensil_cubecl)]
 mod dense;
+#[cfg(tensil_cubecl)]
+mod embed;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
@@ -158,6 +160,11 @@ unsafe extern "C" {
         -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_generated_embedding(
+        format: u32,
+        source: *const std::ffi::c_char,
+    ) -> *mut c_void;
     fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
         -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
@@ -800,8 +807,22 @@ pub(super) struct ConcatPlan {
 
 impl Stage {
     pub(super) fn embedding(w: &Linear) -> Result<Self> {
-        let pipeline = NonNull::new(unsafe { tensil_metal_embedding_pipeline() })
-            .ok_or(Error::Device("could not prepare Metal embedding"))?;
+        let format = w.encoded_parts().0;
+        #[cfg(all(test, tensil_cubecl))]
+        let stock = STOCK_EMBEDDING.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let stock = false;
+        #[cfg(tensil_cubecl)]
+        let pipeline = if stock {
+            unsafe { tensil_metal_embedding_pipeline() }
+        } else {
+            let source = embed::source(format)?;
+            unsafe { tensil_metal_generated_embedding(format, source.as_ptr()) }
+        };
+        #[cfg(not(tensil_cubecl))]
+        let pipeline = unsafe { tensil_metal_embedding_pipeline() };
+        let pipeline =
+            NonNull::new(pipeline).ok_or(Error::Device("could not prepare Metal embedding"))?;
         let weights = w.device_weights()?;
         let (width, vocab) = w.widths();
         let dims = [
@@ -809,7 +830,7 @@ impl Stage {
             vocab
                 .try_into()
                 .map_err(|_| Error::Unsupported("Metal vocabulary exceeds 32 bits"))?,
-            w.encoded_parts().0,
+            format,
         ];
         Ok(Self::Embedding(
             EmbeddingPlan {
@@ -1605,6 +1626,95 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         }
         let at = bits[0].iter().zip(&bits[1]).position(|(a, b)| a != b);
         assert_eq!(at, None, "one-row sweep {t} bits");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static STOCK_EMBEDDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// Every weight format on random bytes, so NaN payloads, extreme scales and codes that straddle bytes
+// all appear. 45 ids leave the last 32-id block of interleaved 4-bit rows partial.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_embedding_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, MxFp4, NvFp4, Outputs, PackedInt, Tensor};
+    let device = Device::Metal;
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut bytes = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 32) as u8
+            })
+            .collect()
+    };
+    let vocab = 45;
+    let floats = |b: Vec<u8>| -> Vec<f32> {
+        b.chunks(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    let halves = |b: Vec<u8>| -> Vec<u16> {
+        b.chunks(2)
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+    let mut tables = vec![
+        Linear::dense([vocab, 37], floats(bytes(vocab * 37 * 4)))?,
+        Linear::dense_bf16([vocab, 37], halves(bytes(vocab * 37 * 2)))?,
+        MxFp4::from_parts(
+            [vocab, 64],
+            bytes(vocab * 32),
+            bytes(vocab * 2).iter().map(|s| 2 + s % 251).collect(),
+        )?
+        .into(),
+        NvFp4::from_parts(
+            [vocab, 64],
+            bytes(vocab * 32),
+            bytes(vocab * 4).iter().map(|s| s % 0x7f).collect(),
+            0.375,
+        )?
+        .into(),
+    ];
+    for bits in 2u8..=8 {
+        let stride = (37 * usize::from(bits)).div_ceil(8);
+        let scales = bytes(vocab * 3)
+            .chunks(3)
+            .map(|b| f32::from_bits(0x3c00_0000 | u32::from_le_bytes([b[0], b[1], b[2] & 0x7f, 0])))
+            .collect();
+        tables
+            .push(PackedInt::from_parts([vocab, 37], bits, bytes(vocab * stride), scales)?.into());
+    }
+    let input = Input::new([Dim::dynamic(1..=64)?])?;
+    let mut src = input.reserve(device)?;
+    let ids: Vec<u32> = (0..64).map(|i| (i * 7 + 44) % vocab as u32).collect();
+    for table in &tables {
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_EMBEDDING.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let rows = outputs.request(&Tensor::input(&input).embedding(table)?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_EMBEDDING.set(false);
+            let plan = plan?;
+            let mut out = rows.reserve(device)?;
+            let mut results = Vec::new();
+            for ids in [&ids[..], &[3, 45], &[u32::MAX]] {
+                src.fill([ids.len()], |i| ids[i])?;
+                results.push(
+                    match plan.run(&mut ws, [input.bind(&src)], [rows.bind(&mut out)]) {
+                        Ok(()) => Ok(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>()),
+                        Err(e) => Err(e),
+                    },
+                );
+            }
+            runs.push(results);
+        }
+        assert_eq!(runs[0], runs[1], "format {}", table.encoded_parts().0);
     }
     Ok(())
 }

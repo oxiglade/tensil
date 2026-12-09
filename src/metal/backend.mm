@@ -2789,6 +2789,27 @@ extern "C" void *tensil_metal_embedding_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(17); }
 }
 
+// Plans borrow their embedding pipeline, so each weight format's generated text compiles once and lives
+// as long as the process, like rowPipeline's.
+extern "C" void *tensil_metal_generated_embedding(uint32_t format, const char *source) {
+    @autoreleasepool {
+        static std::mutex mutex;
+        static id<MTLComputePipelineState> pipelines[11];
+        std::lock_guard lock(mutex);
+        auto &pipeline = pipelines[format];
+        if (!pipeline) {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:@"embedding"];
+            pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (!pipeline) { NSLog(@"generated embedding unavailable: %@", err); return nullptr; }
+            count(1);
+        }
+        return (__bridge void *)pipeline;
+    }
+}
+
 extern "C" void *tensil_metal_append_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(10); }
 }
