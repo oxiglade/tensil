@@ -1835,7 +1835,7 @@ fn shaped_conv1d(device: tensil::Device) -> Result<(), Error> {
     let y = outs.request(&Tensor::input(&slot).conv1d(
         &Tensor::input(&weights),
         Conv1d {
-            stride: 1,
+            stride: 3,
             padding: [1, 2],
             dilation: 2,
             groups: 2,
@@ -1858,11 +1858,11 @@ fn shaped_conv1d(device: tensil::Device) -> Result<(), Error> {
             [slot.bind(&src), weights.bind(&filter)],
             [y.bind(&mut dst)],
         )?;
-        assert_eq!(dst.shape(), Some([n, 4, 4]));
+        assert_eq!(dst.shape(), Some([n, 4, 2]));
         for (i, &v) in dst.read()?.iter().enumerate() {
-            let (b, o) = (i / 16, i / 4 % 4);
+            let (b, o) = (i / 8, i / 2 % 4);
             let want: i32 = (0..3)
-                .map(|k| sample(b, o / 2, (i % 4 + k * 2).wrapping_sub(1)) * tap(o, k))
+                .map(|k| sample(b, o / 2, (i % 2 * 3 + k * 2).wrapping_sub(1)) * tap(o, k))
                 .sum();
             assert_eq!(v, want as f32);
         }
