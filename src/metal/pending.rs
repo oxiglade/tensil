@@ -113,6 +113,10 @@ impl Pending {
             .map_err(|_| Error::Device("could not reserve submission window"))
     }
 
+    pub(super) fn is_idle(&self) -> bool {
+        self.commands.is_empty()
+    }
+
     pub(super) fn check(&mut self, synchronous: bool, outputs: usize) -> Result<()> {
         if synchronous
             || self.commands.len() == WINDOW

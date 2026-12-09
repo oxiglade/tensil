@@ -1,0 +1,464 @@
+// Prefill attention and RMSNorm for WorkingPrecision::Bf16Inputs.
+// flash_bf16 is a causal GQA flash-attention tile after MLX's steel_attention: 32 queries
+// by 16 keys per step, head dim 128, Q/K/V rounded to BF16 as they load, FP32 scores,
+// online softmax and FP32 output accumulation.
+static NSString *const bf16AttentionShader = @R"(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline float bf16_round(float v) {
+    uint u = as_type<uint>(v);
+    return isnan(v) ? v : as_type<float>(((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) << 16);
+}
+
+inline ushort to_bf16(float v) {
+    uint u = as_type<uint>(v);
+    return isnan(v) ? ushort((u >> 16) | 0x40u) : ushort((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+inline void put(device float *p, float2 v) { *reinterpret_cast<device float2 *>(p) = v; }
+inline void put(device ushort *p, float2 v) { *reinterpret_cast<device ushort2 *>(p) = ushort2(to_bf16(v.x), to_bf16(v.y)); }
+inline void put(device float4 *p, float4 v) { *p = v; }
+inline void put(device ushort4 *p, float4 v) { *p = ushort4(to_bf16(v.x), to_bf16(v.y), to_bf16(v.z), to_bf16(v.w)); }
+
+struct FlashShape { uint queries, keys, qHeads, kvHeads, qStride, kvStride; float scale; };
+
+constant constexpr uint BQ = 32, BK = 16, D = 128, LD = D + 4;
+
+// Y is float, or ushort for a BF16 output.
+template <typename Y>
+void flash(device const float *q, device const float *k, device const float *v, device Y *y, constant FlashShape &s,
+           uint2 g, uint tid, ushort sg, ushort lane, threadgroup float *mem) {
+    threadgroup float *ks = mem, *vs = mem + BK*LD;
+    const uint head = g.x, kh = head / (s.qHeads / s.kvHeads), q0 = g.y*BQ;
+    const uint offset = s.keys - s.queries;
+    q += head*D; y += head*D; k += kh*D; v += kh*D;
+    for (uint t = tid; t < BQ*D/4; t += 128) {
+        uint r = t/(D/4), c = (t%(D/4))*4;
+        float4 x = q0+r < s.queries ? *reinterpret_cast<device const float4 *>(q + (q0+r)*s.qStride + c) : float4(0.f);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j) mem[r*LD+c+j] = bf16_round(x[j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 qf[D/8];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < D/8; ++d) simdgroup_load(qf[d], mem + (sg*8)*LD + 8*d, LD);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Lane layout of an 8x8 simdgroup matrix, as in MLX's steel MMA fragments.
+    const ushort qid = lane / 4;
+    const ushort fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint row = q0 + sg*8 + fm;
+    const uint visible = min(row + offset + 1, s.keys);
+    const float scale = s.scale * M_LOG2E_F;
+    float m = -INFINITY, l = 0.f;
+    simdgroup_float8x8 o[D/8];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < D/8; ++j) o[j] = simdgroup_float8x8(0.f);
+    const uint end = min(s.keys, offset + q0 + BQ);
+    for (uint kb = 0; kb < end; kb += BK) {
+        for (uint t = tid; t < BK*D/4; t += 128) {
+            uint r = t/(D/4), c = (t%(D/4))*4;
+            bool live = kb+r < s.keys;
+            float4 a = live ? *reinterpret_cast<device const float4 *>(k + (kb+r)*s.kvStride + c) : float4(0.f);
+            float4 b = live ? *reinterpret_cast<device const float4 *>(v + (kb+r)*s.kvStride + c) : float4(0.f);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) { ks[r*LD+c+j] = bf16_round(a[j]); vs[r*LD+c+j] = bf16_round(b[j]); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 sc[4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) sc[i] = simdgroup_float8x8(0.f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < D/8; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < 2; ++f) {
+                simdgroup_float8x8 kt;
+                simdgroup_load(kt, ks + (8*f)*LD + 8*d, LD, ulong2(0), true);
+                simdgroup_multiply_accumulate(sc[2*f + d%2], qf[d], kt, sc[2*f + d%2]);
+            }
+        }
+        float p[4], best = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint f = 0; f < 2; ++f)
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 2; ++e) {
+                float x = sc[2*f].thread_elements()[e] + sc[2*f+1].thread_elements()[e];
+                p[2*f+e] = kb + 8*f + fn + e < visible ? x*scale : -INFINITY;
+                best = max(best, p[2*f+e]);
+            }
+        best = max(best, simd_shuffle_xor(best, 1));
+        best = max(best, simd_shuffle_xor(best, 8));
+        const float next = max(m, best), alpha = exp2(m - next);
+        float sum = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) { p[i] = exp2(p[i] - next); sum += p[i]; }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        l = l*alpha + sum;
+        m = next;
+        #pragma clang loop unroll(full)
+        for (uint f = 0; f < 2; ++f) {
+            sc[2*f].thread_elements()[0] = p[2*f];
+            sc[2*f].thread_elements()[1] = p[2*f+1];
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < D/8; ++j) {
+            o[j].thread_elements()[0] *= alpha;
+            o[j].thread_elements()[1] *= alpha;
+        }
+        #pragma clang loop unroll(full)
+        for (uint f = 0; f < 2; ++f)
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < D/8; ++j) {
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, vs + (8*f)*LD + 8*j, LD);
+                simdgroup_multiply_accumulate(o[j], sc[2*f], vf, o[j]);
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row >= s.queries) return;
+    device Y *out = y + row*s.qStride + fn;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < D/8; ++j) put(out + 8*j, float2(o[j].thread_elements()[0], o[j].thread_elements()[1]) / l);
+}
+
+#define FLASH_ARGS(Y) device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
+    device const float *v [[buffer(2)]], device Y *y [[buffer(3)]], constant FlashShape &s [[buffer(4)]], \
+    uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+// mem holds Q while it stages, then K in its first half and V in its second.
+kernel void flash_bf16(FLASH_ARGS(float)) {
+    threadgroup float mem[BQ*LD];
+    flash(q, k, v, y, s, g, tid, sg, lane, mem);
+}
+kernel void flash_bf16_out(FLASH_ARGS(ushort)) {
+    threadgroup float mem[BQ*LD];
+    flash(q, k, v, y, s, g, tid, sg, lane, mem);
+}
+
+// One simdgroup per row: x * gain / sqrt(mean(x^2) + eps), accumulated in FP32 as MLX does.
+template <typename Y>
+void rms_gain(device const float *src, device Y *dst, constant uint4 &d, device const float *gain, uint row, uint lane) {
+    const uint n = d.x / 4;
+    device const float4 *x = reinterpret_cast<device const float4 *>(src) + row*n;
+    device Y *out = dst + row*n;
+    device const float4 *w = reinterpret_cast<device const float4 *>(gain);
+    float sum = 0.f;
+    for (uint i = lane; i < n; i += 32) sum += dot(x[i], x[i]);
+    sum = simd_sum(sum);
+    const float inv = 1.f / sqrt(sum / float(d.x) + as_type<float>(d.w));
+    for (uint i = lane; i < n; i += 32) put(out + i, x[i] * inv * w[i]);
+}
+
+#define RMS_ARGS(Y) device const float *src [[buffer(0)]], device Y *dst [[buffer(1)]], constant uint4 &d [[buffer(2)]], \
+    device const float *gain [[buffer(3)]], uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+kernel void rms_gain_bf16(RMS_ARGS(float4)) { rms_gain(src, dst, d, gain, row, lane); }
+kernel void rms_gain_bf16_out(RMS_ARGS(ushort4)) { rms_gain(src, dst, d, gain, row, lane); }
+)";
+
+static uint16_t bf16Bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// The _out pipelines write BF16 for a value only BF16 GEMMs read.
+struct Bf16Stages {
+    void *attention, *rms, *attentionOut, *rmsOut;
+};
+
+struct FlashShape { uint32_t queries, keys, qHeads, kvHeads, qStride, kvStride; float scale; };
+
+static void dispatchBf16Attention(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline,
+                                  id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> y, const FlashShape &s) {
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:q offset:0 atIndex:0];
+    [enc setBuffer:k offset:0 atIndex:1];
+    [enc setBuffer:v offset:0 atIndex:2];
+    [enc setBuffer:y offset:0 atIndex:3];
+    [enc setBytes:&s length:sizeof(s) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(s.qHeads,(s.queries+31)/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+}
+
+// Compares 40 queries after a 5-key prefix, 4 query heads over 2 KV heads, with a host
+// FP64 softmax of the same BF16-rounded inputs.
+static bool checkBf16Attention(id<MTLComputePipelineState> pipeline, id<MTLComputePipelineState> narrow) {
+    const FlashShape s{40, 45, 4, 2, 4*128, 2*128, 0.0883883476f};
+    auto device = pipeline.device;
+    auto round = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); u = ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16) << 16; std::memcpy(&f, &u, 4); return f; };
+    auto q = [device newBufferWithLength:s.queries*s.qStride*4 options:MTLResourceStorageModeShared];
+    auto k = [device newBufferWithLength:s.keys*s.kvStride*4 options:MTLResourceStorageModeShared];
+    auto v = [device newBufferWithLength:s.keys*s.kvStride*4 options:MTLResourceStorageModeShared];
+    auto y = [device newBufferWithLength:s.queries*s.qStride*4 options:MTLResourceStorageModeShared];
+    auto yh = [device newBufferWithLength:s.queries*s.qStride*2 options:MTLResourceStorageModeShared];
+    if (!q || !k || !v || !y || !yh) return false;
+    auto qs = static_cast<float *>(q.contents), kv = static_cast<float *>(k.contents), vv = static_cast<float *>(v.contents);
+    for (unsigned i = 0; i < s.queries*s.qStride; ++i) qs[i] = 2.f*std::sin(0.71f*i);
+    for (unsigned i = 0; i < s.keys*s.kvStride; ++i) { kv[i] = 2.f*std::cos(0.37f*i + 1.f); vv[i] = std::sin(1.3f*i); }
+    auto queue = [device newCommandQueue];
+    auto cb = [queue commandBuffer];
+    auto enc = [cb computeCommandEncoder];
+    dispatchBf16Attention(enc, pipeline, q, k, v, y, s);
+    dispatchBf16Attention(enc, narrow, q, k, v, yh, s);
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    auto ys = static_cast<const float *>(y.contents);
+    for (unsigned i = 0; i < s.queries*s.qStride; ++i)
+        if (static_cast<const uint16_t *>(yh.contents)[i] != bf16Bits(ys[i])) return false;
+    for (unsigned h = 0; h < s.qHeads; ++h) {
+        const unsigned kh = h / (s.qHeads/s.kvHeads);
+        for (unsigned r = 0; r < s.queries; ++r) {
+            const unsigned visible = r + s.keys - s.queries + 1;
+            double score[64], top = -1e300, total = 0;
+            for (unsigned j = 0; j < visible; ++j) {
+                double dot = 0;
+                for (unsigned d = 0; d < 128; ++d)
+                    dot += double(round(qs[r*s.qStride + h*128 + d])) * round(kv[j*s.kvStride + kh*128 + d]);
+                score[j] = dot*s.scale;
+                top = std::max(top, score[j]);
+            }
+            for (unsigned j = 0; j < visible; ++j) total += score[j] = std::exp(score[j] - top);
+            for (unsigned d = 0; d < 128; ++d) {
+                double want = 0;
+                for (unsigned j = 0; j < visible; ++j) want += score[j]/total * round(vv[j*s.kvStride + kh*128 + d]);
+                if (!(std::abs(ys[r*s.qStride + h*128 + d] - want) <= 2e-5)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool checkBf16Rms(id<MTLComputePipelineState> pipeline, id<MTLComputePipelineState> narrow) {
+    constexpr uint32_t rows = 3, width = 1536;
+    const float eps = 1e-6f;
+    auto device = pipeline.device;
+    auto src = [device newBufferWithLength:rows*width*4 options:MTLResourceStorageModeShared];
+    auto dst = [device newBufferWithLength:rows*width*4 options:MTLResourceStorageModeShared];
+    auto half = [device newBufferWithLength:rows*width*2 options:MTLResourceStorageModeShared];
+    auto gain = [device newBufferWithLength:width*4 options:MTLResourceStorageModeShared];
+    if (!src || !dst || !half || !gain) return false;
+    auto xs = static_cast<float *>(src.contents), gs = static_cast<float *>(gain.contents);
+    for (unsigned i = 0; i < rows*width; ++i) xs[i] = std::sin(0.37f*i) * (1 + i%5) * (i/width + 0.25f);
+    for (unsigned i = 0; i < width; ++i) gs[i] = 0.5f + std::cos(0.11f*i);
+    uint32_t dims[4] = {width, width, 0, 0};
+    std::memcpy(&dims[3], &eps, 4);
+    auto cb = [[device newCommandQueue] commandBuffer];
+    auto enc = [cb computeCommandEncoder];
+    for (auto [p, out] : {std::pair{pipeline, dst}, std::pair{narrow, half}}) {
+        [enc setComputePipelineState:p];
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:out offset:0 atIndex:1];
+        [enc setBytes:dims length:sizeof(dims) atIndex:2];
+        [enc setBuffer:gain offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    }
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    auto ys = static_cast<const float *>(dst.contents);
+    for (unsigned i = 0; i < rows*width; ++i)
+        if (static_cast<const uint16_t *>(half.contents)[i] != bf16Bits(ys[i])) return false;
+    for (unsigned r = 0; r < rows; ++r) {
+        double sum = 0;
+        for (unsigned i = 0; i < width; ++i) sum += double(xs[r*width + i])*xs[r*width + i];
+        const double inv = 1/std::sqrt(sum/width + eps);
+        for (unsigned i = 0; i < width; ++i) {
+            const double want = xs[r*width + i]*inv*gs[i];
+            if (!(std::abs(ys[r*width + i] - want) <= 4e-6*std::abs(want) + 1e-7)) return false;
+        }
+    }
+    return true;
+}
+
+static std::atomic_int attentionCheck, rmsCheck;
+
+extern "C" const Bf16Stages *tensil_metal_bf16_stages() {
+    static const Bf16Stages *stages = []() -> const Bf16Stages * {
+        @autoreleasepool {
+            attentionCheck = Unavailable;
+            rmsCheck = Unavailable;
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:bf16AttentionShader options:options error:&error];
+            id<MTLComputePipelineState> p[4];
+            NSString *names[] = {@"flash_bf16", @"rms_gain_bf16", @"flash_bf16_out", @"rms_gain_bf16_out"};
+            for (unsigned i = 0; i < 4; ++i) {
+                auto fn = [lib newFunctionWithName:names[i]];
+                p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < 128) {
+                    NSLog(@"BF16 %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                    return nullptr;
+                }
+                count(1);
+            }
+            if (!checkBf16Attention(p[0], p[2])) {
+                NSLog(@"BF16 attention failed its self-check");
+                attentionCheck = Failed;
+                return nullptr;
+            }
+            attentionCheck = Passed;
+            if (!checkBf16Rms(p[1], p[3])) {
+                NSLog(@"BF16 RMSNorm failed its self-check");
+                rmsCheck = Failed;
+                return nullptr;
+            }
+            rmsCheck = Passed;
+            return new Bf16Stages{(__bridge_retained void *)p[0], (__bridge_retained void *)p[1],
+                                  (__bridge_retained void *)p[2], (__bridge_retained void *)p[3]};
+        }
+    }();
+    return stages;
+}
+
+// Preparing a BF16-input plan needs every GEMM variant its schedule may route to.
+extern "C" bool tensil_metal_bf16_inputs_available() {
+    const Bf16Gemm *g = bf16Gemm(sharedDevice());
+    if (!g || !g->multi || !g->splitMulti || !g->residual || !g->splitResidual) return false;
+    for (const auto &variant : g->bf16X)
+        if (!variant[0] || !variant[1]) return false;
+    return tensil_metal_bf16_stages();
+}
+
+extern "C" void *tensil_metal_post_qkv_any() {
+    @autoreleasepool {
+        static auto pipeline = rowPipeline(14);
+        return (__bridge void *)pipeline;
+    }
+}
+
+static bool encodeBf16Attention(id<MTLComputeCommandEncoder> enc, const Bf16Stages &b, const Prefill &p,
+                                uint32_t queries, uint32_t keys, const Slots &slots, uint32_t out, bool narrow) {
+    // Fewer rows keep the FP32 attention, as projections do.
+    if (queries < 32) return false;
+    ++flashSkips;
+    if (keys < queries) return false;
+    const uint32_t heads = p.heads*p.groups;
+    const FlashShape s{queries, keys, heads, p.heads, heads*128, p.heads*128, p.scale};
+    id<MTLBuffer> buffers[] = {slots[p.q], slots[p.k], slots[p.v], slots[out]};
+    const size_t counts[] = {size_t(queries)*s.qStride, size_t(keys)*s.kvStride, size_t(keys)*s.kvStride, size_t(queries)*s.qStride};
+    for (unsigned i = 0; i < 4; ++i)
+        if (buffers[i].length/sizeof(float) < counts[i]) return false;
+    dispatchBf16Attention(enc, (__bridge id<MTLComputePipelineState>)(narrow ? b.attentionOut : b.attention),
+                          buffers[0], buffers[1], buffers[2], buffers[3], s);
+    --flashSkips;
+    ++flashRuns;
+    return true;
+}
+
+// JSON receipt of the BF16 route since the last reset; returns its length, writing at most cap bytes.
+extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
+    @autoreleasepool {
+        auto device = sharedDevice();
+        NSMutableArray *families = [NSMutableArray array];
+        if (device) {
+        for (NSInteger f = MTLGPUFamilyApple1; f <= MTLGPUFamilyApple1 + 9; ++f)
+            if ([device supportsFamily:MTLGPUFamily(f)]) [families addObject:[NSString stringWithFormat:@"Apple%ld", long(f - MTLGPUFamilyApple1 + 1)]];
+        if ([device supportsFamily:MTLGPUFamilyMetal3]) [families addObject:@"Metal3"];
+        }
+        id metal4 = NSNull.null;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) if (device) metal4 = @([device supportsFamily:MTLGPUFamilyMetal4]);
+#endif
+        NSArray *checkNames = @[@"not_run", @"passed", @"failed", @"unavailable"];
+        NSMutableArray *gemms = [NSMutableArray array];
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint64_t key = reset ? gemmShapes[i].exchange(0) : gemmShapes[i].load();
+            const unsigned dispatches = reset ? gemmCounts[i].exchange(0) : gemmCounts[i].load();
+            if (key) [gemms addObject:@{@"rows": @(uint32_t(key >> 36) & 0xffffff), @"k": @(uint32_t(key >> 18) & 0x3ffff),
+                                         @"n": @(uint32_t(key) & 0x3ffff), @"swiglu": @(bool(key >> 61 & 1)),
+                                         @"split_k": @(bool(key >> 60 & 1)), @"dispatches": @(dispatches)}];
+        }
+        const char *path = gemmPath.load();
+        // Buffers and pipelines created since the last reset, where a warm timed call creates none,
+        // and command buffers and encoders.
+        static unsigned seen[4];
+        static std::mutex seenLock;
+        unsigned created[4];
+        {
+            std::lock_guard<std::mutex> lock(seenLock);
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned now = resources[i].load();
+                created[i] = now - seen[i];
+                if (reset) seen[i] = now;
+            }
+        }
+        const unsigned splitCount = reset ? splitRuns.exchange(0) : splitRuns.load();
+        const unsigned vectorCount = reset ? vectorRuns.exchange(0) : vectorRuns.load();
+        const unsigned unsplitCount = reset ? unsplitRuns.exchange(0) : unsplitRuns.load();
+        NSMutableArray *attn = [NSMutableArray array];
+        if (splitCount) [attn addObject:@"split"];
+        if (vectorCount) [attn addObject:@"decode_vector"];
+        if (unsplitCount) [attn addObject:@"unsplit"];
+        const unsigned rmsSingle = reset ? rmsSingleRuns.exchange(0) : rmsSingleRuns.load();
+        const unsigned rmsStaged = reset ? rmsStagedRuns.exchange(0) : rmsStagedRuns.load();
+        NSString *rms = rmsSingle && rmsStaged ? @"rms_single+rms_single_staged" : rmsSingle ? @"rms_single" : rmsStaged ? @"rms_single_staged" : nil;
+        NSMutableDictionary *mlpRuns = [NSMutableDictionary dictionary];
+        NSMutableArray *mlp = [NSMutableArray array];
+        for (unsigned k = 0; k < MlpKernels; ++k) {
+            const unsigned runs = reset ? mlpKernelRuns[k].exchange(0) : mlpKernelRuns[k].load();
+            mlpRuns[@(mlpKernelNames[k])] = @(runs);
+            if (runs) [mlp addObject:@(mlpKernelNames[k])];
+        }
+        const unsigned scan1 = reset ? prefillScanRuns[0].exchange(0) : prefillScanRuns[0].load();
+        const unsigned scan4 = reset ? prefillScanRuns[1].exchange(0) : prefillScanRuns[1].load();
+        NSString *scan = scan1 && scan4 ? @"scan1+scan4" : scan1 ? @"scan1" : scan4 ? @"scan4" : nil;
+        NSDictionary *route = @{
+            @"device": device ? device.name : NSNull.null,
+            @"gpu_families": families,
+            @"metal4": metal4,
+            @"gemm_path": path ? @(path) : NSNull.null,
+            @"self_checks": @{@"gemm_simdgroup": checkNames[gemmChecks[0].load()], @"gemm_mpp": checkNames[gemmChecks[1].load()],
+                              @"flash_bf16": checkNames[attentionCheck.load()], @"rms_gain_bf16": checkNames[rmsCheck.load()]},
+            @"gemms": gemms,
+            @"metal_buffers_created": @(created[0]),
+            @"metal_pipelines_compiled": @(created[1]),
+            @"metal_command_buffers": @(created[2]),
+            @"metal_encoders": @(created[3]),
+            @"gemm_shapes_overflow": @(reset ? gemmOverflow.exchange(false) : gemmOverflow.load()),
+            @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
+            @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
+            @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
+            @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),
+            @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
+            @"fp32_projections": @(reset ? fp32Projections.exchange(0) : fp32Projections.load()),
+            @"decode_split_dispatches": @(splitCount+vectorCount),
+            @"decode_attn_dispatches": @{@"split": @(splitCount), @"decode_vector": @(vectorCount), @"unsplit": @(unsplitCount)},
+            @"decode_attn_fn": attn.count ? [attn componentsJoinedByString:@"+"] : NSNull.null,
+            @"decode_split_unavailable": @(splitFailed.load()),
+            @"decode_rms_fn": rms ?: NSNull.null,
+            @"decode_rms_dispatches": @{@"rms_single": @(rmsSingle), @"rms_single_staged": @(rmsStaged)},
+            @"prefill_mlp_fn": mlp.count ? [mlp componentsJoinedByString:@"+"] : NSNull.null,
+            @"prefill_mlp_dispatches": mlpRuns,
+            @"prefill_scan": scan ?: NSNull.null,
+            @"prefill_scan_dispatches": @{@"scan1": @(scan1), @"scan4": @(scan4)},
+            @"prefill8_variant": !scan ? NSNull.null : prefillReg ? @"reg" : @"base",
+            @"qkv_p32_tile_dispatches": @(reset ? qkvTileRuns.exchange(0) : qkvTileRuns.load()),
+            @"joined_projection_dispatches": @(reset ? joinedRuns.exchange(0) : joinedRuns.load()),
+            @"residual_projection_dispatches": @(reset ? residualRuns.exchange(0) : residualRuns.load()),
+            @"residual_gemv_dispatches": @(reset ? residualGemvRuns.exchange(0) : residualGemvRuns.load()),
+            @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),
+            @"bf16_scratch_reads": @(reset ? scratchReads.exchange(0) : scratchReads.load()),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:route options:NSJSONWritingSortedKeys error:nil];
+        std::memcpy(out, json.bytes, std::min<size_t>(cap, json.length));
+        return json.length;
+    }
+}
+
+static bool encodeBf16Rms(id<MTLComputeCommandEncoder> enc, const Bf16Stages &b, const ScanPlan *plan, uint32_t rows,
+                          id<MTLBuffer> src, id<MTLBuffer> gain, id<MTLBuffer> dst, bool narrow) {
+    const uint32_t width = plan->dims[0];
+    if (!plan->norm || plan->dims[2] != 0 || plan->dims[1] != width || width%4 || gain == dst ||
+        src.length < size_t(rows)*width*4 || dst.length < size_t(rows)*width*4 || gain.length < width*4) return false;
+    ++rmsRuns;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(narrow ? b.rmsOut : b.rms)];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
+    [enc setBuffer:gain offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    return true;
+}

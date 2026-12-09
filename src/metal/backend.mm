@@ -2,10 +2,18 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
+
+static std::atomic_uint resources[4]; // buffers, pipelines, command buffers, encoders
+#ifdef TENSIL_METAL_COUNTERS
+extern "C" unsigned tensil_metal_count(unsigned i) { return resources[i].load(); }
+#endif
+static void count(unsigned i) { ++resources[i]; }
 
 static NSString *const shader = @R"(
 #include <metal_stdlib>
@@ -254,6 +262,108 @@ kernel void project_tile(device const float4 *x [[buffer(0)]],
 #include "decode.inc"
 #include "gemv.inc"
 
+struct Bf16Gemm;
+
+enum class Route { Device, M5Max, M1Max, M1, Generic };
+
+struct RouteMode { Route route; bool capability; };
+
+// Debug override: TENSIL_METAL_ROUTE=m5max|m1max|m1|generic forces a gated route regardless of the
+// device's name and GPU families. m1 is the base Apple M1 (Apple7); generic is an unnamed Apple9 GPU.
+// capability, alone or joined with +, gates decode kernels on GPU family instead of device name.
+static RouteMode routeMode() {
+    static const RouteMode mode = [] {
+        RouteMode m{Route::Device, false};
+        const char *env = std::getenv("TENSIL_METAL_ROUTE");
+        if (!env) return m;
+        NSArray<NSString *> *parts = [@(env) componentsSeparatedByString:@"+"];
+        for (NSString *part in parts) {
+            if ([part isEqualToString:@"m5max"]) m.route = Route::M5Max;
+            else if ([part isEqualToString:@"m1max"]) m.route = Route::M1Max;
+            else if ([part isEqualToString:@"m1"]) m.route = Route::M1;
+            else if ([part isEqualToString:@"generic"]) m.route = Route::Generic;
+            else if ([part isEqualToString:@"capability"]) m.capability = true;
+            else NSLog(@"ignoring TENSIL_METAL_ROUTE part %@", part);
+        }
+        return m;
+    }();
+    return mode;
+}
+
+static Route forcedRoute() { return routeMode().route; }
+
+extern "C" bool tensil_metal_capability() { return routeMode().capability; }
+
+static bool isGpu(id<MTLDevice> device, NSString *name, NSString *architecture) {
+    switch (forcedRoute()) {
+    case Route::M5Max: return [name isEqualToString:@"Apple M5 Max"];
+    case Route::M1Max: return [name isEqualToString:@"Apple M1 Max"];
+    case Route::M1: return [name isEqualToString:@"Apple M1"];
+    case Route::Generic: return false;
+    case Route::Device: break;
+    }
+    if (@available(macOS 14.0, *))
+        return [device.name isEqualToString:name] && [device.architecture.name isEqualToString:architecture];
+    return false;
+}
+
+static id<MTLDevice> sharedDevice();
+
+// TENSIL_M1_PREFILL=mlp|scan4|m1max lends base M1 the M1 Max prefill kernels; they were tuned on M1 Max.
+// mlp alone also lends Apple M2 the direct MLP tile, which gave M2 byte-identical rows. Any other value, or
+// any value on a GPU that is neither a base M1 (or M2 for mlp) nor forced to TENSIL_METAL_ROUTE=m1, makes
+// every run fail.
+static bool m1PrefillInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_M1_PREFILL");
+        if (!mode) return false;
+        if (strcmp(mode, "mlp") && strcmp(mode, "scan4") && strcmp(mode, "m1max")) {
+            NSLog(@"invalid TENSIL_M1_PREFILL=%s: expected mlp, scan4 or m1max", mode);
+            return true;
+        }
+        if (!isGpu(sharedDevice(), @"Apple M1", @"applegpu_g13g") &&
+            !(!strcmp(mode, "mlp") && isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g"))) {
+            NSLog(@"TENSIL_M1_PREFILL=%s needs a base Apple M1, Apple M2 for mlp, or TENSIL_METAL_ROUTE=m1", mode);
+            return true;
+        }
+        return false;
+    }();
+    return invalid;
+}
+
+static bool m1Prefill(id<MTLDevice> device, const char *part) {
+    static const char *mode = std::getenv("TENSIL_M1_PREFILL");
+    return mode && !m1PrefillInvalid() && (!strcmp(mode, part) || !strcmp(mode, "m1max")) &&
+        (isGpu(device, @"Apple M1", @"applegpu_g13g") ||
+         (!strcmp(part, "mlp") && !strcmp(mode, "mlp") && isGpu(device, @"Apple M2", @"applegpu_g14g")));
+}
+
+// TENSIL_POST_QKV=prefill runs the fused Q/K/V bias, RoPE, view and append kernel on 32- and 512-row prefill on
+// any Apple7 GPU, as M5 Max does, and on one-row decode on capability routes and on M5 Max under
+// TENSIL_M5_P512_SWIGLU=1; every output keeps its summation order. Any other value makes every run fail.
+static bool postQkvInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_POST_QKV");
+        if (!mode || !strcmp(mode, "prefill")) return false;
+        NSLog(@"invalid TENSIL_POST_QKV=%s: expected prefill", mode);
+        return true;
+    }();
+    return invalid;
+}
+
+extern "C" bool tensil_metal_post_qkv_prefill() {
+    static const bool on = std::getenv("TENSIL_POST_QKV") && !postQkvInvalid();
+    return on;
+}
+
+static bool hasFamily(id<MTLDevice> device, MTLGPUFamily family) {
+    const auto route = forcedRoute();
+    const auto top = route == Route::M5Max ? 10 : route == Route::M1Max || route == Route::M1 ? 7 : route == Route::Generic ? 9 : 0;
+    const auto apple = long(family) - long(MTLGPUFamilyApple1) + 1;
+    if (top && apple >= 1 && apple <= 10) return apple <= top;
+    return [device supportsFamily:family];
+}
+
 struct ResidualPlan {
     id<MTLComputePipelineState> project;
     id<MTLComputePipelineState> vec;
@@ -271,10 +381,43 @@ struct ResidualPlan {
     id<MTLComputePipelineState> gateUpPrefill;
     id<MTLComputePipelineState> gemv;
     id<MTLComputePipelineState> gate32;
+    const Bf16Gemm *bf16Gemm;
+    // A dense BF16-weight projection prepared for WorkingPrecision::Bf16Inputs.
+    bool bf16Wanted;
+    // Opt-in decode GEMVs, built at prepare: the residual-adding kernel under
+    // TENSIL_METAL_FUSE_RESIDUAL=1 and the 16-byte-load kernel under TENSIL_DECODE_GEMV=wide4.
+    id<MTLComputePipelineState> gemvResidual;
+    id<MTLComputePipelineState> gemvWide;
+    unsigned narrowCols;
     id<MTLComputePipelineState> one;
 };
 
+// Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
+enum MlpKernel { MlpExpansion, MlpExpand16, MlpK64, MlpGate32, MlpTile, MlpProject, MlpGateUpPrefill, MlpVec, MlpBf16Gemm,
+                 MlpBf16SwiGlu, MlpStrictSwiGlu, MlpP512Limbs, MlpKernels };
+static const char *const mlpKernelNames[MlpKernels] = {"expansion", "expand16", "mlp_k64", "gate_p32_tile32", "project_tile",
+                                                       "project", "gate_up_prefill", "project_vec", "bf16_gemm", "bf16_swiglu",
+                                                       "strict_swiglu", "p512_swiglu_limbs"};
+static std::atomic_uint mlpKernelRuns[MlpKernels];
+static std::atomic_uint qkvTileRuns;
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
+
+// TENSIL_QKV32=tile16|tile32 runs 32-row projections from 1536 inputs to 256 or 1536 outputs, such as Q, K
+// and V at P32, with 16- or 32-column tiles instead of 64, for more threadgroups; each output keeps its
+// summation order. Any other value makes every run fail. Expansion is chosen before narrow, so on M5 Max, where
+// expansion claims Q, K, V and O, it changes nothing.
+static unsigned qkv32Cols() {
+    static const unsigned cols = [] {
+        const char *mode = std::getenv("TENSIL_QKV32");
+        if (!mode) return 0u;
+        if (!strcmp(mode, "tile16")) return 16u;
+        if (!strcmp(mode, "tile32")) return 32u;
+        NSLog(@"invalid TENSIL_QKV32=%s: expected tile16 or tile32", mode);
+        return ~0u;
+    }();
+    return cols;
+}
 
 static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
     if (inputs != 1536) return false;
@@ -288,7 +431,7 @@ static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsi
 static id<MTLComputePipelineState> expansionPipeline(id<MTLDevice> device) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
-        if (![device supportsFamily:MTLGPUFamilyApple10]) return nil;
+        if (!hasFamily(device, MTLGPUFamilyApple10)) return nil;
         auto opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion4_0;
         opts.mathMode = MTLMathModeSafe;
@@ -316,19 +459,14 @@ kernel void expand(device float *x [[buffer(0)]], device bfloat *w [[buffer(2)]]
         auto fn = [lib newFunctionWithName:@"expand"];
         auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
         if (!p) NSLog(@"Expansion MPP: %@",err);
+        else count(1);
         return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128 ? p : nil;
     }
 #endif
     return nil;
 }
 
-#ifdef TENSIL_METAL_COUNTERS
-static std::atomic_uint resources[4]; // buffers, pipelines, command buffers, encoders
-extern "C" unsigned tensil_metal_count(unsigned i) { return resources[i].load(); }
-static void count(unsigned i) { ++resources[i]; }
-#else
-static void count(unsigned) {}
-#endif
+#include "bf16_gemm.inc"
 
 static id<MTLDevice> sharedDevice() {
     static id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -340,8 +478,7 @@ extern "C" bool tensil_metal_m5_max() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             auto device = sharedDevice();
-            return [device.name isEqualToString:@"Apple M5 Max"] &&
-                [device.architecture.name isEqualToString:@"applegpu_g17s"];
+            return isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
         }
 #endif
         return false;
@@ -463,14 +600,48 @@ struct Workspace {
     const MlpPipelines *mlp;
     id<MTLBuffer> vTags;
     id<MTLComputePipelineState> tagWriter, tagAttention;
+    id<MTLBuffer> split;
+    id<MTLCommandBuffer> open;
 };
+
+// TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
+// once so the GPU starts; later runs encode into one open command buffer, committed when the pending
+// list is drained or before another command buffer on the queue. A token's runs then take two
+// command buffers. A run that can fail mid-encode keeps a command buffer of its own, so none of its
+// dispatches run. A shared command buffer that fails fails every run encoded into it, and
+// Error::Submission names the first. Any value other than 1 makes every stage run fail.
+static bool oneCommandBufferInvalid() {
+    static const bool invalid = [] {
+        const char *v = std::getenv("TENSIL_DECODE_ONE_CB");
+        if (!v || !strcmp(v,"1")) return false;
+        NSLog(@"invalid TENSIL_DECODE_ONE_CB=%s: expected 1", v);
+        return true;
+    }();
+    return invalid;
+}
+
+static bool oneCommandBuffer() {
+    static const bool on = std::getenv("TENSIL_DECODE_ONE_CB") && !oneCommandBufferInvalid();
+    return on;
+}
+
+static void flushOpen(Workspace &ws) {
+    if (ws.open && ws.open.status == MTLCommandBufferStatusNotEnqueued) [ws.open commit];
+    ws.open = nil;
+}
+
+// Runs outside the pending lock may start only after their caller drained the workspace, which
+// commits the open command buffer.
+static bool drained(const Workspace &ws) {
+    if (!ws.open || ws.open.status != MTLCommandBufferStatusNotEnqueued) return true;
+    NSLog(@"Metal run started while a batched command buffer is open");
+    return false;
+}
 
 static MlpPipelines makeMlpPipelines(id<MTLDevice> device) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
-        if (![device supportsFamily:MTLGPUFamilyApple10] ||
-            ![device.name isEqualToString:@"Apple M5 Max"] ||
-            ![device.architecture.name isEqualToString:@"applegpu_g17s"]) return {};
+        if (!hasFamily(device, MTLGPUFamilyApple10) || !isGpu(device, @"Apple M5 Max", @"applegpu_g17s")) return {};
         auto options = [MTLCompileOptions new];
         options.languageVersion = MTLLanguageVersion4_0;
         options.mathMode = MTLMathModeSafe;
@@ -646,6 +817,7 @@ static void encodeCopy(id<MTLComputeCommandEncoder> enc, const CopyPlan *plan, i
 
 extern "C" bool tensil_metal_copy_run(void *plan, void *workspace, void *input, void *output, uint32_t n) {
     @autoreleasepool {
+        if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);
@@ -698,7 +870,87 @@ extern "C" void tensil_metal_drop_weights(MetalWeights *weights) {
     @autoreleasepool { delete weights; }
 }
 
-extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, unsigned *oneCols) {
+// Builds one kernel of gemvExtraShader, or nil.
+static id<MTLComputePipelineState> gemvExtra(id<MTLDevice> device, MTLCompileOptions *options, NSString *name) {
+    NSError *error = nil;
+    auto lib = [device newLibraryWithSource:gemvExtraShader options:options error:&error];
+    auto fn = [lib newFunctionWithName:name];
+    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
+        NSLog(@"%@ unavailable: %@", name, error.localizedDescription ?: @"incompatible pipeline");
+        return nil;
+    }
+    count(1);
+    return p;
+}
+
+// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup. Any
+// other value makes every run fail.
+static bool decodeGemvInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_DECODE_GEMV");
+        if (!mode || !strcmp(mode,"wide4")) return false;
+        NSLog(@"invalid TENSIL_DECODE_GEMV=%s: expected wide4", mode);
+        return true;
+    }();
+    return invalid;
+}
+
+// TENSIL_METAL_FUSE_RESIDUAL=1 fuses a one-row projection's residual add into its GEMV. Any other
+// value makes every run fail.
+static bool fuseResidualInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_METAL_FUSE_RESIDUAL");
+        if (!mode || !strcmp(mode,"1")) return false;
+        NSLog(@"invalid TENSIL_METAL_FUSE_RESIDUAL=%s: expected 1", mode);
+        return true;
+    }();
+    return invalid;
+}
+
+extern "C" bool tensil_metal_fuse_residual() {
+    static const bool on = std::getenv("TENSIL_METAL_FUSE_RESIDUAL") && !fuseResidualInvalid();
+    return on;
+}
+
+// A kernel of gemvExtraShader built like decode_gemv_wide4, only under TENSIL_DECODE_GEMV=wide4.
+static id<MTLComputePipelineState> wideKernel(id<MTLDevice> device, NSString *name) {
+    if (!std::getenv("TENSIL_DECODE_GEMV") || decodeGemvInvalid()) return nil;
+    auto options = [MTLCompileOptions new];
+    if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+    else options.fastMathEnabled = NO;
+    return gemvExtra(device, options, name);
+}
+
+static id<MTLComputePipelineState> wideGemv(id<MTLDevice> device) {
+    static const id<MTLComputePipelineState> wide = wideKernel(device, @"decode_gemv_wide4");
+    return wide;
+}
+
+// TENSIL_DECODE_FUSE_QKV=1 ends a one-token K or V wide4 GEMV in its post_qkv when the graph proved
+// the projection has no other reader. It needs TENSIL_DECODE_GEMV=wide4; without it, or with any
+// value other than 1, every stage run fails.
+static bool fuseQkvInvalid() {
+    static const bool invalid = [] {
+        const char *v = std::getenv("TENSIL_DECODE_FUSE_QKV");
+        if (!v || (!strcmp(v,"1") && std::getenv("TENSIL_DECODE_GEMV"))) return false;
+        NSLog(@"invalid TENSIL_DECODE_FUSE_QKV=%s: expected 1, which needs TENSIL_DECODE_GEMV=wide4", v);
+        return true;
+    }();
+    return invalid;
+}
+
+static bool fuseQkv() {
+    static const bool on = std::getenv("TENSIL_DECODE_FUSE_QKV") && !fuseQkvInvalid();
+    return on;
+}
+
+static id<MTLComputePipelineState> fusedQkvGemv(id<MTLDevice> device) {
+    static const id<MTLComputePipelineState> qkv = wideKernel(device, @"decode_gemv_qkv");
+    return qkv;
+}
+
+extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols) {
     @autoreleasepool {
         auto device = sharedDevice();
         auto w = shared ? (__bridge id<MTLBuffer>)shared : storage->codes;
@@ -713,7 +965,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         const bool mx = scales && !nvTable && !bits;
         const unsigned groups = mx ? inputs/32 : nvTable ? inputs/16 : inputs;
         const unsigned minTileRows = fused ? 32 : (mx ? 4 : 1);
-        const bool apple7 = [device supportsFamily:MTLGPUFamilyApple7];
+        const bool apple7 = hasFamily(device, MTLGPUFamilyApple7);
         const bool tiled = (mx || (!scales && inputs%32==0)) && width%64==0 && maxRows>=minTileRows && apple7;
         const bool vector = mx && !fused && apple7 && inputs>=128 && minRows<minTileRows;
         const bool wideVec = vector && inputs>=2048 && width>=2048 && width%4==0;
@@ -722,7 +974,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         bool groupLoad = false;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
         if (@available(macOS 12.0, *)) {
-            if (![device supportsFamily:MTLGPUFamilyApple8]) {
+            if (!hasFamily(device, MTLGPUFamilyApple8)) {
                 groupLoad = wideMx;
                 if (wideVec) vecCols = 4;
             }
@@ -731,7 +983,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         unsigned tileCols = 64;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) {
-            if ([device supportsFamily:MTLGPUFamilyApple10]) {
+            if (hasFamily(device, MTLGPUFamilyApple10)) {
                 if (wideMx) tileCols = width > inputs && maxRows <= 128 ? 16 : 32;
                 if (wideVec) vecCols = 4;
             }
@@ -780,13 +1032,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         id<MTLComputePipelineState> mlpP512 = nil;
         id<MTLComputePipelineState> decode = nil;
         id<MTLComputePipelineState> expand16 = nil;
-        id<MTLComputePipelineState> gemv = nil;
+        id<MTLComputePipelineState> gemv = nil, gemvResidual = nil, gemvWide = nil;
         id<MTLComputePipelineState> gate32 = nil;
+        unsigned narrowCols = 32;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             const bool tiledBf16 = bf16 && !fused && !scales && !nvTable && !bits && tile && apple7;
             if (tiledBf16 && inputs == 1536 && width == 8960 && minRows <= 32 && maxRows >= 32 &&
-                [device.name isEqualToString:@"Apple M1"] && [device.architecture.name isEqualToString:@"applegpu_g13g"]) {
+                isGpu(device, @"Apple M1", @"applegpu_g13g")) {
                 static auto pipeline = [&]() -> id<MTLComputePipelineState> {
                     MTLCompileOptions *opts = [options copy];
                     NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
@@ -806,11 +1059,36 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 }();
                 gate32 = pipeline;
             }
+            const unsigned qkvCols = qkv32Cols();
+            if (qkvCols != 0 && qkvCols != ~0u && tiledBf16 && inputs == 1536 && (width == 256 || width == 1536) &&
+                minRows <= 32 && maxRows >= 32) {
+                static auto pipeline = [&]() -> id<MTLComputePipelineState> {
+                    MTLCompileOptions *opts = [options copy];
+                    NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
+                    macros[@"TENSIL_TILE_COLS"] = @(qkvCols);
+                    macros[@"project_tile"] = @"qkv_p32_tile";
+                    opts.preprocessorMacros = macros;
+                    NSError *error = nil;
+                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
+                    auto fn = [library newFunctionWithName:@"qkv_p32_tile"];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
+                        NSLog(@"qkv_p32_tile unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return p;
+                }();
+                if (pipeline) {
+                    gate32 = pipeline;
+                    narrowCols = qkvCols;
+                }
+            }
             const bool maxBf16 = tiledBf16 &&
-                [device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"];
-            const bool m5MaxBf16 = tiledBf16 &&
-                [device.name isEqualToString:@"Apple M5 Max"] && [device.architecture.name isEqualToString:@"applegpu_g17s"];
-            if ((maxBf16 || m5MaxBf16) && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
+                isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
+            const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
+            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits : maxBf16 || m5MaxBf16;
+            if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:gemvShader options:options error:&error];
@@ -829,6 +1107,12 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     return p;
                 }();
                 gemv = pipeline;
+                if (gemv) {
+                    static const id<MTLComputePipelineState> residual =
+                        tensil_metal_fuse_residual() ? gemvExtra(device, options, @"decode_gemv_residual") : nil;
+                    gemvResidual = residual;
+                    if (weightOffset % 16 == 0) gemvWide = wideGemv(device);
+                }
             }
             if (!gemv && maxBf16 && minRows <= 1 && inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
@@ -850,7 +1134,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 }();
                 decode = pipeline;
             }
-            if (maxBf16 && ((minRows <= 32 && maxRows >= 32) || (minRows <= 512 && maxRows >= 512)) &&
+            if ((maxBf16 || (tiledBf16 && m1Prefill(device, "mlp"))) &&
+                ((minRows <= 32 && maxRows >= 32) || (minRows <= 512 && maxRows >= 512)) &&
                 ((inputs == 1536 && width == 8960) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
@@ -899,7 +1184,11 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             if (pipeline.maxTotalThreadsPerThreadgroup >= 256) gateUpPrefill = pipeline;
         }
         *oneCols = vec && minRows == 1 && inputs == 2880 && (width == 5760 || width == 2880) ? vecCols : 0;
-        return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, nil};
+        const Bf16Gemm *gemm = bf16Inputs && bf16 && !fused && !scales && maxRows >= 32 && inputs%16 == 0 &&
+            uint64_t(maxRows)*std::max(inputs,width) <= UINT32_MAX && uint64_t(inputs)*width <= UINT32_MAX ? bf16Gemm(device) : nullptr;
+        if (gemm && width%gemm->cols) gemm = nullptr;
+        return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
+                                bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil};
     }
 }
 
@@ -944,7 +1233,15 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     [enc dispatchThreadgroups:MTLSizeMake(n/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
-static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0) {
+static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0, bool fusedResidual=false) {
+    const bool mlp = n >= 32 && ((plan->groups == 1536 && plan->width == 8960) || (plan->groups == 8960 && plan->width == 1536));
+    if (plan->bf16Gemm && n >= 32 && !r && !partial && !joinedWidth) {
+        if (mlp) ++mlpKernelRuns[MlpBf16Gemm];
+        noteGemm(*plan->bf16Gemm, false, n, plan->groups, plan->width);
+        encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups, plan->width);
+        return;
+    }
+    if (plan->bf16Wanted && n >= 32) ++fp32Projections;
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     if (vector && plan->one && n == 1 && !r && !partial && !joinedWidth) {
@@ -965,9 +1262,16 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
     bool decode = plan->decode && n == 1 && !partial && !r;
-    bool gemv = plan->gemv && n == 1 && !partial && !r;
+    bool gemv = plan->gemv && n == 1 && !partial && (!r || (fusedResidual && plan->gemvResidual));
+    // mlpP512 is chosen before narrow, so at 32 rows mlp_k64 displaces gate_p32_tile32 when both are prepared.
     bool narrow = tiled && n == 32 && !partial && !joinedWidth && !r && plan->gate32;
-    [enc setComputePipelineState:gemv ? plan->gemv : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    if (mlp)
+        ++mlpKernelRuns[expansion ? MlpExpansion : wide ? MlpExpand16 : mlpP512 ? MlpK64 : narrow ? MlpGate32 :
+                        tiled ? MlpTile : vector ? MlpVec : MlpProject];
+    else if (narrow && !expansion && !mlpP512)
+        ++qkvTileRuns;
+    const bool widened = gemv && plan->gemvWide;
+    [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -989,7 +1293,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     } else if (mlpP512) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/(wide ? 64 : 32),n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
-        [enc dispatchThreadgroups:MTLSizeMake(width/(narrow ? 32 : plan->tileCols),(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake(width/(narrow ? plan->narrowCols : plan->tileCols),(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/plan->vecCols,n,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else {
@@ -1858,6 +2162,48 @@ kernel void rms_single(device const float *src [[buffer(0)]], device float *dst 
     float den = sqrt(simd_sum(sum)/float(d.y)+limit*limit);
     for (uint i=lane; i<d.y; i+=lanes) dst[i] = norm_scale(src[i],shift)/den;
 }
+
+// rms_single's arithmetic in the same order for the 1536-wide row the host routes here: the whole
+// threadgroup stages the row in threadgroup memory, takes the exact maximum and writes the output, so
+// one simdgroup runs only the ordered compensated sum.
+kernel void rms_single_staged(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                              constant uint4 &d [[buffer(2)]], uint t [[thread_index_in_threadgroup]],
+                              uint n [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float row[1536];
+    threadgroup uint peaks[32];
+    threadgroup float denShared;
+    uint peak = 0;
+    for (uint i=t; i<1536; i+=n) {
+        row[i] = src[i];
+        peak = max(peak,as_type<uint>(row[i])&0x7fffffffu);
+    }
+    peak = simd_max(peak);
+    if (!lane) peaks[group] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint largest = 0;
+    for (uint g=0; g<n/32; ++g) largest = max(largest,peaks[g]);
+    if (largest == 0 || largest >= 0x7f800000u) {
+        for (uint i=t; i<1536; i+=n) dst[i] = largest == 0 ? row[i] : largest > 0x7f800000u ? NAN : row[i]/INFINITY;
+        return;
+    }
+    float eps = as_type<float>(d.w);
+    float floorValue = d.w < 0x00800000u ? sqrt(scale_small(eps))*0x1p-12f : sqrt(eps);
+    int shift = norm_shift(max(largest,as_type<uint>(floorValue)));
+    if (group == 0) {
+        float sum = 0.f, correction = 0.f;
+        for (uint j=0; j<48; ++j) {
+            float x = norm_scale(row[lane+32*j],shift);
+            accumulate(x*x,sum,correction);
+        }
+        float limit = norm_scale(floorValue,shift);
+        const float total = simd_sum(sum);
+        if (!lane) denShared = sqrt(total/float(d.y)+limit*limit);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float den = denShared;
+    for (uint i=t; i<1536; i+=n) dst[i] = norm_scale(row[i],shift)/den;
+}
 #endif
 
 struct BankSpec { uint inputs, outputs, experts, routes, route_stride, ids, id_stride, checked; };
@@ -1985,7 +2331,7 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
     if (@available(macOS 26.0, *)) {
         static const StrictSwiGlu pipelines = []() -> StrictSwiGlu {
             auto device = sharedDevice();
-            if (!tensil_metal_m5_max() || ![device supportsFamily:MTLGPUFamilyApple10]) return {};
+            if (!tensil_metal_m5_max() || !hasFamily(device, MTLGPUFamilyApple10)) return {};
             auto options = rowMathOptions();
             options.languageVersion = MTLLanguageVersion4_0;
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
@@ -2015,7 +2361,7 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
-    static id<MTLComputePipelineState> pipelines[18];
+    static id<MTLComputePipelineState> pipelines[19];
     std::lock_guard lock(mutex);
     auto &pipeline = pipelines[kind];
     if (!pipeline) {
@@ -2023,11 +2369,11 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
         NSError *error = nil;
         if (!lib) {
             auto options = rowMathOptions();
-            options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @([device supportsFamily:MTLGPUFamilyApple7])};
+            options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @(hasFamily(device, MTLGPUFamilyApple7))};
             lib = [device newLibraryWithSource:pointShader options:options error:&error];
             if (!lib) { NSLog(@"%@", error); return nil; }
         }
-        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part", @"conv2d", @"embedding"};
+        NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part", @"conv2d", @"embedding", @"rms_single_staged"};
         auto fn = [lib newFunctionWithName:names[kind]];
         pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
         if (!pipeline) { NSLog(@"%@ unavailable: %@", names[kind], error.localizedDescription ?: @"missing function"); return nil; }
@@ -2053,7 +2399,8 @@ extern "C" void *tensil_metal_post_qkv_pipeline() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0,*)) {
             auto device=sharedDevice();
-            if (tensil_metal_m5_max() || ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"])) {
+            if (tensil_metal_capability() || tensil_metal_post_qkv_prefill() ? hasFamily(device, MTLGPUFamilyApple7) :
+                tensil_metal_m5_max() || isGpu(device, @"Apple M1 Max", @"applegpu_g13s")) {
                 static auto pipeline = rowPipeline(14);
                 return (__bridge void *)pipeline;
             }
@@ -2147,7 +2494,14 @@ struct ScanPlan {
     bool norm = false;
     id<MTLComputePipelineState> single;
     id<MTLComputePipelineState> ordered;
+    bool staged = false;
+    // A norm plan prepared under an invalid TENSIL_DECODE_RMS; runs that encode it fail.
+    bool invalid = false;
 };
+
+// One-row 1536-wide RMSNorm dispatches by kernel, for the route record.
+static std::atomic_uint rmsSingleRuns, rmsStagedRuns;
+
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
     @autoreleasepool {
@@ -2176,14 +2530,20 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         std::memcpy(&bits,&eps,sizeof(bits));
         auto pipeline = rowPipeline(5);
         auto single = kind == 0 && width == 1536 && groupWidth == width &&
-            [pipeline.device supportsFamily:MTLGPUFamilyApple7] ? rowPipeline(11) : nil;
+            hasFamily(pipeline.device, MTLGPUFamilyApple7) ? rowPipeline(11) : nil;
+        // TENSIL_DECODE_RMS=staged, read once per norm plan, selects rms_single_staged for one-row
+        // 1536-wide RMSNorm. Any other value makes every run of the plan fail.
+        const char *mode = std::getenv("TENSIL_DECODE_RMS");
+        const bool invalid = mode && strcmp(mode,"staged");
+        if (invalid) NSLog(@"invalid TENSIL_DECODE_RMS=%s: expected staged", mode);
+        auto staged = single && mode && !invalid ? rowPipeline(18) : nil;
+        if (staged.threadExecutionWidth == 32 && staged.maxTotalThreadsPerThreadgroup >= 512) single = staged;
         id<MTLComputePipelineState> ordered = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
             auto device = pipeline.device;
-            if (kind == 0 && width == 1536 && groupWidth == width && [device supportsFamily:MTLGPUFamilyApple7] &&
-                (([device.name isEqualToString:@"Apple M5 Max"] && [device.architecture.name isEqualToString:@"applegpu_g17s"]) ||
-                 ([device.name isEqualToString:@"Apple M1 Max"] && [device.architecture.name isEqualToString:@"applegpu_g13s"]))) {
+            if (kind == 0 && width == 1536 && groupWidth == width && hasFamily(device, MTLGPUFamilyApple7) &&
+                (tensil_metal_capability() || tensil_metal_m5_max() || isGpu(device, @"Apple M1 Max", @"applegpu_g13s"))) {
                 static id<MTLComputePipelineState> p = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto options = rowMathOptions();
@@ -2202,7 +2562,7 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
             }
         }
 #endif
-        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered} : nullptr;
+        return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered, single && single == staged, invalid} : nullptr;
     }
 }
 
@@ -2231,11 +2591,12 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     const bool parallel = plan->single && size.rows == 1 && groups == 1 && dims[1] == 1536;
     const bool ordered = plan->ordered && size.rows > 1 && groups == 1 && dims[1] == 1536;
     auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
+    if (parallel) ++(plan->staged ? rmsStagedRuns : rmsSingleRuns);
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
-    auto lanes = MTLSizeMake(pipeline.threadExecutionWidth,1,1);
+    auto lanes = MTLSizeMake(parallel && plan->staged ? 512 : pipeline.threadExecutionWidth,1,1);
     if (ordered || parallel) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
     else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
 }
@@ -2348,6 +2709,10 @@ struct P512SwiGlu {
     bool forwardDown;
 };
 
+struct Joined {
+    size_t first, second, third, scratch;
+};
+
 static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, const Stage *s,
                          const Slots &slots, id<MTLBuffer> joined) {
     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
@@ -2432,6 +2797,7 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
 }
 
 #include "prefill.inc"
+#include "bf16_attention.inc"
 
 struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };
 
@@ -2455,7 +2821,7 @@ kernel void post_vtags(device const float *src [[buffer(0)]], device float *dst 
 }
 )msl" options:rowMathOptions() error:nil];
     auto opt=[MTLCompileOptions new]; opt.mathMode=MTLMathModeSafe;
-    opt.preprocessorMacros=@{@"TENSIL_VTAGS":@1,@"TENSIL_SCAN_FOUR":@1};
+    opt.preprocessorMacros=prefillMacros(@{@"TENSIL_VTAGS":@1,@"TENSIL_SCAN_FOUR":@1});
     auto a=[device newLibraryWithSource:prefillSource options:opt error:nil];
     auto wf=[w newFunctionWithName:@"post_vtags"], af=[a newFunctionWithName:@"prefill8_vtags"];
     auto wp=wf ? [device newComputePipelineStateWithFunction:wf error:nil] : nil;
@@ -2479,6 +2845,10 @@ extern "C" void tensil_metal_reserve_vtags(Workspace *ws) {
 
 extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *origins, size_t count) {
     @autoreleasepool {
+        for (size_t i = 0; i < count; ++i) {
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)commands[i];
+            if (cb.status == MTLCommandBufferStatusNotEnqueued) [cb commit];
+        }
         [(__bridge id<MTLCommandBuffer>)commands[count-1] waitUntilCompleted];
         size_t first = count;
         for (size_t i = 0; i < count; ++i) {
@@ -2493,90 +2863,312 @@ extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *orig
     }
 }
 
+// TENSIL_METAL_BARRIERS=tracked orders dispatches in a concurrent encoder: a barrier precedes a
+// dispatch only when it reads a buffer written, or writes a buffer used, since the last barrier, and
+// stages without declared buffers are fenced on both sides. Unset or serial keeps a serial encoder
+// with a barrier between stages.
+enum class Barriers { Serial, Tracked, Invalid };
+
+static Barriers barrierMode() {
+    static const Barriers mode = [] {
+        const char *env = std::getenv("TENSIL_METAL_BARRIERS");
+        if (!env || !strcmp(env,"serial")) return Barriers::Serial;
+        if (!strcmp(env,"tracked")) return Barriers::Tracked;
+        NSLog(@"invalid TENSIL_METAL_BARRIERS=%s: expected serial or tracked", env);
+        return Barriers::Invalid;
+    }();
+    return mode;
+}
+
+struct Hazards {
+    // Fixed capacity so a run allocates nothing; a full set forces a barrier, which is always safe.
+    static constexpr size_t capacity = 64;
+    struct Set {
+        void *items[capacity];
+        size_t size = 0;
+        bool has(void *b) const { return std::find(items, items+size, b) != items+size; }
+        void add(void *b) { if (!has(b)) items[size++] = b; }
+    };
+    id<MTLComputeCommandEncoder> enc;
+    bool tracked;
+    Set reads{}, writes{};
+    bool all = false, declared = false;
+
+    void barrier() {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        reads.size = writes.size = 0; all = false;
+    }
+    void use(std::initializer_list<id<MTLBuffer>> r, std::initializer_list<id<MTLBuffer>> w) {
+        if (!tracked) return;
+        bool conflict = all || reads.size+r.size() > capacity || writes.size+w.size() > capacity;
+        for (auto b : r) conflict |= writes.has((__bridge void *)b);
+        for (auto b : w) conflict |= writes.has((__bridge void *)b) || reads.has((__bridge void *)b);
+        if (conflict) barrier();
+        for (auto b : r) reads.add((__bridge void *)b);
+        for (auto b : w) writes.add((__bridge void *)b);
+        declared = true;
+    }
+    void opaque() {
+        if (tracked && (all || writes.size || reads.size)) barrier();
+        declared = false;
+    }
+    void after(bool more) {
+        if (!tracked) { if (more) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; return; }
+        if (!declared) all = true;
+        declared = false;
+    }
+};
+
 extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, size_t len,
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
                                        void *prefillPipeline, void *decodeAttention, void *postQkv, uint32_t postQkvP512Lanes,
-                                       void *rmsGain, const GateUp *gateUp,
-                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict, void **submitted) {
+                                       void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
+                                       const size_t *residual, size_t residualLen,
+                                       const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
+                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict,
+                                       const Bf16Stages *bf16, void **submitted, bool idle) {
     @autoreleasepool {
-        const auto &ws = *static_cast<Workspace *>(workspace);
-        auto cb = [ws.queue commandBuffer];
-        if (!cb) return false;
-        count(2);
-        auto enc = [cb computeCommandEncoder];
+        auto &ws = *static_cast<Workspace *>(workspace);
+        const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
+        // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
+        // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
+        // are its attention's queries, its gate projection's rows, or its RMSNorm's rows.
+        auto narrow = [&](size_t v) {
+            if (!std::binary_search(bf16Out, bf16Out+bf16OutLen, v)) return false;
+            uint32_t rows = v ? sizes[v-1].rows : 0;
+            for (size_t k=0; k<prefillLen; ++k)
+                if (prefill[k].end == v) rows = sizes[prefill[k].first+2].shape[0];
+            if (gateUp && v == gateUp->first+3) rows = sizes[gateUp->first].rows;
+            return rows >= 32;
+        };
+        auto wide = [&](size_t i) { return sizes[i].rows >= 32 && std::binary_search(bf16In, bf16In+bf16InLen, i); };
+        // A run that may reach a fallback below is not batched.
+        const bool mayFail = [&] {
+            for (size_t j=0; j<bf16OutLen; ++j) if (bf16Out[j] < len && narrow(bf16Out[j])) return true;
+            for (size_t j=0; j<bf16InLen; ++j) if (bf16In[j] < len && wide(bf16In[j])) return true;
+            return false;
+        }();
+        const bool batch = submitted && oneCommandBuffer() && !mayFail;
+        if (!batch) flushOpen(ws);
+        id<MTLCommandBuffer> cb = batch && ws.open && ws.open.status == MTLCommandBufferStatusNotEnqueued ? ws.open : nil;
+        if (!cb) {
+            cb = [ws.queue commandBuffer];
+            if (!cb) return false;
+            count(2);
+        }
+        if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+        for (size_t i=0; i<len; ++i) {
+            if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
+            if (stages[i].kind == 8 && sizes[i].rows && (sizes[i].rows > slots[stages[i].src].length/sizeof(float) ||
+                size_t(sizes[i].width)+sizes[i].rows > slots[stages[i].dst].length/sizeof(float))) return false;
+        }
+        const bool tracked = barrierMode() == Barriers::Tracked;
+        auto enc = tracked ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
-        const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
-        size_t nextPrefill = 0, nextSwiGlu = 0;
+        Hazards h{enc, tracked};
+        size_t nextPrefill = 0, nextSwiGlu = 0, nextJoined = 0, nextResidual = 0;
+        auto fallback = [&](size_t i) {
+            NSLog(@"BF16 scratch stage %zu could not run its BF16 kernel", i);
+            [enc endEncoding];
+            return false; // The command buffer has not been committed.
+        };
+        bool joinedRan = false;
         size_t taggedSite = len;
+        // Stages i to end that post_qkv runs as one kernel: bias, then RoPE and the K/V append.
+        struct PostQkv { id<MTLBuffer> src, dst, b, rot; uint32_t shape[2], width, n; size_t end; bool rotate, append; };
+        auto postQkvAt = [&](size_t i, PostQkv &q) {
+            if (!(postQkv && i < len && stages[i].kind==2 && stages[i].param &&
+                ((stages[i].param & 4) ? sizes[i].rows==1 : (bf16 || sizes[i].rows==32 || sizes[i].rows==512 || (sizes[i].rows==1 && (tensil_metal_m5_max() || (tensil_metal_capability() && tensil_metal_post_qkv_prefill())))))))
+                return false;
+            const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
+            const auto skip=stages[i].param & 3, width=sizes[i].width, n=sizes[i].rows;
+            const bool rotate=skip!=1, append=skip!=2;
+            const auto end=i+skip;
+            auto src=slots[stages[i].src], dst=slots[stages[end].dst], b=slots[bias.b];
+            auto rot=rotate ? slots[stages[i+1].src] : src;
+            q = {src, dst, b, rot, {rotate ? width : 0u, append ? sizes[end].width : 0u}, width, n, end, rotate, append};
+            bool matches=(width==256 || (rotate && width==1536)) && dst!=src && dst!=b && dst!=rot &&
+                (!append || sizes[end].rows==n*width) && uint64_t(q.shape[1])+n*width<=dst.length/4;
+            if (matches && rotate) {
+                const auto &m=sizes[i+1], &v=sizes[i+2];
+                uint32_t dims[]={n,width/128,64,2,1}, left[]={256,0,4,2,1}, right[]={width,128,1,64,1};
+                uint32_t out[]={n,width/128,2,64,1}, strides[]={width,128,1,2,1};
+                matches=m.rank==5 && m.width==2 && m.rows==n*width && v.rank==5 && !v.width && v.rows==m.rows &&
+                    !memcmp(m.shape,dims,sizeof(dims)) && !memcmp(m.strides,left,sizeof(left)) &&
+                    !memcmp(m.rhs_strides,right,sizeof(right)) && !memcmp(v.shape,out,sizeof(out)) && !memcmp(v.strides,strides,sizeof(strides));
+            }
+            return matches;
+        };
         for (size_t i = 0; i < len; ++i) {
-            if (postQkv && stages[i].kind==2 && stages[i].param && (sizes[i].rows==32 || sizes[i].rows==512 || (sizes[i].rows==1 && tensil_metal_m5_max()))) {
-                const auto &bias=static_cast<const PointPlan *>(stages[i].plan)->spec;
-                const auto skip=stages[i].param, width=sizes[i].width, n=sizes[i].rows;
-                const bool rotate=skip!=1, append=skip!=2;
-                const auto end=i+skip;
-                auto src=slots[stages[i].src], dst=slots[stages[end].dst], b=slots[bias.b];
-                auto rot=rotate ? slots[stages[i+1].src] : src;
-                uint32_t shape[]={rotate ? width : 0u, append ? sizes[end].width : 0u};
-                bool matches=(width==256 || (rotate && width==1536)) && dst!=src && dst!=b && dst!=rot &&
-                    (!append || sizes[end].rows==n*width) && uint64_t(shape[1])+n*width<=dst.length/4;
-                if (matches && rotate) {
-                    const auto &m=sizes[i+1], &v=sizes[i+2];
-                    uint32_t dims[]={n,width/128,64,2,1}, left[]={256,0,4,2,1}, right[]={width,128,1,64,1};
-                    uint32_t out[]={n,width/128,2,64,1}, strides[]={width,128,1,2,1};
-                    matches=m.rank==5 && m.width==2 && m.rows==n*width && v.rank==5 && !v.width && v.rows==m.rows &&
-                        !memcmp(m.shape,dims,sizeof(dims)) && !memcmp(m.strides,left,sizeof(left)) &&
-                        !memcmp(m.rhs_strides,right,sizeof(right)) && !memcmp(v.shape,out,sizeof(out)) && !memcmp(v.strides,strides,sizeof(strides));
+            PostQkv q;
+            if (postQkvAt(i, q)) {
+                const auto src=q.src, dst=q.dst, b=q.b, rot=q.rot;
+                const auto end=q.end;
+                const auto width=q.width, n=q.n;
+                const bool rotate=q.rotate, append=q.append;
+                const auto &shape=q.shape;
+                auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
+                bool tagged = false;
+                if (ws.vTags && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
+                    const auto &p=prefill[nextPrefill];
+                    tagged = p.first>end && p.heads==2 && p.groups==6 &&
+                        sizes[p.first+2].shape[0]==512 && sizes[p.first+2].width==512 && slots[p.v]==dst;
+                    for (size_t j=end+1; tagged && j<p.first; ++j) tagged = slots[stages[j].dst]!=dst;
+                    if (tagged) { pipeline=ws.tagWriter; taggedSite=p.first; [enc setBuffer:ws.vTags offset:0 atIndex:5]; }
                 }
-                if (matches) {
-                    auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
-                    bool tagged = false;
-                    if (ws.vTags && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
-                        const auto &p=prefill[nextPrefill];
-                        tagged = p.first>end && p.heads==2 && p.groups==6 &&
-                            sizes[p.first+2].shape[0]==512 && sizes[p.first+2].width==512 && slots[p.v]==dst;
-                        for (size_t j=end+1; tagged && j<p.first; ++j) tagged = slots[stages[j].dst]!=dst;
-                        if (tagged) { pipeline=ws.tagWriter; taggedSite=p.first; [enc setBuffer:ws.vTags offset:0 atIndex:5]; }
-                    }
-                    [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
-                    [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2];
-                    if (!tagged) {
-                        [enc setBuffer:rot offset:0 atIndex:3];
-                        [enc setBytes:shape length:sizeof(shape) atIndex:4];
-                    }
-                    NSUInteger lanes = n == 512 && postQkvP512Lanes ? postQkvP512Lanes : pipeline.threadExecutionWidth;
-                    [enc dispatchThreads:MTLSizeMake(tagged ? 8192 : n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(tagged ? 256 : lanes,1,1)];
-                    i=end;
-                    if (i!=len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    continue;
+                if (!tagged) h.use({src, b, rot}, {dst});
+                else h.opaque();
+                [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
+                [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2];
+                if (!tagged) {
+                    [enc setBuffer:rot offset:0 atIndex:3];
+                    [enc setBytes:shape length:sizeof(shape) atIndex:4];
                 }
+                NSUInteger lanes = n == 512 && postQkvP512Lanes ? postQkvP512Lanes : pipeline.threadExecutionWidth;
+                [enc dispatchThreads:MTLSizeMake(tagged ? 8192 : n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(tagged ? 256 : lanes,1,1)];
+                ++postQkvRuns;
+                i=end;
+                h.after(i != len-1);
+                continue;
             }
             if (nextPrefill < prefillLen && i == prefill[nextPrefill].first) {
                 const auto &p = prefill[nextPrefill++];
                 const auto &mask = sizes[i+2];
+                if (bf16 && mask.shape[0] >= 2) h.opaque();
+                const bool out16 = narrow(p.end);
+                if (bf16 && encodeBf16Attention(enc, *bf16, p, mask.shape[0], mask.width, slots, stages[p.end].dst, out16)) {
+                    scratchWrites += out16;
+                    i = p.end;
+                    h.after(i != len-1);
+                    continue;
+                }
+                if (out16) return fallback(i);
                 const bool tagged = i == taggedSite;
-                const bool fused = encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
+                // One-row calls take this route under either precision, past 513 keys too when the
+                // BF16-input schedule fused attention there.
+                const auto split = mask.shape[0] == 1 && !tagged ? decodeSplit(ws, p, mask.width) : SplitShape{};
+                if (split.splits) {
+                    h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst], ws.split});
+                    if (encodeDecodeSplit(enc, split, p, slots, stages[p.end].dst, ws.split)) {
+                        i = p.end;
+                        h.after(i != len-1);
+                        continue;
+                    }
+                }
+                if (mask.shape[0] == 1 && !tagged) h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst]});
+                else h.opaque();
+                // Under BF16 inputs the schedule admits more than 513 keys for flash_bf16;
+                // shorter chunks past that, unless split above, run the unfused FP32 stages.
+                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
                                                  (__bridge id<MTLComputePipelineState>)decodeAttention, p,
                                                  mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil);
                 if (fused) {
+                    if (mask.shape[0] == 1 && !tagged) ++unsplitRuns;
                     i = p.end;
-                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    h.after(i != len-1);
                     continue;
                 }
+            }
+            while (nextJoined < joinedLen && joined[nextJoined].third < i) ++nextJoined;
+            if (nextJoined < joinedLen && stages[i].kind == 1 && sizes[i].rows >= 32) {
+                const auto &J = joined[nextJoined];
+                const size_t at[] = {J.first, J.second, J.third};
+                const auto n = sizes[i].rows;
+                auto buffer = (__bridge id<MTLBuffer>)scratch[J.scratch];
+                const ResidualPlan *p[3];
+                for (unsigned k = 0; k < 3; ++k) p[k] = static_cast<const ResidualPlan *>(stages[at[k]].plan);
+                if (i == J.first) {
+                    joinedRan = p[0]->bf16Gemm && p[0]->bf16Gemm->multi &&
+                        size_t(n)*(p[1]->width + p[2]->width)*sizeof(float) <= buffer.length;
+                    for (unsigned k = 0; k < 3 && joinedRan; ++k)
+                        joinedRan = stages[at[k]].kind == 1 && p[k]->bf16Gemm == p[0]->bf16Gemm && p[k]->groups == p[0]->groups &&
+                            stages[at[k]].src == stages[i].src && sizes[at[k]].rows == n;
+                    if (joinedRan) {
+                        h.opaque();
+                        const Bf16Part parts[3] = {
+                            {p[0]->weights, p[0]->weightOffset, slots[stages[i].dst], 0, p[0]->width},
+                            {p[1]->weights, p[1]->weightOffset, buffer, 0, p[1]->width},
+                            {p[2]->weights, p[2]->weightOffset, buffer, size_t(n)*p[1]->width*sizeof(float), p[2]->width}};
+                        for (unsigned k = 0; k < 3; ++k) noteGemm(*p[0]->bf16Gemm, false, n, p[0]->groups, p[k]->width);
+                        ++joinedRuns;
+                        scratchReads += wide(i);
+                        encodeBf16Multi(enc, *p[0]->bf16Gemm, slots[stages[i].src], parts, n, p[0]->groups, wide(i));
+                        h.after(i != len-1);
+                        continue;
+                    }
+                    if (wide(i)) return fallback(i);
+                } else if (joinedRan && (i == J.second || i == J.third)) {
+                    const bool second = i == J.second;
+                    h.opaque();
+                    [enc setComputePipelineState:p[0]->bf16Gemm->copy];
+                    [enc setBuffer:buffer offset:second ? 0 : size_t(n)*p[1]->width*sizeof(float) atIndex:0];
+                    [enc setBuffer:slots[stages[i].dst] offset:0 atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(size_t(n)*p[second ? 1 : 2]->width/4,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                    h.after(i != len-1);
+                    continue;
+                }
+            }
+            while (nextResidual < residualLen && residual[nextResidual] < i) ++nextResidual;
+            if (nextResidual < residualLen && residual[nextResidual] == i && sizes[i].rows >= 32) {
+                const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
+                const auto &add = stages[i+1];
+                const auto &spec = static_cast<const PointPlan *>(add.plan)->spec;
+                const auto n = sizes[i].rows;
+                auto x = slots[stages[i].src], out = slots[add.dst];
+                auto other = add.src == stages[i].dst ? slots[spec.b] : slots[add.src];
+                const size_t bytes = size_t(n)*plan->width*sizeof(float);
+                if (stages[i].kind == 1 && add.kind == 2 && plan->bf16Gemm && out != x && out.length >= bytes && other.length >= bytes) {
+                    if (n >= 32 && plan->groups == 8960 && plan->width == 1536) ++mlpKernelRuns[MlpBf16Gemm];
+                    noteGemm(*plan->bf16Gemm, false, n, plan->groups, plan->width);
+                    h.opaque();
+                    ++residualRuns;
+                    scratchReads += wide(i);
+                    encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups,
+                                   plan->width, other, wide(i));
+                    ++i;
+                    h.after(i != len-1);
+                    continue;
+                }
+            }
+            if (wide(i) && stages[i].kind == 1 && !(gateUp && i == gateUp->first)) return fallback(i);
+            if (gateUp && i == gateUp->first && sizes[i].rows >= 32) {
+                const Stage *s = stages+i;
+                auto gate = static_cast<const ResidualPlan *>(s[0].plan);
+                auto up = static_cast<const ResidualPlan *>(s[2].plan);
+                const bool xb = wide(i);
+                if (xb != narrow(i+3)) return fallback(i);
+                if (gate->bf16Gemm && up->bf16Gemm && gate->weights == up->weights) h.opaque();
+                if (gate->bf16Gemm && up->bf16Gemm && gate->weights == up->weights &&
+                    encodeBf16SwiGlu(enc, *gate->bf16Gemm, slots[s[0].src], gate->weights, gate->weightOffset, up->weightOffset,
+                                     slots[s[3].dst], slots[s[0].dst], sizes[i].rows, gate->groups, gate->width, xb)) {
+                    if (gate->groups == 1536 && gate->width == 8960) ++mlpKernelRuns[MlpBf16SwiGlu];
+                    scratchReads += xb;
+                    scratchWrites += xb;
+                    i += 3;
+                    h.after(i != len-1);
+                    continue;
+                }
+                if (xb) return fallback(i);
             }
             while (nextSwiGlu < p512SwiGluLen && p512SwiGlu[nextSwiGlu].first < i) ++nextSwiGlu;
             if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu].first) {
                 const auto &match = p512SwiGlu[nextSwiGlu++];
                 if (sizes[i].rows == 512 && sizes[i+2].rows == 512) {
-                    const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && stages[i+4].param == 0
+                    h.opaque();
+                    const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && (stages[i+4].kind == 1 || stages[i+4].param == 0)
                         ? stages+i+4 : nullptr;
                     unsigned consumed = strict ? encodeStrictSwiGlu(enc,*strict,stages+i,slots,down)
                                                : encodeP512SwiGlu(enc,ws,stages+i,slots) ? 4 : 0;
                     if (consumed) {
+                        ++mlpKernelRuns[strict ? MlpStrictSwiGlu : MlpP512Limbs];
+                        for (unsigned j : {0u, 2u})
+                            if (static_cast<const ResidualPlan *>(stages[i+j].plan)->bf16Wanted) ++fp32Projections;
                         i += consumed-1;
-                        if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        h.after(i != len-1);
                         continue;
                     }
                 }
@@ -2587,6 +3179,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 auto up = static_cast<const ResidualPlan *>(s[2].plan);
                 auto x = slots[s[0].src], g = slots[s[1].dst], u = slots[s[2].dst];
                 if (gate->gateUpPrefill && up->gateUpPrefill && g != x && g != u && u != x) {
+                    h.opaque();
                     encodeProjection(enc, gate, x, nil, g, 512);
                     encodeProjection(enc, up, x, nil, u, 512);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2594,16 +3187,53 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     [enc setBuffer:g offset:0 atIndex:0]; [enc setBuffer:u offset:0 atIndex:1];
                     [enc setBuffer:slots[s[3].dst] offset:0 atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(512*gate->width,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                    ++mlpKernelRuns[MlpGateUpPrefill];
                     i += 3;
-                    if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    h.after(i != len-1);
+                    continue;
+                }
+            }
+            // Only K and V, which append to their caches: Q's rotation may be written over the input it reads.
+            if (fuseQkv() && stages[i].kind == 1 && sizes[i].rows == 1 && postQkvAt(i+1, q) && (stages[i+1].param & 8) &&
+                q.n == 1 && q.src == slots[stages[i].dst] && q.dst != slots[stages[i].src] && q.append) {
+                const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
+                auto x = slots[stages[i].src];
+                auto pipeline = fusedQkvGemv(ws.queue.device);
+                if (pipeline && plan->gemvWide && plan->groups == 1536 && plan->width == q.width) {
+                    h.use({x, q.b, q.rot}, {q.dst});
+                    [enc setComputePipelineState:pipeline];
+                    [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:q.b offset:0 atIndex:1];
+                    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2]; [enc setBuffer:q.dst offset:0 atIndex:3];
+                    unsigned dims[] = {1, plan->groups, plan->width, 0};
+                    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+                    [enc setBuffer:q.rot offset:0 atIndex:5]; [enc setBytes:q.shape length:sizeof(q.shape) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(plan->width/16,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    ++fusedQkvRuns;
+                    i = q.end;
+                    h.after(i != len-1);
+                    continue;
+                }
+            }
+            if (stages[i].kind == 1 && stages[i].param && sizes[i].rows == 1 &&
+                static_cast<const ResidualPlan *>(stages[i].plan)->gemvResidual) {
+                const auto &add = stages[i+1];
+                auto x = slots[stages[i].src], out = slots[add.dst];
+                auto residual = stages[i].param == 1 ? slots[add.src] : slots[static_cast<const PointPlan *>(add.plan)->spec.b];
+                if (out != x) {
+                    h.use({x, residual}, {out});
+                    encodeProjection(enc, static_cast<const ResidualPlan *>(stages[i].plan), x, residual, out, 1, nil, 0, true);
+                    ++residualGemvRuns;
+                    ++i;
+                    h.after(i != len-1);
                     continue;
                 }
             }
             if (gateUp && i == gateUp->first && sizes[i].rows == 1) {
+                h.use({slots[stages[i].src]}, {(__bridge id<MTLBuffer>)scratch[gateUp->scratch], slots[stages[i+3].dst]});
                 encodeGateUp(enc, *gateUp, stages+i, slots,
                              (__bridge id<MTLBuffer>)scratch[gateUp->scratch]);
                 i += 3;
-                if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                h.after(i != len-1);
                 continue;
             }
             const auto &stage = stages[i];
@@ -2612,6 +3242,18 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             if (rows == 0) continue;
             auto src = slots[stage.src];
             auto dst = slots[stage.dst];
+            const bool gainPair = stage.kind == 3 && stage.param && sizes[i+1].rows == rows;
+            const bool fusedGain = gainPair && rmsGain && rows == 512 && sizes[i+1].width == 1536;
+            id<MTLBuffer> gain = gainPair ? slots[static_cast<const PointPlan *>(stages[i+1].plan)->spec.b] : nil;
+            id<MTLBuffer> gainOut = gainPair ? slots[stages[i+1].dst] : nil;
+            if (stage.kind == 0 || stage.kind == 1 || stage.kind == 6 || stage.kind == 8) h.use({src}, {dst});
+            else if (stage.kind == 7) h.use({src, slots[stage.param]}, {dst});
+            else if (stage.kind == 2) {
+                const auto &spec = static_cast<const PointPlan *>(stage.plan)->spec;
+                h.use({src, spec.b == UINT32_MAX ? src : slots[spec.b], spec.c == UINT32_MAX ? src : slots[spec.c]}, {dst});
+            } else if (gainPair) h.use({src, gain}, {gainOut, dst});
+            else if (stage.kind == 3) h.use({src}, {dst});
+            else h.opaque();
             if (stage.kind == 0) {
                 encodeCopy(enc, static_cast<const CopyPlan *>(stage.plan), src, dst, rows*stage.param);
             } else if (stage.kind == 1) {
@@ -2620,9 +3262,14 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodePoint(enc, static_cast<const PointPlan *>(stage.plan), src, dst, size, slots);
             } else if (stage.kind == 3) {
                 const auto *scan = static_cast<const ScanPlan *>(stage.plan);
-                if (rmsGain && stage.param && rows == 512 && sizes[i+1].rows == 512 && sizes[i+1].width == 1536 &&
-                    encodeRmsGain(enc,(__bridge id<MTLComputePipelineState>)rmsGain,scan,src,
-                                  slots[static_cast<const PointPlan *>(stages[i+1].plan)->spec.b],slots[stages[i+1].dst])) {
+                const bool out16 = gainPair && narrow(i+1);
+                if (gainPair && bf16 && encodeBf16Rms(enc, *bf16, scan, rows, src, gain, gainOut, out16)) {
+                    scratchWrites += out16;
+                    ++i;
+                } else if (out16) {
+                    return fallback(i);
+                } else if (fusedGain &&
+                    encodeRmsGain(enc,(__bridge id<MTLComputePipelineState>)rmsGain,scan,src,gain,gainOut)) {
                     ++i;
                 } else {
                     encodeScan(enc,scan,src,dst,size);
@@ -2668,11 +3315,6 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     offset += width;
                 }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8) {
-                if (stage.kind == 8 && (rows > src.length/sizeof(float) ||
-                                        size_t(size.width)+rows > dst.length/sizeof(float))) {
-                    [enc endEncoding];
-                    return false; // The command buffer has not been committed.
-                }
                 auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
@@ -2694,9 +3336,15 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setBytes:&s length:sizeof(s) atIndex:5];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
             }
-            if (i != len-1) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            h.after(i != len-1);
         }
-        [enc endEncoding]; [cb commit];
+        [enc endEncoding];
+        if (batch && !idle) {
+            ws.open = cb;
+        } else {
+            [cb commit];
+            ws.open = nil;
+        }
         if (submitted) { *submitted = (__bridge_retained void *)cb; return true; }
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
@@ -2769,6 +3417,8 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
+        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+        if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);
@@ -2784,6 +3434,8 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
+        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid()) return false;
+        if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
         count(2);

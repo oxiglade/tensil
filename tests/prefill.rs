@@ -37,32 +37,34 @@ fn d513_reads_fresh_key_and_value() -> Result<(), tensil::Error> {
     let (mut kc, mut vc, mut yb) = (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
     qb.fill([1, 1536], |i| if i % 128 == 0 { 8. } else { 0. })?;
 
-    for (fresh_k, fresh_v) in [([0., 0.], [2., -3.]), ([8., 6.], [-4., 5.])] {
-        kc.fill([512, 256], |_| 0.)?;
-        vc.fill([512, 256], |_| 0.)?;
-        kb.fill(
-            [1, 256],
-            |i| if i % 128 == 0 { fresh_k[i / 128] } else { 0. },
-        )?;
-        vb.fill([1, 256], |i| fresh_v[i / 128])?;
-        plan.run(
-            &mut ws,
-            [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
-            [ko.bind(&mut kc), vo.bind(&mut vc), y.bind(&mut yb)],
-        )?;
-        let out = yb.read()?;
-        assert_eq!(out.len(), 1536);
-        for (i, &actual) in out.iter().enumerate() {
-            let group = i / 768;
-            let weight = f32::exp(fresh_k[group]);
-            let expected = fresh_v[group] * weight / (512. + weight);
-            assert!(
-                (actual - expected).abs() < 1e-5,
-                "channel {i}: {actual} vs {expected}"
-            );
+    for cached in [255, 512] {
+        for (fresh_k, fresh_v) in [([0., 0.], [2., -3.]), ([8., 6.], [-4., 5.])] {
+            kc.fill([cached, 256], |_| 0.)?;
+            vc.fill([cached, 256], |_| 0.)?;
+            kb.fill(
+                [1, 256],
+                |i| if i % 128 == 0 { fresh_k[i / 128] } else { 0. },
+            )?;
+            vb.fill([1, 256], |i| fresh_v[i / 128])?;
+            plan.run(
+                &mut ws,
+                [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+                [ko.bind(&mut kc), vo.bind(&mut vc), y.bind(&mut yb)],
+            )?;
+            let out = yb.read()?;
+            assert_eq!(out.len(), 1536);
+            for (i, &actual) in out.iter().enumerate() {
+                let group = i / 768;
+                let weight = f32::exp(fresh_k[group]);
+                let expected = fresh_v[group] * weight / (cached as f32 + weight);
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{cached} cached, channel {i}: {actual} vs {expected}"
+                );
+            }
+            assert_eq!(&kc.read()?[cached * 256..], kb.read()?);
+            assert_eq!(&vc.read()?[cached * 256..], vb.read()?);
         }
-        assert_eq!(&kc.read()?[512 * 256..], kb.read()?);
-        assert_eq!(&vc.read()?[512 * 256..], vb.read()?);
     }
 
     let po = po.unwrap();

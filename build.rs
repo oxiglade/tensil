@@ -2,6 +2,8 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/metal/backend.mm");
+    println!("cargo:rerun-if-changed=src/metal/bf16_attention.inc");
+    println!("cargo:rerun-if-changed=src/metal/bf16_gemm.inc");
     println!("cargo:rerun-if-changed=src/metal/decode.inc");
     println!("cargo:rerun-if-changed=src/metal/gemv.inc");
     println!("cargo:rerun-if-changed=src/metal/mlp_geometry.inc");

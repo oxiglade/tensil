@@ -116,9 +116,34 @@ impl std::error::Error for Error {}
 /// Selects the working element type when building a model's graph. Buffers,
 /// including caches, take their type from the graph's input and output handles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkingPrecision {
     #[default]
     F32,
+    /// Metal only. Activations, caches and accumulators stay FP32, but prefill rounds some
+    /// operands to BF16, as stock BF16 MLX does, so results fall outside FP32 tolerances
+    /// (the Qwen2.5-1.5B harness's 0.002 logit gate; observed max-abs 0.045 to 0.106).
+    ///
+    /// Only calls with 32 rows or more round. Rounding applies to the inputs of dense
+    /// BF16-weight projections whose input count is a multiple of 16 and output count a
+    /// multiple of 64, and to Q, K and V inside fused causal prefill attention. Calls with
+    /// fewer rows, such as decode, round nothing, so one prepared plan has FP32 inputs at
+    /// 31 rows and BF16-rounded inputs at 32. One-row calls run the same FP32 attention
+    /// as an `F32` plan. Past 513 keys, that is `decode_vector` under
+    /// `TENSIL_DECODE_SPLIT=vector`; the split-key decode kernel under `on` or a key count
+    /// from 16 to 128, up to 2048 keys with 12 query heads (192 threadgroups of at most
+    /// 128 keys); and otherwise, including `off` or unset, unfused FP32 stages, as for 2
+    /// to 31 rows. At any row count, RMSNorm with gain and the
+    /// Q/K/V bias, RoPE and cache append run as fused FP32 kernels, so results are not
+    /// bit-identical to an `F32` workspace. Preparing a graph fails with
+    /// `Error::Unsupported` when these kernels are unavailable or fail their load checks.
+    ///
+    /// A graph whose scratch exceeds its limit is rescheduled without fused stages: it
+    /// keeps the BF16 GEMMs but runs attention, the Q/K/V bias, RoPE and cache append,
+    /// and RMSNorm as separate FP32 stages. Precision is fixed when a graph is prepared,
+    /// so `reserve_workspace` into a workspace of the other precision still runs the
+    /// plan's own precision.
+    Bf16Inputs,
 }
 
 impl std::str::FromStr for WorkingPrecision {
@@ -127,6 +152,7 @@ impl std::str::FromStr for WorkingPrecision {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "fp32" => Ok(Self::F32),
+            "bf16-inputs" => Ok(Self::Bf16Inputs),
             "bf16" => Err(Error::Unsupported(
                 "BF16 working precision is not implemented",
             )),
@@ -139,6 +165,7 @@ impl fmt::Display for WorkingPrecision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::F32 => f.write_str("fp32"),
+            Self::Bf16Inputs => f.write_str("bf16-inputs"),
         }
     }
 }
@@ -476,7 +503,7 @@ impl Device {
         let kernel = match self {
             Self::Scalar => Kernel::Scalar(layer),
             #[cfg(tensil_metal)]
-            Self::Metal => Kernel::Metal(metal::Plan::new(&layer, &x.rows, r.is_some())?),
+            Self::Metal => Kernel::Metal(metal::Plan::new(&layer, &x.rows, r.is_some(), false)?),
             #[cfg(tensil_cuda)]
             Self::Cuda => {
                 Kernel::Cuda(cuda::Plan::new(&layer, x.rows.contains(&1) && r.is_none())?)

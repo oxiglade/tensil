@@ -6,7 +6,7 @@ use tensil::{dot, Device, Error, Linear, NvFp4, PackedInt, RowInput, TensorView}
 mod expert_check;
 
 #[test]
-fn working_precision_names() {
+fn working_precision_names() -> Result<(), Error> {
     use tensil::WorkingPrecision;
     let precision = WorkingPrecision::default();
     assert_eq!(precision.to_string(), "fp32");
@@ -15,10 +15,94 @@ fn working_precision_names() {
         "bf16".parse::<WorkingPrecision>(),
         Err(Error::Unsupported(_))
     ));
+    let inputs = "bf16-inputs".parse::<WorkingPrecision>()?;
+    assert_eq!(inputs.to_string(), "bf16-inputs");
+    assert!(matches!(
+        Device::Scalar.workspace_with(inputs),
+        Err(Error::Unsupported(_))
+    ));
     assert!(matches!(
         "bf61".parse::<WorkingPrecision>(),
         Err(Error::Invalid(_))
     ));
+    Ok(())
+}
+
+// The BF16 route receipt counts dispatches process-wide, so tests that read it run one at a time.
+#[cfg(tensil_metal)]
+static ROUTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(tensil_metal)]
+#[test]
+fn bf16_working_precision_rounds_prefill_projection_inputs() -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor, WorkingPrecision};
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+
+    const H: usize = 1536;
+    const M: usize = 8960;
+    let device = Device::Metal;
+    let mut ws = device.workspace_with(WorkingPrecision::Bf16Inputs)?;
+    let slot = Input::new((Dim::dynamic(1..=64)?, H))?;
+    let x = Tensor::input(&slot);
+    let one_hot = |lane| {
+        let mut data = vec![0; M * H];
+        data.as_chunks_mut::<H>()
+            .0
+            .iter_mut()
+            .for_each(|row| row[lane] = 0x3f80);
+        Linear::dense_bf16([M, H], data)
+    };
+    let gate = x.project(&one_hot(0)?)?;
+    let product = (&gate.silu() * &x.project(&one_hot(1)?)?)?;
+    let mut outputs = Outputs::new();
+    let g = outputs.request(&gate);
+    let projected = outputs.prepare(&mut ws)?;
+    let mut outputs = Outputs::new();
+    let p = outputs.request(&product);
+    let fused = outputs.prepare(&mut ws)?;
+    let (mut input, mut gb, mut pb) = (
+        slot.reserve(device)?,
+        g.reserve(device)?,
+        p.reserve(device)?,
+    );
+    // Row r carries 1 + r/256 in lane 0, halfway between BF16 neighbours when r is odd.
+    let lane0 = |r: usize| 1. + r as f64 / 256.;
+    let rounded = |r: usize| {
+        let q = r / 2;
+        1. + (q + (r % 2) * (q % 2)) as f64 / 128.
+    };
+    for rows in [32, 31, 33, 1] {
+        let first = if rows == 1 { 3 } else { 0 };
+        device.bf16_route(true);
+        input.fill([rows, H], |i| match i % H {
+            0 => lane0(first + i / H) as f32,
+            1 => 2.,
+            _ => 0.,
+        })?;
+        projected.run(&mut ws, [slot.bind(&input)], [g.bind(&mut gb)])?;
+        fused.run(&mut ws, [slot.bind(&input)], [p.bind(&mut pb)])?;
+        let (gates, products) = (gb.read()?, pb.read()?);
+        for i in 0..rows * M {
+            let r = first + i / M;
+            // Calls under 32 rows, including decode, keep FP32 inputs.
+            let want = if rows < 32 { lane0(r) } else { rounded(r) };
+            assert_eq!(gates[i] as f64, want, "gate {i}");
+            let swiglu = 2. * want / (1. + (-want).exp());
+            assert!(
+                (products[i] as f64 - swiglu).abs() <= 1e-6 * swiglu,
+                "product {i}"
+            );
+        }
+        let route = device.bf16_route(false).unwrap();
+        let bf16_gemms = if rows < 32 { 0 } else { 2 };
+        assert!(route.contains("\"fp32_projections\":0,"), "{route}");
+        assert_eq!(
+            route.matches("\"dispatches\":1,").count(),
+            bf16_gemms,
+            "{route}"
+        );
+    }
+    Ok(())
 }
 
 const DEVICES: &[Device] = &[
@@ -614,6 +698,352 @@ fn causal_attention_past_threadgroup_limit() -> Result<(), Error> {
     assert_eq!(ALLOCS.get(), before);
     verify(0, y, &mut logits, &mut worst);
     println!("window={WINDOW} tokens={TOTAL} oracle_max_abs={worst:e}");
+    Ok(())
+}
+
+// Covers flash_bf16, the any-row post-QKV kernel (bias, RoPE and cache append) and
+// rms_gain_bf16. Run once per GEMM arm, with TENSIL_BF16_GEMM set to mpp and to simdgroup.
+#[test]
+#[cfg(tensil_metal)]
+fn bf16_inputs_prefill_matches_cpu() -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor, WorkingPrecision};
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Chunks of 32 and 45 rows reach 32 and 77 keys; 45 and 77 are not multiples of the
+    // 32 x 16 tile. The 31-row chunk then runs without BF16 rounding.
+    check_bf16_attention(2, 6, 128, &[&[32, 45, 31], &[53]])?;
+
+    const H: usize = 1536;
+    let device = Device::Metal;
+    let mut ws = device.workspace_with(WorkingPrecision::Bf16Inputs)?;
+    let eps = 1e-6;
+    let wide = Input::new((Dim::dynamic(1..=64)?, H))?;
+    let gain = dyadic(H, 9, 31, 1. / 16.);
+    let mut outputs = Outputs::new();
+    let normed = outputs.request(
+        &(&Tensor::input(&wide).rms_norm(1, eps)? * &Tensor::constant_owned([H], gain.clone())?)?,
+    );
+    let rms = outputs.prepare(&mut ws)?;
+    let mut input = wide.reserve(device)?;
+    let mut normed_buf = normed.reserve(device)?;
+    let values: Vec<f32> = (0..45 * H)
+        .map(|i| ((i * 13 % 29) as f32 - 14.) * (1 + i / H) as f32 / 8.)
+        .collect();
+    device.bf16_route(true);
+    for rows in [45, 1] {
+        input.fill([rows, H], |i| values[i])?;
+        rms.run(&mut ws, [wide.bind(&input)], [normed.bind(&mut normed_buf)])?;
+        for (r, row) in normed_buf.read()?.chunks(H).enumerate() {
+            let x = &values[r * H..][..H];
+            let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / H as f64;
+            let inv = 1. / (mean + f64::from(eps)).sqrt();
+            for ((&got, &v), &g) in row.iter().zip(x).zip(&gain) {
+                let want = f64::from(v) * inv * f64::from(g);
+                assert!((f64::from(got) - want).abs() <= 4e-6 * want.abs() + 1e-7);
+            }
+        }
+    }
+    let route = device.bf16_route(false).unwrap();
+    assert!(route.contains("\"rms_gain_bf16_dispatches\":2,"), "{route}");
+    Ok(())
+}
+
+// Slot reuse around BF16 scratch. Without a scale, the norm reads the input directly, so the add after
+// the projection finds the projection's BF16 input slot free unless that input lives until the add.
+// With a scale, the gain output would reuse the scale's slot, and a BF16 row written in place
+// overlaps other rows' FP32 input; that race shows on some runs only, so the graph runs eight times.
+#[test]
+#[cfg(tensil_metal)]
+fn bf16_scratch_keeps_live_slots() -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor, WorkingPrecision};
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+
+    const H: usize = 1536;
+    let device = Device::Metal;
+    let mut ws = device.workspace_with(WorkingPrecision::Bf16Inputs)?;
+    let eps = 1e-6;
+    let wide = Input::new((Dim::dynamic(1..=64)?, H))?;
+    let h = Tensor::input(&wide);
+    let gain = dyadic(H, 5, 17, 1. / 8.);
+    let weights: Vec<f32> = (0..H * H)
+        .map(|i| ((i * 7 + i / H * 3) % 5) as f32 / 8. - 0.25)
+        .collect();
+    let layer = Linear::dense_bf16(
+        [H, H],
+        weights.iter().map(|w| (w.to_bits() >> 16) as u16).collect(),
+    )?;
+    let rows = 32;
+    let values = dyadic(rows * H, 3, 23, 1. / 4.);
+    let mut input = wide.reserve(device)?;
+    input.fill([rows, H], |i| values[i])?;
+    for scale in [1., 0.5] {
+        let x = if scale == 1. {
+            h.clone()
+        } else {
+            (&h * &Tensor::constant_owned([H], vec![scale as f32; H])?)?
+        };
+        let normed = (&x.rms_norm(1, eps)? * &Tensor::constant_owned([H], gain.clone())?)?;
+        let sum = (&h + &normed.project(&layer)?)?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&(&sum * &Tensor::constant_owned([H], vec![2.; H])?)?);
+        let plan = outputs.prepare(&mut ws)?;
+        let mut out_buf = out.reserve(device)?;
+        for _ in 0..if scale == 1. { 1 } else { 8 } {
+            device.bf16_route(true);
+            plan.run(&mut ws, [wide.bind(&input)], [out.bind(&mut out_buf)])?;
+            let route = device.bf16_route(false).unwrap();
+            assert!(
+                route.contains("\"residual_projection_dispatches\":1,"),
+                "{route}"
+            );
+            assert!(route.contains("\"bf16_scratch_reads\":1,"), "{route}");
+            for (r, row) in out_buf.read()?.chunks(H).enumerate() {
+                let x: Vec<f64> = values[r * H..][..H]
+                    .iter()
+                    .map(|&v| f64::from(v) * scale)
+                    .collect();
+                let inv =
+                    1. / (x.iter().map(|v| v * v).sum::<f64>() / H as f64 + f64::from(eps)).sqrt();
+                let n: Vec<f64> = x
+                    .iter()
+                    .zip(&gain)
+                    .map(|(v, &g)| v * inv * f64::from(g))
+                    .collect();
+                let bound = n.iter().map(|a| a.abs()).sum::<f64>() / 4. / 64. + 1e-5;
+                for (o, &got) in row.iter().enumerate() {
+                    let dot: f64 = n
+                        .iter()
+                        .zip(&weights[o * H..][..H])
+                        .map(|(a, &w)| a * f64::from(w))
+                        .sum();
+                    let want = 2. * (f64::from(values[r * H + o]) + dot);
+                    assert!(
+                        (f64::from(got) - want).abs() <= bound,
+                        "scale {scale} row {r} col {o}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Chunks under 32 rows keep FP32 attention. Past 513 keys, which only BF16 inputs allow,
+// it runs as unfused stages.
+#[test]
+#[cfg(tensil_metal)]
+fn bf16_inputs_short_chunks_past_513_keys() -> Result<(), Error> {
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chunks = vec![64; 8];
+    for _ in 0..10 {
+        chunks.extend([8, 16, 24]);
+    }
+    check_bf16_attention(2, 1, 1024, &[&chunks])
+}
+
+#[cfg(tensil_metal)]
+fn dyadic(n: usize, salt: usize, modulus: usize, unit: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i * 37 + salt) % modulus) as f32 * unit - (modulus / 2) as f32 * unit)
+        .collect()
+}
+
+// Projects, rotates and appends Q/K/V, then runs causal attention in a BF16-input workspace
+// and compares each chunk with an FP64 reference that rounds Q, K and V to BF16 for chunks
+// of 32 rows or more.
+#[cfg(tensil_metal)]
+fn check_bf16_attention(
+    heads: usize,
+    groups: usize,
+    max_keys: usize,
+    chunk_sets: &[&[usize]],
+) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor, WorkingPrecision};
+
+    const IN: usize = 64;
+    const D: usize = 128;
+    let (q_width, kv_width) = (heads * groups * D, heads * D);
+    let total = chunk_sets
+        .iter()
+        .map(|c| c.iter().sum::<usize>())
+        .max()
+        .unwrap();
+    let device = Device::Metal;
+    let mut ws = device.workspace_with(WorkingPrecision::Bf16Inputs)?;
+    let tokens = Dim::dynamic(1..=64)?;
+    let keys = Dim::dynamic(1..=max_keys)?;
+    let slot = Input::new((tokens, IN))?;
+    let rot_slot = Input::new((tokens, 1, D / 2, 2, 2))?;
+    let x = Tensor::input(&slot);
+    let rotation = Tensor::input(&rot_slot);
+    // Inputs are multiples of 1/8 in [-1, 1], weights and biases multiples of 1/16 and
+    // 1/128, and RoPE entries multiples of 1/4, so every value before attention is exact
+    // in FP32 and only the attention's BF16 rounding remains.
+    let (wq, wk, wv) = (
+        dyadic(q_width * IN, 1, 15, 1. / 16.),
+        dyadic(kv_width * IN, 5, 15, 1. / 16.),
+        dyadic(kv_width * IN, 11, 15, 1. / 16.),
+    );
+    let (bq, bk, bv) = (
+        dyadic(q_width, 2, 255, 1. / 128.),
+        dyadic(kv_width, 3, 255, 1. / 128.),
+        dyadic(kv_width, 4, 255, 1. / 128.),
+    );
+    let xs: Vec<f32> = (0..total * IN)
+        .map(|i| ((i * 11 % 17) as f32 - 8.) / 8.)
+        .collect();
+    let rope: Vec<[f32; 2]> = (0..total * D / 2)
+        .map(|i| {
+            [
+                ((i * 7 % 9) as f32 - 4.) / 4.,
+                ((i * 5 % 7) as f32 - 3.) / 4.,
+            ]
+        })
+        .collect();
+    let rotate = |p: &Tensor<2>, heads: usize| -> Result<Tensor<2>, Error> {
+        let [t, width] = p.dims();
+        let pairs = p
+            .reshape((t, heads, 2, D / 2, 1))?
+            .permute([0, 1, 3, 2, 4])?;
+        rotation
+            .matmul(&pairs)?
+            .permute([0, 1, 3, 2, 4])?
+            .reshape((t, width))
+    };
+    let project = |w: &[f32], b: &[f32]| -> Result<Tensor<2>, Error> {
+        let rows = b.len();
+        let bits = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let p = x.project(&Linear::dense_bf16([rows, IN], bits)?)?;
+        &p + &Tensor::constant_owned([rows], b.to_vec())?
+    };
+    let mut outputs = Outputs::new();
+    let q = rotate(&project(&wq, &bq)?, heads * groups)?
+        .reshape((tokens, heads, groups, D))?
+        .permute([1, 2, 0, 3])?;
+    let (k, key) = rotate(&project(&wk, &bk)?, heads)?.append_rows(keys, &mut outputs)?;
+    let (v, value) = project(&wv, &bv)?.append_rows(keys, &mut outputs)?;
+    let k = k.reshape((keys, heads, 1, D))?.permute([1, 2, 3, 0])?;
+    let v = v.reshape((keys, heads, 1, D))?.permute([1, 2, 0, 3])?;
+    let scale = (D as f32).sqrt().recip();
+    let probabilities = (&q.matmul(&k)? * scale).mask_causal()?.softmax(3)?;
+    let attention = probabilities
+        .matmul(&v)?
+        .permute([2, 0, 1, 3])?
+        .reshape((tokens, q_width))?;
+    let out = outputs.request(&attention);
+    let plan = outputs.prepare(&mut ws)?;
+
+    let bf16 = |v: f64| {
+        let u = (v as f32).to_bits();
+        f64::from(f32::from_bits((u + 0x7fff + ((u >> 16) & 1)) & 0xffff_0000))
+    };
+    let reference = |w: &[f32], b: &[f32], rotated: bool| -> Vec<f64> {
+        let rows = b.len();
+        let p: Vec<f64> = (0..total * rows)
+            .map(|i| {
+                let (t, o) = (i / rows, i % rows);
+                let dot = (0..IN).map(|j| f64::from(xs[t * IN + j]) * f64::from(w[o * IN + j]));
+                dot.sum::<f64>() + f64::from(b[o])
+            })
+            .collect();
+        if !rotated {
+            return p;
+        }
+        (0..p.len())
+            .map(|i| {
+                let (t, j) = (i / rows, i % rows);
+                let (base, pair) = (i - j % D, j % (D / 2));
+                let [c, s] = rope[t * D / 2 + pair].map(f64::from);
+                let (a, b) = (p[base + pair], p[base + pair + D / 2]);
+                if j % D < D / 2 {
+                    c * a - s * b
+                } else {
+                    s * a + c * b
+                }
+            })
+            .collect()
+    };
+    let (pq, pk, pv) = (
+        reference(&wq, &bq, true),
+        reference(&wk, &bk, true),
+        reference(&wv, &bv, false),
+    );
+    let mut x_buf = slot.reserve(device)?;
+    let mut rot_buf = rot_slot.reserve(device)?;
+    let mut y = out.reserve(device)?;
+    for chunks in chunk_sets {
+        let (mut kc, mut vc) = (key.reserve(device)?, value.reserve(device)?);
+        device.bf16_route(true);
+        let mut start = 0;
+        for &n in *chunks {
+            x_buf.fill([n, IN], |i| xs[start * IN + i])?;
+            rot_buf.fill([n, 1, D / 2, 2, 2], |i| {
+                let [c, s] = rope[start * D / 2 + i / 4];
+                [c, -s, s, c][i % 4]
+            })?;
+            plan.run(
+                &mut ws,
+                (slot.bind(&x_buf), rot_slot.bind(&rot_buf)),
+                [key.bind(&mut kc), value.bind(&mut vc), out.bind(&mut y)],
+            )?;
+            let got = y.read()?;
+            assert_eq!(got.len(), n * q_width);
+            let round = |v: f64| if n >= 32 { bf16(v) } else { v };
+            let mut worst = 0_f64;
+            let mut weights = Vec::with_capacity(start + n);
+            for (row, g) in got.chunks(D).enumerate() {
+                let (t, h) = (start + row / (q_width / D), row % (q_width / D));
+                let kh = h / groups;
+                weights.clear();
+                weights.extend((0..=t).map(|s| {
+                    (0..D)
+                        .map(|e| {
+                            round(pq[t * q_width + h * D + e])
+                                * round(pk[s * kv_width + kh * D + e])
+                        })
+                        .sum::<f64>()
+                        * f64::from(scale)
+                }));
+                let top = weights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                weights.iter_mut().for_each(|w| *w = (*w - top).exp());
+                let den = weights.iter().sum::<f64>();
+                for (d, &g) in g.iter().enumerate() {
+                    let num = (0..=t)
+                        .map(|s| weights[s] * round(pv[s * kv_width + kh * D + d]))
+                        .sum::<f64>();
+                    let error = (f64::from(g) - num / den).abs();
+                    assert!(
+                        error <= 2e-5 * (1. + (num / den).abs()),
+                        "token={t} head={h} dim={d} error={error}"
+                    );
+                    worst = worst.max(error);
+                }
+            }
+            println!("rows={n} keys={} max_abs={worst:e}", start + n);
+            start += n;
+        }
+        let (kr, vr) = (kc.read()?, vc.read()?);
+        assert!(kr.iter().zip(&pk).all(|(&a, &b)| f64::from(a) == b));
+        assert!(vr.iter().zip(&pv).all(|(&a, &b)| f64::from(a) == b));
+        assert_eq!((kr.len(), vr.len()), (start * kv_width, start * kv_width));
+        let route = device.bf16_route(false).unwrap();
+        println!("{route}");
+        let flash = chunks.iter().filter(|&&n| n >= 32).count();
+        for expected in [
+            format!("\"flash_bf16_dispatches\":{flash},"),
+            "\"flash_bf16_declined\":0,".into(),
+            "\"fp32_projections\":0,".into(),
+            format!("\"post_qkv_dispatches\":{},", 3 * chunks.len()),
+        ] {
+            assert!(route.contains(&expected), "{expected} in {route}");
+        }
+        let dispatches = route
+            .split("\"dispatches\":")
+            .skip(1)
+            .map(|s| s[..s.find(',').unwrap()].parse::<usize>().unwrap())
+            .sum::<usize>();
+        assert_eq!(dispatches, 3 * flash, "{route}");
+    }
     Ok(())
 }
 
