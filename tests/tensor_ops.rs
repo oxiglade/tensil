@@ -1181,6 +1181,8 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d(device)?;
     shaped_pad(device)?;
     shaped_conv2d_sides(device)?;
+    shaped_conv1d(device)?;
+    shaped_window_mask(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_scatter(device)?;
@@ -1822,6 +1824,49 @@ fn shaped_pad(device: tensil::Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_conv1d(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv1d, Dim, Input, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=2)?, 2, 5))?;
+    let weights = Input::new([4, 1, 3])?;
+    let mut outs = Outputs::new();
+    let y = outs.request(&Tensor::input(&slot).conv1d(
+        &Tensor::input(&weights),
+        Conv1d {
+            stride: 3,
+            padding: [1, 2],
+            dilation: 2,
+            groups: 2,
+        },
+    )?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut filter) = (slot.reserve(device)?, weights.reserve(device)?);
+    let mut dst = y.reserve(device)?;
+    let sample = |b: usize, c: usize, i: usize| match i {
+        0..5 => ((b * 2 + c) * 5 + i) as i32 % 7 - 3,
+        _ => 0,
+    };
+    let tap = |o: usize, k: usize| (o * 3 + k) as i32 % 5 - 2;
+    filter.fill([4, 1, 3], |i| tap(i / 3, i % 3) as f32)?;
+    for n in [2, 1] {
+        src.fill([n, 2, 5], |i| sample(i / 10, i / 5 % 2, i % 5) as f32)?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src), weights.bind(&filter)],
+            [y.bind(&mut dst)],
+        )?;
+        assert_eq!(dst.shape(), Some([n, 4, 2]));
+        for (i, &v) in dst.read()?.iter().enumerate() {
+            let (b, o) = (i / 8, i / 2 % 4);
+            let want: i32 = (0..3)
+                .map(|k| sample(b, o / 2, (i % 2 * 3 + k * 2).wrapping_sub(1)) * tap(o, k))
+                .sum();
+            assert_eq!(v, want as f32);
+        }
+    }
     Ok(())
 }
 
@@ -2774,6 +2819,52 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
                     .sum();
                 assert!((f64::from(result.read()?[row * 2 + d]) - want).abs() < 1e-6);
                 assert_eq!(product.read()?[row * 2 + d], values[row][d] * [-2., 3.][d]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shaped_window_mask(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let slot = Input::new((2, Dim::dynamic(1..=3)?, Dim::dynamic(1..=4)?))?;
+    let x = Tensor::input(&slot);
+    assert!(x.mask_window(0).is_err());
+    let mut outs = Outputs::new();
+    let masks = [
+        (outs.request(&x.mask_window(1)?), 1),
+        (outs.request(&x.mask_window(2)?), 2),
+        (outs.request(&x.mask_window(4)?), 4),
+    ];
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let mut src = slot.reserve(device)?;
+    let mut dst = [
+        masks[0].0.reserve(device)?,
+        masks[1].0.reserve(device)?,
+        masks[2].0.reserve(device)?,
+    ];
+    for (q, k) in [(3, 4), (3, 3), (2, 2), (1, 4)] {
+        src.fill([2, q, k], |i| i as f32 + 1.)?;
+        let [a, b, c] = &mut dst;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src)],
+            [masks[0].0.bind(a), masks[1].0.bind(b), masks[2].0.bind(c)],
+        )?;
+        for (out, (_, width)) in dst.iter_mut().zip(&masks) {
+            assert_eq!(out.shape(), Some([2, q, k]));
+            for (i, &v) in out.read()?.iter().enumerate() {
+                let (row, key) = (i / k % q, i % k);
+                let seen = (k - q + row)
+                    .checked_sub(key)
+                    .is_some_and(|back| back < *width);
+                let want = if seen {
+                    i as f32 + 1.
+                } else {
+                    f32::NEG_INFINITY
+                };
+                assert_eq!(v, want, "width {width}, {q} queries, {k} keys, element {i}");
             }
         }
     }

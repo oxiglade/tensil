@@ -22,6 +22,27 @@ impl Default for Conv2d {
     }
 }
 
+/// Parameters for [`Tensor::conv1d`](crate::Tensor::conv1d).
+#[derive(Clone, Copy, Debug)]
+pub struct Conv1d {
+    pub stride: usize,
+    /// Zero padding as `[before, after]`.
+    pub padding: [usize; 2],
+    pub dilation: usize,
+    pub groups: usize,
+}
+
+impl Default for Conv1d {
+    fn default() -> Self {
+        Self {
+            stride: 1,
+            padding: [0; 2],
+            dilation: 1,
+            groups: 1,
+        }
+    }
+}
+
 impl Conv2d {
     pub(crate) fn spatial_output(
         self,

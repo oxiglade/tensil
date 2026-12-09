@@ -25,7 +25,7 @@ mod storage;
 mod tensor;
 mod unary;
 pub use attention::{scaled_dot_product_attention_into, CausalAttention};
-pub use conv::{conv2d_into, Conv2d};
+pub use conv::{conv2d_into, Conv1d, Conv2d};
 pub use fp4::{MxFp4, NvFp4};
 pub use indexed::IndexedLinear;
 pub use packed_int::PackedInt;

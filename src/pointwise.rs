@@ -103,6 +103,7 @@ pub(crate) enum Op {
     Unary(Unary),
     Scale(f32),
     MaskCausal,
+    MaskWindow(u32),
     NanToNum([f32; 3]),
     LeakyRelu(f32),
     Xielu([f32; 4]),
@@ -224,6 +225,7 @@ impl Point {
             Op::Xielu(_) => 42,
             Op::Scale(_) => 43,
             Op::MaskCausal => 44,
+            Op::MaskWindow(_) => 45,
             Op::Binary(Binary::Add) => 64,
             Op::Binary(Binary::Sub) => 65,
             Op::Binary(Binary::Mul) => 66,
@@ -267,6 +269,7 @@ impl Point {
             }
             Op::Xielu(params) => params,
             Op::LeakyRelu(slope) | Op::Scale(slope) => [slope, 0., 0., 0.],
+            Op::MaskWindow(window) => [window as f32, 0., 0., 0.],
             Op::Unary(Unary::NanToNum) => [0., f32::MAX, f32::MIN, 0.],
             _ => [0.; 4],
         };
@@ -311,6 +314,14 @@ impl Point {
             Op::Scale(scale) => map(input, out, |_, x: f32| x * scale),
             Op::MaskCausal => map(input, out, |i, x: f32| {
                 if i % self.width <= self.width - queries + (i / self.width) % queries {
+                    x
+                } else {
+                    f32::NEG_INFINITY
+                }
+            }),
+            Op::MaskWindow(window) => map(input, out, |i, x: f32| {
+                let last = self.width - queries + (i / self.width) % queries;
+                if i % self.width <= last && last - i % self.width < window as usize {
                     x
                 } else {
                     f32::NEG_INFINITY

@@ -65,7 +65,7 @@ impl PointPlan {
             return Ok(());
         }
         let (in_bytes, out_bytes, uses_b, uses_c) = match op {
-            0..=44 => (4, 4, false, false),
+            0..=45 => (4, 4, false, false),
             64..=76 => (4, 4, true, op == 75),
             80..=91 => (4, 1, op <= 86, false),
             96..=99 => (1, 1, op != 99, false),

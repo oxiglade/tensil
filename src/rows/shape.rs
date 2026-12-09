@@ -729,6 +729,23 @@ impl<const R: usize> Tensor<R> {
     /// On the trailing [Q, K] axes, replace score (i, j) with −∞ when j > K − Q + i.
     /// Requires K ≥ Q. Masking a score does not exclude its value from a later matmul.
     pub fn mask_causal(&self) -> Result<Self> {
+        self.mask(Op::MaskCausal)
+    }
+
+    /// On the trailing [Q, K] axes, keep score (i, j) when 0 ≤ K − Q + i − j < `width` and
+    /// replace the rest with −∞. A width of at least K is [`Self::mask_causal`]; a smaller one
+    /// must be 1 to 2^24.
+    pub fn mask_window(&self, width: usize) -> Result<Self> {
+        if self.dims.last().is_some_and(|keys| width >= keys.max()) {
+            return self.mask_causal();
+        }
+        match u32::try_from(width) {
+            Ok(width @ 1..=0x100_0000) => self.mask(Op::MaskWindow(width)),
+            _ => Err(Error::Invalid("window mask width must be 1 to 2^24")),
+        }
+    }
+
+    fn mask(&self, op: Op) -> Result<Self> {
         let [.., queries, keys] = self.dims.as_slice() else {
             return Err(Error::Invalid("causal mask needs query and key axes"));
         };
@@ -741,7 +758,7 @@ impl<const R: usize> Tensor<R> {
         geometry.causal_queries = Some(*queries);
         Ok(self.stage(
             Stage::Point(Point {
-                op: Op::MaskCausal,
+                op,
                 width: keys.max(),
                 b: Arg::NONE,
                 c: Arg::NONE,
@@ -1467,6 +1484,25 @@ impl Tensor<4> {
             ),
             dims,
         ))
+    }
+}
+
+impl Tensor<3> {
+    /// Cross-correlate NCL input with OIK filters: [`Self::conv2d`] with a height of one.
+    pub fn conv1d(&self, weight: &Self, params: crate::Conv1d) -> Result<Self> {
+        let [n, c, l] = self.dims;
+        let [o, i, k] = weight.dims;
+        let y = self.reshape([n, c, 1.into(), l])?.conv2d(
+            &weight.reshape([o, i, 1.into(), k])?,
+            crate::Conv2d {
+                stride: [1, params.stride],
+                padding: [[0; 2], params.padding],
+                dilation: [1, params.dilation],
+                groups: params.groups,
+            },
+        )?;
+        let [n, o, _, l] = y.dims;
+        y.reshape([n, o, l])
     }
 }
 

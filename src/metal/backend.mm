@@ -1434,6 +1434,11 @@ kernel void pointwise(device const uchar *src [[buffer(0)]], device uchar *dst [
     float value;
     switch (op) {
         case 44: value = pos.x <= s.width - s.queries + pos.y % s.queries ? a : -INFINITY; break;
+        case 45: {
+            uint last = s.width - s.queries + pos.y % s.queries;
+            value = pos.x <= last && last - pos.x < uint(s.p) ? a : -INFINITY;
+            break;
+        }
         case 64: value = a+rhs; break;
         case 65: value = a-rhs; break;
         case 66: value = multiply(a,rhs); break;
