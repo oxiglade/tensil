@@ -12,6 +12,10 @@ mod fp4;
 mod indexed;
 #[cfg(tensil_metal)]
 mod metal;
+// Linux has no Metal bridge, so only its tests build the Metal lowering.
+#[cfg(all(test, tensil_cuda, tensil_cubecl))]
+#[path = "metal/mx.rs"]
+mod metal_mx;
 mod packed_int;
 mod pointwise;
 mod reduce;
@@ -474,7 +478,9 @@ impl Device {
             #[cfg(tensil_metal)]
             Self::Metal => Kernel::Metal(metal::Plan::new(&layer, &x.rows, r.is_some())?),
             #[cfg(tensil_cuda)]
-            Self::Cuda => Kernel::Cuda(cuda::Plan::new(&layer)?),
+            Self::Cuda => {
+                Kernel::Cuda(cuda::Plan::new(&layer, x.rows.contains(&1) && r.is_none())?)
+            }
         };
         Ok(ProjectionPlan {
             device: self,

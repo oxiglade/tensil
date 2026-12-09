@@ -5,6 +5,8 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
+#[cfg(tensil_cubecl)]
+mod mx;
 mod pending;
 use pending::Pending;
 pub(crate) use pending::Usage;
@@ -52,7 +54,10 @@ unsafe extern "C" {
         fused: bool,
         shared: *mut c_void,
         offset: usize,
+        one_cols: *mut u32,
     ) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
         plan: *mut c_void,
@@ -409,14 +414,24 @@ impl Plan {
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
     ) -> Result<Self> {
-        Self::with_storage(layer, rows, fused, None)
+        Self::with_storage(layer, rows, fused, None, true)
     }
 
+    pub(super) fn raw_stage(
+        layer: &Linear,
+        rows: &std::ops::RangeInclusive<usize>,
+        can_run_one: bool,
+    ) -> Result<Self> {
+        Self::with_storage(layer, rows, false, None, can_run_one)
+    }
+
+    #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
     fn with_storage(
         layer: &Linear,
         rows: &std::ops::RangeInclusive<usize>,
         fused: bool,
         storage: Option<(&Buffer<u16>, usize)>,
+        can_run_one: bool,
     ) -> Result<Self> {
         let (inputs, width) = layer.widths();
         let weights = storage
@@ -426,7 +441,8 @@ impl Plan {
         let (shared, offset) = storage.map_or((std::ptr::null_mut(), 0), |(buf, offset)| {
             (buf.handle().as_ptr(), offset)
         });
-        NonNull::new(unsafe {
+        let mut cols = 0;
+        let handle = NonNull::new(unsafe {
             tensil_metal_prepare(
                 weights
                     .as_ref()
@@ -439,13 +455,22 @@ impl Plan {
                 fused,
                 shared,
                 offset,
+                &mut cols,
             )
         })
-        .map(|handle| Self {
+        .ok_or(Error::Device("could not prepare Metal residual"))?;
+        let plan = Self {
             handle,
             _weights: weights,
-        })
-        .ok_or(Error::Device("could not prepare Metal residual"))
+        };
+        #[cfg(tensil_cubecl)]
+        if cols != 0 && can_run_one {
+            let source = mx::source(inputs as u32 / 32, width as u32, cols)?;
+            if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) } {
+                return Err(Error::Device("could not prepare one-row Metal MXFP4"));
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn gate_up(
@@ -465,8 +490,14 @@ impl Plan {
         first.copy_from_slice(g);
         second.copy_from_slice(u);
         Ok(Some([
-            Self::with_storage(gate, rows, false, Some((&weights, 0)))?,
-            Self::with_storage(up, rows, false, Some((&weights, size_of_val(g.as_slice()))))?,
+            Self::with_storage(gate, rows, false, Some((&weights, 0)), false)?,
+            Self::with_storage(
+                up,
+                rows,
+                false,
+                Some((&weights, size_of_val(g.as_slice()))),
+                false,
+            )?,
         ]))
     }
     pub(super) fn run(
@@ -1271,4 +1302,52 @@ impl Drop for Attention {
     fn drop(&mut self) {
         unsafe { tensil_metal_attention_drop(self.0.as_ptr()) }
     }
+}
+
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
+    unsafe extern "C" {
+        fn tensil_metal_mx_route(plan: *const c_void, cols: *mut u32) -> bool;
+    }
+    let mut ws = Workspace::new()?;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for outputs in [5760, 2880] {
+        let codes = (0..outputs * 2880 / 2).map(|_| next() as u8).collect();
+        let scales = (0..outputs * 90)
+            .map(|_| 120 + (next() % 10) as u8)
+            .collect();
+        let layer = Linear::from(crate::MxFp4::from_parts([outputs, 2880], codes, scales)?);
+        let mut x = Buffer::new(2880)?;
+        for v in x.as_mut_slice() {
+            *v = ((next() % 2001) as f32 - 1000.) / 997.;
+        }
+        let mut results = Vec::new();
+        for generated in [false, true] {
+            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated)?;
+            let mut cols = 0;
+            let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
+            // The generated shader replaces the stock one-row kernel, which needs Apple7.
+            assert_eq!(installed, generated && cols != 0);
+            if generated {
+                // Passing tests capture print!, and a receipt has to show which kernel ran.
+                use std::io::Write;
+                let line =
+                    format!("{outputs}x2880 one-row MXFP4: generated={installed} cols={cols}\n");
+                std::io::stderr().write_all(line.as_bytes()).unwrap();
+            }
+            let mut out = Buffer::new(outputs)?;
+            plan.run(&mut ws, &x, None, &mut out, 1)?;
+            results.push(out.as_slice().to_vec());
+        }
+        let same = results[0].iter().zip(&results[1]);
+        assert!(same.clone().all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    Ok(())
 }

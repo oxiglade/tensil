@@ -18,6 +18,8 @@ pub(crate) use gated::Gated;
 mod index;
 mod matmul;
 #[cfg(tensil_cubecl)]
+mod mx;
+#[cfg(tensil_cubecl)]
 mod nvrtc;
 mod pointwise;
 mod scan;
@@ -61,6 +63,18 @@ impl Context {
 
     fn push(&self) -> Result<Current> {
         Current::push(self.api, self.handle)
+    }
+
+    fn is_sm61(&self) -> Result<bool> {
+        let mut major = 0;
+        let mut minor = 0;
+        for (p, attr) in [(&mut major, 75), (&mut minor, 76)] {
+            check(
+                unsafe { (self.api.attribute)(p, attr, self.device) },
+                "cuDeviceGetAttribute",
+            )?;
+        }
+        Ok((major, minor) == (6, 1))
     }
 }
 
@@ -174,6 +188,8 @@ pub(super) struct Plan {
     kernel: Handle,
     prefill: Handle,
     decode: Handle,
+    #[cfg(tensil_cubecl)]
+    mx_one: Option<Arc<BatchKernel>>,
     parallel_decode: bool,
     pub(crate) allow_workspace_gemm: bool,
     wide: Handle,
@@ -612,7 +628,8 @@ impl Plan {
         }
         Ok(())
     }
-    pub(super) fn new(layer: &Linear) -> Result<Self> {
+    #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
+    pub(super) fn new(layer: &Linear, raw_one_row: bool) -> Result<Self> {
         let (inputs, outputs) = layer.widths();
         let (ptx, entry, flags) = match &layer.0.host {
             Weights::Dense { .. } => (DENSE_PTX, c"dense", 0),
@@ -628,6 +645,8 @@ impl Plan {
             kernel: null_mut(),
             prefill: null_mut(),
             decode: null_mut(),
+            #[cfg(tensil_cubecl)]
+            mx_one: None,
             parallel_decode: false,
             allow_workspace_gemm: true,
             wide: null_mut(),
@@ -638,6 +657,15 @@ impl Plan {
         };
         let _current = plan.context.push()?;
         let api = plan.context.api;
+        #[cfg(tensil_cubecl)]
+        if raw_one_row
+            && matches!(layer.0.host, Weights::Mx(_))
+            && matches!((inputs, outputs), (2880, 2880 | 5760))
+            && plan.context.is_sm61()?
+        {
+            let source = mx::source(inputs as u32 / 32, outputs as u32)?;
+            plan.mx_one = Some(nvrtc::load(&source, c"mx_raw_row")?);
+        }
         unsafe {
             let mut module = null_mut();
             check(
@@ -718,6 +746,32 @@ impl Plan {
         }
         if active == 0 {
             return Ok(());
+        }
+        #[cfg(tensil_cubecl)]
+        if let (1, None, Some(one)) = (rows, r, &self.mx_one) {
+            let mut params = [
+                &raw const self.weights.0.ptr as Handle,
+                &raw const x.ptr as Handle,
+                &raw const out.ptr as Handle,
+            ];
+            return check(
+                unsafe {
+                    (ws.context.api.launch)(
+                        one.function,
+                        active.div_ceil(mx::THREADS),
+                        1,
+                        1,
+                        mx::THREADS,
+                        1,
+                        1,
+                        0,
+                        ws.stream,
+                        params.as_mut_ptr(),
+                        null_mut(),
+                    )
+                },
+                "cuLaunchKernel mx_raw_row",
+            );
         }
         if !self.prefill.is_null()
             && self.allow_workspace_gemm

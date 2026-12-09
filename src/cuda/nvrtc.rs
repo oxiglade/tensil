@@ -1,7 +1,7 @@
 use super::*;
 use std::{ffi::CString, ptr::null, sync::OnceLock};
 
-pub(super) fn compile(source: &CStr) -> Result<CString> {
+pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
     static LIB: OnceLock<usize> = OnceLock::new();
     let lib = *LIB.get_or_init(|| {
         [c"libnvrtc.so.12", c"libnvrtc.so"]
@@ -12,7 +12,7 @@ pub(super) fn compile(source: &CStr) -> Result<CString> {
     }) as Handle;
     if lib.is_null() {
         return Err(Error::Unsupported(
-            "CUDA broadcast add needs a Pascal-capable libnvrtc.so.12 or libnvrtc.so",
+            "CUDA kernel compilation needs a Pascal-capable libnvrtc.so.12 or libnvrtc.so",
         ));
     }
     macro_rules! symbol {
@@ -36,14 +36,14 @@ pub(super) fn compile(source: &CStr) -> Result<CString> {
         create(
             &mut program,
             source.as_ptr(),
-            c"broadcast_add".as_ptr(),
+            entry.as_ptr(),
             0,
             null(),
             null(),
         )
     } != 0
     {
-        return Err(Error::Device("nvrtcCreateProgram broadcast add"));
+        return Err(Error::Device("nvrtcCreateProgram"));
     }
     let result = (|| {
         let opts = [
@@ -65,28 +65,28 @@ pub(super) fn compile(source: &CStr) -> Result<CString> {
                 } else {
                     let _ = writeln!(
                         stderr(),
-                        "NVRTC: omitted {len}-byte broadcast add log (status {status})"
+                        "NVRTC: omitted {len}-byte log for {entry:?} (status {status})"
                     );
                 }
             }
             return Err(match status {
                 5 => Error::Unsupported("NVRTC does not accept compute_61 for Pascal"),
                 7 => Error::Unsupported("NVRTC needs its matching libnvrtc-builtins"),
-                _ => Error::Device("NVRTC could not compile broadcast add"),
+                _ => Error::Device("nvrtcCompileProgram"),
             });
         }
         let mut len = 0;
         if unsafe { size(program, &mut len) } != 0 || len == 0 {
-            return Err(Error::Device("nvrtcGetPTXSize broadcast add"));
+            return Err(Error::Device("nvrtcGetPTXSize"));
         }
         let mut ptx = vec![0; len];
         if unsafe { get(program, ptx.as_mut_ptr().cast()) } != 0 {
-            return Err(Error::Device("nvrtcGetPTX broadcast add"));
+            return Err(Error::Device("nvrtcGetPTX"));
         }
         CString::from_vec_with_nul(ptx).map_err(|_| Error::Device("invalid NVRTC PTX"))
     })();
     if unsafe { destroy(&mut program) } != 0 {
-        return Err(Error::Device("nvrtcDestroyProgram broadcast add"));
+        return Err(Error::Device("nvrtcDestroyProgram"));
     }
-    result
+    BatchKernel::load(&result?, entry)
 }

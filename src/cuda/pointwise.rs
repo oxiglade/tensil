@@ -5,6 +5,10 @@ const POINT_PTX: &CStr = ptx(concat!(include_str!("pointwise.ptx"), "\0"));
 
 static POINT_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
+// The generated kernel bakes its block size into its index.
+#[cfg(tensil_cubecl)]
+const _: () = assert!(crate::broadcast_add::THREADS == 128);
+
 pub(crate) struct PointPlan {
     kernel: Arc<BatchKernel>,
     spec: PointSpec,
@@ -13,15 +17,18 @@ pub(crate) struct PointPlan {
 
 impl PointPlan {
     pub(crate) fn new(spec: PointSpec, source: Option<std::ffi::CString>) -> Result<Self> {
-        let kernel = match &source {
+        let (kernel, generated_add) = match &source {
             #[cfg(tensil_cubecl)]
-            Some(source) => BatchKernel::load(&nvrtc::compile(source)?, c"broadcast_add")?,
-            _ => BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?,
+            Some(source) => (nvrtc::load(source, c"broadcast_add")?, true),
+            _ => (
+                BatchKernel::get(&POINT_KERNEL, POINT_PTX, c"pointwise")?,
+                false,
+            ),
         };
         Ok(Self {
             kernel,
             spec,
-            generated_add: source.is_some(),
+            generated_add,
         })
     }
 
