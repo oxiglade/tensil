@@ -3398,7 +3398,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             count(2);
         }
         if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
-            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() ||
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() ||
             prefillGemmInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
@@ -3501,6 +3501,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (mask.shape[0] == 1 && !tagged) h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst]});
                 else h.opaque();
+                if (!bf16 && encodeFlashF32(enc, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
+                    i = p.end;
+                    h.after(i != len-1);
+                    continue;
+                }
                 // Under BF16 inputs the schedule admits more than 513 keys for flash_bf16;
                 // shorter chunks past that, unless split above, run the unfused FP32 stages.
                 const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
@@ -3879,7 +3884,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -3896,7 +3901,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
