@@ -18,6 +18,14 @@ unsafe extern "C" {
     fn tensil_metal_reserve_mlp(workspace: *mut c_void);
     fn tensil_metal_reserve_vtags(workspace: *mut c_void);
     fn tensil_metal_reserve_split(workspace: *mut c_void);
+    fn tensil_metal_reserve_fp16x2(
+        workspace: *mut c_void,
+        stages: *const StageDesc,
+        len: usize,
+        swiglu: *const P512SwiGlu,
+        swiglu_len: usize,
+        strict: bool,
+    );
     safe fn tensil_metal_decode_split() -> bool;
     fn tensil_metal_workspace_drop(workspace: *mut c_void);
     fn tensil_metal_copy_prepare(
@@ -102,11 +110,13 @@ unsafe extern "C" {
         p512_swiglu: *const P512SwiGlu,
         p512_swiglu_len: usize,
         strict_swiglu: *const c_void,
+        fp16x2: bool,
         bf16: *const Bf16Stages,
         submitted: *mut *mut c_void,
         idle: bool,
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
+    pub(super) safe fn tensil_metal_fp16x2_bytes() -> usize;
     pub(super) safe fn tensil_metal_capability() -> bool;
     pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
     pub(super) safe fn tensil_metal_fuse_residual() -> bool;
@@ -250,6 +260,18 @@ impl Workspace {
         }
         if batch.decode_split {
             unsafe { tensil_metal_reserve_split(self.0.as_ptr()) }
+        }
+        if batch.p512_swiglu.fp16x2 {
+            unsafe {
+                tensil_metal_reserve_fp16x2(
+                    self.0.as_ptr(),
+                    batch.descriptors.as_ptr(),
+                    batch.descriptors.len(),
+                    batch.p512_swiglu.stages.as_ptr(),
+                    batch.p512_swiglu.stages.len(),
+                    batch.p512_swiglu.strict.is_some(),
+                )
+            }
         }
     }
 
@@ -694,6 +716,8 @@ pub(super) struct P512SwiGlu {
 pub(super) struct SwiGlu {
     pub stages: Vec<P512SwiGlu>,
     strict: Option<NonNull<c_void>>,
+    // The plan's scratch limit has room for the fp16x2 planes.
+    pub fp16x2: bool,
 }
 
 impl SwiGlu {
@@ -1212,6 +1236,7 @@ impl Batch {
                 self.p512_swiglu
                     .strict
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
+                self.p512_swiglu.fp16x2,
                 self.bf16
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 if submit {
