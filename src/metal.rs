@@ -18,6 +18,7 @@ mod norm;
 mod pending;
 #[cfg(tensil_cubecl)]
 mod qkv;
+mod reduce;
 mod scan;
 mod strided;
 mod view;
@@ -994,9 +995,13 @@ impl ScanPlan {
     }
 
     pub(super) fn reduce(width: u32, op: u32) -> Result<Self> {
-        NonNull::new(unsafe { tensil_metal_reduce_prepare(width, op) })
+        let plan = NonNull::new(unsafe { tensil_metal_reduce_prepare(width, op) })
             .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row reduction"))
+            .ok_or(Error::Device("could not prepare Metal row reduction"))?;
+        if let Some(pipeline) = generated_row(c"reduce_rows", || reduce::source(op))? {
+            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        }
+        Ok(plan)
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
@@ -2264,6 +2269,119 @@ fn generated_argsort_matches_the_stock_kernel() -> Result<()> {
             runs.push(got);
         }
         assert_eq!(runs[0], runs[1], "descending {descending}");
+    }
+    Ok(())
+}
+
+// All 14 row reductions against the stock kernel. Rows mix NaN, ±inf, ±0 and subnormals, or hold a large
+// mean with a tiny spread, where variance needs its anchor and its compensated mean.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_reductions_match_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Reduce::*, RowInput, RowProgram};
+    const W: usize = 37;
+    let device = Device::Metal;
+    let slot = RowInput::matrix(1..=8, W)?;
+    let special = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.,
+        0.,
+        1e-40,
+        -3e-41,
+        3e-20,
+        1e30,
+        -1e30,
+    ];
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut data = Vec::new();
+    for r in 0..8 {
+        for i in 0..W {
+            let s = next();
+            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
+            data.push(match r {
+                0 => special[i % special.len()],
+                1 => f32::from_bits((s >> 32) as u32 & 0x80ffffff),
+                2 => 16777216. + (s % 7) as f32,
+                3 => (u - 0.5) * 1e-38,
+                4 if i == 20 => f32::NAN,
+                4 => {
+                    if i % 9 == 0 {
+                        0.
+                    } else {
+                        (u - 0.5) * 8.
+                    }
+                }
+                5 => 3.3 + u * 1e-6,
+                6 => 3e38 * (u + 0.1),
+                _ => 1e4 + u * 1e-2,
+            });
+        }
+    }
+    let bytes: Vec<u8> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i / W == 2 { 1 } else { v.to_bits() as u8 & 3 })
+        .collect();
+    fn compare<T: crate::Element + Copy>(
+        what: &str,
+        program: impl Fn() -> Result<RowProgram<T, f32>>,
+        x: &crate::IoBuffer<1, f32>,
+        key: impl Fn(&T) -> u32,
+    ) -> Result<()> {
+        let device = Device::Metal;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let plan = program().and_then(|p| p.prepare(&mut ws, usize::MAX));
+            STOCK_COPY.set(false);
+            let mut y = device.reserve_io(8)?;
+            plan?.run_into(&mut ws, x, &mut y)?;
+            runs.push(y.read()?.iter().map(&key).collect::<Vec<_>>());
+        }
+        assert_eq!(runs[0], runs[1], "{what}");
+        Ok(())
+    }
+    let mut x = device.reserve_io(8 * W)?;
+    x.fill(8 * W, |i| data[i])?;
+    let row = || RowProgram::new(&slot);
+    for op in [
+        Sum, Product, Minimum, Maximum, LogSumExp, Mean, Variance, StdDev,
+    ] {
+        compare(
+            &format!("{op:?}"),
+            || Ok(row()?.reduce(op)),
+            &x,
+            |v: &f32| v.to_bits(),
+        )?;
+    }
+    compare("median", || row()?.median(), &x, |v: &f32| v.to_bits())?;
+    compare("argmin", || Ok(row()?.argmin()), &x, |&v: &u32| v)?;
+    compare("argmax", || Ok(row()?.argmax()), &x, |&v: &u32| v)?;
+    compare("count", || Ok(row()?.count_nonzero()), &x, |&v: &u32| v)?;
+    let mut masks = device.reserve_io(8 * W)?;
+    masks.fill(8 * W, |i| bytes[i])?;
+    for (name, all) in [("all", true), ("any", false)] {
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mask = RowProgram::<u8>::typed(&slot)?;
+            let plan = if all { mask.all() } else { mask.any() }.prepare(&mut ws, 0);
+            STOCK_COPY.set(false);
+            let mut y = device.reserve_io(8)?;
+            plan?.run_into(&mut ws, &masks, &mut y)?;
+            runs.push(y.read()?.to_vec());
+        }
+        assert_eq!(runs[0], runs[1], "{name}");
     }
     Ok(())
 }

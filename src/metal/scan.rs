@@ -5,7 +5,7 @@ use cubecl_cpp::{shared::CppCompiler, target::Metal};
 use std::ffi::CString;
 
 #[cube(no_debug_symbols)]
-fn combine(acc: f32, x: f32, #[comptime] op: u32) -> f32 {
+pub(super) fn combine(acc: f32, x: f32, #[comptime] op: u32) -> f32 {
     if comptime![op == 0] {
         add(acc, x)
     } else if comptime![op == 1] {
