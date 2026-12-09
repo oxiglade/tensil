@@ -16,6 +16,7 @@ mod norm;
 mod pending;
 #[cfg(tensil_cubecl)]
 mod qkv;
+mod strided;
 mod view;
 use pending::Pending;
 pub(crate) use pending::Usage;
@@ -45,6 +46,7 @@ unsafe extern "C" {
         input_dtype: u32,
         output_dtype: u32,
         numeric: u32,
+        source: *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_copy_drop(plan: *mut c_void);
     fn tensil_metal_copy_run(
@@ -352,6 +354,16 @@ impl CopyPlan {
         }
         let rank =
             u32::try_from(shape.len()).map_err(|_| Error::Invalid("Metal copy rank too large"))?;
+        // Element codes past U8 go to the native check, which refuses them.
+        #[cfg(all(test, tensil_cubecl))]
+        let generated = !STOCK_COPY.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let generated = true;
+        #[cfg(not(tensil_cubecl))]
+        let generated = false;
+        let source = (generated && input <= 4 && output <= 4)
+            .then(|| strided::source(input, output, numeric != 0))
+            .transpose()?;
         NonNull::new(unsafe {
             tensil_metal_copy_prepare(
                 rank,
@@ -361,6 +373,7 @@ impl CopyPlan {
                 input,
                 output,
                 numeric,
+                source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             )
         })
         .map(Self)
@@ -2018,6 +2031,98 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
         assert_eq!(runs[0], runs[1], "matmul width {width}");
     }
     Ok(())
+}
+
+// Every cast between the five element types, and plain copies of each width, against the stock
+// strided_copy. F32 sources hold NaN, ±inf, -0, values past each integer range and fractions.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_strided_copy_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Element, Input, Outputs, Tensor};
+    fn casts<T: Element + Copy>(value: impl Fn(u32) -> T) -> Result<()> {
+        let device = Device::Metal;
+        let x = Input::<2, T>::new((Dim::dynamic(1..=40)?, 3))?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let t = Tensor::input(&x);
+            let ys = (
+                outputs.request(&t.cast::<f32>()),
+                outputs.request(&t.cast::<u32>()),
+                outputs.request(&t.cast::<i32>()),
+                outputs.request(&t.cast::<u16>()),
+                outputs.request(&t.cast::<u8>()),
+            );
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut xb = x.reserve(device)?;
+            let mut bufs = (
+                ys.0.reserve(device)?,
+                ys.1.reserve(device)?,
+                ys.2.reserve(device)?,
+                ys.3.reserve(device)?,
+                ys.4.reserve(device)?,
+            );
+            let mut got = Vec::new();
+            for n in [40usize, 1, 17] {
+                xb.fill([n, 3], |i| value((i + 5 * n) as u32))?;
+                plan.run(
+                    &mut ws,
+                    [x.bind(&xb)],
+                    [
+                        ys.0.bind(&mut bufs.0),
+                        ys.1.bind(&mut bufs.1),
+                        ys.2.bind(&mut bufs.2),
+                        ys.3.bind(&mut bufs.3),
+                        ys.4.bind(&mut bufs.4),
+                    ],
+                )?;
+                got.push(
+                    bufs.0
+                        .read()?
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                );
+                got.push(bufs.1.read()?.to_vec());
+                got.push(bufs.2.read()?.iter().map(|&v| v as u32).collect());
+                got.push(bufs.3.read()?.iter().map(|&v| v.into()).collect());
+                got.push(bufs.4.read()?.iter().map(|&v| v.into()).collect());
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[0], runs[1], "from {}", std::any::type_name::<T>());
+        Ok(())
+    }
+    let floats = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.,
+        0.5,
+        -0.5,
+        255.9,
+        256.,
+        65535.5,
+        65536.,
+        -2147483904.,
+        2147483648.,
+        4294967296.,
+        3e9,
+        -3e9,
+        1e-40,
+        7.75,
+        -7.75,
+        123456.7,
+    ];
+    casts(|i| floats[i as usize % floats.len()])?;
+    casts(|i| i.wrapping_mul(2654435761))?;
+    casts(|i| i.wrapping_mul(2654435761) as i32)?;
+    casts(|i| i.wrapping_mul(40503) as u16)?;
+    casts(|i| i.wrapping_mul(157) as u8)
 }
 
 fn generated_by_default(cols: u32) -> bool {

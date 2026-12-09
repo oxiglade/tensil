@@ -402,6 +402,7 @@ static std::atomic_uint mlpKernelRuns[MlpKernels];
 static std::atomic_uint qkvTileRuns;
 
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
+static MTLCompileOptions *rowMathOptions();
 
 // TENSIL_QKV32=tile16|tile32 runs 32-row projections from 1536 inputs to 256 or 1536 outputs, such as Q, K
 // and V at P32, with 16- or 32-column tiles instead of 64, for more threadgroups; each output keeps its
@@ -775,7 +776,7 @@ extern "C" void tensil_metal_workspace_drop(void *workspace) {
 
 extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape, const int64_t *strides,
                                            uint64_t offset, uint32_t input_dtype, uint32_t output_dtype,
-                                           uint32_t numeric_cast) {
+                                           uint32_t numeric_cast, const char *source) {
     @autoreleasepool {
         auto device = sharedDevice();
         size_t bytes = (5+2*size_t(rank))*sizeof(uint64_t);
@@ -786,7 +787,8 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:copyShader options:options error:&err];
+        auto lib = source ? [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err]
+                          : [device newLibraryWithSource:copyShader options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
         auto pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"strided_copy"] error:&err];
         if (!pipeline) { NSLog(@"%@", err); return nullptr; }
