@@ -88,6 +88,7 @@ jobs:
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_projection_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_projection_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_expansion_matches_the_stock_kernel -- --exact
+          TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_strict_swiglu_matches_the_stock_kernel -- --exact
           grep -Fx 'test metal::generated_embedding_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_copies_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_views_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"

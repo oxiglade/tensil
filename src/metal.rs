@@ -172,6 +172,11 @@ unsafe extern "C" {
     pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
     pub(super) safe fn tensil_metal_fuse_residual() -> bool;
     fn tensil_metal_strict_swiglu() -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_strict_swiglu_generated(
+        product: *const std::ffi::c_char,
+        copy: *const std::ffi::c_char,
+    ) -> *const c_void;
     pub(super) safe fn tensil_metal_post_qkv_pipeline() -> *mut c_void;
     safe fn tensil_metal_post_qkv_p512_lanes() -> u32;
     safe fn tensil_metal_rms_gain_pipeline() -> *mut c_void;
@@ -1139,9 +1144,22 @@ pub(super) struct SwiGlu {
 }
 
 impl SwiGlu {
-    pub(super) fn prepare_strict(&mut self) -> bool {
+    pub(super) fn prepare_strict(&mut self) -> Result<bool> {
         self.strict = NonNull::new(unsafe { tensil_metal_strict_swiglu() });
-        self.strict.is_some()
+        #[cfg(all(test, tensil_cubecl))]
+        let generated = !STOCK_COPY.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let generated = true;
+        #[cfg(tensil_cubecl)]
+        if generated && self.strict.is_some() && mpp_allowed() {
+            let (product, copy) = (mpp::strict_source(false)?, mpp::strict_source(true)?);
+            let set =
+                unsafe { tensil_metal_strict_swiglu_generated(product.as_ptr(), copy.as_ptr()) };
+            self.strict = Some(NonNull::new(set.cast_mut()).ok_or(Error::Device(
+                "could not prepare the generated Metal strict SwiGLU",
+            ))?);
+        }
+        Ok(self.strict.is_some())
     }
 
     pub(super) fn uses_limbs(&self) -> bool {
@@ -3804,6 +3822,99 @@ fn generated_expansion_matches_the_stock_kernel() -> Result<()> {
             "{k} to {n}: (first output that differs, stock, generated)"
         );
     }
+    Ok(())
+}
+
+// strict_swiglu and strict_swiglu_copy against the stock kernels on the M5 Max route: the 512-row
+// 1536-to-8960 SwiGLU MLP with its down projection forwarded, the SwiGLU product as the plan's output, and
+// a scratch x whose slot the product, read twice so not forwarded, takes: staged elsewhere and copied back.
+// Inputs are thirds so products round, with rows of +0, -0, an Inf, a NaN and 2^100, whose gate overflows.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let m5 = std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
+        && std::env::var_os("TENSIL_M5_PREFILL_GEMM").is_none();
+    let weights = |n: usize, k: usize, salt: usize| {
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
+            .collect();
+        Linear::dense_bf16([n, k], bits)
+    };
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut xb = x.reserve(device)?;
+    xb.fill([512, 1536], |i| {
+        let (r, c) = (i / 1536, i % 1536);
+        match r % 16 {
+            1 => 0.,
+            2 => -0.,
+            3 if c == 5 => f32::INFINITY,
+            4 if c == 1535 => f32::NAN,
+            5 => sample(i, 7) * 2f32.powi(100),
+            _ => sample(i, 7) / 3.,
+        }
+    })?;
+    let (gate, up, down) = (
+        weights(8960, 1536, 1)?,
+        weights(8960, 1536, 2)?,
+        weights(1536, 8960, 3)?,
+    );
+    let mut outs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let mut ws = device.workspace()?;
+        let xt = Tensor::input(&x);
+        let product = (&xt.project(&gate)?.silu() * &xt.project(&up)?)?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&product.project(&down)?);
+        let mlp = outputs.prepare(&mut ws);
+        let mut outputs = Outputs::new();
+        let z = outputs.request(&product);
+        let swiglu = outputs.prepare(&mut ws);
+        // x doubled is a scratch row that dies at the projections, so the product can take its slot.
+        let doubled = &xt * 2.;
+        let reused_product = (&doubled.project(&gate)?.silu() * &doubled.project(&up)?)?;
+        let mut outputs = Outputs::new();
+        let v = outputs.request(&reused_product.project(&down)?);
+        let u = outputs.request(&(&reused_product * 3.));
+        let reused = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let (mlp, swiglu, reused) = (mlp?, swiglu?, reused?);
+        let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
+        let mut out = Vec::new();
+        device.bf16_route(true);
+        mlp.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+        swiglu.run(&mut ws, [x.bind(&xb)], [z.bind(&mut zb)])?;
+        out.extend(zb.read()?.iter().map(|v| v.to_bits()));
+        let (mut vb, mut ub) = (v.reserve(device)?, u.reserve(device)?);
+        reused.run(&mut ws, [x.bind(&xb)], [v.bind(&mut vb), u.bind(&mut ub)])?;
+        out.extend(vb.read()?.iter().map(|v| v.to_bits()));
+        out.extend(ub.read()?.iter().map(|v| v.to_bits()));
+        let route = device.bf16_route(true).unwrap();
+        let ran = runs(&route, "strict_swiglu");
+        if m5 && route.contains("\"metal4\":true") {
+            assert_eq!(ran, 3, "{route}");
+        }
+        out.push(ran as u32);
+        outs.push(out);
+    }
+    let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+    let got = at.map(|i| (i, f32::from_bits(outs[0][i]), f32::from_bits(outs[1][i])));
+    assert_eq!(got, None, "(first output that differs, stock, generated)");
     Ok(())
 }
 

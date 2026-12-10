@@ -196,6 +196,51 @@ fn fp16x2(
     }
 }
 
+// SiLU of x · gateᵀ times x · upᵀ for the threadgroup's 32 by 32 tile, x FP32 rows of `k`, into out rows
+// `n` apart, pairing the two products by tile coordinates as the stock strict_swiglu does.
+#[cube(no_debug_symbols)]
+fn swiglu(x: &[f32], gate: &[bf16], up: &[bf16], out: &mut [f32], n: u32, #[comptime] k: u32) {
+    let (gx, gy) = (CUBE_POS_X, CUBE_POS_Y);
+    let mut tiles = Shared::<[f32]>::new_slice(2048usize);
+    let at = 32 * gy * k;
+    product::<f32>(
+        x,
+        at,
+        gate,
+        gx,
+        tiles.slice_mut(0usize, 1024usize),
+        32u32,
+        k,
+    );
+    product::<f32>(
+        x,
+        at,
+        up,
+        gx,
+        tiles.slice_mut(1024usize, 2048usize),
+        32u32,
+        k,
+    );
+    sync_cube();
+    let mut i = UNIT_POS;
+    while i < 1024 {
+        let g = tiles[i as usize];
+        out[((32 * gy + i / 32) * n + 32 * gx + i % 32) as usize] =
+            multiply(gated(g, g), tiles[(i + 1024) as usize]);
+        i += 128;
+    }
+}
+
+#[cube(no_debug_symbols)]
+fn strict(x: &[f32], gate: &[bf16], up: &[bf16], out: &mut [f32]) {
+    swiglu(x, gate, up, out, 8960u32, 1536u32);
+}
+
+#[cube(no_debug_symbols)]
+fn copy(src: &[u32], dst: &mut [u32]) {
+    dst[ABSOLUTE_POS_X as usize] = src[ABSOLUTE_POS_X as usize];
+}
+
 // The stock fp16x2_swiglu_default, with `gate_up`, or fp16x2_project_default: FP32 x against the BF16
 // weights, run only when a row of the call was flagged, counting the call in `fallbacks`.
 #[cube(no_debug_symbols)]
@@ -218,33 +263,7 @@ fn fallback(
             fallbacks[0].fetch_add(1u32);
         }
         if comptime![gate_up] {
-            let mut tiles = Shared::<[f32]>::new_slice(2048usize);
-            product::<f32>(
-                x,
-                32 * gy * k,
-                gate,
-                gx,
-                tiles.slice_mut(0usize, 1024usize),
-                32u32,
-                k,
-            );
-            product::<f32>(
-                x,
-                32 * gy * k,
-                up,
-                gx,
-                tiles.slice_mut(1024usize, 2048usize),
-                32u32,
-                k,
-            );
-            sync_cube();
-            let mut i = UNIT_POS;
-            while i < 1024 {
-                let g = tiles[i as usize];
-                out[((32 * gy + i / 32) * n + 32 * gx + i % 32) as usize] =
-                    multiply(gated(g, g), tiles[(i + 1024) as usize]);
-                i += 128;
-            }
+            swiglu(x, gate, up, out, n, k);
         } else {
             let at = 32 * gy * n + 32 * gx;
             product::<f32>(
@@ -388,6 +407,51 @@ pub(super) fn expand_source(k: u32) -> Result<CString> {
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal expand"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal expand source"))
+}
+
+// The stock strict_swiglu, the 512-row 1536-to-8960 SwiGLU into rows of 8960, or with `copy` its
+// strict_swiglu_copy. Float contraction is off, as in the stock text.
+pub(super) fn strict_source(copy: bool) -> Result<CString> {
+    #[cfg(test)]
+    LOWERED.set(LOWERED.get() + 1);
+    let mut builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(128).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name(if copy {
+            "strict_swiglu_copy"
+        } else {
+            "strict_swiglu"
+        }),
+    );
+    builder.device_properties(properties());
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    if copy {
+        let (src, mut dst) = (buffer!(u32, 0), buffer!(u32, 1));
+        copy::expand(scope, &src, &mut dst);
+    } else {
+        let (x, gate, up) = (buffer!(f32, 0), buffer!(bf16, 1), buffer!(bf16, 2));
+        let mut out = buffer!(f32, 3);
+        strict::expand(scope, &x, &gate, &up, &mut out);
+    }
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal strict SwiGLU"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal strict SwiGLU source"))
 }
 
 #[cfg(test)]

@@ -2485,6 +2485,40 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
     return nullptr;
 }
 
+// The strict_swiglu set compiled from `product` and `copy` once per process, as the stock set builds; null
+// without the stock set or if a generated kernel fails its options.
+extern "C" const void *tensil_metal_strict_swiglu_generated(const char *product, const char *copy) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static const StrictSwiGlu *made = [&]() -> const StrictSwiGlu * {
+                if (!tensil_metal_strict_swiglu()) return nullptr;
+                auto device = sharedDevice();
+                auto options = rowMathOptions();
+                options.languageVersion = MTLLanguageVersion4_0;
+                auto build = [&](const char *text, NSString *name) -> id<MTLComputePipelineState> {
+                    NSError *error = nil;
+                    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:options error:&error];
+                    auto fn = [lib newFunctionWithName:name];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128 ||
+                        p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                        NSLog(@"generated %@ unavailable: %@", name, error.localizedDescription ?: @"incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return p;
+                };
+                auto p = build(product, @"strict_swiglu"), c = build(copy, @"strict_swiglu_copy");
+                return p && c ? new StrictSwiGlu{p, c} : nullptr;
+            }();
+            return made;
+        }
+    }
+#endif
+    return nullptr;
+}
+
 // Each row of x splits into hi = fp16(x*2^-e)*2^e, with e = floor(log2 max|x|) - 14, and lo, the same
 // rounding of x - hi with its own row exponent. A half times a BF16 weight is exact in FP32, so hi and lo
 // run against the BF16 weights directly; each product is unscaled and the two added in FP32. A row with a
