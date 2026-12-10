@@ -3,7 +3,7 @@ use super::{fp::multiply, gate::gated};
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
-    cmma::{MatrixIdent, MmaDefinition},
+    cmma::{self, MatrixIdent, MatrixLayout, MmaDefinition},
     prelude::*,
     Compiler,
 };
@@ -587,6 +587,149 @@ fn gemm(
                         }
                         put_of(y, yb, yc, which, at, v0, v1, bf16_out);
                     }
+                }
+            }
+        }
+    } else if comptime![af32 && !multi] {
+        // FP32 x and widened weights staged as floats, so each fragment comes in with one
+        // simdgroup_load and its x and weights come from global memory four words at a time. Each
+        // output still sums its K slabs in the same order as the gathered tile below.
+        let mut a_tile = Shared::<[f32]>::new_slice(comptime![(64 * LDS) as usize]);
+        let mut b_tile = Shared::<[f32]>::new_slice(comptime![(64 * LDS) as usize]);
+        let mut out = Shared::<[f32]>::new_slice(512usize);
+        let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
+        let (bi, bj) = (tid / 2, 8 * (tid % 2));
+        let row = CUBE_POS_Y * 64;
+        let col = if comptime![swiglu] { gx * 32 } else { gx * 64 };
+        let (xq, wq, w2q) = (
+            x.as_vectorized().with_vector_size::<Const<4>>(),
+            w.as_vectorized().with_vector_size::<Const<4>>(),
+            w2.as_vectorized().with_vector_size::<Const<4>>(),
+        );
+        let mut wrow = col + bi;
+        let mut second = false;
+        if comptime![swiglu] {
+            second = bi >= 32;
+            wrow = select(second, col + bi - 32, col + bi);
+        }
+        let mut acc = Sequence::<cmma::Matrix<f32>>::new();
+        #[unroll]
+        for _f in 0..16u32 {
+            acc.push(cmma::Matrix::<f32>::from_value(
+                MatrixIdent::Accumulator,
+                8usize,
+                8usize,
+                8usize,
+                MatrixLayout::Undefined,
+                0.0f32,
+            ));
+        }
+        let mut k = 0u32;
+        while k < kk {
+            sync_cube();
+            #[unroll]
+            for q in 0..2u32 {
+                let mut v = Vector::<u32, Const<4>>::empty();
+                #[unroll]
+                for e in 0..4usize {
+                    v.insert(e, 0u32);
+                }
+                if row + bi < m {
+                    v = xq[(((row + bi) * kk + k + bj) / 4 + q) as usize];
+                }
+                #[unroll]
+                for e in 0..4u32 {
+                    a_tile[(bi * LDS + bj + 4 * q + e) as usize] =
+                        f32::reinterpret(v.extract(e as usize));
+                }
+            }
+            let at = ((wrow * kk + k + bj) / 8) as usize;
+            let mut pairs = wq[at];
+            if comptime![swiglu] {
+                if second {
+                    pairs = w2q[at];
+                }
+            }
+            #[unroll]
+            for p in 0..4u32 {
+                let pair = pairs.extract(p as usize);
+                b_tile[(bi * LDS + bj + 2 * p) as usize] = f32::reinterpret(pair << 16);
+                b_tile[(bi * LDS + bj + 2 * p + 1) as usize] = f32::reinterpret(pair & 0xffff0000);
+            }
+            sync_cube();
+            #[unroll]
+            for h in 0..2u32 {
+                #[unroll]
+                for i in 0..4u32 {
+                    let mut a = unsafe {
+                        cmma::Matrix::<f32>::uninitialized(
+                            MatrixIdent::A,
+                            8usize,
+                            8usize,
+                            8usize,
+                            MatrixLayout::RowMajor,
+                        )
+                    };
+                    let at = ((tm + 16 * i) * LDS + 8 * h) as usize;
+                    cmma::load(&mut a, &a_tile.slice(at, at + (8 * LDS) as usize), LDS);
+                    #[unroll]
+                    for j in 0..4u32 {
+                        let mut b = unsafe {
+                            cmma::Matrix::<f32>::uninitialized(
+                                MatrixIdent::B,
+                                8usize,
+                                8usize,
+                                8usize,
+                                MatrixLayout::ColMajor,
+                            )
+                        };
+                        let bt = ((tn + 16 * j) * LDS + 8 * h) as usize;
+                        cmma::load(&mut b, &b_tile.slice(bt, bt + (8 * LDS) as usize), LDS);
+                        let c = acc.index(comptime![(i * 4 + j) as usize]);
+                        cmma::execute(&a, &b, c, c);
+                    }
+                }
+            }
+            k += 16;
+        }
+        // Each simdgroup passes its fragments through its own 64 floats of `out` (128 for SwiGLU's
+        // gate and up), read back in the gathered tile's cell order.
+        let slot = sg * 128;
+        #[unroll]
+        for i in 0..4u32 {
+            let rr = row + tm + sm + 16 * i;
+            #[unroll]
+            for j in 0..comptime![if swiglu { 2u32 } else { 4u32 }] {
+                sync_plane();
+                cmma::store(
+                    &mut out.slice_mut(slot as usize, (slot + 64) as usize),
+                    acc.index(comptime![(i * 4 + j) as usize]),
+                    8u32,
+                    MatrixLayout::RowMajor,
+                );
+                if comptime![swiglu] {
+                    cmma::store(
+                        &mut out.slice_mut((slot + 64) as usize, (slot + 128) as usize),
+                        acc.index(comptime![(i * 4 + j + 2) as usize]),
+                        8u32,
+                        MatrixLayout::RowMajor,
+                    );
+                }
+                sync_plane();
+                let e = slot + sm * 8 + sn;
+                let mut v0 = out[e as usize];
+                let mut v1 = out[(e + 1) as usize];
+                let at = rr * n + col + tn + sn + 16 * j;
+                if comptime![swiglu] {
+                    v0 = silu_mul(v0, out[(e + 64) as usize], af32);
+                    v1 = silu_mul(v1, out[(e + 65) as usize], af32);
+                }
+                if rr < m {
+                    if comptime![residual] {
+                        v0 += f32::reinterpret(r[at as usize]);
+                        v1 += f32::reinterpret(r[(at + 1) as usize]);
+                    }
+                    put(y, at, v0, v1, false);
                 }
             }
         }
