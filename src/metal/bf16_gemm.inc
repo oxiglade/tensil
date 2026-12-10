@@ -452,7 +452,7 @@ static std::atomic_uint gemmCounts[16];
 // Set when a shape could not be recorded: a 17th distinct key, or a field too wide for its bits.
 static std::atomic_bool gemmOverflow;
 // Projections of 32 rows or more in a BF16-input plan that ran an FP32 kernel instead.
-static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns;
+static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns, decodeMmaRuns;
 // BF16 values written for, and loaded by, BF16 GEMMs.
 static std::atomic_uint scratchWrites, scratchReads;
 

@@ -1015,7 +1015,7 @@ static id<MTLComputePipelineState> fusedQkvGemv(id<MTLDevice> device) {
 struct Fp16x2;
 static const Fp16x2 *fp16x2();
 
-extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols) {
+extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols, bool gemvMiss) {
     @autoreleasepool {
         auto device = sharedDevice();
         auto w = shared ? (__bridge id<MTLBuffer>)shared : storage->codes;
@@ -1154,7 +1154,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
             const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
             const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits : maxBf16 || m5MaxBf16;
-            if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
+            if (anyBf16 && !gemvMiss && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:gemvShader options:options error:&error];
@@ -1339,6 +1339,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (narrow && !expansion && !mlpP512)
         ++qkvTileRuns;
     const bool widened = gemv && plan->gemvWide;
+    if (decode && !gemv) ++decodeMmaRuns;
     [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
@@ -2369,7 +2370,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
 // pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant, vec's
-// (16 + its columns) and, for expansion, its inputs. singleDown's generated kernel is installed by
+// (16 + its columns), for expansion its inputs, and 1 for decode_mma. singleDown's generated kernel is installed by
 // tensil_metal_install_dense_one.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
@@ -2384,6 +2385,7 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[9] = plan->projectVariant;
     kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
     kernels[11] = plan->expansion ? plan->groups : 0;
+    kernels[12] = plan->decode != nil;
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
@@ -2395,7 +2397,8 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
         return false;
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
-                                                     &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion};
+                                                     &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
+                                                     &plan->decode};
     *slots[slot] = p;
     return true;
 }

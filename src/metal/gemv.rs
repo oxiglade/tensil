@@ -1,3 +1,5 @@
+use super::mx::Quad;
+use super::tile::{put4, tile_mma, widen, Bf16x4};
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -170,4 +172,86 @@ pub(super) fn source(kind: u32) -> Result<CString> {
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal decode GEMV"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal decode GEMV source"))
+}
+
+// The stock `decode_mma`: one token against BF16 weights of dims[1] inputs, each of four simdgroups eight
+// outputs as an 8x8 FP32 MMA whose A holds x in row 0 and zeros below, staging 64 inputs per step.
+#[cube(no_debug_symbols)]
+fn mma(x: &[Quad], w: &[Bf16x4], y: &mut [f32], d: &[u32]) {
+    let tid = UNIT_POS;
+    let (sg, lane) = (tid / 32, tid % 32);
+    let qid = lane / 4;
+    let sm = (qid & 4) + (lane / 2) % 4;
+    let sn = (qid & 2) * 2 + (lane % 2) * 2;
+    let mut xs = Shared::<[f32]>::new_slice(64usize);
+    let mut ws = Shared::<[f32]>::new_slice(2048usize);
+    let col = CUBE_POS_X * 32 + sg * 8;
+    let k4 = d[1] / 4;
+    let mut acc = Array::<f32>::new(2usize);
+    acc[0] = 0.0f32;
+    acc[1] = 0.0f32;
+    let mut k = 0u32;
+    while k < k4 {
+        if tid < 16 {
+            put4(&mut xs, 4 * tid, x[(k + tid) as usize]);
+        }
+        #[unroll]
+        for h in 0..4u32 {
+            let t = lane + 32 * h;
+            let v = widen(w[((col + t / 16) * k4 + k + t % 16) as usize]);
+            put4(&mut ws, sg * 512 + 4 * t, v);
+        }
+        sync_cube();
+        #[unroll]
+        for j in 0..8u32 {
+            let mut a = Array::<f32>::new(2usize);
+            let mut b = Array::<f32>::new(2usize);
+            a[0] = 0.0f32;
+            a[1] = 0.0f32;
+            if sm == 0 {
+                a[0] = xs[(8 * j + sn) as usize];
+                a[1] = xs[(8 * j + sn + 1) as usize];
+            }
+            let at = sg * 512 + sn * 64 + 8 * j + sm;
+            b[0] = ws[at as usize];
+            b[1] = ws[(at + 64) as usize];
+            tile_mma(&mut acc, &a, &b, 1u32, 1u32);
+        }
+        sync_cube();
+        k += 16;
+    }
+    if sm == 0 {
+        y[(col + sn) as usize] = acc[0];
+        y[(col + sn + 1) as usize] = acc[1];
+    }
+}
+
+pub(super) fn mma_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(128).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name("decode_mma"),
+    );
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (x, w, dims) = (buffer!(Quad, 0), buffer!(Bf16x4, 2), buffer!(u32, 4));
+    let mut y = buffer!(f32, 3);
+    mma::expand(scope, &x, &w, &mut y, &dims);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal decode_mma"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal decode_mma source"))
 }

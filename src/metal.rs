@@ -114,6 +114,7 @@ unsafe extern "C" {
         offset: usize,
         bf16_inputs: bool,
         one_cols: *mut u32,
+        gemv_miss: bool,
     ) -> *mut c_void;
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_apple8_only() -> bool;
@@ -625,6 +626,11 @@ impl Plan {
             (buf.handle().as_ptr(), offset)
         });
         let mut cols = 0;
+        // Tests prepare as if decode_gemv had failed to build, the only case where stock runs decode_mma.
+        #[cfg(test)]
+        let gemv_miss = GEMV_MISS.get();
+        #[cfg(not(test))]
+        let gemv_miss = false;
         let handle = NonNull::new(unsafe {
             tensil_metal_prepare(
                 weights
@@ -640,6 +646,7 @@ impl Plan {
                 offset,
                 bf16_inputs,
                 &mut cols,
+                gemv_miss,
             )
         })
         .ok_or(Error::Device("could not prepare Metal residual"))?;
@@ -668,7 +675,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 12];
+            let mut variants = [0u32; 13];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
@@ -682,6 +689,7 @@ impl Plan {
                     (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
                     (8, _) => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
+                    (12, _) => generated_row(c"decode_mma", gemv::mma_source)?,
                     _ => {
                         let name = match variant {
                             1 | 2 => c"project_f32",
@@ -2427,6 +2435,9 @@ fn generated_post_qkv_matches_the_stock_kernel() -> Result<()> {
 #[cfg(all(test, tensil_cubecl))]
 thread_local!(static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
+#[cfg(test)]
+thread_local!(static GEMV_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 // Concat of 4-, 2- and 1-byte parts of uneven widths, two and three parts at once, and F32 appends past
 // rows already held, against the stock kernels.
 #[cfg(all(test, tensil_cubecl))]
@@ -4144,6 +4155,63 @@ fn generated_mpp_failures_stop_preparation() -> Result<()> {
     reserved?;
     assert_eq!(mpp::LOWERED.get(), before);
     assert!(run(&plan, &mut other)? == want);
+    Ok(())
+}
+
+// decode_mma against the stock kernel: one-row BF16 projections from 1536 inputs at the widths it serves,
+// x of full mantissas with a -0. Stock prepares it only on an M1 Max route where decode_gemv failed to build,
+// so this thread's plans build as if it had, and on that route each run must dispatch decode_mma.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_decode_mma_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let m1max =
+        std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m1max"));
+    let dispatches = |route: String| {
+        let key = "\"decode_mma_dispatches\":";
+        let at = route.find(key).expect("decode_mma_dispatches") + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    GEMV_MISS.set(true);
+    for n in [256, 1536, 8960] {
+        let k = 1536;
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, n) / 16.).to_bits() >> 16) as u16)
+            .collect();
+        let layer = Linear::dense_bf16([n, k], bits)?;
+        let slot = Input::new((Dim::dynamic(1..=1)?, k))?;
+        let mut xb = slot.reserve(device)?;
+        xb.fill([1, k], |i| if i == 700 { -0. } else { sample(i, 5) / 3. })?;
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&slot).project(&layer)?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut yb = y.reserve(device)?;
+            device.bf16_route(true);
+            plan.run(&mut ws, [slot.bind(&xb)], [y.bind(&mut yb)])?;
+            let ran = dispatches(device.bf16_route(true).unwrap());
+            if m1max {
+                assert_eq!(ran, 1, "{k} to {n}, stock {stock}");
+            }
+            outs.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(at, None, "{k} to {n}: first output that differs");
+    }
+    GEMV_MISS.set(false);
     Ok(())
 }
 

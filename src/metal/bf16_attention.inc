@@ -574,6 +574,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
             @"fp16x2_fallbacks": @(fp16x2FallbackRuns(reset)),
             @"fp32_projections": @(reset ? fp32Projections.exchange(0) : fp32Projections.load()),
+            @"decode_mma_dispatches": @(reset ? decodeMmaRuns.exchange(0) : decodeMmaRuns.load()),
             @"decode_split_dispatches": @(splitCount+vectorCount),
             @"decode_attn_dispatches": @{@"split": @(splitCount), @"decode_vector": @(vectorCount), @"unsplit": @(unsplitCount)},
             @"decode_attn_fn": attn.count ? [attn componentsJoinedByString:@"+"] : NSNull.null,
