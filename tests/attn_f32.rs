@@ -214,15 +214,30 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
         2 => f32::NAN,
         _ => 1.,
     };
-    let last_of = |col: usize| (col / 4 + 1) * 7 % N;
+    // Columns 192 to 207 instead hold one ±Inf, column 192 + 4g + c at key 64 + g + 4c, past block 0's
+    // last tile in the second call, so each quarter of the tail scan and each of a thread's four column
+    // flags decides some output.
+    let faults = |col: usize| match col {
+        192..208 => {
+            let (g, c) = ((col - 192) / 4, col % 4);
+            (
+                [64 + g + 4 * c; 3],
+                [f32::INFINITY, f32::NEG_INFINITY][(g + c) % 2],
+            )
+        }
+        _ => {
+            let last = (col / 4 + 1) * 7 % N;
+            ([last, last / 2, last.wrapping_sub(1)], fault(col))
+        }
+    };
     for (cursor, n) in [(0, 32), (32, 64)] {
         qb.fill([n, 1536], |_| 0.)?;
         kb.fill([n, 256], |_| 0.)?;
         vb.fill([n, 256], |i| {
             let (key, col) = (cursor + i / 256, i % 256);
-            let last = last_of(col);
-            if key == last || key == last / 2 || key + 1 == last {
-                fault(col)
+            let (keys, f) = faults(col);
+            if keys.contains(&key) {
+                f
             } else {
                 1.
             }
@@ -237,11 +252,8 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
         for (i, &value) in out.read()?.iter().enumerate() {
             let row = cursor + i / 1536;
             let col = (i % 1536 / 768) * 128 + i % 128;
-            let (last, f) = (last_of(col), fault(col));
-            let keys: Vec<usize> = [last, last / 2, last.wrapping_sub(1)]
-                .into_iter()
-                .filter(|&key| key < cursor + n)
-                .collect();
+            let (keys, f) = faults(col);
+            let keys: Vec<usize> = keys.into_iter().filter(|&key| key < cursor + n).collect();
             if f.is_finite() || keys.is_empty() {
                 assert!((value - 1.).abs() < 1e-5, "{row} {col}: {value}");
             } else if f.is_nan() || keys.iter().any(|&key| key > row) {

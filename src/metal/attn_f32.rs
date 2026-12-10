@@ -1,4 +1,5 @@
-use super::tile::tile_mma;
+use super::mx::Quad;
+use super::tile::{put4, tile_mma};
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -29,11 +30,12 @@ fn row_sum(x: f32) -> f32 {
 // (sm, sn + 1) of every fragment, so P feeds P·V from S's registers. Each row keeps a running max and
 // sum, rescaled once per key block; keys past a row score -inf. As flash_f32, a column whose V holds a
 // non-finite value at a key past a row's last visible one is NaN: inside the block's tiles a zero
-// weight times it does that, and `bad` covers the keys past the last tile. Rows are not bounds-checked,
-// so queries must be a multiple of 32, as encodeAttnF32 requires. s holds queries, keys, query heads,
-// key heads, the causal offset (keys - queries) and the scale's bits.
+// weight times it does that, and `bad`, a mask of each 4 columns per quarter of the threadgroup,
+// covers the keys past the last tile. K and V are read as float4. Rows are not bounds-checked, so
+// queries must be a multiple of 32, as encodeAttnF32 requires. s holds queries, keys, query heads, key
+// heads, the causal offset (keys - queries) and the scale's bits.
 #[cube(no_debug_symbols)]
-fn attn(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32]) {
+fn attn(q: &[f32], kq: &[Quad], vq: &[Quad], y: &mut [f32], s: &[u32]) {
     let (keys, q_heads, kv_heads, offset) = (s[1], s[2], s[3], s[4]);
     let scale = f32::reinterpret(s[5]);
     let h = CUBE_POS_X;
@@ -48,16 +50,19 @@ fn attn(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32]) {
     let row = block0 + (tid / 32) * 8 + sm;
     let end = (offset + block0 + BQ).min(keys);
     let mut bad = Shared::<[u32]>::new_slice(D as usize);
-    let mut finite = 1u32;
-    let mut t = end;
+    let mut flags = 0u32;
+    let mut t = end + tid / 32;
     while t < keys {
-        let bits = u32::reinterpret(v[(t * kw + kh * D + tid) as usize]);
-        if (bits & 0x7f800000) == 0x7f800000 {
-            finite = 0;
+        let x4 = vq[((t * kw + kh * D) / 4 + tid % 32) as usize];
+        #[unroll]
+        for e in 0..4u32 {
+            if (u32::reinterpret(x4.extract(e as usize)) & 0x7f800000) == 0x7f800000 {
+                flags |= 1u32 << e;
+            }
         }
-        t += 1;
+        t += 4;
     }
-    bad[tid as usize] = 1 - finite;
+    bad[tid as usize] = flags;
     let mut qa = Array::<f32>::new(32usize);
     let mut o = Array::<f32>::new(32usize);
     #[unroll]
@@ -76,18 +81,18 @@ fn attn(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32]) {
     while kb < end {
         sync_cube();
         #[unroll]
-        for p in 0..16u32 {
+        for p in 0..comptime![BK * D / 512] {
             let i = p * 128 + tid;
-            let (t, d) = (i / D, i % D);
-            let mut kx = 0.0f32;
-            let mut vx = 0.0f32;
+            let (t, d4) = (i / 32, i % 32);
+            let mut kx = Quad::new(0.0f32);
+            let mut vx = Quad::new(0.0f32);
             if kb + t < keys {
-                let at = (kb + t) * kw + kh * D + d;
-                kx = k[at as usize];
-                vx = v[at as usize];
+                let at = ((kb + t) * kw + kh * D) / 4 + d4;
+                kx = kq[at as usize];
+                vx = vq[at as usize];
             }
-            kv[(t * LD + d) as usize] = kx;
-            kv[(BK * LD + t * LD + d) as usize] = vx;
+            put4(&mut kv, t * LD + 4 * d4, kx);
+            put4(&mut kv, BK * LD + t * LD + 4 * d4, vx);
         }
         sync_cube();
         let mut sc = Array::<f32>::new(4usize);
@@ -158,8 +163,14 @@ fn attn(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32]) {
         let at = row * qw + h * D + 8 * f + sn;
         let nan = f32::reinterpret(0x7fc00000u32);
         let d = 8 * f + sn;
-        y[at as usize] = select(bad[d as usize] != 0, nan, o[(2 * f) as usize] / l);
-        y[(at + 1) as usize] = select(bad[(d + 1) as usize] != 0, nan, o[(2 * f + 1) as usize] / l);
+        let q4 = d / 4;
+        let m = (bad[q4 as usize]
+            | bad[(32 + q4) as usize]
+            | bad[(64 + q4) as usize]
+            | bad[(96 + q4) as usize])
+            >> (d % 4);
+        y[at as usize] = select((m & 1) != 0, nan, o[(2 * f) as usize] / l);
+        y[(at + 1) as usize] = select((m & 2) != 0, nan, o[(2 * f + 1) as usize] / l);
     }
 }
 
@@ -185,10 +196,10 @@ pub(super) fn source() -> Result<CString> {
             )
         };
     }
-    let (q, k, v) = (buffer!(f32, 0), buffer!(f32, 1), buffer!(f32, 2));
+    let (q, kq, vq) = (buffer!(f32, 0), buffer!(Quad, 1), buffer!(Quad, 2));
     let mut y = buffer!(f32, 3);
     let s = buffer!(u32, 4);
-    attn::expand(scope, &q, &k, &v, &mut y, &s);
+    attn::expand(scope, &q, &kq, &vq, &mut y, &s);
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal FP32 attention"))?;
