@@ -21,6 +21,8 @@ mod matmul;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
+#[cfg(tensil_cubecl)]
+mod pair;
 mod pointwise;
 #[cfg(tensil_cubecl)]
 mod rms;

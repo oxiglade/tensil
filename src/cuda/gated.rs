@@ -3,18 +3,35 @@ use super::*;
 pub(crate) struct Gated {
     gate: Plan,
     up: Plan,
-    pair: Arc<BatchKernel>,
+    pair: (Arc<BatchKernel>, u32),
     act: Arc<BatchKernel>,
 }
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(pub(super) static STOCK_PAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 impl Gated {
     pub(crate) fn new(g: &Linear, u: &Linear) -> Result<Self> {
         const PTX: &CStr = ptx(concat!(include_str!("gated.ptx"), "\0"));
         static PAIR: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         static ACT: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(all(test, tensil_cubecl))]
+        let stock = STOCK_PAIR.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let stock = false;
+        #[cfg(tensil_cubecl)]
+        let pair = if stock {
+            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0)
+        } else {
+            let (source, shared) = super::pair::source()?;
+            (super::nvrtc::load(&source, c"gated32")?, shared)
+        };
+        #[cfg(not(tensil_cubecl))]
+        let pair = (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0);
         Ok(Self {
             gate: Plan::new(g, false)?,
             up: Plan::new(u, false)?,
-            pair: BatchKernel::get(&PAIR, PTX, c"gated32")?,
+            pair,
             act: BatchKernel::get(&ACT, PTX, c"actmul")?,
         })
     }
@@ -53,14 +70,14 @@ impl Gated {
             return check(
                 unsafe {
                     (ws.context.api.launch)(
-                        self.pair.function,
+                        self.pair.0.function,
                         140,
                         1,
                         1,
                         256,
                         1,
                         1,
-                        0,
+                        self.pair.1,
                         ws.stream,
                         params.as_mut_ptr(),
                         null_mut(),
