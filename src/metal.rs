@@ -3372,6 +3372,10 @@ fn generated_scan_matches_the_stock_kernel() -> Result<()> {
             _ => ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 6.,
         });
     }
+    // A reverse LogAddExp reaches the d < -80 tail with a near-subnormal maximum only here, where a
+    // flushed exp(-95) loses about 3,940 units of the sum.
+    data[6 * 37 + 35] = -95.;
+    data[6 * 37 + 36] = f32::from_bits(0x00a00000);
     for mode in [
         ForwardInclusive,
         ForwardExclusive,
