@@ -599,7 +599,8 @@ fn gemm(
         let mut out = Shared::<[f32]>::new_slice(512usize);
         let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
         let (bi, bj) = (tid / 2, 8 * (tid % 2));
-        let row = CUBE_POS_Y * 64;
+        // The grid runs rows fastest, so neighbouring threadgroups share a weight tile.
+        let (gx, row) = (CUBE_POS_Y, CUBE_POS_X * 64);
         let col = if comptime![swiglu] { gx * 32 } else { gx * 64 };
         let (xq, wq, w2q) = (
             x.as_vectorized().with_vector_size::<Const<4>>(),

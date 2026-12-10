@@ -499,7 +499,9 @@ static void encodeBf16Gemm(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, 
     const unsigned dims[] = {n, k, width, 0};
     [enc setBytes:dims length:sizeof(dims) atIndex:4];
     const unsigned rows = split ? g.rows/2 : g.rows, cols = split || (fused && g.narrowSwiglu) ? g.cols/2 : g.cols;
-    [enc dispatchThreadgroups:MTLSizeMake(width/cols,(n+rows-1)/rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    if (!split && !strcmp(g.path, "simdgroup-f32"))
+        [enc dispatchThreadgroups:MTLSizeMake((n+rows-1)/rows,width/cols,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    else [enc dispatchThreadgroups:MTLSizeMake(width/cols,(n+rows-1)/rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
 struct Bf16Part { id<MTLBuffer> w; size_t wOffset; id<MTLBuffer> y; size_t yOffset; unsigned width; };
