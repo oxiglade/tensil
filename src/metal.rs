@@ -17,6 +17,8 @@ mod gate;
 #[cfg(tensil_cubecl)]
 mod gemm;
 mod index;
+#[cfg(tensil_cubecl)]
+mod mlp;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
@@ -175,7 +177,7 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_tile_variants(plan: *const c_void, variants: *mut u32);
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_use_tile(plan: *mut c_void, pipeline: *mut c_void, narrow: bool) -> bool;
+    fn tensil_metal_use_tile(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_bf16_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
@@ -596,16 +598,17 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 2];
+            let mut variants = [0u32; 4];
             unsafe { tensil_metal_tile_variants(handle.as_ptr(), variants.as_mut_ptr()) };
-            for (narrow, variant) in variants.into_iter().enumerate() {
-                if variant == 0 {
-                    continue;
-                }
-                if let Some(pipeline) = generated_row(c"project_tile", || tile::source(variant))? {
-                    if !unsafe {
-                        tensil_metal_use_tile(handle.as_ptr(), pipeline.as_ptr(), narrow != 0)
-                    } {
+            for (slot, variant) in (0..).zip(variants) {
+                let pipeline = match (slot, variant) {
+                    (_, 0) => continue,
+                    (0 | 1, _) => generated_row(c"project_tile", || tile::source(variant))?,
+                    (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
+                    _ => generated_row(c"expand16", || mlp::source(true))?,
+                };
+                if let Some(pipeline) = pipeline {
+                    if !unsafe { tensil_metal_use_tile(handle.as_ptr(), pipeline.as_ptr(), slot) } {
                         return Err(Error::Device(
                             "could not prepare the generated Metal tiled projection",
                         ));
@@ -3260,6 +3263,64 @@ fn generated_tile_matches_the_stock_kernel() -> Result<()> {
             );
         }
         assert_eq!(runs[0], runs[1], "expert, {n} rows");
+    }
+    Ok(())
+}
+
+// mlp_k64 and expand16 against the stock kernels on 1536 <-> 8960 BF16 projections at 32 and 512 rows. Only
+// TENSIL_METAL_ROUTE=m1max prepares them on a GPU that is not an M1 Max.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_mlp_tiles_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let prepared =
+        std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m1max"));
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
+    let value = |i: usize, seed: usize| (hash(i, seed) % 4093) as f32 / 1024. - 2.;
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    for (k, n) in [(1536, 8960), (8960, 1536)] {
+        let bits = (0..n * k)
+            .map(|i| ((value(i, k) / 64.).to_bits() >> 16) as u16)
+            .collect();
+        let layer = Linear::dense_bf16([n, k], bits)?;
+        let slot = Input::new((Dim::dynamic(1..=512)?, k))?;
+        let mut xb = slot.reserve(device)?;
+        for rows in [32, 512] {
+            xb.fill([rows, k], |i| value(i, 5))?;
+            let kernel = if rows == 512 && n == 8960 {
+                "expand16"
+            } else {
+                "mlp_k64"
+            };
+            let mut outs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let y = outputs.request(&Tensor::input(&slot).project(&layer)?);
+                let plan = outputs.prepare(&mut ws);
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let mut yb = y.reserve(device)?;
+                device.bf16_route(true);
+                plan.run(&mut ws, [slot.bind(&xb)], [y.bind(&mut yb)])?;
+                let route = device.bf16_route(true).unwrap();
+                assert_eq!(
+                    runs(&route, kernel),
+                    usize::from(prepared),
+                    "{k} to {n}, {rows} rows: {route}"
+                );
+                outs.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            assert_eq!(outs[0], outs[1], "{k} to {n}, {rows} rows");
+        }
     }
     Ok(())
 }

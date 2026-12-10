@@ -9,23 +9,41 @@ use cubecl_core::{
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
 use std::ffi::CString;
 
-type Bf16x4 = Vector<u32, Const<2>>;
+pub(super) type Bf16x4 = Vector<u32, Const<2>>;
 type Codes4 = Vector<u16, Const<4>>;
 
 // Staged tile pitch in floats: eight float4 of K and one of padding.
 const LD: u32 = 36;
 
 #[cube(no_debug_symbols)]
-fn put4(tile: &mut Shared<[f32]>, at: u32, v: Quad) {
+pub(super) fn put4(tile: &mut Shared<[f32]>, at: u32, v: Quad) {
     #[unroll]
     for e in 0..4usize {
         tile[(at + e as u32) as usize] = v.extract(e);
     }
 }
 
+// Four BF16 weights as FP32.
+#[cube(no_debug_symbols)]
+pub(super) fn widen(pair: Bf16x4) -> Quad {
+    let (lo, hi) = (pair.extract(0usize), pair.extract(1usize));
+    let mut v = Quad::empty();
+    v.insert(0usize, f32::reinterpret(lo << 16));
+    v.insert(1usize, f32::reinterpret(lo & 0xffff0000u32));
+    v.insert(2usize, f32::reinterpret(hi << 16));
+    v.insert(3usize, f32::reinterpret(hi & 0xffff0000u32));
+    v
+}
+
 // sums[i][j] += a[i] * b[j] for one 8-wide K step, each lane holding two elements of every fragment.
 #[cube(no_debug_symbols)]
-fn tile_mma(acc: &mut Array<f32>, a: &Array<f32>, b: &Array<f32>, #[comptime] nj: u32) {
+pub(super) fn tile_mma(
+    acc: &mut Array<f32>,
+    a: &Array<f32>,
+    b: &Array<f32>,
+    #[comptime] ni: u32,
+    #[comptime] nj: u32,
+) {
     let def = MmaDefinition::<f32, f32, f32>::new(8usize, 8usize, 8usize);
     let size!(NA) = def.vector_size(MatrixIdent::A);
     let size!(NB) = def.vector_size(MatrixIdent::B);
@@ -34,7 +52,7 @@ fn tile_mma(acc: &mut Array<f32>, a: &Array<f32>, b: &Array<f32>, #[comptime] nj
     let nb = def.vector_size(MatrixIdent::B);
     let nc = def.vector_size(MatrixIdent::Accumulator);
     #[unroll]
-    for i in 0..2u32 {
+    for i in 0..ni {
         #[unroll]
         for j in 0..nj {
             let cell = ((i * nj + j) * 2) as usize;
@@ -176,14 +194,7 @@ fn run(
                     let s = f32::reinterpret(u32::cast_from(scales[(p / 8) as usize]) << 23);
                     put4(&mut ws, at, unpack(codes[p as usize], s, table));
                 } else if comptime![bf16] {
-                    let pair = wb[p as usize];
-                    let (lo, hi) = (pair.extract(0usize), pair.extract(1usize));
-                    let mut v = Quad::empty();
-                    v.insert(0usize, f32::reinterpret(lo << 16));
-                    v.insert(1usize, f32::reinterpret(lo & 0xffff0000u32));
-                    v.insert(2usize, f32::reinterpret(hi << 16));
-                    v.insert(3usize, f32::reinterpret(hi & 0xffff0000u32));
-                    put4(&mut ws, at, v);
+                    put4(&mut ws, at, widen(wb[p as usize]));
                 } else {
                     put4(&mut ws, at, w[p as usize]);
                 }
@@ -206,7 +217,7 @@ fn run(
                 b[(2 * j) as usize] = ws[at as usize];
                 b[(2 * j + 1) as usize] = ws[(at + LD) as usize];
             }
-            tile_mma(&mut acc, &a, &b, nj);
+            tile_mma(&mut acc, &a, &b, 2u32, nj);
         }
         sync_cube();
         k += 8;

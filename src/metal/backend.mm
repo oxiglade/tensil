@@ -2325,17 +2325,23 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
     return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
 }
 
-// The project_tile variants of the plan's tile and narrow pipelines, 0 for each it lacks.
+// The plan's tiled pipelines by slot, 0 for each it lacks: the project_tile variants of its tile and
+// narrow pipelines, then 1 for mlp_k64 and expand16.
 extern "C" void tensil_metal_tile_variants(const ResidualPlan *plan, unsigned *variants) {
     variants[0] = plan->tileVariant;
     variants[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
+    variants[2] = plan->mlpP512 != nil;
+    variants[3] = plan->expand16 != nil;
 }
 
-// Replaces the plan's tile pipeline, or with `narrow` its narrow one, with a generated project_tile.
-extern "C" bool tensil_metal_use_tile(ResidualPlan *plan, void *pipeline, bool narrow) {
+// Replaces the plan's pipeline in `slot`, as tensil_metal_tile_variants numbers them, with a generated one.
+extern "C" bool tensil_metal_use_tile(ResidualPlan *plan, void *pipeline, unsigned slot) {
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
-    (narrow ? plan->gate32 : plan->tile) = p;
+    if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
+        return false;
+    id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16};
+    *slots[slot] = p;
     return true;
 }
 
