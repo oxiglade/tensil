@@ -1,3 +1,4 @@
+use super::fp::multiply;
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
@@ -37,9 +38,17 @@ fn norm_scale(x: f32, shift: i32) -> f32 {
 }
 
 // The stock `rms_ordered`: one simdgroup per 1536-wide row, the squares staged in threadgroup memory
-// and summed in order by lane 0 with a compensated sum.
+// and summed in order by lane 0 with a compensated sum. With `gained` it is `rms_ordered_gain`, which
+// multiplies each output by its gain.
 #[cube(no_debug_symbols)]
-fn rms(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
+fn rms(
+    src: &[f32],
+    dst: &mut [f32],
+    dims: &[u32],
+    gain: &[f32],
+    lane: u32,
+    #[comptime] gained: bool,
+) {
     let base = CUBE_POS_X * WIDTH;
     let mut largest = 0u32;
     let mut i = lane;
@@ -57,7 +66,12 @@ fn rms(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
                 f32::reinterpret(0x7fc00000u32),
                 x / f32::reinterpret(0x7f800000u32),
             );
-            dst[(base + i) as usize] = select(largest == 0, x, special);
+            if comptime![gained] {
+                dst[(base + i) as usize] =
+                    multiply(select(largest == 0, x, special), gain[i as usize]);
+            } else {
+                dst[(base + i) as usize] = select(largest == 0, x, special);
+            }
             i += 32;
         }
     } else {
@@ -99,7 +113,12 @@ fn rms(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
         let mut i = lane;
         while i < WIDTH {
             let x = norm_scale(src[(base + i) as usize], shift);
-            dst[(base + i) as usize] = select(den == 0.0, x, x / den);
+            if comptime![gained] {
+                dst[(base + i) as usize] =
+                    multiply(select(den == 0.0, x, x / den), gain[i as usize]);
+            } else {
+                dst[(base + i) as usize] = select(den == 0.0, x, x / den);
+            }
             i += 32;
         }
     }
@@ -163,7 +182,8 @@ fn single(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
     }
 }
 
-pub(super) fn source(one_row: bool) -> Result<CString> {
+// rms_ordered, or with `one_row` rms_single, or with `gained` rms_ordered_gain.
+pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -172,22 +192,31 @@ pub(super) fn source(one_row: bool) -> Result<CString> {
         )
         .no_contraction()
         .no_debug_info()
-        .kernel_name(if one_row { "rms_single" } else { "rms_ordered" }),
+        .kernel_name(match (one_row, gained) {
+            (true, _) => "rms_single",
+            (false, false) => "rms_ordered",
+            (false, true) => "rms_ordered_gain",
+        }),
     );
     let scope = &builder.scope;
-    macro_rules! buffer {
-        ($ty:ty, $slot:literal, $len:expr) => {
+    macro_rules! view {
+        ($ty:ty, $global:expr, $len:expr) => {
             slice::from_raw_parts::<$ty>(
                 scope,
-                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                $global,
                 0usize.into_expand(scope),
                 (($len) as usize).into_expand(scope),
             )
         };
     }
-    let src = buffer!(f32, 0, u32::MAX);
-    let mut dst = buffer!(f32, 1, u32::MAX);
-    let dims = buffer!(u32, 2, 4);
+    let global = |slot| scope.global(slot, None, <f32>::__expand_as_type(scope));
+    let src = view!(f32, global(0), u32::MAX);
+    let mut dst = view!(f32, global(1), u32::MAX);
+    let dims = view!(
+        u32,
+        scope.global(2, None, <u32>::__expand_as_type(scope)),
+        4
+    );
     let attr = BuiltInAttr::ThreadIndexInSIMDgroup;
     let func = scope.state().entry_func;
     let id = func.push_argument(scope.ctx(), attr.ty(scope.ctx()));
@@ -195,8 +224,12 @@ pub(super) fn source(one_row: bool) -> Result<CString> {
     let lane = scope.kernel_arg(id).into();
     if one_row {
         single::expand(scope, &src, &mut dst, &dims, lane);
+    } else if gained {
+        let gain = view!(f32, global(3), u32::MAX);
+        rms::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
     } else {
-        rms::expand(scope, &src, &mut dst, &dims, lane);
+        // The kernel never reads the gain without `gained`.
+        rms::expand(scope, &src, &mut dst, &dims, &src, lane, false);
     }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
@@ -208,6 +241,6 @@ pub(super) fn source(one_row: bool) -> Result<CString> {
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let text = include_str!("../../tests/generated/rms-1536.metal");
-    crate::broadcast_binary::assert_source(&source(false)?, text);
+    crate::broadcast_binary::assert_source(&source(false, false)?, text);
     Ok(())
 }

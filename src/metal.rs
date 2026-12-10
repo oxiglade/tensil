@@ -1151,11 +1151,11 @@ impl ScanPlan {
         let stock = false;
         #[cfg(tensil_cubecl)]
         if kind == 0 && width == 1536 && group_width == width && !stock {
-            let source = norm::source(false)?;
+            let source = norm::source(false, false)?;
             if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
             }
-            let source = norm::source(true)?;
+            let source = norm::source(true, false)?;
             if !unsafe { tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr()) } {
                 return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
             }
@@ -1401,7 +1401,20 @@ impl Batch {
         let rms_gain_pipeline = if rms_gain.is_empty() || bf16.is_some() {
             None
         } else {
-            NonNull::new(tensil_metal_rms_gain_pipeline())
+            let stock = NonNull::new(tensil_metal_rms_gain_pipeline());
+            #[cfg(all(test, tensil_cubecl))]
+            let generated = !STOCK_RMS.get();
+            #[cfg(all(not(test), tensil_cubecl))]
+            let generated = true;
+            #[cfg(tensil_cubecl)]
+            let stock = match stock {
+                Some(_) if generated => Some(
+                    generated_row(c"rms_ordered_gain", || norm::source(false, true))?
+                        .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
+                ),
+                stock => stock,
+            };
+            stock
         };
         for (projection, side) in residual {
             descriptors[projection].param = side;
@@ -1730,7 +1743,8 @@ thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell:
 
 // Multi-row 1536-wide RMSNorm against the stock kernel the route picks: normalize_rows, or rms_ordered
 // under TENSIL_PREFILL_RMS=ordered or a route that has it by default. Run it on a route with Apple7
-// families, such as TENSIL_METAL_ROUTE=m1, so the stock ordered kernel is available.
+// families, such as TENSIL_METAL_ROUTE=m1, so the stock ordered kernel is available; on m5max the 512-row
+// gained cases run rms_ordered_gain.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
