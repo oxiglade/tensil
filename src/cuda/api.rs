@@ -129,7 +129,7 @@ impl Api {
     unsafe fn launch_projection(
         &self,
         stream: Handle,
-        kernel: Handle,
+        (kernel, shared): (Handle, u32),
         grid: u32,
         threads: u32,
         mut buffers: [DevPtr; 4],
@@ -156,7 +156,7 @@ impl Api {
                 threads,
                 1,
                 1,
-                0,
+                shared,
                 stream,
                 params.as_mut_ptr(),
                 null_mut(),
