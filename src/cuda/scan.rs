@@ -6,9 +6,12 @@ static SCAN_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 static RMS: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 const RMS_PTX: &CStr = ptx(concat!(include_str!("rms.ptx"), "\0"));
 
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(pub(super) static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 pub(crate) struct ScanPlan {
     kernel: Arc<BatchKernel>,
-    rms: Option<Arc<BatchKernel>>,
+    rms: Option<(Arc<BatchKernel>, u32)>,
     width: u32,
     op: u32,
     reverse: bool,
@@ -70,12 +73,20 @@ impl ScanPlan {
         {
             return Err(Error::Invalid("invalid CUDA row normalization"));
         }
+        #[cfg(all(test, tensil_cubecl))]
+        let stock = STOCK_RMS.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let stock = false;
         Ok(Self {
             kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
-            rms: if kind == 0 {
-                Some(BatchKernel::get(&RMS, RMS_PTX, c"treerms")?)
-            } else {
-                None
+            rms: match kind {
+                #[cfg(tensil_cubecl)]
+                0 if width == super::rms::WIDTH && group_width == width && !stock => {
+                    let (source, shared) = super::rms::source(eps)?;
+                    Some((super::nvrtc::load(&source, c"treerms")?, shared))
+                }
+                0 => Some((BatchKernel::get(&RMS, RMS_PTX, c"treerms")?, 0)),
+                _ => None,
             },
             width,
             op: kind,
@@ -137,7 +148,7 @@ impl ScanPlan {
             return Ok(());
         }
         if self.mode == 4 && self.op == 0 && width == 1536 && group_width == width {
-            let kernel = self.rms.as_ref().unwrap();
+            let (kernel, shared) = self.rms.as_ref().unwrap();
             let mut params = [
                 &raw const input.ptr as Handle,
                 &raw const output.ptr as Handle,
@@ -154,7 +165,7 @@ impl ScanPlan {
                         256,
                         1,
                         1,
-                        0,
+                        *shared,
                         ws.stream,
                         params.as_mut_ptr(),
                         null_mut(),

@@ -22,6 +22,8 @@ mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
 mod pointwise;
+#[cfg(tensil_cubecl)]
+mod rms;
 mod scan;
 mod storage;
 mod view;
