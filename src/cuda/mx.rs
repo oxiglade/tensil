@@ -6,7 +6,7 @@ use std::ffi::CString;
 pub(super) const THREADS: u32 = 128;
 
 #[cube(no_debug_symbols)]
-fn weight(code: u32, scale: f32) -> f32 {
+pub(super) fn weight(code: u32, scale: f32) -> f32 {
     let halves = (0xc8643210u32 >> ((code & 7) * 4)) & 15;
     let magnitude = f32::cast_from(halves) * 0.5;
     select(code >= 8, -magnitude, magnitude) * scale
