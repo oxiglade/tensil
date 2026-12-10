@@ -406,7 +406,7 @@ enum MlpKernel { MlpExpansion, MlpExpand16, MlpK64, MlpGate32, MlpTile, MlpProje
 static const char *const mlpKernelNames[MlpKernels] = {"expansion", "expand16", "mlp_k64", "gate_p32_tile32", "project_tile",
                                                        "project", "gate_up_prefill", "project_vec", "bf16_gemm", "bf16_swiglu",
                                                        "strict_swiglu", "p512_swiglu_limbs", "fp16x2_swiglu", "fp16x2_down"};
-static std::atomic_uint mlpKernelRuns[MlpKernels];
+static std::atomic_uint mlpKernelRuns[MlpKernels], generatedLimbRuns;
 static std::atomic_uint qkvTileRuns;
 
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
@@ -606,7 +606,6 @@ struct MlpPipelines {
 struct Workspace {
     id<MTLCommandQueue> queue;
     id<MTLBuffer> limbs, limbGuard;
-    const MlpPipelines *mlp;
     id<MTLBuffer> vTags;
     id<MTLComputePipelineState> tagWriter, tagAttention;
     id<MTLBuffer> split;
@@ -754,21 +753,56 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
     return {};
 }
 
-extern "C" void tensil_metal_reserve_mlp(Workspace *ws) {
+// With `generated`, mlp_guard_reset, mlp_decompose, mlp_local_three, mlp_native_fallback and gate_up_prefill
+// pipelines in that order, the workspace runs those; without, the stock set.
+// The stock P512 limb set, built once per process; null where it does not build.
+static const MlpPipelines *stockMlp() {
+    static const MlpPipelines *stock = [] () -> const MlpPipelines * {
+        static const auto p = makeMlpPipelines(sharedDevice());
+        return p.reset && p.decompose && p.multiply && p.fallback && p.point.maxTotalThreadsPerThreadgroup >= 256 ? &p : nullptr;
+    }();
+    return stock;
+}
+
+extern "C" bool tensil_metal_mlp_stock() {
+    @autoreleasepool { return stockMlp() != nullptr; }
+}
+
+// The limb set a plan runs: the stock set, or with `generated` (mlp_guard_reset, mlp_decompose, mlp_local_three,
+// mlp_native_fallback and gate_up_prefill, in that order) the generated one. Null without a stock set, or
+// when the generated set is rejected.
+extern "C" const void *tensil_metal_mlp_set(void *const *generated) {
     @autoreleasepool {
-        if (ws->mlp) return;
+        if (!stockMlp() || !generated) return stockMlp();
+        static const MlpPipelines *built = [&]() -> const MlpPipelines * {
+            auto device = sharedDevice();
+            id<MTLComputePipelineState> k[5];
+            for (unsigned i = 0; i < 5; ++i) {
+                k[i] = (__bridge id<MTLComputePipelineState>)generated[i];
+                if (k[i].threadExecutionWidth != 32 || k[i].maxTotalThreadsPerThreadgroup < (i == 3 ? 128 : 256) ||
+                    k[i].staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nullptr;
+            }
+            return new MlpPipelines{k[0], k[1], k[2], k[3], k[4]};
+        }();
+        return built;
+    }
+}
+
+// The limb buffers every set shares. False when they could not be made for a generated set; the stock set
+// then keeps the unfused route.
+extern "C" bool tensil_metal_reserve_mlp(Workspace *ws, const void *set) {
+    @autoreleasepool {
+        if (ws->limbs) return true;
         auto device = ws->queue.device;
-        static const auto p = makeMlpPipelines(device);
-        if (!p.reset || !p.decompose || !p.multiply || !p.fallback || p.point.maxTotalThreadsPerThreadgroup < 256) return;
         const auto storage = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
         auto guard = [device newBufferWithLength:sizeof(uint32_t) options:storage];
         auto planes = [device newBufferWithLength:512*1536*3*sizeof(uint16_t) options:storage];
-        if (!guard || !planes) return;
+        if (!guard || !planes) return set == stockMlp();
         count(0);
         count(0);
         ws->limbGuard = guard;
         ws->limbs = planes;
-        ws->mlp = &p;
+        return true;
     }
 }
 
@@ -1232,17 +1266,17 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
     }
 }
 
-static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const ResidualPlan *plan,
-                           id<MTLBuffer> src, id<MTLBuffer> dst, bool reuse) {
+static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const MlpPipelines &mlp,
+                           const ResidualPlan *plan, id<MTLBuffer> src, id<MTLBuffer> dst, bool reuse) {
     const unsigned rows = 512, k = plan->groups, n = plan->width;
     const unsigned dims[] = {rows, k, n, 3};
 
     if (!reuse) {
-        [enc setComputePipelineState:ws.mlp->reset];
+        [enc setComputePipelineState:mlp.reset];
         [enc setBuffer:ws.limbGuard offset:0 atIndex:0];
         [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:ws.mlp->decompose];
+        [enc setComputePipelineState:mlp.decompose];
         [enc setBuffer:src offset:0 atIndex:0];
         [enc setBuffer:ws.limbs offset:0 atIndex:1];
         [enc setBytes:dims length:sizeof(dims) atIndex:2];
@@ -1251,7 +1285,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    [enc setComputePipelineState:ws.mlp->multiply];
+    [enc setComputePipelineState:mlp.multiply];
     [enc setBuffer:ws.limbs offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -1259,7 +1293,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     [enc setBuffer:ws.limbGuard offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(n/128,rows/64,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:ws.mlp->fallback];
+    [enc setComputePipelineState:mlp.fallback];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -3538,17 +3572,19 @@ extern "C" void tensil_metal_reserve_fp16x2(Workspace *ws, const Stage *stages, 
     }
 }
 
-static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const Stage *s, const Slots &slots) {
+static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const MlpPipelines *mlp,
+                             const Stage *s, const Slots &slots) {
     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
     const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
-    if (!ws.mlp || !gate->expansion || !up->expansion) return false;
+    if (!mlp || !ws.limbs || !gate->expansion || !up->expansion) return false;
     auto g = slots[s[1].dst], u = slots[s[2].dst], out = slots[s[3].dst];
     auto x = slots[s[0].src];
     if (g == x || u == x || g == u) return false;
-    encodeMlpLimbs(enc, ws, gate, x, g, false);
-    encodeMlpLimbs(enc, ws, up, x, u, true);
+    if (mlp != stockMlp()) ++generatedLimbRuns;
+    encodeMlpLimbs(enc, ws, *mlp, gate, x, g, false);
+    encodeMlpLimbs(enc, ws, *mlp, up, x, u, true);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:ws.mlp->point];
+    [enc setComputePipelineState:mlp->point];
     [enc setBuffer:g offset:0 atIndex:0];
     [enc setBuffer:u offset:0 atIndex:1];
     [enc setBuffer:out offset:0 atIndex:2];
@@ -3687,7 +3723,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
-                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict,
+                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict, const MlpPipelines *limbs,
                                        bool fp16x2Plan, const void *fp16x2Generated, const Bf16Stages *bf16, void **submitted,
                                        bool idle) {
     @autoreleasepool {
@@ -3944,7 +3980,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && (stages[i+4].kind == 1 || stages[i+4].param == 0)
                         ? stages+i+4 : nullptr;
                     unsigned consumed = strict ? encodeStrictSwiGlu(enc,*strict,stages+i,slots,down)
-                                               : encodeP512SwiGlu(enc,ws,stages+i,slots) ? 4 : 0;
+                                               : encodeP512SwiGlu(enc,ws,limbs,stages+i,slots) ? 4 : 0;
                     if (consumed) {
                         ++mlpKernelRuns[strict ? MlpStrictSwiGlu : MlpP512Limbs];
                         for (unsigned j : {0u, 2u})

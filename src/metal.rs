@@ -57,7 +57,10 @@ unsafe extern "C" {
     fn tensil_metal_buffer(bytes: usize, contents: *mut *mut c_void) -> *mut c_void;
     fn tensil_metal_drop_buffer(buffer: *mut c_void);
     fn tensil_metal_workspace_new() -> *mut c_void;
-    fn tensil_metal_reserve_mlp(workspace: *mut c_void);
+    fn tensil_metal_mlp_set(generated: *const *mut c_void) -> *const c_void;
+    fn tensil_metal_reserve_mlp(workspace: *mut c_void, set: *const c_void) -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_mlp_stock() -> bool;
     fn tensil_metal_reserve_vtags(workspace: *mut c_void);
     fn tensil_metal_reserve_split(workspace: *mut c_void, pipelines: *const c_void);
     #[cfg(tensil_cubecl)]
@@ -160,6 +163,7 @@ unsafe extern "C" {
         p512_swiglu: *const P512SwiGlu,
         p512_swiglu_len: usize,
         strict_swiglu: *const c_void,
+        limbs: *const c_void,
         fp16x2: bool,
         fp16x2_generated: *const c_void,
         bf16: *const Bf16Stages,
@@ -358,9 +362,13 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn reserve_fusions(&mut self, batch: &Batch, v_tags: bool) {
-        if batch.p512_swiglu.uses_limbs() {
-            unsafe { tensil_metal_reserve_mlp(self.0.as_ptr()) }
+    pub(super) fn reserve_fusions(&mut self, batch: &Batch, v_tags: bool) -> Result<()> {
+        if let Some(set) = batch.limbs {
+            if !unsafe { tensil_metal_reserve_mlp(self.0.as_ptr(), set.as_ptr()) } {
+                return Err(Error::Device(
+                    "could not reserve the generated Metal P512 limbs",
+                ));
+            }
         }
         if v_tags && batch.prefill_pipeline.is_some() && batch.post_qkv.is_some() {
             unsafe { tensil_metal_reserve_vtags(self.0.as_ptr()) }
@@ -387,6 +395,7 @@ impl Workspace {
                 )
             }
         }
+        Ok(())
     }
 
     pub(super) fn reserve_outputs(&self, outputs: usize) -> Result<()> {
@@ -903,6 +912,33 @@ fn mpp_allowed() -> bool {
 
 #[cfg(all(test, tensil_cubecl))]
 thread_local!(static MPP_INELIGIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// The P512 limb kernels and gate_up_prefill under `cubecl`, generated; None keeps the stock set.
+fn limb_pipelines() -> Result<Option<[NonNull<c_void>; 5]>> {
+    #[cfg(tensil_cubecl)]
+    if unsafe { tensil_metal_mlp_stock() } && mpp_allowed() {
+        let mut made = Vec::new();
+        for (kind, name) in [
+            c"mlp_guard_reset",
+            c"mlp_decompose",
+            c"mlp_local_three",
+            c"mlp_native_fallback",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match generated_mpp(name, || mpp::limb_source(kind as u32))? {
+                Some(p) => made.push(p),
+                None => return Ok(None),
+            }
+        }
+        if let Some(point) = generated_row(c"gate_up_prefill", || gate::source(true))? {
+            made.push(point);
+            return Ok(made.try_into().ok());
+        }
+    }
+    Ok(None)
+}
 
 // generated_row for a kernel that runs MPP `matmul2d`, built as the stock MPP kernels are.
 #[cfg(tensil_cubecl)]
@@ -1529,6 +1565,8 @@ pub(super) struct Batch {
     bf16_residual: Vec<usize>,
     bf16_scratch: (Vec<usize>, Vec<usize>),
     p512_swiglu: SwiGlu,
+    // The limb set chosen at prepare, stock or generated; None when the plan does not run the limbs.
+    limbs: Option<NonNull<c_void>>,
     bf16: Option<NonNull<Bf16Stages>>,
 }
 
@@ -1571,6 +1609,21 @@ impl Batch {
             None
         } else {
             prefill_pipeline()?
+        };
+        let limbs = if p512_swiglu.uses_limbs() {
+            let generated = limb_pipelines()?;
+            let pointers = generated.map(|g| g.map(NonNull::as_ptr));
+            let set = unsafe {
+                tensil_metal_mlp_set(pointers.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()))
+            };
+            if set.is_null() && generated.is_some() {
+                return Err(Error::Device(
+                    "could not prepare the generated Metal P512 limbs",
+                ));
+            }
+            NonNull::new(set.cast_mut())
+        } else {
+            None
         };
         let fp16x2 = if p512_swiglu.fp16x2 {
             fp16x2_kernels()?
@@ -1690,6 +1743,7 @@ impl Batch {
             bf16_residual,
             bf16_scratch,
             p512_swiglu,
+            limbs,
             bf16,
         })
     }
@@ -1790,6 +1844,8 @@ impl Batch {
                 self.p512_swiglu.stages.len(),
                 self.p512_swiglu
                     .strict
+                    .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
+                self.limbs
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 self.p512_swiglu.fp16x2,
                 self.fp16x2
@@ -3847,7 +3903,8 @@ fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
         route[at..at + digits].parse::<usize>().unwrap()
     };
     let m5 = std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
-        && std::env::var_os("TENSIL_M5_PREFILL_GEMM").is_none();
+        && std::env::var_os("TENSIL_M5_PREFILL_GEMM").is_none()
+        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
     let weights = |n: usize, k: usize, salt: usize| {
         let bits = (0..n * k)
             .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
@@ -3915,6 +3972,178 @@ fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
     let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
     let got = at.map(|i| (i, f32::from_bits(outs[0][i]), f32::from_bits(outs[1][i])));
     assert_eq!(got, None, "(first output that differs, stock, generated)");
+    Ok(())
+}
+
+// The P512 limb kernels against the stock ones under TENSIL_M5_P512_SWIGLU=1 on the M5 Max route: the
+// 512-row 1536-to-8960 SwiGLU of thirds, rows of +0 and -0 included, then of the same x with one element
+// whose exponent field is 31, which the decomposition flags, so the native fallback runs instead, then of
+// the first x again, which must reset the flag. Stock, generated, stock, then generated prepared as ineligible
+// share one workspace, and each run must dispatch its own plan's set: generated only where it was eligible at
+// prepare.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_limbs_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let limbs = std::env::var("TENSIL_METAL_ROUTE")
+        .is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
+        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1")
+        && unsafe { tensil_metal_mlp_stock() };
+    let weights = |n: usize, k: usize, salt: usize| {
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
+            .collect();
+        Linear::dense_bf16([n, k], bits)
+    };
+    let (gate, up) = (weights(8960, 1536, 1)?, weights(8960, 1536, 2)?);
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut xb = x.reserve(device)?;
+    let mut outs = Vec::new();
+    let mut ws = device.workspace()?;
+    let allowed = unsafe { tensil_metal_generated_mpp_allowed() };
+    for (stock, ineligible) in [(true, false), (false, false), (true, false), (false, true)] {
+        STOCK_COPY.set(stock);
+        MPP_INELIGIBLE.set(ineligible);
+        let xt = Tensor::input(&x);
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&(&xt.project(&gate)?.silu() * &xt.project(&up)?)?);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        MPP_INELIGIBLE.set(false);
+        let plan = plan?;
+        let mut yb = y.reserve(device)?;
+        let mut out = Vec::new();
+        for tiny in [false, true, false] {
+            xb.fill([512, 1536], |i| match (i / 1536) % 16 {
+                _ if tiny && i == 300 * 1536 + 1000 => f32::from_bits(31 << 23 | 0x2aaaab),
+                1 => 0.,
+                2 => -0.,
+                _ => sample(i, 7) / 3.,
+            })?;
+            device.bf16_route(true);
+            plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+            let route = device.bf16_route(true).unwrap();
+            let ran = runs(&route, "p512_swiglu_limbs");
+            let generated = runs(&route, "p512_limbs_generated_dispatches");
+            if limbs {
+                assert_eq!(ran, 1, "{route}");
+            }
+            if ran != 0 {
+                let eligible = !stock && !ineligible && allowed;
+                assert_eq!(generated, usize::from(eligible), "{route}");
+            }
+            out.push(ran as u32);
+            out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+        }
+        outs.push(out);
+    }
+    assert!(outs[2] == outs[0], "stock after generated on one workspace");
+    assert!(outs[3] == outs[0], "generated prepared as ineligible");
+    let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+    let got = at.map(|i| (i, f32::from_bits(outs[0][i]), f32::from_bits(outs[1][i])));
+    assert_eq!(got, None, "(first output that differs, stock, generated)");
+    Ok(())
+}
+
+// The generated MPP hooks on the strict SwiGLU and P512 limb routes. Where generated MPP is ineligible, by
+// the OS floor or a test's override, preparation lowers no MPP kernel even with lowering forced to fail, and
+// the plan gives the stock plan's bits. Where it is eligible, the plan lowers at prepare, a later workspace
+// reservation lowers nothing, and a forced lowering failure is the error preparation returns.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_mpp_failures_stop_preparation() -> Result<()> {
+    use crate::{Device, Dim, Error, Input, Linear, Outputs, Tensor, Workspace};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let m5 = std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"));
+    let p512 = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
+    let strict = m5 && !p512 && unsafe { !tensil_metal_strict_swiglu().is_null() };
+    let limbs = m5 && p512 && unsafe { tensil_metal_mlp_stock() };
+    let allowed = unsafe { tensil_metal_generated_mpp_allowed() };
+    let eligible = (strict || limbs) && allowed;
+    let weights = |salt: u16| {
+        Linear::dense_bf16(
+            [8960, 1536],
+            (0..8960 * 1536)
+                .map(|i| 0x3c00 | ((i as u16 ^ salt) & 0xff))
+                .collect(),
+        )
+    };
+    let (gate, up) = (weights(1)?, weights(2)?);
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut xb = x.reserve(device)?;
+    xb.fill([512, 1536], |i| (i % 7) as f32 / 3. - 1.)?;
+    let xt = Tensor::input(&x);
+    let product = (&xt.project(&gate)?.silu() * &xt.project(&up)?)?;
+    let prepare = |ws: &mut Workspace| {
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&product);
+        let before = mpp::LOWERED.get();
+        let plan = outputs.prepare(ws).map(|plan| (plan, y));
+        (plan, mpp::LOWERED.get() - before)
+    };
+    let mut yb = Input::new((Dim::dynamic(1..=512)?, 8960))?.reserve(device)?;
+    let mut run = |(plan, y): &(crate::rows::PreparedRows, crate::rows::RowOutput<2>),
+                   ws: &mut Workspace|
+     -> Result<Vec<u32>> {
+        plan.run(ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        Ok(yb.read()?.iter().map(|v| v.to_bits()).collect())
+    };
+    let mut ws = device.workspace()?;
+    STOCK_COPY.set(true);
+    let (stock, _) = prepare(&mut ws);
+    STOCK_COPY.set(false);
+    let want = run(&stock?, &mut ws)?;
+
+    for ineligible in [true, false] {
+        MPP_INELIGIBLE.set(ineligible);
+        mpp::FAIL_LOWERING.set(true);
+        let (plan, lowered) = prepare(&mut ws);
+        MPP_INELIGIBLE.set(false);
+        mpp::FAIL_LOWERING.set(false);
+        if !ineligible && eligible {
+            assert_eq!(
+                plan.err(),
+                Some(Error::Device("forced Metal MPP lowering failure"))
+            );
+            continue;
+        }
+        // Other routes may lower other MPP kernels, such as the fp16x2 set, unless the floor excludes them.
+        if ineligible || !allowed {
+            assert_eq!(lowered, 0, "ineligible {ineligible}");
+        }
+        assert!(run(&plan?, &mut ws)? == want, "ineligible {ineligible}");
+    }
+
+    let (plan, lowered) = prepare(&mut ws);
+    let plan = plan?;
+    assert!(if allowed {
+        lowered > 0 || !eligible
+    } else {
+        lowered == 0
+    });
+    assert!(run(&plan, &mut ws)? == want);
+    let mut other = device.workspace()?;
+    mpp::FAIL_LOWERING.set(true);
+    let before = mpp::LOWERED.get();
+    let reserved = plan.0.reserve_workspace(&mut other);
+    mpp::FAIL_LOWERING.set(false);
+    reserved?;
+    assert_eq!(mpp::LOWERED.get(), before);
+    assert!(run(&plan, &mut other)? == want);
     Ok(())
 }
 

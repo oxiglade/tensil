@@ -582,6 +582,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"decode_rms_dispatches": @{@"rms_single": @(rmsSingle), @"rms_single_staged": @(rmsStaged)},
             @"prefill_mlp_fn": mlp.count ? [mlp componentsJoinedByString:@"+"] : NSNull.null,
             @"prefill_mlp_dispatches": mlpRuns,
+            @"p512_limbs_generated_dispatches": @(reset ? generatedLimbRuns.exchange(0) : generatedLimbRuns.load()),
             @"prefill_scan": scan ?: NSNull.null,
             @"prefill_scan_dispatches": @{@"scan1": @(scan1), @"scan4": @(scan4)},
             @"prefill8_variant": !scan ? NSNull.null : prefillReg ? @"reg" : @"base",

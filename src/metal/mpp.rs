@@ -414,6 +414,10 @@ pub(super) fn expand_source(k: u32) -> Result<CString> {
 pub(super) fn strict_source(copy: bool) -> Result<CString> {
     #[cfg(test)]
     LOWERED.set(LOWERED.get() + 1);
+    #[cfg(test)]
+    if FAIL_LOWERING.get() {
+        return Err(Error::Device("forced Metal MPP lowering failure"));
+    }
     let mut builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(128).into(),
@@ -453,6 +457,202 @@ pub(super) fn strict_source(copy: bool) -> Result<CString> {
         .map_err(|_| Error::Device("could not lower Metal strict SwiGLU"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal strict SwiGLU source"))
 }
+
+#[cube(no_debug_symbols)]
+fn guard_reset(bad: &[Atomic<u32>]) {
+    bad[0].store(0u32);
+}
+
+// The stock `mlp_decompose`: x into dims[3] BF16 planes whose sum is x exactly, flagging `bad` when a
+// nonzero x has an exponent field outside [32, 245] or the planes leave a remainder.
+#[cube(no_debug_symbols)]
+// CubeCL cannot expand `RangeInclusive::contains`.
+#[allow(clippy::manual_range_contains)]
+fn decompose(input: &[u32], planes: &mut [bf16], dims: &[u32], bad: &[Atomic<u32>]) {
+    let index = ABSOLUTE_POS_X;
+    let plane = dims[0] * dims[1];
+    let bits = input[index as usize];
+    let magnitude = bits & 0x7fffffff;
+    let exponent = magnitude >> 23;
+    if magnitude != 0 && (exponent < 32 || exponent > 245) {
+        bad[0].store(1u32);
+    } else {
+        let mut remaining = f32::reinterpret(bits);
+        for i in 0..dims[3] {
+            let rounded = bf16::cast_from(remaining);
+            planes[(index + i * plane) as usize] = rounded;
+            remaining -= f32::cast_from(rounded);
+        }
+        if u32::reinterpret(remaining) & 0x7fffffff != 0 {
+            bad[0].store(1u32);
+        }
+    }
+}
+
+// The stock `mlp_local_three`: a 64 by 128 tile of each of three BF16 planes of x times the BF16 weights,
+// 256 inputs per multiply, summed as (lo + mid) + hi, unless `bad` is set.
+#[cube(no_debug_symbols)]
+fn local_three(
+    planes: &[bf16],
+    weights: &[bf16],
+    output: &mut [f32],
+    dims: &[u32],
+    bad: &[Atomic<u32>],
+) {
+    if bad[0].load() == 0 {
+        let (rows, inputs, outputs) = (dims[0], dims[1], dims[2]);
+        let plane = rows * inputs;
+        let (row, col) = (CUBE_POS_Y * 64, CUBE_POS_X * 128);
+        let hi = cmma::Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            64usize,
+            128usize,
+            256usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let mid = cmma::Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            64usize,
+            128usize,
+            256usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let lo = cmma::Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            64usize,
+            128usize,
+            256usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let (all, wall) = ((3 * plane) as usize, (outputs * inputs) as usize);
+        let mut k = 0u32;
+        while k < inputs {
+            let w = cmma::MatrixView::new(
+                weights.slice((col * inputs + k) as usize, wall),
+                inputs,
+                MatrixLayout::ColMajor,
+            );
+            let at = row * inputs + k;
+            let a = cmma::MatrixView::new(
+                planes.slice(at as usize, all),
+                inputs,
+                MatrixLayout::RowMajor,
+            );
+            let b = cmma::MatrixView::new(
+                planes.slice((plane + at) as usize, all),
+                inputs,
+                MatrixLayout::RowMajor,
+            );
+            let c = cmma::MatrixView::new(
+                planes.slice((2 * plane + at) as usize, all),
+                inputs,
+                MatrixLayout::RowMajor,
+            );
+            cmma::execute(&a, &w, &hi, &hi);
+            cmma::execute(&b, &w, &mid, &mid);
+            cmma::execute(&c, &w, &lo, &lo);
+            k += 256;
+        }
+        cmma::add(&lo, &mid, &lo);
+        cmma::add(&lo, &hi, &lo);
+        cmma::store(
+            output.slice_mut((row * outputs + col) as usize, (rows * outputs) as usize),
+            &lo,
+            outputs,
+            MatrixLayout::RowMajor,
+        );
+    }
+}
+
+// The stock `mlp_native_fallback`: the 512-row 1536-to-8960 projection of FP32 x, when `bad` is set.
+#[cube(no_debug_symbols)]
+fn native_fallback(x: &[f32], w: &[bf16], y: &mut [f32], bad: &[Atomic<u32>]) {
+    if bad[0].load() != 0 {
+        let (gx, gy) = (CUBE_POS_X, CUBE_POS_Y);
+        let at = (32 * gy * 8960 + 32 * gx) as usize;
+        product::<f32>(
+            x,
+            32 * gy * 1536,
+            w,
+            gx,
+            y.slice_mut(at, 512 * 8960),
+            8960u32,
+            1536u32,
+        );
+    }
+}
+
+// The P512 limb kernel `kind`: 0 mlp_guard_reset, 1 mlp_decompose, 2 mlp_local_three, 3
+// mlp_native_fallback. Float contraction stays as Metal compiles the stock text.
+pub(super) fn limb_source(kind: u32) -> Result<CString> {
+    #[cfg(test)]
+    LOWERED.set(LOWERED.get() + 1);
+    #[cfg(test)]
+    if FAIL_LOWERING.get() {
+        return Err(Error::Device("forced Metal MPP lowering failure"));
+    }
+    let (name, threads) = match kind {
+        0 => ("mlp_guard_reset", 256),
+        1 => ("mlp_decompose", 256),
+        2 => ("mlp_local_three", 256),
+        3 => ("mlp_native_fallback", 128),
+        _ => return Err(Error::Unsupported("Metal P512 limb kernel")),
+    };
+    let mut builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(threads).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name(name),
+    );
+    builder.device_properties(properties());
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    match kind {
+        0 => guard_reset::expand(scope, &buffer!(Atomic<u32>, 0)),
+        1 => {
+            let (input, mut planes) = (buffer!(u32, 0), buffer!(bf16, 1));
+            decompose::expand(
+                scope,
+                &input,
+                &mut planes,
+                &buffer!(u32, 2),
+                &buffer!(Atomic<u32>, 3),
+            )
+        }
+        2 => {
+            let (planes, weights, mut output) =
+                (buffer!(bf16, 0), buffer!(bf16, 1), buffer!(f32, 2));
+            let (dims, bad) = (buffer!(u32, 3), buffer!(Atomic<u32>, 4));
+            local_three::expand(scope, &planes, &weights, &mut output, &dims, &bad)
+        }
+        _ => {
+            let (x, w, mut y) = (buffer!(f32, 0), buffer!(bf16, 1), buffer!(f32, 2));
+            native_fallback::expand(scope, &x, &w, &mut y, &buffer!(Atomic<u32>, 3))
+        }
+    }
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal P512 limb kernel"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal P512 limb source"))
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static FAIL_LOWERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[cfg(test)]
 thread_local!(pub(super) static LOWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
