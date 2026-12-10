@@ -4696,10 +4696,10 @@ fn generated_limbs_match_the_stock_kernels() -> Result<()> {
         let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
         route[at..at + digits].parse::<usize>().unwrap()
     };
-    let limbs = std::env::var("TENSIL_METAL_ROUTE")
+    let switched = std::env::var("TENSIL_METAL_ROUTE")
         .is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
-        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1")
-        && unsafe { tensil_metal_mlp_stock() };
+        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
+    let limbs = switched && unsafe { tensil_metal_mlp_stock() };
     let weights = |n: usize, k: usize, salt: usize| {
         let bits = (0..n * k)
             .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
@@ -4721,6 +4721,13 @@ fn generated_limbs_match_the_stock_kernels() -> Result<()> {
         let plan = outputs.prepare(&mut ws);
         STOCK_COPY.set(false);
         MPP_INELIGIBLE.set(false);
+        if switched && tensil_metal_mlp_missing() {
+            assert!(
+                matches!(plan, Err(Error::Unsupported(_))),
+                "the MLP prepared without its limbs"
+            );
+            return Ok(());
+        }
         let plan = plan?;
         let mut yb = y.reserve(device)?;
         let mut out = Vec::new();
@@ -5488,7 +5495,8 @@ fn generated_expert_steps_match_the_stock_kernels() -> Result<()> {
 }
 
 // fp16x2_split against the stock kernel, under the TENSIL_M5_PREFILL_GEMM=fp16x2 and M5 Max route the
-// process started with; without the stock kernels it checks nothing. MLP and down projections at 32 and
+// process started with; without the fp16x2 pipelines, whose sites then fail to prepare, it checks nothing.
+// MLP and down projections at 32 and
 // 512 rows whose row scales span 2^-120 to 2^100 and a row whose small elements sit 2^30 under its peak,
 // so planes go subnormal, with a zero row and a row just under the 0x1.ffep127 limit; then calls with an
 // element at the limit, in the threadgroup's seventh simdgroup, or a NaN, the last in row 500, which only
@@ -5497,7 +5505,7 @@ fn generated_expert_steps_match_the_stock_kernels() -> Result<()> {
 #[test]
 fn generated_fp16x2_split_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
-    if tensil_metal_fp16x2_bytes() == 0 {
+    if tensil_metal_fp16x2_bytes() == 0 || tensil_metal_fp16x2_failed() {
         return Ok(());
     }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
