@@ -3631,14 +3631,22 @@ kernel void post_vtags(device const float *src [[buffer(0)]], device float *dst 
     return {wp, ap};
 }
 
-extern "C" void tensil_metal_reserve_vtags(Workspace *ws) {
+// The V-tag buffer, and the stock pair unless the plan brings its generated pair. False only when the buffer
+// for a generated pair could not be allocated; without the stock pair, stock plans run untagged.
+extern "C" bool tensil_metal_reserve_vtags(Workspace *ws, bool generated) {
     @autoreleasepool {
-        if (ws->vTags || !tensil_metal_m5_max()) return;
-        static const auto p = makeVTagPipelines(sharedDevice());
-        if (!p.writer) return;
-        ws->vTags = [ws->queue.device newBufferWithLength:8192 options:MTLResourceStorageModePrivate];
-        if (!ws->vTags) return;
-        ws->tagWriter = p.writer; ws->tagAttention = p.attention; count(0);
+        if (!tensil_metal_m5_max()) return true;
+        if (!generated && !ws->tagWriter) {
+            static const auto p = makeVTagPipelines(sharedDevice());
+            if (!p.writer) return true;
+            ws->tagWriter = p.writer; ws->tagAttention = p.attention;
+        }
+        if (!ws->vTags) {
+            ws->vTags = [ws->queue.device newBufferWithLength:8192 options:MTLResourceStorageModePrivate];
+            if (!ws->vTags) return !generated;
+            count(0);
+        }
+        return true;
     }
 }
 
@@ -3722,7 +3730,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, void *flashF32, void *postQkv, uint32_t postQkvP512Lanes,
+                                       void *prefillPipeline, const void *vTags, void *decodeAttention, void *flashF32, void *postQkv, uint32_t postQkvP512Lanes,
                                        void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
@@ -3780,6 +3788,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         };
         bool joinedRan = false;
         size_t taggedSite = len;
+        // The plan's generated V-tag pair, @[post_vtags, @[prefill8_vtags]], or else the workspace's stock pair.
+        NSArray *generatedTags = (__bridge NSArray *)vTags;
+        id<MTLComputePipelineState> tagWriter = generatedTags ? generatedTags[0] : ws.tagWriter;
+        NSArray<id<MTLComputePipelineState>> *generatedTagAttention = generatedTags ? generatedTags[1] : nil;
+        id<MTLComputePipelineState> tagAttention = generatedTags ? generatedTagAttention[0] : ws.tagAttention;
         // Stages i to end that post_qkv runs as one kernel: bias, then RoPE and the K/V append.
         struct PostQkv { id<MTLBuffer> src, dst, b, rot; uint32_t shape[2], width, n; size_t end; bool rotate, append; };
         auto postQkvAt = [&](size_t i, PostQkv &q) {
@@ -3815,12 +3828,15 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto &shape=q.shape;
                 auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
                 bool tagged = false;
-                if (ws.vTags && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
+                if (ws.vTags && tagWriter && tagAttention && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
                     const auto &p=prefill[nextPrefill];
                     tagged = p.first>end && p.heads==2 && p.groups==6 &&
                         sizes[p.first+2].shape[0]==512 && sizes[p.first+2].width==512 && slots[p.v]==dst;
                     for (size_t j=end+1; tagged && j<p.first; ++j) tagged = slots[stages[j].dst]!=dst;
-                    if (tagged) { pipeline=ws.tagWriter; taggedSite=p.first; [enc setBuffer:ws.vTags offset:0 atIndex:5]; }
+                    if (tagged) {
+                        pipeline=tagWriter; taggedSite=p.first; [enc setBuffer:ws.vTags offset:0 atIndex:5];
+                        ++vTagRuns[0][generatedTags != nil];
+                    }
                 }
                 if (!tagged) h.use({src, b, rot}, {dst});
                 else h.opaque();
@@ -3871,12 +3887,13 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 // Under BF16 inputs the schedule admits more than 513 keys for flash_bf16;
                 // shorter chunks past that, unless split above, run the unfused FP32 stages.
                 id prefillObject = (__bridge id)prefillPipeline;
-                NSArray *generated = !tagged && [prefillObject isKindOfClass:NSArray.class] ? prefillObject : nil;
-                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : generated ? nil : prefillObject,
+                NSArray *generated = tagged ? generatedTagAttention : [prefillObject isKindOfClass:NSArray.class] ? prefillObject : nil;
+                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? tagAttention : generated ? nil : prefillObject,
                                                  (__bridge id<MTLComputePipelineState>)decodeAttention, p,
                                                  mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil, generated);
                 if (fused) {
                     if (mask.shape[0] == 1 && !tagged) ++unsplitRuns;
+                    if (tagged) ++vTagRuns[1][generatedTags != nil];
                     i = p.end;
                     h.after(i != len-1);
                     continue;
