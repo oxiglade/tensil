@@ -548,6 +548,13 @@ impl Value {
                     }
                     _ => None,
                 };
+                // The SwiGLU GEMM reads x while writing the product; if the product took x's slot,
+                // the runner would write a spare and copy it back.
+                if let (false, Some([first, _])) = (_bf16, gate) {
+                    if let Some(S(x)) = stages[first].1[0] {
+                        last[x] = last[x].max(first + 3);
+                    }
+                }
                 let mut i = 0;
                 while i < stages.len() {
                     let Some((x, inputs, rows, _)) = key(i) else {
