@@ -347,35 +347,34 @@ extern "C" const Bf16Stages *tensil_metal_bf16_stages() {
     return stages;
 }
 
-// The BF16 stages with flash_bf16 and flash_bf16_out compiled from `sources` once per process and the
-// stock RMSNorms; null if they fail to build or the stock self-check.
+// The BF16 stages compiled from `sources`, in Bf16Stages order, once per process; null if they fail to
+// build or the stock self-checks.
 extern "C" const Bf16Stages *tensil_metal_bf16_stages_generated(const char *const *sources) {
     static const Bf16Stages *stages = [&]() -> const Bf16Stages * {
         @autoreleasepool {
-            const Bf16Stages *stock = tensil_metal_bf16_stages();
-            if (!stock) return nullptr;
             auto device = sharedDevice();
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
             else options.fastMathEnabled = NO;
-            id<MTLComputePipelineState> p[2];
-            NSString *names[] = {@"flash_bf16", @"flash_bf16_out"};
-            for (unsigned i = 0; i < 2; ++i) {
+            id<MTLComputePipelineState> p[4];
+            NSString *names[] = {@"flash_bf16", @"rms_gain_bf16", @"flash_bf16_out", @"rms_gain_bf16_out"};
+            for (unsigned i = 0; i < 4; ++i) {
                 NSError *error = nil;
                 auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
                 auto fn = [lib newFunctionWithName:names[i]];
                 p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-                if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < 128) {
+                if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < (i % 2 ? 32u : 128u)) {
                     NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
                     return nullptr;
                 }
                 count(1);
             }
-            if (!checkBf16Attention(p[0], p[1])) {
-                NSLog(@"generated BF16 attention failed its self-check");
+            if (!checkBf16Attention(p[0], p[2]) || !checkBf16Rms(p[1], p[3])) {
+                NSLog(@"generated BF16 stages failed their self-check");
                 return nullptr;
             }
-            return new Bf16Stages{(__bridge_retained void *)p[0], stock->rms, (__bridge_retained void *)p[1], stock->rmsOut};
+            return new Bf16Stages{(__bridge_retained void *)p[0], (__bridge_retained void *)p[1],
+                                  (__bridge_retained void *)p[2], (__bridge_retained void *)p[3]};
         }
     }();
     return stages;

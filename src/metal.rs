@@ -886,8 +886,7 @@ fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
     }))
 }
 
-// The BF16-input stages: under `cubecl` with generated flash_bf16 and flash_bf16_out, built once for the
-// process.
+// The BF16-input attention and RMSNorm stages: under `cubecl` generated, built once for the process.
 fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     let stock = NonNull::new(tensil_metal_bf16_stages().cast_mut());
     #[cfg(all(test, tensil_cubecl))]
@@ -896,7 +895,12 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        let sources = [flash::source(1)?, flash::source(2)?];
+        let sources = [
+            flash::source(1)?,
+            norm::gain_bf16_source(false)?,
+            flash::source(2)?,
+            norm::gain_bf16_source(true)?,
+        ];
         let pointers = sources.each_ref().map(|s| s.as_ptr());
         let stages = unsafe { tensil_metal_bf16_stages_generated(pointers.as_ptr()) };
         return NonNull::new(stages.cast_mut())
@@ -3611,10 +3615,11 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
     Ok(())
 }
 
-// flash_f32, under the TENSIL_PREFILL_ATTN=flash the process started with, and flash_bf16 of a BF16-input
-// plan against the stock kernels: causal chunks appended to K/V caches, so query blocks end inside a row
-// group and key steps end inside a 16-key tile, past 513 keys under BF16 inputs. flash_f32 must give NaN
-// where V is not finite at a key past a block's last tile and keep finite rows that cannot see one.
+// flash_f32, under the TENSIL_PREFILL_ATTN=flash the process started with, and a BF16-input plan's
+// flash_bf16 and RMSNorm with gain against the stock kernels, Q normed first: causal chunks appended to
+// K/V caches, so query blocks end inside a row group and key steps end inside a 16-key tile, past 513
+// keys under BF16 inputs. flash_f32 must give NaN where V is not finite at a key past a block's last
+// tile and keep finite rows that cannot see one.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_flash_matches_the_stock_kernels() -> Result<()> {
@@ -3667,9 +3672,10 @@ fn generated_flash_matches_the_stock_kernels() -> Result<()> {
             let mut outputs = Outputs::new();
             let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
             let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
-            let qt = (&Tensor::input(&q) * 1.)
-                .reshape((rows, 2, 6, 128))?
-                .permute([1, 2, 0, 3])?;
+            let gain = (0..1536).map(|i| sample(i, 4)).collect::<Vec<_>>();
+            let normed =
+                (&Tensor::input(&q).rms_norm(1, 1e-6)? * &Tensor::constant_owned([1536], gain)?)?;
+            let qt = normed.reshape((rows, 2, 6, 128))?.permute([1, 2, 0, 3])?;
             let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
             let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
             let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;

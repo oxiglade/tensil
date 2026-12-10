@@ -1,4 +1,5 @@
 use super::fp::multiply;
+use super::gemm::put;
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
@@ -235,6 +236,75 @@ pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal RMSNorm"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal RMSNorm source"))
+}
+
+// The stock BF16-input `rms_gain`: one simdgroup per row of `dims[0]` floats, x * gain / sqrt(mean(x²) +
+// eps) by float4, eps in dims[3]. `out16` writes BF16.
+#[cube(no_debug_symbols)]
+fn gain_bf16(src: &[f32], dst: &mut [u32], dims: &[u32], gain: &[f32], #[comptime] out16: bool) {
+    let n = dims[0] / 4;
+    let (row, lane) = (CUBE_POS_X, UNIT_POS);
+    let base = row * n * 4;
+    let mut sum = 0.0f32;
+    let mut i = lane;
+    while i < n {
+        let mut x = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for e in 0..4usize {
+            x.insert(e, src[(base + 4 * i) as usize + e]);
+        }
+        sum += x.dot(x);
+        i += 32;
+    }
+    sum = plane_sum(sum);
+    let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(dims[0]) + f32::reinterpret(dims[3]));
+    i = lane;
+    while i < n {
+        let at = base + 4 * i;
+        let mut y = Array::<f32>::new(4usize);
+        #[unroll]
+        for e in 0..4u32 {
+            y[e as usize] = src[(at + e) as usize] * inv * gain[(4 * i + e) as usize];
+        }
+        put(dst, at, y[0], y[1], out16);
+        put(dst, at + 2, y[2], y[3], out16);
+        i += 32;
+    }
+}
+
+// rms_gain_bf16, or with `out16` rms_gain_bf16_out.
+pub(super) fn gain_bf16_source(out16: bool) -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(32).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name(if out16 {
+            "rms_gain_bf16_out"
+        } else {
+            "rms_gain_bf16"
+        }),
+    );
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (src, dims, gain) = (buffer!(f32, 0), buffer!(u32, 2), buffer!(f32, 3));
+    let mut dst = buffer!(u32, 1);
+    gain_bf16::expand(scope, &src, &mut dst, &dims, &gain, out16);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal BF16 RMSNorm"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal BF16 RMSNorm source"))
 }
 
 #[cfg(test)]
