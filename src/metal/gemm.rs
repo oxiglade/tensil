@@ -625,31 +625,34 @@ fn gemm(
                 0.0f32,
             ));
         }
+        // Each thread's x and weight words for the next K slab load before this slab's fragments
+        // multiply, and go into the tiles after the next barrier.
+        let mut x0 = Vector::<u32, Const<4>>::empty();
+        let mut x1 = Vector::<u32, Const<4>>::empty();
+        #[unroll]
+        for e in 0..4usize {
+            x0.insert(e, 0u32);
+            x1.insert(e, 0u32);
+        }
+        let xa = ((row + bi) * kk + bj) / 4;
+        let wa = ((wrow * kk + bj) / 8) as usize;
+        if row + bi < m {
+            x0 = xq[xa as usize];
+            x1 = xq[(xa + 1) as usize];
+        }
+        let mut pairs = wq[wa];
+        if comptime![swiglu] {
+            if second {
+                pairs = w2q[wa];
+            }
+        }
         let mut k = 0u32;
         while k < kk {
             sync_cube();
             #[unroll]
-            for q in 0..2u32 {
-                let mut v = Vector::<u32, Const<4>>::empty();
-                #[unroll]
-                for e in 0..4usize {
-                    v.insert(e, 0u32);
-                }
-                if row + bi < m {
-                    v = xq[(((row + bi) * kk + k + bj) / 4 + q) as usize];
-                }
-                #[unroll]
-                for e in 0..4u32 {
-                    a_tile[(bi * LDS + bj + 4 * q + e) as usize] =
-                        f32::reinterpret(v.extract(e as usize));
-                }
-            }
-            let at = ((wrow * kk + k + bj) / 8) as usize;
-            let mut pairs = wq[at];
-            if comptime![swiglu] {
-                if second {
-                    pairs = w2q[at];
-                }
+            for e in 0..4u32 {
+                a_tile[(bi * LDS + bj + e) as usize] = f32::reinterpret(x0.extract(e as usize));
+                a_tile[(bi * LDS + bj + 4 + e) as usize] = f32::reinterpret(x1.extract(e as usize));
             }
             #[unroll]
             for p in 0..4u32 {
@@ -658,6 +661,19 @@ fn gemm(
                 b_tile[(bi * LDS + bj + 2 * p + 1) as usize] = f32::reinterpret(pair & 0xffff0000);
             }
             sync_cube();
+            if k + 16 < kk {
+                if row + bi < m {
+                    x0 = xq[(xa + (k + 16) / 4) as usize];
+                    x1 = xq[(xa + (k + 16) / 4 + 1) as usize];
+                }
+                let at = wa + ((k + 16) / 8) as usize;
+                pairs = wq[at];
+                if comptime![swiglu] {
+                    if second {
+                        pairs = w2q[at];
+                    }
+                }
+            }
             #[unroll]
             for h in 0..2u32 {
                 #[unroll]
