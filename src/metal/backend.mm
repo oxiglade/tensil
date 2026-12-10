@@ -3936,11 +3936,23 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     const Bf16Gemm *g = p[0]->bf16Gemm;
                     PostQkv post[3];
                     bool rope = g && g->rope[0] && !bf16 && !ws.vTags && !ropeQkvOff && !wide(i) && !splitBf16Gemm(*g, n, p[0]->groups);
-                    for (size_t k = 0, next = i; k < 3 && rope; next = post[k++].end + 1)
+                    // Each projection must be its bias add's only reader and not an output (bit 8), since
+                    // the GEMM never writes it.
+                    for (size_t k = 0, next = i; k < 3 && rope; ++k) {
                         rope = at[k] == next && stages[at[k]].kind == 1 && p[k]->bf16Gemm == g && p[k]->groups == p[0]->groups &&
                             stages[at[k]].src == stages[i].src && sizes[at[k]].rows == n && postQkvAt(at[k]+1, post[k]) &&
-                            post[k].src == slots[stages[at[k]].dst] && post[k].width == p[k]->width && post[k].width % 128 == 0 &&
-                            post[k].dst != slots[stages[i].src];
+                            (stages[at[k]+1].param & 8) && post[k].src == slots[stages[at[k]].dst] && post[k].width == p[k]->width &&
+                            post[k].width % 128 == 0 && post[k].dst != slots[stages[i].src];
+                        if (rope) next = post[k].end + 1;
+                    }
+                    // The GEMM reads every bias and rotation before it writes any result, so none may be made
+                    // or overwritten by a stage it replaces, and no result may land on another's buffer.
+                    for (size_t j = i; rope && j <= post[2].end; ++j)
+                        for (unsigned k = 0; k < 3 && rope; ++k)
+                            rope = slots[stages[j].dst] != post[k].b && (!post[k].rotate || slots[stages[j].dst] != post[k].rot);
+                    for (unsigned k = 0; k < 3 && rope; ++k)
+                        for (unsigned l = 0; l < 3 && rope; ++l)
+                            rope = post[k].dst != post[l].b && (!post[l].rotate || post[k].dst != post[l].rot) && (k == l || post[k].dst != post[l].dst);
                     unsigned order[3], rotated = 0;
                     for (unsigned k = 0; k < 3 && rope; ++k) {
                         if (!post[k].rotate) order[2] = k;

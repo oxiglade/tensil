@@ -255,12 +255,13 @@ fn reduce_split(acc: &mut Array<f32>, mem: &mut Shared<[u32]>, sg: u32, lane: u3
 
 #[cube(no_debug_symbols)]
 fn bias_of(bq: &[u32], bk: &[u32], bv: &[u32], which: u32, at: u32) -> f32 {
-    let mut bits = bv[at as usize];
-    if which == 0 {
-        bits = bq[at as usize];
+    let bits = if which == 0 {
+        bq[at as usize]
     } else if which == 1 {
-        bits = bk[at as usize];
-    }
+        bk[at as usize]
+    } else {
+        bv[at as usize]
+    };
     f32::reinterpret(bits)
 }
 

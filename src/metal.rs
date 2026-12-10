@@ -2812,6 +2812,143 @@ fn rope_qkv_matches_post_qkv() -> Result<()> {
     Ok(())
 }
 
+// Graphs the RoPE GEMM must still take or decline, each against itself with the GEMM off, bit for bit:
+// rotated Q requested before K and V's caches (taken); the same with raw pre-bias K requested after the
+// other results (declined, since the GEMM never writes the projection); and Q and K rotated by V's
+// appended rows (declined, since V's result is their rotation).
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rope_qkv_guards_roots_and_side_inputs() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const IN: usize = 1536;
+    if std::env::var_os("TENSIL_FP32_GEMM").is_none()
+        || std::env::var_os("TENSIL_POST_QKV").is_none()
+    {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut random = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.
+            })
+            .collect()
+    };
+    let widths = [1536, 256, 256];
+    let weights: Vec<_> = widths
+        .iter()
+        .map(|&w| {
+            let bits = random(w * IN)
+                .iter()
+                .map(|v| ((v / 64.).to_bits() >> 16) as u16)
+                .collect::<Vec<_>>();
+            (bits, random(w))
+        })
+        .collect();
+    let (xs, rots) = (random(512 * IN), random(512 * 256));
+    let mut runs = Vec::new();
+    for (case, off) in ["q first", "raw k", "v rotates"]
+        .into_iter()
+        .flat_map(|c| [(c, true), (c, false)])
+    {
+        tensil_metal_test_rope_qkv_off(off);
+        // V's appended rows can rotate Q and K only when they are the chunk's own 512 rows.
+        let (tokens, keys) = match case {
+            "v rotates" => (Dim::from(512), Dim::from(512)),
+            _ => (Dim::dynamic(1..=512)?, Dim::dynamic(1..=1024)?),
+        };
+        let slot = Input::new((tokens, IN))?;
+        let rot_slot = Input::new((tokens, 1, 64, 2, 2))?;
+        // Raw K reads an input x, whose slot no result can take, so only the root check declines it.
+        let x = match case {
+            "raw k" => Tensor::input(&slot),
+            _ => (&Tensor::input(&slot) + &Tensor::input(&slot))?,
+        };
+        let project = |k: usize| -> Result<(Tensor<2>, Tensor<2>)> {
+            let (bits, bias) = &weights[k];
+            let p = x.project(&Linear::dense_bf16([widths[k], IN], bits.clone())?)?;
+            let biased = (&p + &Tensor::constant_owned([widths[k]], bias.clone())?)?;
+            Ok((p, biased))
+        };
+        let rope = |t: Tensor<2>, heads: usize, rot: &Tensor<5>| -> Result<Tensor<2>> {
+            let pairs = t
+                .reshape((tokens, heads, 2, 64, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            rot.matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((tokens, heads * 128))
+        };
+        let mut outputs = Outputs::new();
+        let mut results = Vec::new();
+        let mut rot = Tensor::input(&rot_slot);
+        if case == "v rotates" {
+            let (rows, cache) = project(2)?.1.append_rows(keys, &mut outputs)?;
+            results.push(cache);
+            rot = rows.reshape((tokens, 1, 64, 2, 2))?;
+        }
+        let q = rope(project(0)?.1, 12, &rot)?;
+        if case != "v rotates" {
+            results.push(outputs.request(&q));
+        }
+        let (raw, biased) = project(1)?;
+        let (k, key) = rope(biased, 2, &rot)?.append_rows(keys, &mut outputs)?;
+        results.push(key);
+        if case != "v rotates" {
+            results.push(project(2)?.1.append_rows(keys, &mut outputs)?.1);
+        }
+        results.push(outputs.request(&(&k + &k)?));
+        if case == "v rotates" {
+            results.push(outputs.request(&(&q + &q)?));
+        }
+        if case == "raw k" {
+            results.push(outputs.request(&raw));
+        }
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare(&mut ws)?;
+        let mut buffers = results
+            .iter()
+            .map(|r| r.reserve(device))
+            .collect::<Result<Vec<_>>>()?;
+        let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+        xb.fill([512, IN], |i| xs[i])?;
+        rb.fill([512, 1, 64, 2, 2], |i| rots[i])?;
+        device.bf16_route(true);
+        let binds: Vec<_> = results
+            .iter()
+            .zip(buffers.iter_mut())
+            .map(|(r, b)| r.bind(b))
+            .collect();
+        let (x, r) = (slot.bind(&xb), rot_slot.bind(&rb));
+        match (case, binds.len()) {
+            ("v rotates", 4) => plan.run(&mut ws, [x], <[_; 4]>::try_from(binds).ok().unwrap())?,
+            (_, 4) => plan.run(&mut ws, (x, r), <[_; 4]>::try_from(binds).ok().unwrap())?,
+            _ => plan.run(&mut ws, (x, r), <[_; 5]>::try_from(binds).ok().unwrap())?,
+        }
+        let route = device.bf16_route(true).unwrap();
+        let want = !off && case == "q first";
+        let want = format!("\"rope_qkv_dispatches\":{},", usize::from(want));
+        assert!(route.contains(&want), "{case}, off {off}: {route}");
+        let bits = buffers
+            .iter_mut()
+            .map(|b| Ok(b.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+            .collect::<Result<Vec<_>>>()?;
+        runs.push((case, bits));
+    }
+    tensil_metal_test_rope_qkv_off(false);
+    for pair in runs.chunks(2) {
+        for (i, (a, b)) in pair[0].1.iter().zip(&pair[1].1).enumerate() {
+            let at = a.iter().zip(b).position(|(a, b)| a != b);
+            assert_eq!(at, None, "{}, result {i} bits", pair[0].0);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, tensil_cubecl))]
 thread_local!(static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 

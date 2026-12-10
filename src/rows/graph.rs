@@ -576,8 +576,14 @@ impl Value {
                     joined.0.push([i, j, k]);
                     joined.1 = joined.1.max((a + b) * rows.max());
                     // The FP32 RoPE GEMM reads x while writing the post_qkv results, which end at most
-                    // three stages after the last projection, so none of them may reuse x's slot.
-                    if let (false, Some(S(src))) = (_bf16, stages[i].1[0]) {
+                    // three stages after the last projection, so none of them may reuse x's slot. It
+                    // runs only when each projection feeds a sole-reader post_qkv chain.
+                    let rope = [i, j, k].iter().all(|&p| {
+                        post_bias
+                            .iter()
+                            .any(|&(a, param)| a == p + 1 && param & 8 != 0)
+                    });
+                    if let (false, true, Some(S(src))) = (_bf16, rope, stages[i].1[0]) {
                         last[src] = last[src].max((k + 3).min(stages.len() - 1));
                     }
                     i = k + 1;
