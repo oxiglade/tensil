@@ -27,6 +27,8 @@ mod gemv;
 mod index;
 #[cfg(tensil_cubecl)]
 mod mlp;
+#[cfg(tensil_cubecl)]
+mod mpp;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod norm;
@@ -232,6 +234,13 @@ unsafe extern "C" {
     ) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_generated_pipeline(
+        source: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+    ) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_generated_mpp_allowed() -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_mpp_pipeline(
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> *mut c_void;
@@ -645,7 +654,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 11];
+            let mut variants = [0u32; 12];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
@@ -658,6 +667,7 @@ impl Plan {
                     (6, _) => generated_row(c"decode_gemv_residual", || gemv::source(1))?,
                     (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
                     (8, _) => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
+                    (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
                     _ => {
                         let name = match variant {
                             1 | 2 => c"project_f32",
@@ -874,6 +884,39 @@ fn generated_row(
             .ok_or(Error::Device("could not prepare a generated Metal kernel"));
     }
     Ok(None)
+}
+
+// Whether the generated MPP kernels are eligible here; ineligible keeps stock, decided before any lowering.
+#[cfg(tensil_cubecl)]
+fn mpp_allowed() -> bool {
+    #[cfg(test)]
+    if MPP_INELIGIBLE.get() {
+        return false;
+    }
+    unsafe { tensil_metal_generated_mpp_allowed() }
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static MPP_INELIGIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+// generated_row for a kernel that runs MPP `matmul2d`, built as the stock MPP kernels are.
+#[cfg(tensil_cubecl)]
+fn generated_mpp(
+    name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+) -> Result<Option<NonNull<c_void>>> {
+    #[cfg(test)]
+    if STOCK_COPY.get() {
+        return Ok(None);
+    }
+    if !mpp_allowed() {
+        return Ok(None);
+    }
+    let source = source()?;
+    let pipeline = unsafe { tensil_metal_mpp_pipeline(source.as_ptr(), name.as_ptr()) };
+    NonNull::new(pipeline).map(Some).ok_or(Error::Device(
+        "could not prepare a generated Metal MPP kernel",
+    ))
 }
 
 // The generated split-decode pipelines under `cubecl`, built once for the process; None keeps stock.
@@ -3679,6 +3722,80 @@ fn generated_projection_matches_the_stock_kernels() -> Result<()> {
                 assert_eq!(runs[0], runs[1], "{name}, fused {fused}, {n} rows");
             }
         }
+    }
+    Ok(())
+}
+
+// expand against the stock kernel, which only the M5 Max route builds, and only with Metal 4: BF16 projections that take the expansion kernel
+// at 32, 64 and 512 rows, from 256 to 1024 outputs and either way between 1536 and 8960. Inputs are thirds
+// so products round, with rows of +0, of -0, and with an Inf and a NaN.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_expansion_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    // TENSIL_M5_PREFILL_GEMM=fp16x2 sends the 1536 and 8960 shapes to its own kernels.
+    let m5 = std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
+        && std::env::var_os("TENSIL_M5_PREFILL_GEMM").is_none();
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    for (k, n) in [(256, 1024), (1536, 8960), (8960, 1536)] {
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, k) / 16.).to_bits() >> 16) as u16)
+            .collect();
+        let layer = Linear::dense_bf16([n, k], bits)?;
+        let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+        let mut xb = x.reserve(device)?;
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&x).project(&layer)?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut yb = y.reserve(device)?;
+            let mut out = Vec::new();
+            for rows in [32usize, 64, 512] {
+                xb.fill([rows, k], |i| {
+                    let (r, c) = (i / k, i % k);
+                    match r % 8 {
+                        1 => 0.,
+                        2 => -0.,
+                        3 if c == 5 => f32::INFINITY,
+                        4 if c == k - 1 => f32::NAN,
+                        _ => sample(i, 7) / 3.,
+                    }
+                })?;
+                device.bf16_route(true);
+                plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                let route = device.bf16_route(true).unwrap();
+                let expanded = runs(&route, "expansion");
+                if k != 256 && m5 && route.contains("\"metal4\":true") {
+                    assert_eq!(expanded, 1, "{k} to {n}, {rows} rows: {route}");
+                }
+                out.push(expanded as u32);
+                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+            }
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        let got = at.map(|i| (i, f32::from_bits(outs[0][i]), f32::from_bits(outs[1][i])));
+        assert_eq!(
+            got, None,
+            "{k} to {n}: (first output that differs, stock, generated)"
+        );
     }
     Ok(())
 }

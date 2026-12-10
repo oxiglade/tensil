@@ -564,6 +564,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"metal_command_buffers": @(created[2]),
             @"metal_encoders": @(created[3]),
             @"gemm_shapes_overflow": @(reset ? gemmOverflow.exchange(false) : gemmOverflow.load()),
+            @"generated_mpp_below_os_floor": @(!tensil_metal_generated_mpp_allowed()),
             @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
             @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),

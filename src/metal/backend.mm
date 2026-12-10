@@ -2334,8 +2334,9 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 }
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
-// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant and vec's
-// (16 + its columns). singleDown's generated kernel is installed by tensil_metal_install_dense_one.
+// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant, vec's
+// (16 + its columns) and, for expansion, its inputs. singleDown's generated kernel is installed by
+// tensil_metal_install_dense_one.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
     kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
@@ -2348,6 +2349,7 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
     kernels[9] = plan->projectVariant;
     kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
+    kernels[11] = plan->expansion ? plan->groups : 0;
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
@@ -2359,7 +2361,7 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
         return false;
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
-                                                     &plan->gemvQkv, &plan->project, &plan->vec};
+                                                     &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion};
     *slots[slot] = p;
     return true;
 }
@@ -2910,6 +2912,43 @@ extern "C" void *tensil_metal_generated_pipeline(const char *source, const char 
         }
         return (__bridge void *)pipeline;
     }
+}
+
+// tensil_metal_generated_pipeline for a kernel that runs MPP `matmul2d`: the Metal 4 language and safe
+// math, as the stock MPP kernels build; null before macOS 26.
+// The generated MPP text fails to compile on macOS 26.3 with the Xcode 26.1.1 SDK; 27.2 is the oldest
+// release it has built on.
+extern "C" bool tensil_metal_generated_mpp_allowed() {
+    @autoreleasepool { return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:{27, 2, 0}]; }
+}
+
+extern "C" void *tensil_metal_mpp_pipeline(const char *source, const char *name) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static std::mutex mutex;
+            static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary new];
+            std::lock_guard lock(mutex);
+            auto text = [NSString stringWithUTF8String:source];
+            id<MTLComputePipelineState> pipeline = pipelines[text];
+            if (!pipeline) {
+                auto device = sharedDevice();
+                auto options = [MTLCompileOptions new];
+                options.languageVersion = MTLLanguageVersion4_0;
+                options.mathMode = MTLMathModeSafe;
+                NSError *err = nil;
+                auto lib = [device newLibraryWithSource:text options:options error:&err];
+                auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
+                pipelines[text] = pipeline;
+                count(1);
+            }
+            return (__bridge void *)pipeline;
+        }
+    }
+#endif
+    return nullptr;
 }
 
 extern "C" void *tensil_metal_append_pipeline() {
