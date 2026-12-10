@@ -21,6 +21,8 @@ mod dense;
 mod dense_f32;
 #[cfg(tensil_cubecl)]
 mod embedding;
+#[cfg(tensil_cubecl)]
+mod fp4;
 mod index;
 mod matmul;
 #[cfg(tensil_cubecl)]
@@ -818,6 +820,12 @@ impl Plan {
         #[cfg(tensil_cubecl)]
         if matches!(layer.0.host, Weights::Dense { .. }) && !dense_f32::stock() {
             let loaded = dense_f32::load()?;
+            plan.kernel = loaded.function;
+            plan.dense.push(loaded);
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Mx(_) | Weights::Nv(_)) && !fp4::stock() {
+            let loaded = fp4::load()?;
             plan.kernel = loaded.function;
             plan.dense.push(loaded);
         }
