@@ -821,8 +821,10 @@ extern "C" void *tensil_metal_workspace_new() {
 extern "C" void tensil_metal_reserve_splitk(Workspace *ws, size_t bytes) {
     @autoreleasepool {
         if (ws->splitk.length >= bytes) return;
-        ws->splitk = [ws->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-        if (ws->splitk) count(0);
+        auto grown = [ws->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!grown) return;
+        ws->splitk = grown;
+        count(0);
     }
 }
 
