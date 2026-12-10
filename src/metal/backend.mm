@@ -3093,22 +3093,29 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
     }
 }
 
-// Replaces a 1536-wide RMSNorm plan's one-row rms_single with the generated one. A plan without it (no
-// Apple7) or with rms_single_staged keeps what it has.
-extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source) {
+// Replaces a 1536-wide RMSNorm plan's one-row rms_single, or its rms_single_staged, with the generated
+// one from `source` or `staged`. A plan without one (no Apple7) keeps what it has.
+extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source, const char *staged) {
     @autoreleasepool {
-        if (!plan->single || plan->staged) return true;
-        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+        if (!plan->single) return true;
+        auto build = [](const char *text, NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
             NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:@"rms_single"];
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:name];
             id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
-                NSLog(@"generated rms_single unavailable: %@", err);
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) {
+                NSLog(@"generated %@ unavailable: %@", name, err);
                 return nil;
             }
             count(1);
+            return p;
+        };
+        auto pipeline = plan->staged ? [&] {
+            static id<MTLComputePipelineState> p = build(staged, @"rms_single_staged", 512);
+            return p;
+        }() : [&] {
+            static id<MTLComputePipelineState> p = build(source, @"rms_single", 32);
             return p;
         }();
         if (!pipeline) return false;

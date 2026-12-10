@@ -183,6 +183,115 @@ fn single(src: &[f32], dst: &mut [f32], dims: &[u32], lane: u32) {
     }
 }
 
+// The stock `rms_single_staged`: rms_single's arithmetic for one 1536-wide row with the row staged by a
+// threadgroup of 512, whose simdgroups' peaks give the maximum, and simdgroup 0's lanes each summing
+// elements lane, lane + 32, ... with a compensated sum before one `simd_sum`.
+#[cube(no_debug_symbols)]
+fn staged(src: &[f32], dst: &mut [f32], dims: &[u32]) {
+    let mut row = Shared::<[f32]>::new_slice(WIDTH as usize);
+    let mut peaks = Shared::<[u32]>::new_slice(32usize);
+    let mut den_shared = Shared::<[f32]>::new_slice(1usize);
+    let t = UNIT_POS;
+    let (lane, group) = (t % 32, t / 32);
+    let mut peak = 0u32;
+    let mut i = t;
+    while i < WIDTH {
+        row[i as usize] = src[i as usize];
+        peak = peak.max(u32::reinterpret(row[i as usize]) & 0x7fffffff);
+        i += 512;
+    }
+    peak = plane_max(peak);
+    if lane == 0 {
+        peaks[group as usize] = peak;
+    }
+    sync_cube();
+    let mut largest = 0u32;
+    for g in 0..16u32 {
+        largest = largest.max(peaks[g as usize]);
+    }
+    if largest == 0 || largest >= 0x7f800000 {
+        let mut i = t;
+        while i < WIDTH {
+            let x = row[i as usize];
+            let special = select(
+                largest > 0x7f800000,
+                f32::reinterpret(0x7fc00000u32),
+                x / f32::reinterpret(0x7f800000u32),
+            );
+            dst[i as usize] = select(largest == 0, x, special);
+            i += 512;
+        }
+    } else {
+        let bits = dims[3];
+        let eps = f32::reinterpret(bits);
+        let floor = select(
+            bits < 0x00800000,
+            f32::sqrt(scale_small(eps)) * f32::reinterpret(0x39800000u32),
+            f32::sqrt(eps),
+        );
+        let scale_bits = largest.max(u32::reinterpret(floor));
+        let shift = select(
+            scale_bits < 0x00800000,
+            i32::cast_from(scale_bits.leading_zeros()) + 118,
+            127 - i32::cast_from(scale_bits >> 23),
+        );
+        if group == 0 {
+            let mut sum = 0.0f32;
+            let mut correction = 0.0f32;
+            for j in 0..48u32 {
+                let x = norm_scale(row[(lane + 32 * j) as usize], shift);
+                let y = x * x - correction;
+                let next = sum + y;
+                correction = (next - sum) - y;
+                sum = next;
+            }
+            let limit = norm_scale(floor, shift);
+            let total = plane_sum(sum);
+            if lane == 0 {
+                den_shared[0] = f32::sqrt(total / f32::cast_from(dims[1]) + limit * limit);
+            }
+        }
+        sync_cube();
+        let den = den_shared[0];
+        let mut i = t;
+        while i < WIDTH {
+            dst[i as usize] = norm_scale(row[i as usize], shift) / den;
+            i += 512;
+        }
+    }
+}
+
+// rms_single_staged.
+pub(super) fn staged_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(512).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name("rms_single_staged"),
+    );
+    let scope = &builder.scope;
+    macro_rules! view {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (src, mut dst, dims) = (view!(f32, 0), view!(f32, 1), view!(u32, 2));
+    staged::expand(scope, &src, &mut dst, &dims);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal staged RMSNorm"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal RMSNorm source"))
+}
+
 // rms_ordered, or with `one_row` rms_single, or with `gained` rms_ordered_gain.
 pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
     let builder = KernelBuilder::new(

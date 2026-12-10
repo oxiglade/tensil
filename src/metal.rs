@@ -222,7 +222,11 @@ unsafe extern "C" {
     fn tensil_metal_install_rms_ordered(plan: *mut c_void, source: *const std::ffi::c_char)
         -> bool;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
+    fn tensil_metal_install_rms_single(
+        plan: *mut c_void,
+        source: *const std::ffi::c_char,
+        staged: *const std::ffi::c_char,
+    ) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_generated_pipeline(
         source: *const std::ffi::c_char,
@@ -1303,8 +1307,10 @@ impl ScanPlan {
             if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
             }
-            let source = norm::source(true, false)?;
-            if !unsafe { tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr()) } {
+            let (source, staged) = (norm::source(true, false)?, norm::staged_source()?);
+            if !unsafe {
+                tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), staged.as_ptr())
+            } {
                 return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
             }
         }
@@ -1987,24 +1993,27 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         "-inf",
         "nan",
         "floor",
+        "spike",
     ];
     let gain: Vec<f32> = (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect();
     let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
     let mut input = x.reserve(device)?;
-    for (n, gained, eps) in [
-        (1, false, 1e-6f32),
-        (1, false, 1e-40),
-        (2, false, 1e-6),
-        (9, false, 1e-6),
-        (9, false, 1e-40),
-        (32, false, 1e-6),
-        (32, false, 1e-40),
-        (512, true, 1e-6),
-        (512, true, 1e-40),
-    ] {
+    // One-row runs start at each kind. The NaN and the spike, whose square overflows unless the row is
+    // scaled for it, sit in the last of the staged kernel's 16 simdgroups.
+    let ones =
+        (0..kinds.len()).flat_map(|first| [(1, false, 1e-6f32, first), (1, false, 1e-40, first)]);
+    for (n, gained, eps, first) in ones.chain([
+        (2, false, 1e-6, 0),
+        (9, false, 1e-6, 0),
+        (9, false, 1e-40, 0),
+        (32, false, 1e-6, 0),
+        (32, false, 1e-40, 0),
+        (512, true, 1e-6, 0),
+        (512, true, 1e-40, 0),
+    ]) {
         input.fill([n, 1536], |i| {
             let (r, i) = (i / 1536, i % 1536);
-            match kinds[r % kinds.len()] {
+            match kinds[(r + first) % kinds.len()] {
                 "floor" => sample(i + r) * f32::sqrt(eps) * (0.02 + r as f32 / 300.),
                 "tiny" => sample(i) * 1e-30,
                 "subnormal" => sample(i) * 1e-40,
@@ -2013,6 +2022,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
                 "+inf" if i == 700 => f32::INFINITY,
                 "-inf" if i == 3 => f32::NEG_INFINITY,
                 "nan" if i == 1535 => f32::NAN,
+                "spike" if i == 1535 => 3e30,
                 _ => sample(i + r),
             }
         })?;
@@ -2036,8 +2046,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             let route = device.bf16_route(true).unwrap();
             let runs = counter(&route);
             let want = usize::from(n > 1 && stock_ordered);
-            // Without Apple7 no one-row kernel is prepared, and TENSIL_DECODE_RMS=staged keeps the stock
-            // staged kernel.
+            // Without Apple7 no one-row kernel is prepared.
             if n == 1 && !route.contains("\"decode_rms_fn\":null") {
                 let kernel = match std::env::var_os("TENSIL_DECODE_RMS") {
                     Some(_) => "rms_single_staged",
@@ -2056,7 +2065,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
                 got,
                 None,
                 "{n} rows, eps {eps}, row {r} ({}) bits: (index, stock, generated)",
-                kinds[r % kinds.len()]
+                kinds[(r + first) % kinds.len()]
             );
         }
     }
