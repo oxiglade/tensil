@@ -5,6 +5,21 @@ const VIEW_PTX: &CStr = ptx(concat!(include_str!("view.ptx"), "\0"));
 static VIEW_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
 impl BatchStep {
+    pub(crate) fn relative_bias() -> Result<Self> {
+        #[cfg(tensil_cubecl)]
+        {
+            static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+            Ok(Self::RelativeBias(BatchKernel::get_or_load(
+                &KERNEL,
+                || nvrtc::load(crate::relative_bias::source()?, c"gather_relative_bias"),
+            )?))
+        }
+        #[cfg(not(tensil_cubecl))]
+        Err(Error::Unsupported(
+            "CUDA relative bias gather needs the cubecl feature",
+        ))
+    }
+
     pub(crate) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
         static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         Ok(Self::Concat(
