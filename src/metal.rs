@@ -17,6 +17,8 @@ mod embed;
 #[cfg(tensil_cubecl)]
 mod flash;
 mod fp;
+#[cfg(tensil_cubecl)]
+mod fp16x2;
 mod gate;
 #[cfg(tensil_cubecl)]
 mod gemm;
@@ -155,6 +157,7 @@ unsafe extern "C" {
         p512_swiglu_len: usize,
         strict_swiglu: *const c_void,
         fp16x2: bool,
+        fp16x2_generated: *const c_void,
         bf16: *const Bf16Stages,
         submitted: *mut *mut c_void,
         idle: bool,
@@ -174,6 +177,8 @@ unsafe extern "C" {
         sources: *const *const std::ffi::c_char,
     ) -> *const Bf16Stages;
     fn tensil_metal_flash_f32(source: *const std::ffi::c_char) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_fp16x2_generated(split: *const std::ffi::c_char) -> *const c_void;
     safe fn tensil_metal_post_qkv_any() -> *mut c_void;
     fn tensil_metal_route(out: *mut u8, cap: usize, reset: bool) -> usize;
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
@@ -921,6 +926,24 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     Ok(stock)
 }
 
+// The fp16x2 kernels under `cubecl` with a generated fp16x2_split, built once for the process; None keeps
+// stock, as does a process without the stock set.
+fn fp16x2_kernels() -> Result<Option<NonNull<c_void>>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && tensil_metal_fp16x2_bytes() != 0 {
+        let source = fp16x2::split_source()?;
+        let set = unsafe { tensil_metal_fp16x2_generated(source.as_ptr()) };
+        return NonNull::new(set.cast_mut()).map(Some).ok_or(Error::Device(
+            "could not prepare the generated Metal fp16x2 split",
+        ));
+    }
+    Ok(None)
+}
+
 // flash_f32 under TENSIL_PREFILL_ATTN=flash: under `cubecl` generated, built once for the process.
 fn flash_f32_pipeline() -> Result<Option<NonNull<c_void>>> {
     let stock = NonNull::new(unsafe { tensil_metal_flash_f32(std::ptr::null()) });
@@ -1402,6 +1425,7 @@ pub(super) struct Batch {
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
     flash_f32: Option<NonNull<c_void>>,
+    fp16x2: Option<NonNull<c_void>>,
     decode_split: bool,
     split_pipelines: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
@@ -1454,6 +1478,11 @@ impl Batch {
             None
         } else {
             prefill_pipeline()?
+        };
+        let fp16x2 = if p512_swiglu.fp16x2 {
+            fp16x2_kernels()?
+        } else {
+            None
         };
         let flash_f32 = if prefill.is_empty() || bf16.is_some() {
             None
@@ -1557,6 +1586,7 @@ impl Batch {
             prefill_pipeline,
             decode_attention,
             flash_f32,
+            fp16x2,
             decode_split,
             split_pipelines,
             post_qkv,
@@ -1669,6 +1699,8 @@ impl Batch {
                     .strict
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 self.p512_swiglu.fp16x2,
+                self.fp16x2
+                    .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 self.bf16
                     .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 if submit {
@@ -3966,6 +3998,98 @@ fn generated_expert_steps_match_the_stock_kernels() -> Result<()> {
             })?;
             let y = expert.run_into(x.bind(&active), &mut output)?;
             out.extend(y.as_flat().iter().map(|v| v.to_bits()));
+        }
+        outs.push(out);
+    }
+    let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+    assert_eq!(at, None, "first output that differs");
+    Ok(())
+}
+
+// fp16x2_split against the stock kernel, under the TENSIL_M5_PREFILL_GEMM=fp16x2 and M5 Max route the
+// process started with; without the stock kernels it checks nothing. MLP and down projections at 32 and
+// 512 rows whose row scales span 2^-120 to 2^100 and a row whose small elements sit 2^30 under its peak,
+// so planes go subnormal, with a zero row and a row just under the 0x1.ffep127 limit; then calls with an
+// element at the limit, in the threadgroup's seventh simdgroup, or a NaN, which send the call to the
+// default kernels. The 2^100 rows overflow the MLP's hidden values, so its down call falls back too.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_fp16x2_split_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    if tensil_metal_fp16x2_bytes() == 0 {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let weights = |n: usize, k: usize, salt: usize| {
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
+            .collect();
+        Linear::dense_bf16([n, k], bits)
+    };
+    let input = |i: usize, width: usize, bad: u32| {
+        let (row, col) = (i / width, i % width);
+        let v = sample(i, 9) + sample(i, 10) / 4096.;
+        match row % 16 {
+            _ if bad == 1 && i == 5 * width + 200 => f32::from_bits(0x7f7ff000),
+            _ if bad == 2 && i == 9 * width + 1 => f32::NAN,
+            8 if col == 0 => 3.,
+            8 => v * 2f32.powi(-30),
+            2 if col == 7 => f32::from_bits(0x7f7fefff),
+            3 => 0.,
+            4 => v * 2f32.powi(-120),
+            6 => v * 2f32.powi(100),
+            7 => v * 2f32.powi(-140),
+            _ => v,
+        }
+    };
+    let rows = Dim::dynamic(1..=512)?;
+    let (x, a) = (Input::new((rows, 1536))?, Input::new((rows, 8960))?);
+    let (mut xb, mut ab) = (x.reserve(device)?, a.reserve(device)?);
+    let mut outs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let mut ws = device.workspace()?;
+        let xt = Tensor::input(&x);
+        let gate = xt.project(&weights(8960, 1536, 1)?)?;
+        let up = xt.project(&weights(8960, 1536, 2)?)?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&(&gate.silu() * &up)?.project(&weights(1536, 8960, 3)?)?);
+        let mlp = outputs.prepare(&mut ws);
+        let mut outputs = Outputs::new();
+        let z = outputs.request(&Tensor::input(&a).project(&weights(1536, 8960, 5)?)?);
+        let down = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let (mlp, down) = (mlp?, down?);
+        let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
+        let mut out = Vec::new();
+        for n in [32usize, 512] {
+            for bad in [0u32, 1, 2] {
+                xb.fill([n, 1536], |i| input(i, 1536, bad))?;
+                ab.fill([n, 8960], |i| input(i, 8960, bad))?;
+                device.bf16_route(true);
+                mlp.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+                down.run(&mut ws, [a.bind(&ab)], [z.bind(&mut zb)])?;
+                out.extend(zb.read()?.iter().map(|v| v.to_bits()));
+                let route = device.bf16_route(true).unwrap();
+                let ran = ["fp16x2_swiglu", "fp16x2_down", "fp16x2_fallbacks"]
+                    .map(|name| runs(&route, name));
+                assert_eq!(ran[..2], [1, 2], "{n} rows, bad {bad}: {route}");
+                assert!(bad == 0 || ran[2] >= 2, "{n} rows, bad {bad}: {route}");
+                out.push(ran[2] as u32);
+            }
         }
         outs.push(out);
     }

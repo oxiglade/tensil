@@ -2786,6 +2786,38 @@ static const Fp16x2 *fp16x2() {
     return nullptr;
 }
 
+// The fp16x2 kernels with fp16x2_split compiled from `split` once per process and the stock others; null
+// without the stock set or if the generated split fails the stock options or the exactness check.
+extern "C" const void *tensil_metal_fp16x2_generated(const char *split) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static const Fp16x2 *made = [&]() -> const Fp16x2 * {
+                const Fp16x2 *stock = fp16x2();
+                if (!stock) return nullptr;
+                auto device = sharedDevice();
+                auto options = rowMathOptions();
+                options.languageVersion = MTLLanguageVersion4_0;
+                NSError *error = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:split] options:options error:&error];
+                auto fn = [lib newFunctionWithName:@"fp16x2_split"];
+                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
+                    NSLog(@"generated fp16x2_split unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                    return nullptr;
+                }
+                count(1);
+                auto set = new Fp16x2(*stock);
+                set->split = p;
+                return set;
+            }();
+            return made;
+        }
+    }
+#endif
+    return nullptr;
+}
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
@@ -3564,9 +3596,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
                                        const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict,
-                                       bool fp16x2Plan, const Bf16Stages *bf16, void **submitted, bool idle) {
+                                       bool fp16x2Plan, const void *fp16x2Generated, const Bf16Stages *bf16, void **submitted,
+                                       bool idle) {
     @autoreleasepool {
         auto &ws = *static_cast<Workspace *>(workspace);
+        const Fp16x2 *f16 = fp16x2Generated ? static_cast<const Fp16x2 *>(fp16x2Generated) : fp16x2();
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
         // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
@@ -3804,9 +3838,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const unsigned rows = sizes[i].rows;
                 if (fp16x2Plan && strict && (rows == 32 || rows == 512) && sizes[i+2].rows == rows &&
                     fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 1536, 8960) &&
-                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && fp16x2()) {
+                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && f16) {
                     h.opaque();
-                    if (encodeFp16x2SwiGlu(enc,*fp16x2(),*strict,ws,stages+i,slots,rows)) {
+                    if (encodeFp16x2SwiGlu(enc,*f16,*strict,ws,stages+i,slots,rows)) {
                         ++mlpKernelRuns[MlpFp16x2SwiGlu];
                         i += 3;
                         h.after(i != len-1);
@@ -3830,9 +3864,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
             }
             if (fp16x2Plan && stages[i].kind == 1 && (sizes[i].rows == 32 || sizes[i].rows == 512) &&
-                fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && fp16x2()) {
+                fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && f16) {
                 h.opaque();
-                if (encodeFp16x2Down(enc,*fp16x2(),ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
+                if (encodeFp16x2Down(enc,*f16,ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
                                      slots[stages[i].dst],sizes[i].rows)) {
                     ++mlpKernelRuns[MlpFp16x2Down];
                     h.after(i != len-1);
