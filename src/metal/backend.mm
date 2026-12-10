@@ -3200,25 +3200,30 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
-// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated kernel `name`; every plan
-// shares its text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
+// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated kernel `name`; each name
+// compiles once and every plan with it shares the pipeline. A plan whose route did not pick
+// rms_ordered keeps normalize_rows.
 extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source, const char *name) {
     @autoreleasepool {
         if (!plan->ordered) return true;
-        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
-            auto device = sharedDevice();
-            NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:@(name)];
-            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
-                NSLog(@"generated %s unavailable: %@", name, err);
-                return nil;
+        static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *built = [NSMutableDictionary new];
+        id<MTLComputePipelineState> pipeline;
+        @synchronized (built) {
+            pipeline = built[@(name)];
+            if (!pipeline) {
+                auto device = sharedDevice();
+                NSError *err = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+                auto fn = [lib newFunctionWithName:@(name)];
+                id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                    NSLog(@"generated %s unavailable: %@", name, err);
+                    return false;
+                }
+                count(1);
+                built[@(name)] = pipeline = p;
             }
-            count(1);
-            return p;
-        }();
-        if (!pipeline) return false;
+        }
         plan->ordered = pipeline;
         return true;
     }

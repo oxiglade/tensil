@@ -1164,6 +1164,10 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
 // rms_single sums it, so a prefill row normalises bit for bit as decode does; it needs `cubecl`.
 #[cfg(tensil_cubecl)]
 fn lanes_rms() -> bool {
+    #[cfg(test)]
+    if let Some(lanes) = LANES_RMS.get() {
+        return lanes;
+    }
     std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes")
 }
 
@@ -2460,6 +2464,69 @@ fn rms_lanes_matches_rms_single() -> Result<()> {
             assert_eq!(at, None, "{n} rows, eps {eps}, row {r}");
         }
     }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static LANES_RMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+// Plans prepared without and with TENSIL_PREFILL_RMS=lanes, alternating in one process, each keep their
+// own kernel: every lanes run matches rms_single row by row, and the ordered runs match each other but
+// not the lanes run. Run it with TENSIL_PREFILL_RMS=ordered on a route with Apple7 families, such as
+// TENSIL_METAL_ROUTE=m1.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rms_variants_prepare_in_either_order() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const ROWS: usize = 128;
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let values: Vec<f32> = (0..ROWS * 1536)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * (1. + (i / 1536 % 7) as f32)
+        })
+        .collect();
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    let mut runs = Vec::new();
+    for lanes in [false, true, false, true] {
+        LANES_RMS.set(Some(lanes));
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
+        let plan = outputs.prepare(&mut ws);
+        LANES_RMS.set(None);
+        let plan = plan?;
+        let mut out = y.reserve(device)?;
+        input.fill([ROWS, 1536], |i| values[i])?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+        if device
+            .bf16_route(true)
+            .unwrap()
+            .contains("\"rms_ordered_dispatches\":0,")
+        {
+            return Ok(());
+        }
+        let bits: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+        let mut single = Vec::new();
+        if lanes {
+            for r in 0..ROWS {
+                input.fill([1, 1536], |i| values[r * 1536 + i])?;
+                plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                single.extend(out.read()?.iter().map(|v| v.to_bits()));
+            }
+            let at = bits.iter().zip(&single).position(|(a, b)| a != b);
+            assert_eq!(at, None, "lanes plan {} against rms_single", runs.len());
+        }
+        runs.push(bits);
+    }
+    assert_eq!(runs[0], runs[2], "ordered plans");
+    assert_ne!(runs[0], runs[1], "ordered and lanes plans");
     Ok(())
 }
 
