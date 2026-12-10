@@ -689,7 +689,7 @@ fn gemm(
                         )
                     };
                     let at = ((tm + 16 * i) * LDS + 8 * h) as usize;
-                    cmma::load(&mut a, &a_tile.slice(at, at + (8 * LDS) as usize), LDS);
+                    cmma::load(&mut a, &a_tile.slice(at, at + (7 * LDS + 8) as usize), LDS);
                     #[unroll]
                     for j in 0..4u32 {
                         let mut b = unsafe {
@@ -702,7 +702,7 @@ fn gemm(
                             )
                         };
                         let bt = ((tn + 16 * j) * LDS + 8 * h) as usize;
-                        cmma::load(&mut b, &b_tile.slice(bt, bt + (8 * LDS) as usize), LDS);
+                        cmma::load(&mut b, &b_tile.slice(bt, bt + (7 * LDS + 8) as usize), LDS);
                         let c = acc.index(comptime![(i * 4 + j) as usize]);
                         cmma::execute(&a, &b, c, c);
                     }
