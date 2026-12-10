@@ -390,6 +390,9 @@ struct ResidualPlan {
     id<MTLComputePipelineState> gemvWide;
     unsigned narrowCols;
     id<MTLComputePipelineState> one;
+    // project_tile's switches for `tile`, or 0 without one: TILE_COLS, then MX, GROUP_LOAD, FUSED and BF16
+    // from bit 8.
+    unsigned tileVariant;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1210,7 +1213,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             uint64_t(maxRows)*std::max(inputs,width) <= UINT32_MAX && uint64_t(inputs)*width <= UINT32_MAX ? bf16Gemm(device) : nullptr;
         if (gemm && width%gemm->cols) gemm = nullptr;
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
-                                bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil};
+                                bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
+                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0};
     }
 }
 
@@ -2319,6 +2323,20 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_apple7(void) 
 
 extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) {
     return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
+}
+
+// The project_tile variants of the plan's tile and narrow pipelines, 0 for each it lacks.
+extern "C" void tensil_metal_tile_variants(const ResidualPlan *plan, unsigned *variants) {
+    variants[0] = plan->tileVariant;
+    variants[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
+}
+
+// Replaces the plan's tile pipeline, or with `narrow` its narrow one, with a generated project_tile.
+extern "C" bool tensil_metal_use_tile(ResidualPlan *plan, void *pipeline, bool narrow) {
+    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
+    (narrow ? plan->gate32 : plan->tile) = p;
+    return true;
 }
 
 extern "C" bool tensil_metal_plan_simdgroup_gemm(const ResidualPlan *plan) {

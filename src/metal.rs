@@ -28,6 +28,8 @@ mod qkv;
 mod reduce;
 mod scan;
 mod strided;
+#[cfg(tensil_cubecl)]
+mod tile;
 mod unique;
 mod view;
 use pending::Pending;
@@ -170,6 +172,10 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_tile_variants(plan: *const c_void, variants: *mut u32);
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_use_tile(plan: *mut c_void, pipeline: *mut c_void, narrow: bool) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_bf16_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
@@ -586,6 +592,25 @@ impl Plan {
                 return Err(Error::Device(
                     "could not prepare one-row Metal dense projection",
                 ));
+            }
+        }
+        #[cfg(tensil_cubecl)]
+        {
+            let mut variants = [0u32; 2];
+            unsafe { tensil_metal_tile_variants(handle.as_ptr(), variants.as_mut_ptr()) };
+            for (narrow, variant) in variants.into_iter().enumerate() {
+                if variant == 0 {
+                    continue;
+                }
+                if let Some(pipeline) = generated_row(c"project_tile", || tile::source(variant))? {
+                    if !unsafe {
+                        tensil_metal_use_tile(handle.as_ptr(), pipeline.as_ptr(), narrow != 0)
+                    } {
+                        return Err(Error::Device(
+                            "could not prepare the generated Metal tiled projection",
+                        ));
+                    }
+                }
             }
         }
         let gemm = if unsafe { tensil_metal_plan_simdgroup_gemm(handle.as_ptr()) } {
@@ -3125,6 +3150,117 @@ fn generated_gate_up_matches_the_stock_kernel() -> Result<()> {
         "{tail} outputs in the exp tail"
     );
     assert_eq!(runs[0], runs[1]);
+    Ok(())
+}
+
+// project_tile against the stock kernel: FP32, BF16 and MXFP4 weights, plain and with the fused residual
+// ReLU, at row tails either side of a 32-row tile, and a gpt-oss expert whose MXFP4 down projection splits
+// K three ways. The m1 route gives MXFP4 its grouped loads and m5max its 16- and 32-column tiles.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_tile_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Linear, MxFp4, RowInput};
+    let device = Device::Metal;
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
+    let value = |i: usize, seed: usize| (hash(i, seed) % 4093) as f32 / 1024. - 2.;
+    let mx = |[o, i]: [usize; 2], seed: usize| {
+        let codes = (0..o * i / 2).map(|j| hash(j, seed) as u8).collect();
+        let scales = (0..o * i / 32)
+            .map(|j| 120 + (hash(j, seed + 1) % 15) as u8)
+            .collect();
+        MxFp4::from_parts([o, i], codes, scales).map(Linear::from)
+    };
+    let layers = [
+        (
+            "fp32",
+            Linear::dense([192, 128], (0..192 * 128).map(|i| value(i, 1)).collect())?,
+        ),
+        (
+            "bf16",
+            Linear::dense_bf16(
+                [192, 128],
+                (0..192 * 128)
+                    .map(|i| (value(i, 2).to_bits() >> 16) as u16)
+                    .collect(),
+            )?,
+        ),
+        ("mx", mx([64, 64], 3)?),
+        ("mx wide", mx([128, 768], 4)?),
+        ("mx wider", mx([832, 768], 5)?),
+    ];
+    for (name, layer) in &layers {
+        let x = layer.input(1..=128);
+        let projected = layer.forward(&x);
+        let r = RowInput::like(&projected);
+        let mut input = device.buffer_for(&x)?;
+        let mut residual = device.buffer_for(&r)?;
+        for fused in [false, true] {
+            for n in [5, 33, 100] {
+                let mut runs = Vec::new();
+                for stock in [true, false] {
+                    STOCK_COPY.set(stock);
+                    let block = if fused {
+                        device.prepare(projected.add(&r).relu())
+                    } else {
+                        device.prepare(&projected)
+                    };
+                    STOCK_COPY.set(false);
+                    let mut block = block?;
+                    let mut out = block.output_buffer()?;
+                    let xs = input.fill_rows(..n, |i, row| {
+                        row.iter_mut()
+                            .enumerate()
+                            .for_each(|(j, v)| *v = value(j, i + 7))
+                    })?;
+                    let rows = if fused {
+                        let rs = residual.fill_rows(..n, |i, row| {
+                            row.iter_mut()
+                                .enumerate()
+                                .for_each(|(j, v)| *v = value(j, i + 9))
+                        })?;
+                        block.run_into((r.bind(&rs), x.bind(&xs)), &mut out)?
+                    } else {
+                        block.run_into(x.bind(&xs), &mut out)?
+                    };
+                    runs.push(
+                        rows.as_flat()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                assert_eq!(runs[0], runs[1], "{name}, fused {fused}, {n} rows");
+            }
+        }
+    }
+    let (up, down) = (mx([1664, 768], 6)?, mx([768, 832], 7)?);
+    let b1: Vec<f32> = (0..1664).map(|i| value(i, 8) / 4.).collect();
+    let b2: Vec<f32> = (0..768).map(|i| value(i, 9) / 4.).collect();
+    let x = up.input(1..=128);
+    let mut input = device.buffer_for(&x)?;
+    for n in [5, 33, 100] {
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let block = device.prepare_gpt_oss_expert(&up.forward(&x), &b1, &down, &b2);
+            STOCK_COPY.set(false);
+            let mut block = block?;
+            let mut out = block.output_buffer()?;
+            let xs = input.fill_rows(..n, |i, row| {
+                row.iter_mut()
+                    .enumerate()
+                    .for_each(|(j, v)| *v = value(j, i + 11))
+            })?;
+            let rows = block.run_into(x.bind(&xs), &mut out)?;
+            runs.push(
+                rows.as_flat()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(runs[0], runs[1], "expert, {n} rows");
+    }
     Ok(())
 }
 
