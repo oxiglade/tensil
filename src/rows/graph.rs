@@ -170,8 +170,21 @@ impl Value {
         outputs: &[Self],
         inputs: &[(Input, u32)],
         limit: usize,
+        queue: &super::Queue,
+        bf16: bool,
+    ) -> Result<Schedule> {
+        Self::schedule_fp32(outputs, inputs, limit, queue, bf16, true)
+    }
+
+    // With `_fp32` false, FP32 plans keep the joined, residual and RoPE GEMMs off, so their results
+    // may reuse x's slot as before and a tight budget still fits.
+    fn schedule_fp32(
+        outputs: &[Self],
+        inputs: &[(Input, u32)],
+        limit: usize,
         _queue: &super::Queue,
         _bf16: bool,
+        _fp32: bool,
     ) -> Result<Schedule> {
         let n = inputs.len();
         let mut constants = Vec::new();
@@ -348,6 +361,8 @@ impl Value {
         let mut residual = Vec::new();
         #[cfg(tensil_metal)]
         let mut p512_swiglu = crate::metal::SwiGlu::default();
+        #[cfg(tensil_metal)]
+        let mut fp32_planned = false;
         #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
@@ -533,7 +548,9 @@ impl Value {
             // Three dense BF16 projections of one input, such as Q, K and V, run as one GEMM
             // at the first; the other two copy their results from scratch at their own stages.
             // TENSIL_FP32_GEMM=mma's FP32-x GEMM has the same multi and residual variants.
-            let fp32_mma = cfg!(tensil_cubecl) && std::env::var_os("TENSIL_FP32_GEMM").is_some();
+            let fp32_mma =
+                _fp32 && cfg!(tensil_cubecl) && std::env::var_os("TENSIL_FP32_GEMM").is_some();
+            fp32_planned = fp32_mma && !_bf16;
             if _bf16 || fp32_mma {
                 let gate = gate_up.map(|(first, _)| [first, first + 2]);
                 let key = |i: usize| match &stages[i] {
@@ -541,7 +558,7 @@ impl Value {
                         if matches!(w.0.host, Weights::DenseBf16 { .. })
                             && w.widths().0 % 16 == 0
                             && w.widths().1 % 64 == 0
-                            && matches!(&*g.rows, [_])
+                            && matches!(&*g.rows, [r] if _bf16 || r.max() >= 32)
                             && !gate.is_some_and(|g| g.contains(&i)) =>
                     {
                         Some((x, w.widths().0, g.rows[0], w.widths().1))
@@ -549,10 +566,13 @@ impl Value {
                     _ => None,
                 };
                 // The SwiGLU GEMM reads x while writing the product; if the product took x's slot,
-                // the runner would write a spare and copy it back.
+                // the runner would write a spare and copy it back. Only a chunk of 32 rows or more
+                // reaches that GEMM.
                 if let (false, Some([first, _])) = (_bf16, gate) {
-                    if let Some(S(x)) = stages[first].1[0] {
-                        last[x] = last[x].max(first + 3);
+                    if let (Some(S(x)), Some(g)) = (stages[first].1[0], &stages[first].2) {
+                        if g.rows[0].max() >= 32 {
+                            last[x] = last[x].max(first + 3);
+                        }
                     }
                 }
                 let mut i = 0;
@@ -802,7 +822,18 @@ impl Value {
             // post-QKV and RMS fusion.
             #[cfg(tensil_metal)]
             if !prefill.is_empty() {
-                return Self::schedule(outputs, inputs, limit, &super::Queue::Scalar, false);
+                return Self::schedule_fp32(
+                    outputs,
+                    inputs,
+                    limit,
+                    &super::Queue::Scalar,
+                    false,
+                    _fp32,
+                );
+            }
+            #[cfg(tensil_metal)]
+            if fp32_planned {
+                return Self::schedule_fp32(outputs, inputs, limit, _queue, _bf16, false);
             }
             return Err(Error::Capacity {
                 needed: bytes,

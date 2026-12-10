@@ -87,6 +87,59 @@ fn fp32_x_qkv_and_residual_match_fp64() -> Result<(), tensil::Error> {
     Ok(())
 }
 
+// Graphs whose FP32 GEMMs cannot run, or a budget too tight for their non-aliased slots, still prepare
+// within the scratch the plan took without TENSIL_FP32_GEMM, and a tight 512-row MLP runs and agrees with
+// the unlimited plan. The 8-row budgets are three 8960-wide slots and two 64-wide ones; the 512-row one is
+// three 8960-wide slots, against 1536 more columns when the product keeps off x.
+#[test]
+fn fp32_x_plans_fit_their_old_budgets() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_none() {
+        child("fp32_x_plans_fit_their_old_budgets");
+        return Ok(());
+    }
+    // The one-row residual fusion keeps x apart from the sum on its own; the budgets are without it.
+    std::env::remove_var("TENSIL_METAL_FUSE_RESIDUAL");
+    let device = Device::Metal;
+    let x = |rows: usize, k: usize| Input::new((Dim::dynamic(1..=rows)?, k));
+    let rows = Dim::dynamic(1..=8)?;
+    let (a, r) = (Input::new((rows, 64))?, Input::new((rows, 64))?);
+    let at = (&Tensor::input(&a) + &Tensor::input(&a))?;
+    let (bits, _) = bf16_weights(64, 64, 7);
+    let s = (&at.project(&Linear::dense_bf16([64, 64], bits)?)? + &Tensor::input(&r))?;
+    let mut outputs = Outputs::new();
+    let _y = outputs.request(&s.silu());
+    outputs.prepare_with_limit(&mut device.workspace()?, 2 * 8 * 64 * 4)?;
+    let (k, n) = (1536, 8960);
+    let [(gb, _), (ub, _)] = [(n, k, 3), (n, k, 4)].map(|(r, c, s)| bf16_weights(r, c, s));
+    let mlp = |rows: usize, limit: usize| -> Result<_, tensil::Error> {
+        let a = x(rows, k)?;
+        let at = (&Tensor::input(&a) + &Tensor::input(&a))?;
+        let gate = at.project(&Linear::dense_bf16([n, k], gb.clone())?)?;
+        let up = at.project(&Linear::dense_bf16([n, k], ub.clone())?)?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&(&gate.silu() * &up)?.silu());
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare_with_limit(&mut ws, limit)?;
+        Ok((a, y, plan, ws))
+    };
+    mlp(8, 3 * 8 * n * 4)?;
+    let mut runs = Vec::new();
+    for limit in [usize::MAX, 3 * 512 * n * 4] {
+        let (a, y, plan, mut ws) = mlp(512, limit)?;
+        let (mut ab, mut yb) = (a.reserve(device)?, y.reserve(device)?);
+        ab.fill([512, k], |i| sample(i, 6))?;
+        plan.run(&mut ws, [a.bind(&ab)], [y.bind(&mut yb)])?;
+        runs.push(yb.read()?.to_vec());
+    }
+    // The tight plan has no room for the gate/up GEMM, so it projects unfused and sums in another order.
+    let at = runs[0]
+        .iter()
+        .zip(&runs[1])
+        .position(|(a, b)| !((a - b).abs() <= 1e-3 * (1. + a.abs())));
+    assert_eq!(at, None, "tight 512-row MLP");
+    Ok(())
+}
+
 fn check(what: &str, got: &[f32], x: &[f32], w: &[f64], add: Option<&[f32]>, k: usize, n: usize) {
     for r in 0..got.len() / n {
         for c in 0..n {
