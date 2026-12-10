@@ -237,7 +237,10 @@ unsafe extern "C" {
         copy: *mut c_void,
     ) -> *const c_void;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_f32_gemm_generated(
+        sources: *const *const std::ffi::c_char,
+        copy: *mut c_void,
+    ) -> *const c_void;
     fn tensil_metal_use_splitk(plan: *mut c_void, partial: *mut c_void, sum: *mut c_void) -> bool;
     fn tensil_metal_drop_splitk(plan: *mut c_void);
     fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
@@ -1217,7 +1220,7 @@ fn f32_gemm() -> Result<Option<*const c_void>> {
         .map(gemm::source)
         .collect::<Result<Vec<_>>>()?;
     let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr()) };
+    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr(), copy4()?) };
     if gemm.is_null() {
         return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
     }
@@ -1267,6 +1270,16 @@ fn attn_f32() -> Result<Option<NonNull<c_void>>> {
         .ok_or(Error::Device("could not prepare the FP32 Metal attention"))
 }
 
+#[cfg(tensil_cubecl)]
+fn copy4() -> Result<*mut c_void> {
+    let copy = gemm::copy_source()?;
+    let copy = unsafe { tensil_metal_generated_pipeline(copy.as_ptr(), c"copy4".as_ptr()) };
+    if copy.is_null() {
+        return Err(Error::Device("could not prepare the generated Metal copy4"));
+    }
+    Ok(copy)
+}
+
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
 fn generated_gemm() -> Result<Option<*const c_void>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -1283,12 +1296,7 @@ fn generated_gemm() -> Result<Option<*const c_void>> {
             .map(gemm::source)
             .collect::<Result<Vec<_>>>()?;
         let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let copy = gemm::copy_source()?;
-        let copy = unsafe { tensil_metal_generated_pipeline(copy.as_ptr(), c"copy4".as_ptr()) };
-        if copy.is_null() {
-            return Err(Error::Device("could not prepare the generated Metal copy4"));
-        }
-        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy) };
+        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy4()?) };
         if gemm.is_null() {
             return Err(Error::Device(
                 "could not prepare the generated Metal BF16 GEMM",
