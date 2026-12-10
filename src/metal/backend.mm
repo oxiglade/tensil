@@ -3695,9 +3695,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 // Under BF16 inputs the schedule admits more than 513 keys for flash_bf16;
                 // shorter chunks past that, unless split above, run the unfused FP32 stages.
-                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
+                id prefillObject = (__bridge id)prefillPipeline;
+                NSArray *generated = !tagged && [prefillObject isKindOfClass:NSArray.class] ? prefillObject : nil;
+                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : generated ? nil : prefillObject,
                                                  (__bridge id<MTLComputePipelineState>)decodeAttention, p,
-                                                 mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil);
+                                                 mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil, generated);
                 if (fused) {
                     if (mask.shape[0] == 1 && !tagged) ++unsplitRuns;
                     i = p.end;

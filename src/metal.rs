@@ -26,6 +26,8 @@ mod normalize;
 mod pending;
 mod point;
 #[cfg(tensil_cubecl)]
+mod prefill;
+#[cfg(tensil_cubecl)]
 mod qkv;
 mod reduce;
 mod scan;
@@ -161,6 +163,13 @@ unsafe extern "C" {
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_prefill_variant() -> u32;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_prefill_generated(
+        sources: *const *const std::ffi::c_char,
+        len: usize,
+    ) -> *mut c_void;
     fn tensil_metal_decode_attention() -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_concat_pipeline() -> *mut c_void;
@@ -816,6 +825,30 @@ fn generated_row(
     Ok(None)
 }
 
+// prefill8 for fused causal prefill attention: under `cubecl` the generated variants, one per key
+// capacity, built once for the process.
+fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
+    let stock = NonNull::new(unsafe { tensil_metal_prefill_pipeline() });
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && stock.is_some() {
+        let variant = unsafe { tensil_metal_prefill_variant() };
+        let sources = prefill::CAPACITIES
+            .iter()
+            .map(|&cap| prefill::source(cap, variant & 1 != 0, variant & 2 != 0))
+            .collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let set = unsafe { tensil_metal_prefill_generated(pointers.as_ptr(), pointers.len()) };
+        return NonNull::new(set).map(Some).ok_or(Error::Device(
+            "could not prepare the generated Metal prefill attention",
+        ));
+    }
+    Ok(stock)
+}
+
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
 fn generated_gemm() -> Result<Option<*const c_void>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -1306,7 +1339,7 @@ impl Batch {
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
-            NonNull::new(unsafe { tensil_metal_prefill_pipeline() })
+            prefill_pipeline()?
         };
         let decode_attention = if prefill.iter().any(|p| p.heads == 2 && p.groups == 6) {
             NonNull::new(unsafe { tensil_metal_decode_attention() })
@@ -3337,6 +3370,110 @@ fn generated_mlp_tiles_match_the_stock_kernels() -> Result<()> {
             }
             assert_eq!(outs[0], outs[1], "{k} to {n}, {rows} rows");
         }
+    }
+    Ok(())
+}
+
+// prefill8 against the stock kernel: causal chunks appended to K/V caches, so the generated kernel runs at
+// every key capacity up to the 513 keys the FP32 schedule fuses, with infinite and NaN values the masked V
+// scan must find or skip at every key offset in a group of four. One-row chunks take the decode path,
+// and seven of them leave every later row group a seven-key scalar tail. Without Apple7 there is no stock
+// prefill8 and it checks nothing.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    if unsafe { tensil_metal_prefill_pipeline() }.is_null() {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
+    // Full 24-bit mantissas, so a sum in another order rounds differently.
+    let value = |i: usize, seed: usize| {
+        let h = hash(i, seed).wrapping_mul(0x9e37_79b1) ^ hash(i + 1, seed);
+        (h >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let rows = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=513)?;
+    let (q, k, v) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+        Input::new((rows, 256))?,
+    );
+    for chunks in [
+        &[8usize, 136, 200, 16][..],
+        &[1, 512],
+        &[504, 8],
+        &[1, 1, 1, 1, 1, 1, 1, 128, 64, 304],
+    ] {
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+            let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+            let qt = (&Tensor::input(&q) * 1.)
+                .reshape((rows, 2, 6, 128))?
+                .permute([1, 2, 0, 3])?;
+            let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+            let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+            let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+            let y = outputs.request(
+                &p.matmul(&vt)?
+                    .permute([2, 0, 1, 3])?
+                    .reshape((rows, 1536))?,
+            );
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut qb, mut kb, mut vb) =
+                (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+            let (mut kcb, mut vcb, mut yb) =
+                (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+            let mut out = Vec::new();
+            let mut cursor = 0;
+            for &n in chunks {
+                qb.fill([n, 1536], |i| value(cursor * 1536 + i, 1) * 4.)?;
+                kb.fill([n, 256], |i| value(cursor * 256 + i, 2))?;
+                vb.fill([n, 256], |i| match cursor * 256 + i {
+                    j if j == 297 * 256 + 9 || j == 299 * 256 + 11 => f32::NAN,
+                    j if j == 298 * 256 + 10 => f32::INFINITY,
+                    j if j == 300 * 256 + 5 => f32::INFINITY,
+                    j if j == 340 * 256 + 130 => f32::NAN,
+                    j if j == 500 * 256 + 7 => f32::NEG_INFINITY,
+                    j => value(j, 3),
+                })?;
+                device.bf16_route(true);
+                plan.run(
+                    &mut ws,
+                    [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+                    [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
+                )?;
+                let route = device.bf16_route(true).unwrap();
+                assert_eq!(
+                    runs(&route, "scan1") + runs(&route, "scan4"),
+                    usize::from(n % 8 == 0),
+                    "{n} rows after {cursor}: {route}"
+                );
+                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+                cursor += n;
+            }
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(
+            at.map(|i| (i / 1536, i % 1536)),
+            None,
+            "{chunks:?}: first (row, column) that differs"
+        );
     }
     Ok(())
 }

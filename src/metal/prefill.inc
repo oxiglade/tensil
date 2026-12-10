@@ -187,6 +187,41 @@ extern "C" void *tensil_metal_prefill_pipeline() {
     }
 }
 
+// The V scan and register switches prefill8 was built with: bit 0 the four-column scan, bit 1 reg.
+extern "C" uint32_t tensil_metal_prefill_variant() {
+    return uint32_t(prefillScanFour.load()) | uint32_t(prefillReg.load()) << 1;
+}
+
+// Generated prefill8 variants from `sources`, one per key capacity in increasing order, compiled once per
+// process with the stock kernel's options; null if any fails. encodePrefill tells the returned array from
+// a stock pipeline by its class.
+extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size_t len) {
+    @autoreleasepool {
+        static NSArray<id<MTLComputePipelineState>> *set = [&]() -> NSArray<id<MTLComputePipelineState>> * {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            NSMutableArray<id<MTLComputePipelineState>> *made = [NSMutableArray array];
+            for (size_t i=0; i<len; ++i) {
+                NSError *error = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
+                auto fn = [lib newFunctionWithName:@"prefill8"];
+                auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128 ||
+                    pso.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                    NSLog(@"generated prefill8 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                    return nil;
+                }
+                count(1);
+                [made addObject:pso];
+            }
+            return made;
+        }();
+        return (__bridge void *)set;
+    }
+}
+
 enum class D513Attention { Direct, Paired, Partitioned };
 
 static D513Attention d513Attention() {
@@ -389,15 +424,22 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
 
 static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, id<MTLComputePipelineState> single,
                           const Prefill &p, uint32_t queries, uint32_t keys, const Slots &slots,
-                          uint32_t out, id<MTLBuffer> tags=nil) {
+                          uint32_t out, id<MTLBuffer> tags=nil, NSArray<id<MTLComputePipelineState>> *generated=nil) {
     const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
     const bool m5Decode = decode && single && tensil_metal_m5_max();
     if (m5Decode && keys != 513 && !tensil_metal_capability()) return false;
     const bool partition = m5Decode && d513Attention() == D513Attention::Partitioned;
     if (decode) pipeline = single;
-    if (!pipeline || (!decode && (queries < 8 || queries % 8)) || keys < queries) return false;
     const uint32_t padded = (keys+7)&~7u;
-    const size_t scratch = ((decode ? 1 : 8)*padded + (partition ? 8*131 : 0))*sizeof(float);
+    size_t scratch = ((decode ? 1 : 8)*padded + (partition ? 8*131 : 0))*sizeof(float);
+    // A generated variant holds its scores in fixed threadgroup memory: the smallest that fits.
+    if (!decode && generated) {
+        pipeline = nil;
+        for (unsigned i=0; i<generated.count && !pipeline; ++i)
+            if (generated[i].staticThreadgroupMemoryLength >= 8*padded*sizeof(float)) pipeline = generated[i];
+        scratch = 0;
+    }
+    if (!pipeline || (!decode && (queries < 8 || queries % 8)) || keys < queries) return false;
     if (scratch + pipeline.staticThreadgroupMemoryLength > pipeline.device.maxThreadgroupMemoryLength) return false;
     const uint32_t heads = p.heads*p.groups, qw = heads*128, kw = p.heads*128;
     struct Shape { uint32_t qrow, qhead, krow, khead, vrow, vhead, yrow, yhead;
@@ -411,7 +453,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     for (unsigned i=0; i<4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
     if (tags) [enc setBuffer:tags offset:0 atIndex:5];
     [enc setBytes:&shape length:sizeof(shape) atIndex:4];
-    [enc setThreadgroupMemoryLength:scratch atIndex:0];
+    if (scratch) [enc setThreadgroupMemoryLength:scratch atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(heads,decode ? 1 : queries/8,1) threadsPerThreadgroup:MTLSizeMake(partition && keys == 513 ? 256 : 128,1,1)];
     if (!decode) ++prefillScanRuns[tags || prefillScanFour];
     return true;
