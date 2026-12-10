@@ -17,6 +17,8 @@ mod gated;
 pub(crate) use gated::Gated;
 #[cfg(tensil_cubecl)]
 mod dense;
+#[cfg(tensil_cubecl)]
+mod embedding;
 mod index;
 mod matmul;
 #[cfg(tensil_cubecl)]
@@ -29,6 +31,8 @@ mod pointwise;
 #[cfg(tensil_cubecl)]
 mod rms;
 mod scan;
+#[cfg(tensil_cubecl)]
+mod softmax;
 mod storage;
 mod view;
 pub(super) use bank::BankPlan;
@@ -225,7 +229,7 @@ unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
     Gated(Gated),
-    Softmax(Arc<BatchKernel>, f32),
+    Softmax(Arc<BatchKernel>, f32, u32),
     Skip,
     Copy(CopyPlan, u32),
     Append,
@@ -254,6 +258,14 @@ impl BatchStep {
                 .map_err(|_| Error::Unsupported("CUDA vocabulary exceeds 32 bits"))?,
             w.encoded_parts().0,
         ];
+        #[cfg(tensil_cubecl)]
+        if !embedding::stock() {
+            return Ok(Self::Embedding(
+                embedding::load()?,
+                w.device_weights()?,
+                dims,
+            ));
+        }
         Ok(Self::Embedding(
             BatchKernel::get(
                 &K,
@@ -280,6 +292,11 @@ impl BatchStep {
 
     pub(super) fn softmax(scale: f32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(tensil_cubecl)]
+        if !softmax::stock() {
+            let (kernel, shared) = softmax::load()?;
+            return Ok(Self::Softmax(kernel, scale, shared));
+        }
         Ok(Self::Softmax(
             BatchKernel::get(
                 &K,
@@ -287,6 +304,7 @@ impl BatchStep {
                 c"causal_softmax",
             )?,
             scale,
+            0,
         ))
     }
 }
@@ -424,7 +442,7 @@ pub(super) fn run_batch(
                 match step {
                     BatchStep::Skip => unreachable!(),
                     BatchStep::Gated(plan) => plan.enqueue(ws, src, dst, rows)?,
-                    BatchStep::Softmax(kernel, scale) => {
+                    BatchStep::Softmax(kernel, scale, shared) => {
                         let width = size.width;
                         let queries = size.shape[0];
                         if rows == 0 || width == 0 {
@@ -453,7 +471,7 @@ pub(super) fn run_batch(
                                 256,
                                 1,
                                 1,
-                                0,
+                                *shared,
                                 ws.stream,
                                 params.as_mut_ptr(),
                                 null_mut(),
