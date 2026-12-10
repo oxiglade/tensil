@@ -190,6 +190,82 @@ impl Geometry {
             causal_queries: None,
         }
     }
+
+    /// Whether its rows can multiply to exactly `n`, each dynamic dimension taking one value wherever it repeats.
+    /// An append's prefix holds the destination's earlier rows, which callers may fill, plus its chunk, so it is
+    /// at least the chunk's length for every append into it.
+    #[cfg(tensil_metal)]
+    pub(super) fn binds_rows(&self, n: usize, appends: &[Append]) -> bool {
+        let mut fixed = 1;
+        let mut dynamic: Vec<(Dim, u32)> = Vec::new();
+        for &d in self.rows.iter() {
+            if !d.is_dynamic() {
+                fixed *= d.min;
+            } else if let Some(seen) = dynamic.iter_mut().find(|(e, _)| e.id == d.id) {
+                seen.1 += 1;
+            } else {
+                dynamic.push((d, 1));
+            }
+        }
+        let value = |values: &[usize], d: Dim| match dynamic.iter().position(|(e, _)| e.id == d.id)
+        {
+            Some(i) if d.is_dynamic() => values[i],
+            _ => d.min,
+        };
+        // Every append needs prefix >= chunk. Dynamic dims outside the rows start at their minima and rise
+        // along those edges; a fixed dim, or one the rows assign, cannot rise.
+        let fits = |values: &[usize]| {
+            let mut free: Vec<(Dim, usize)> = Vec::new();
+            loop {
+                let mut raised = false;
+                for a in appends {
+                    let at = |free: &[(Dim, usize)], d: Dim| {
+                        free.iter()
+                            .find(|(e, _)| e.id == d.id && d.is_dynamic())
+                            .map_or_else(|| value(values, d), |&(_, v)| v)
+                    };
+                    let (prefix, chunk) = (at(&free, a.prefix), at(&free, a.chunk));
+                    if prefix >= chunk {
+                        continue;
+                    }
+                    let assigned = dynamic.iter().any(|(e, _)| e.id == a.prefix.id);
+                    if !a.prefix.is_dynamic() || assigned || chunk > a.prefix.max {
+                        return false;
+                    }
+                    match free.iter_mut().find(|(e, _)| e.id == a.prefix.id) {
+                        Some(e) => e.1 = chunk,
+                        None => free.push((a.prefix, chunk)),
+                    }
+                    raised = true;
+                }
+                if !raised {
+                    return true;
+                }
+            }
+        };
+        let mut values = Vec::with_capacity(dynamic.len());
+        fn search(
+            dims: &[(Dim, u32)],
+            n: usize,
+            values: &mut Vec<usize>,
+            fits: &dyn Fn(&[usize]) -> bool,
+        ) -> bool {
+            let Some((&(d, k), rest)) = dims.split_first() else {
+                return n == 1 && fits(values);
+            };
+            (d.min..=d.max.min(n)).any(|v| {
+                v.checked_pow(k).is_some_and(|p| {
+                    n % p == 0 && {
+                        values.push(v);
+                        let found = search(rest, n / p, values, fits);
+                        values.pop();
+                        found
+                    }
+                })
+            })
+        }
+        n % fixed == 0 && search(&dynamic, n / fixed, &mut values, &fits)
+    }
 }
 
 /// A value in a computation graph, with its rank known at compile time.

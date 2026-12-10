@@ -81,6 +81,20 @@ impl Extent<Arc<Geometry>> {
             Self::Shaped(g) => 1..=g.rows.iter().map(|d| d.max()).product(),
         }
     }
+
+    /// Whether a run can bind exactly `n` rows.
+    #[cfg(tensil_metal)]
+    pub(super) fn binds(
+        &self,
+        inputs: &[(Input, u32)],
+        appends: &[super::shape::Append],
+        n: usize,
+    ) -> bool {
+        match self {
+            Self::InputRows(i) => inputs[*i as usize].0.rows.contains(&n),
+            Self::Shaped(g) => g.binds_rows(n, appends),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -497,7 +511,7 @@ impl Value {
                     post_bias.push((i, if sole { skip | 8 } else { skip }));
                 }
             }
-            let mut try_p512 = (strict || limbs) && !_bf16;
+            let try_p512 = (strict || limbs) && !_bf16;
             for (i, group) in stages.windows(4).enumerate() {
                 let [(Stage::Project(gate), [Some(x), None, None], Some(g)), (Stage::Point(silu), [Some(S(a)), None, None], Some(s)), (Stage::Project(up), [Some(y), None, None], Some(u)), (Stage::Point(mul), [Some(S(b)), Some(S(c)), None], Some(m))] =
                     group
@@ -523,9 +537,10 @@ impl Value {
                     if try_p512 && row.min() <= 512 && row.max() >= 512 {
                         if strict
                             && p512_swiglu.stages.is_empty()
-                            && !p512_swiglu.prepare_strict()?
+                            && (!p512_swiglu.strict_missing.is_empty()
+                                || !p512_swiglu.prepare_strict()?)
                         {
-                            try_p512 = false;
+                            p512_swiglu.strict_missing.push(i);
                             continue;
                         }
                         let product = i + 3;

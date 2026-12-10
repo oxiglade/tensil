@@ -67,6 +67,10 @@ unsafe extern "C" {
     fn tensil_metal_reserve_split(workspace: *mut c_void, pipelines: *const c_void);
     #[cfg(tensil_cubecl)]
     fn tensil_metal_split_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    pub(super) safe fn tensil_metal_mlp_missing() -> bool;
+    pub(super) safe fn tensil_metal_fp16x2_failed() -> bool;
+    fn tensil_metal_fp16x2_site(plan: *const c_void, inputs: u32, width: u32) -> bool;
+    fn tensil_metal_fp16x2_weights(plan: *const c_void, inputs: u32, width: u32) -> bool;
     fn tensil_metal_reserve_fp16x2(
         workspace: *mut c_void,
         stages: *const StageDesc,
@@ -1354,6 +1358,8 @@ pub(super) struct P512SwiGlu {
 pub(super) struct SwiGlu {
     pub stages: Vec<P512SwiGlu>,
     strict: Option<NonNull<c_void>>,
+    // The gate/up matches that would have run the strict epilogue had its pipelines built.
+    pub strict_missing: Vec<usize>,
     // The plan's scratch limit has room for the fp16x2 planes.
     pub fp16x2: bool,
 }
@@ -1379,6 +1385,23 @@ impl SwiGlu {
 
     pub(super) fn uses_limbs(&self) -> bool {
         self.strict.is_none() && !self.stages.is_empty()
+    }
+}
+
+impl Stage {
+    /// Whether this is a projection the fp16x2 kernels of this shape would take, and whether the pipelines its
+    /// default path needs built, so that they can.
+    pub(super) fn fp16x2(&self, inputs: u32, width: u32) -> (bool, bool) {
+        let Stage::Projection(p) = self else {
+            return (false, false);
+        };
+        let plan = p.handle.as_ptr();
+        unsafe {
+            (
+                tensil_metal_fp16x2_site(plan, inputs, width),
+                tensil_metal_fp16x2_weights(plan, inputs, width),
+            )
+        }
     }
 }
 
@@ -6078,4 +6101,263 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
         assert!(same.clone().all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     Ok(())
+}
+
+// An explicit M5 opt-in under TENSIL_METAL_ROUTE=m5max must run its kernel at each site it applies to, or fail to
+// prepare with Error::Unsupported naming the switch; a plan with no such site must prepare as before. The
+// switches are read once per process, so each case reruns this binary with its own, and, in builds with
+// TENSIL_METAL_TEST_HOOKS=1, with tensil_metal_test_m5_fail's bits in M5_OPTIN.
+#[cfg(test)]
+mod m5_optins {
+    use crate::{Device, Dim, Error, Input, Linear, Outputs, Result, Tensor};
+
+    #[cfg(tensil_metal_test_hooks)]
+    unsafe extern "C" {
+        fn tensil_metal_test_m5_fail(bits: u32);
+    }
+
+    const CHILD: &str = "M5_OPTIN";
+    const FP16X2: (&str, &str) = ("TENSIL_M5_PREFILL_GEMM", "fp16x2");
+    const LIMBS: (&str, &str) = ("TENSIL_M5_P512_SWIGLU", "1");
+
+    // In the parent, reruns `name` once per fail bitmask and returns None; in the child, sets its bits and
+    // returns the switch it runs under.
+    fn child(name: &str, switch: (&str, &str), fails: &[u32]) -> Option<String> {
+        if let Ok(_bits) = std::env::var(CHILD) {
+            #[cfg(tensil_metal_test_hooks)]
+            unsafe {
+                tensil_metal_test_m5_fail(_bits.parse().unwrap())
+            };
+            return Some(format!("{}={}", switch.0, switch.1));
+        }
+        for bits in fails {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    &format!("metal::m5_optins::{name}"),
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, bits.to_string())
+                .env("TENSIL_METAL_ROUTE", "m5max")
+                .env(switch.0, switch.1)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "fail bits {bits}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        None
+    }
+
+    fn w(rows: usize, cols: usize, salt: usize) -> Result<Linear> {
+        let bits = (0..rows * cols)
+            .map(|i| (((((i ^ salt) * 2654435761) % 4093) as f32 / 2048. - 1.) / 64.).to_bits())
+            .map(|b| (b >> 16) as u16)
+            .collect();
+        Linear::dense_bf16([rows, cols], bits)
+    }
+
+    // Prepares `y` of `x`, binds `rows` rows of `width` values, and runs it; Ok(None) when the plan is unsupported under
+    // `switch`, else the route's count of each of `kernels`.
+    fn run(
+        x: &Input<2>,
+        y: &Tensor<2>,
+        [rows, width]: [usize; 2],
+        switch: &str,
+        kernels: &[&str],
+    ) -> Result<Option<Vec<usize>>> {
+        let device = Device::Metal;
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(y);
+        let plan = match outputs.prepare(&mut ws) {
+            Err(Error::Unsupported(message)) if message.starts_with(switch) => return Ok(None),
+            plan => plan?,
+        };
+        let (mut xb, mut yb) = (x.reserve(device)?, out.reserve(device)?);
+        xb.fill([rows, width], |i| (i % 61) as f32 / 30. - 1.)?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&xb)], [out.bind(&mut yb)])?;
+        let route = device.bf16_route(true).unwrap();
+        Ok(Some(
+            kernels
+                .iter()
+                .map(|name| {
+                    let at = route.find(&format!("\"{name}\":")).expect(name) + name.len() + 3;
+                    let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+                    route[at..at + digits].parse().unwrap()
+                })
+                .collect(),
+        ))
+    }
+
+    // A Qwen2.5-1.5B MLP with its residual, so both the gate/up and the down sites exist.
+    fn mlp(switch: &str, kernels: &[&str]) -> Result<Option<Vec<usize>>> {
+        let (k, n) = (1536, 8960);
+        let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+        let xt = Tensor::input(&x);
+        let h = (&xt.project(&w(n, k, 3)?)?.silu() * &xt.project(&w(n, k, 4)?)?)?;
+        run(
+            &x,
+            &(&h.project(&w(k, n, 5)?)? + &xt)?,
+            [512, k],
+            switch,
+            kernels,
+        )
+    }
+
+    #[test]
+    fn fp16x2_runs_or_is_unsupported() -> Result<()> {
+        let Some(switch) = child("fp16x2_runs_or_is_unsupported", FP16X2, &[0]) else {
+            return Ok(());
+        };
+        if let Some(counts) = mlp(&switch, &["fp16x2_swiglu", "fp16x2_down"])? {
+            assert!(counts.iter().all(|&c| c > 0), "{switch}: {counts:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(tensil_metal_test_hooks)]
+    #[test]
+    fn fp16x2_sites_are_unsupported_without_pipelines() -> Result<()> {
+        let Some(switch) = child(
+            "fp16x2_sites_are_unsupported_without_pipelines",
+            FP16X2,
+            &[1],
+        ) else {
+            return Ok(());
+        };
+        assert!(mlp(&switch, &[])?.is_none(), "the MLP prepared");
+        let x = Input::new((32, 8960))?;
+        let down = Tensor::input(&x).project(&w(1536, 8960, 5)?)?;
+        assert!(
+            run(&x, &down, [32, 8960], &switch, &[])?.is_none(),
+            "a 32-row down projection prepared"
+        );
+        // A fixed 31-row chunk appended to a 1..=32 prefix reaches 32 rows after one filled row.
+        let x = Input::new((31, 8960))?;
+        let mut ws = Device::Metal.workspace()?;
+        let mut outputs = Outputs::new();
+        let (all, _cache) = Tensor::input(&x).append_rows(Dim::dynamic(1..=32)?, &mut outputs)?;
+        let _y = outputs.request(&all.project(&w(1536, 8960, 5)?)?);
+        assert!(
+            matches!(outputs.prepare(&mut ws), Err(Error::Unsupported(m)) if m.starts_with(&switch)),
+            "an append reaching 32 rows prepared"
+        );
+        // With 32 keys the same mask admits 32 queries.
+        let x = Input::new((Dim::dynamic(1..=32)?, 32))?;
+        let scores = Tensor::input(&x)
+            .mask_causal()?
+            .softmax(1)?
+            .pad(1, 0, 8928)?;
+        let mut outputs = Outputs::new();
+        let _y = outputs.request(&scores.project(&w(1536, 8960, 5)?)?);
+        assert!(
+            matches!(outputs.prepare(&mut ws), Err(Error::Unsupported(m)) if m.starts_with(&switch)),
+            "a 32-query mask prepared"
+        );
+        Ok(())
+    }
+
+    #[cfg(tensil_metal_test_hooks)]
+    #[test]
+    fn fp16x2_non_sites_prepare_without_pipelines() -> Result<()> {
+        let Some(switch) = child("fp16x2_non_sites_prepare_without_pipelines", FP16X2, &[1]) else {
+            return Ok(());
+        };
+        let x = Input::new((64, 8960))?;
+        let r = Input::new((64, 1536))?;
+        let down = (&Tensor::input(&x).project(&w(1536, 8960, 5)?)? + &Tensor::input(&r))?;
+        let mut ws = Device::Metal.workspace()?;
+        let mut outputs = Outputs::new();
+        let _y = outputs.request(&down);
+        outputs.prepare(&mut ws)?;
+        // 3 x 10 or 3 x 11 rows: between 32 and 512 by bounds, but never either.
+        let x = Input::new((3, Dim::dynamic(10..=11)?, 8960))?;
+        let down = Tensor::input(&x).project(&w(1536, 8960, 5)?)?;
+        let mut outputs = Outputs::new();
+        let _y = outputs.request(&down);
+        outputs.prepare(&mut ws)?;
+        // A fixed 33-row chunk appended to a 1..=33 prefix: the prefix only ever holds 33 rows.
+        let x = Input::new((33, 8960))?;
+        let mut outputs = Outputs::new();
+        let (all, _cache) = Tensor::input(&x).append_rows(Dim::dynamic(1..=33)?, &mut outputs)?;
+        let _y = outputs.request(&all.project(&w(1536, 8960, 5)?)?);
+        outputs.prepare(&mut ws)?;
+        // Appending a 1..=32-row chunk to a fixed 16-row prefix keeps the chunk to 16 rows.
+        let x = Input::new((Dim::dynamic(1..=32)?, 8960))?;
+        let mut outputs = Outputs::new();
+        let (_all, _cache) = Tensor::input(&x).append_rows(Dim::from(16), &mut outputs)?;
+        let _y = outputs.request(&Tensor::input(&x).project(&w(1536, 8960, 5)?)?);
+        outputs.prepare(&mut ws)?;
+        // The same through a 1..=64-row prefix whose own length is a chunk appended to a fixed 16-row prefix.
+        let prefix = Dim::dynamic(1..=64)?;
+        let z = Input::new((prefix, 8960))?;
+        let mut outputs = Outputs::new();
+        let (_all, _cache) = Tensor::input(&x).append_rows(prefix, &mut outputs)?;
+        let (_all, _cache) = Tensor::input(&z).append_rows(Dim::from(16), &mut outputs)?;
+        let _y = outputs.request(&Tensor::input(&x).project(&w(1536, 8960, 5)?)?);
+        outputs.prepare(&mut ws)?;
+        // A causal or window mask over 16 keys keeps its 1..=32 queries to 16.
+        let x = Input::new((Dim::dynamic(1..=32)?, 16))?;
+        for masked in [
+            Tensor::input(&x).mask_causal()?,
+            Tensor::input(&x).mask_window(4)?,
+        ] {
+            let scores = masked.softmax(1)?.pad(1, 0, 8944)?;
+            let mut outputs = Outputs::new();
+            let _y = outputs.request(&scores.project(&w(1536, 8960, 5)?)?);
+            outputs.prepare(&mut ws)?;
+        }
+        let x = Input::new((512, 1536))?;
+        let gate = Tensor::input(&x).project(&w(8960, 1536, 3)?)?;
+        assert!(
+            run(&x, &gate, [512, 1536], &switch, &[])?.is_some(),
+            "a lone gate projection was unsupported"
+        );
+        super::Plan::raw_stage(&w(1536, 8960, 5)?, &(1..=512), false, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn limbs_run_or_are_unsupported() -> Result<()> {
+        let Some(switch) = child("limbs_run_or_are_unsupported", LIMBS, &[0]) else {
+            return Ok(());
+        };
+        if let Some(counts) = mlp(&switch, &["p512_swiglu_limbs"])? {
+            assert!(counts[0] > 0, "{switch}: {counts:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(tensil_metal_test_hooks)]
+    #[test]
+    fn limbs_are_unsupported_without_pipelines() -> Result<()> {
+        let Some(switch) = child("limbs_are_unsupported_without_pipelines", LIMBS, &[1, 2]) else {
+            return Ok(());
+        };
+        assert!(mlp(&switch, &[])?.is_none(), "the MLP prepared");
+        Ok(())
+    }
+
+    #[cfg(tensil_metal_test_hooks)]
+    #[test]
+    fn limbs_non_sites_prepare_without_pipelines() -> Result<()> {
+        if child("limbs_non_sites_prepare_without_pipelines", LIMBS, &[1, 2]).is_none() {
+            return Ok(());
+        }
+        // 1..=512 rows by bounds, but appended to a fixed one-row prefix, so only ever one.
+        let (k, n) = (1536, 8960);
+        let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+        let xt = Tensor::input(&x);
+        let mut outputs = Outputs::new();
+        let (_all, _cache) = xt.append_rows(Dim::from(1), &mut outputs)?;
+        let h = (&xt.project(&w(n, k, 3)?)?.silu() * &xt.project(&w(n, k, 4)?)?)?;
+        let _y = outputs.request(&(&h.project(&w(k, n, 5)?)? + &xt)?);
+        outputs.prepare(&mut Device::Metal.workspace()?)?;
+        Ok(())
+    }
 }
