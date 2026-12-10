@@ -76,6 +76,7 @@ impl<T: Element, I: Element> From<&RowProgram<T, I>> for RowOperand<T> {
 #[derive(Clone)]
 enum Stage {
     Append(Append, Arc<()>),
+    RelativeBias,
     View(usize),
     Concat(usize, [u32; 2]),
     Matmul(u32),
@@ -708,6 +709,7 @@ impl PreparedRows {
                                 }
                                 Stage::Conv2d(spec, rhs) => metal::Stage::conv2d(*spec, *rhs)?,
                                 Stage::Embedding(w, _) => metal::Stage::embedding(w)?,
+                                Stage::RelativeBias => metal::Stage::RelativeBias,
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
@@ -890,6 +892,7 @@ impl PreparedRows {
                                 ),
                                 Stage::Conv2d(spec, rhs) => cuda::BatchStep::conv2d(*spec, *rhs)?,
                                 Stage::Embedding(w, _) => cuda::BatchStep::embedding(w)?,
+                                Stage::RelativeBias => cuda::BatchStep::relative_bias()?,
                                 Stage::Copy(c) => cuda::BatchStep::Copy(
                                     c.native(*extent.rows(&inputs).end())?,
                                     c.row.numel() as u32,
@@ -1652,6 +1655,18 @@ impl PreparedRows {
                                 Ok(())
                             };
                         let (source, axes) = match layouts {
+                            Layouts::RelativeBias => {
+                                let q = resolve(g.out[g.out.len() - 2])? as u32;
+                                let k = resolve(g.out[g.out.len() - 1])? as u32;
+                                if k < q {
+                                    return Err(Error::Invalid(
+                                        "relative bias needs at least as many keys as queries",
+                                    ));
+                                }
+                                size.shape[..2].copy_from_slice(&[q, k]);
+                                size.rank = 2;
+                                continue;
+                            }
                             Layouts::Concat(axis, extents) => {
                                 let inner = count(&g.out[axis + 1..])? as u32;
                                 let widths = extents.map(|n| n * inner);
@@ -1941,7 +1956,7 @@ pub(crate) fn elements_mut<T: Element>(bytes: &mut [u8]) -> &mut [T] {
 impl Stage {
     fn output_spec(&self) -> (usize, usize) {
         match self {
-            Self::Append(..) => (1, size_of::<f32>()),
+            Self::Append(..) | Self::RelativeBias => (1, size_of::<f32>()),
             Self::View(bytes) | Self::Concat(bytes, _) => (1, *bytes),
             Self::Matmul(_) | Self::Conv2d(..) => (1, 4),
             Self::Copy(c) => (c.row.numel(), [4, 4, 4, 2, 1][c.to as usize]),
@@ -1975,6 +1990,19 @@ impl Stage {
     ) -> Result<()> {
         match self {
             Self::Append(..) => out.copy_from_slice(&input[..out.len()]),
+            Self::RelativeBias => {
+                let (q, k) = (run.shape[0] as usize, run.shape[1] as usize);
+                let rows = elements::<f32>(input).chunks_exact(run.width as usize);
+                for (i, (src, dst)) in rows
+                    .zip(elements_mut::<f32>(out).chunks_exact_mut(k))
+                    .enumerate()
+                {
+                    let last = k - q + i % q;
+                    for (j, value) in dst.iter_mut().enumerate() {
+                        *value = src.get(last.wrapping_sub(j)).copied().unwrap_or(0.);
+                    }
+                }
+            }
             Self::Concat(bytes, [b, c]) => {
                 let sources = [
                     Some(input),

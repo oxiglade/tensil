@@ -158,6 +158,7 @@ pub(super) enum Layouts {
     Narrow(ViewAxes, usize, Option<usize>),
     Concat(usize, [u32; 3]),
     Matmul(ViewAxes, ViewAxes),
+    RelativeBias,
 }
 
 pub(super) struct Geometry {
@@ -737,6 +738,33 @@ impl<const R: usize> Tensor<R> {
     /// The tanh and quick forms are `unary(Unary::GeluTanh)` and `unary(Unary::GeluQuick)`.
     pub fn gelu(&self) -> Self {
         self.unary(Unary::Gelu)
+    }
+
+    /// Gather relative-position bias rows `[..., Q, R]` into `[..., Q, K]`.
+    /// Entry `(i, j)` reads distance `K - Q + i - j`, or zero outside `0..R`.
+    /// `keys` is the live key extent **after** appending the queries' keys. A run
+    /// rejects `K < Q`, but cannot detect a stale cache that still has at least Q keys.
+    /// A dynamic `keys` must also occur on a plan input or append destination.
+    /// CUDA preparation requires the `cubecl` feature and NVRTC.
+    pub fn gather_relative_bias(&self, keys: impl Into<Dim>) -> Result<Self> {
+        let [.., queries, distances] = self.dims.as_slice() else {
+            return Err(Error::Invalid(
+                "relative bias needs query and distance axes",
+            ));
+        };
+        let keys = keys.into();
+        if keys.max() < queries.min() {
+            return Err(Error::Invalid(
+                "relative bias needs at least as many keys as queries",
+            ));
+        }
+        let mut dims = self.dims;
+        dims[R - 1] = keys;
+        max_elements(&dims)?;
+        let mut size = Geometry::flat(&dims);
+        size.width = Box::new([*distances]);
+        size.layouts = Some(Layouts::RelativeBias);
+        Ok(self.stage(Stage::RelativeBias, dims, size))
     }
 
     /// On the trailing [Q, K] axes, replace score (i, j) with −∞ when j > K − Q + i.

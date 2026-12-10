@@ -1177,6 +1177,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_gate(device)?;
     shaped_pointwise(device)?;
     shaped_masks(device)?;
+    shaped_relative_bias(device)?;
     shaped_layer_norm(device)?;
     shaped_conv2d(device)?;
     shaped_pad(device)?;
@@ -1194,6 +1195,120 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_scan(device, 1)?;
     reserved_guidance_inputs(device)?;
     shaped_windows(device)
+}
+
+fn shaped_relative_bias(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let q = Dim::dynamic(1..=3)?;
+    let k = Dim::dynamic(1..=8)?;
+    let r = Dim::dynamic(1..=4)?;
+    let query = Input::new((2, q, 1))?;
+    let rel = Input::new((2, q, r))?;
+    let tau = Input::new((q, 1))?;
+    let keys = Input::new((k, 1))?;
+    let scale = Tensor::input(&tau);
+    let scores = Tensor::input(&query)
+        .mul(&scale)?
+        .matmul(&Tensor::input(&keys).permute([1, 0])?)?;
+    let bias = Tensor::input(&rel)
+        .mul(&scale)?
+        .gather_relative_bias(scores.dims()[2])?;
+    let mut outputs = Outputs::new();
+    let logits = outputs.request(&scores.add(&bias)?);
+    let mut ws = device.workspace()?;
+    #[cfg(all(tensil_cuda, not(tensil_cubecl)))]
+    if device == tensil::Device::Cuda {
+        assert!(matches!(
+            outputs.prepare(&mut ws),
+            Err(Error::Unsupported(
+                "CUDA relative bias gather needs the cubecl feature"
+            ))
+        ));
+        return Ok(());
+    }
+    let plan = outputs.prepare(&mut ws)?;
+    let chunk = Input::new((q, 1))?;
+    let mut writes = Outputs::new();
+    let (_, history) = Tensor::input(&chunk).append_rows(k, &mut writes)?;
+    let append = writes.prepare(&mut ws)?;
+    let (mut x, mut b, mut t) = (
+        query.reserve(device)?,
+        rel.reserve(device)?,
+        tau.reserve(device)?,
+    );
+    let (mut cache, mut new, mut out) = (
+        history.reserve(device)?,
+        chunk.reserve(device)?,
+        logits.reserve(device)?,
+    );
+    let attend = |ws: &mut _, cache: &_, x: &_, b: &_, t: &_, out: &mut _| {
+        plan.run(
+            ws,
+            [query.bind(x), rel.bind(b), tau.bind(t), keys.bind(cache)],
+            [logits.bind(out)],
+        )
+    };
+    let before = ALLOCS.get();
+    let mut start = 0;
+    for (n, extent) in [(3, 4), (2, 2), (1, 3)] {
+        x.fill([2, n, 1], |a| (a + 1) as f32)?;
+        b.fill([2, n, extent], |a| {
+            (10 * (a / extent + 1) + a % extent) as f32
+        })?;
+        t.fill([n, 1], |i| 1.25 + 0.25 * i as f32)?;
+        new.fill([n, 1], |i| (start + i + 1) as f32)?;
+        if start == 3 {
+            // Before append, K=3 still fits Q=2. Key 2 looks future to query 0 at position 3.
+            attend(&mut ws, &cache, &x, &b, &t, &mut out)?;
+            assert_eq!(out.read()?[2], 1.25 * 3.);
+        }
+        append.run(&mut ws, &new, [history.bind(&mut cache)])?;
+        attend(&mut ws, &cache, &x, &b, &t, &mut out)?;
+        let end = start + n;
+        assert_eq!(out.shape(), Some([2, n, end]));
+        let got = out.read()?;
+        for (row, lane) in got.chunks_exact(end).enumerate() {
+            let i = row % n;
+            let pos = start + i;
+            for (j, &v) in lane.iter().enumerate() {
+                let relative = match pos.checked_sub(j) {
+                    Some(d) if d < extent => 10 * (row + 1) + d,
+                    _ => 0,
+                };
+                assert_eq!(
+                    v,
+                    ((row + 1) * (j + 1) + relative) as f32 * (1.25 + 0.25 * i as f32)
+                );
+            }
+        }
+        start = end;
+    }
+    cache.fill([1, 1], |_| 0.)?;
+    x.fill([2, 2, 1], |_| 0.)?;
+    b.fill([2, 2, 3], |_| 0.)?;
+    t.fill([2, 1], |_| 1.)?;
+    assert_eq!(
+        attend(&mut ws, &cache, &x, &b, &t, &mut out),
+        Err(Error::Invalid(
+            "relative bias needs at least as many keys as queries"
+        ))
+    );
+    assert_eq!(out.shape(), Some([2, 1, 6]));
+    assert_eq!(ALLOCS.get(), before);
+
+    let bits = [0x80000000, 0x7fc01234, 1, 0xff800000];
+    let rel = Tensor::constant([2, 2], &bits.map(f32::from_bits))?;
+    let mut outputs = Outputs::new();
+    let raw = outputs.request(&rel.gather_relative_bias(3)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut out = raw.reserve(device)?;
+    plan.run(&mut ws, [], [raw.bind(&mut out)])?;
+    assert!(out
+        .read()?
+        .iter()
+        .map(|v| v.to_bits())
+        .eq([bits[1], bits[0], 0, 0, bits[3], bits[2]]));
+    Ok(())
 }
 
 fn shaped_scan(device: tensil::Device, axis: usize) -> Result<(), Error> {

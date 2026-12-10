@@ -4179,7 +4179,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             const bool fusedGain = gainPair && rmsGain && rows == 512 && sizes[i+1].width == 1536;
             id<MTLBuffer> gain = gainPair ? slots[static_cast<const PointPlan *>(stages[i+1].plan)->spec.b] : nil;
             id<MTLBuffer> gainOut = gainPair ? slots[stages[i+1].dst] : nil;
-            if (stage.kind == 0 || stage.kind == 1 || stage.kind == 6 || stage.kind == 8) h.use({src}, {dst});
+            if (stage.kind == 0 || stage.kind == 1 || stage.kind == 6 || stage.kind == 8 || stage.kind == 12) h.use({src}, {dst});
             else if (stage.kind == 7) h.use({src, slots[stage.param]}, {dst});
             else if (stage.kind == 2) {
                 const auto &spec = static_cast<const PointPlan *>(stage.plan)->spec;
@@ -4247,7 +4247,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     [enc dispatchThreads:MTLSizeMake(rows / size.width * width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
                     offset += width;
                 }
-            } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8) {
+            } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12) {
                 auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];

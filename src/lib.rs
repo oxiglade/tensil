@@ -19,6 +19,8 @@ mod metal_mx;
 mod packed_int;
 mod pointwise;
 mod reduce;
+#[cfg(any(tensil_metal, all(tensil_cuda, tensil_cubecl)))]
+mod relative_bias;
 mod row_ops;
 mod rows;
 mod storage;

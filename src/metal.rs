@@ -265,7 +265,6 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
         staged: *const std::ffi::c_char,
     ) -> bool;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_generated_pipeline(
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
@@ -1399,6 +1398,7 @@ impl GateUp {
 pub(super) enum Stage {
     Copy(CopyPlan, u32),
     Append,
+    RelativeBias,
     Projection(Plan),
     Point(PointPlan),
     Scan(ScanPlan),
@@ -1873,6 +1873,21 @@ impl Batch {
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
+                    Stage::RelativeBias => {
+                        let source = crate::relative_bias::source()?;
+                        let pipeline = unsafe {
+                            tensil_metal_generated_pipeline(
+                                source.as_ptr(),
+                                c"gather_relative_bias".as_ptr(),
+                            )
+                        };
+                        (
+                            NonNull::new(pipeline)
+                                .ok_or(Error::Device("could not prepare Metal relative bias"))?,
+                            12,
+                            0,
+                        )
+                    }
                     Stage::Append => (
                         NonNull::new(row_pipeline(
                             unsafe { tensil_metal_append_pipeline() },

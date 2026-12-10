@@ -100,11 +100,18 @@ unsafe impl Sync for BatchKernel {}
 
 impl BatchKernel {
     fn get(cache: &Mutex<Weak<Self>>, source: &CStr, entry: &CStr) -> Result<Arc<Self>> {
+        Self::get_or_load(cache, || Self::load(source, entry))
+    }
+
+    fn get_or_load(
+        cache: &Mutex<Weak<Self>>,
+        load: impl FnOnce() -> Result<Arc<Self>>,
+    ) -> Result<Arc<Self>> {
         let mut cached = cache.lock().unwrap();
         if let Some(kernel) = cached.upgrade() {
             return Ok(kernel);
         }
-        let kernel = Self::load(source, entry)?;
+        let kernel = load()?;
         *cached = Arc::downgrade(&kernel);
         Ok(kernel)
     }
@@ -213,6 +220,8 @@ pub(super) enum BatchStep {
     Copy(CopyPlan, u32),
     Append,
     View(ViewPlan),
+    #[cfg(tensil_cubecl)]
+    RelativeBias(Arc<BatchKernel>),
     Concat(Arc<BatchKernel>, u32, [u32; 2]),
     Projection(Plan),
     Embedding(Arc<BatchKernel>, Arc<DeviceWeights>, [u32; 3]),
@@ -468,6 +477,40 @@ pub(super) fn run_batch(
                         )?;
                     }
                     BatchStep::View(plan) => plan.enqueue(ws, src, dst, size)?,
+                    #[cfg(tensil_cubecl)]
+                    BatchStep::RelativeBias(kernel) => {
+                        use crate::relative_bias::THREADS;
+                        let [q, k, ..] = size.shape;
+                        if u64::from(rows / k) * u64::from(size.width) > (src.bytes / 4) as u64
+                            || rows as usize > dst.bytes / 4
+                        {
+                            return Err(Error::Invalid("CUDA relative bias exceeds allocation"));
+                        }
+                        let mut params = [
+                            &raw const src.ptr as Handle,
+                            &raw const dst.ptr as Handle,
+                            &raw const rows as Handle,
+                            &raw const q as Handle,
+                            &raw const k as Handle,
+                            &raw const size.width as Handle,
+                        ];
+                        check(
+                            (ws.context.api.launch)(
+                                kernel.function,
+                                rows.div_ceil(THREADS),
+                                1,
+                                1,
+                                THREADS,
+                                1,
+                                1,
+                                0,
+                                ws.stream,
+                                params.as_mut_ptr(),
+                                null_mut(),
+                            ),
+                            "cuLaunchKernel relative bias",
+                        )?;
+                    }
                     BatchStep::Concat(kernel, bytes, sides) => {
                         let sources = [Some(src), resolve(sides[0]), resolve(sides[1])];
                         let groups = rows / size.width;
