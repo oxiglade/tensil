@@ -816,6 +816,7 @@ impl PreparedRows {
                     residual,
                     p512_swiglu,
                     bf16,
+                    v_tags,
                 )?))
             }
             #[cfg(tensil_cuda)]

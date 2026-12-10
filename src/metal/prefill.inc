@@ -133,6 +133,8 @@ kernel void prefill8(device const float *q [[buffer(0)]], device const float *k 
 // (prefill8_vtags always scans four), for the route record.
 static std::atomic_bool prefillScanFour;
 static std::atomic_uint prefillScanRuns[2];
+// Tagged V appends and tagged prefill8 dispatches, each by whether the generated pair ran, for the route record.
+static std::atomic_uint vTagRuns[2][2];
 static std::atomic_bool prefillReg;
 
 // TENSIL_PREFILL8=reg keeps Q in registers and loads each P tile once for all four V columns;
@@ -219,6 +221,32 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
             return made;
         }();
         return (__bridge void *)set;
+    }
+}
+
+// The generated post_vtags and prefill8_vtags, compiled once per process as the stock pair is: @[writer, @[attention]],
+// the attention in a list as encodePrefill takes generated prefill8 variants. Null if either fails.
+extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *attention) {
+    @autoreleasepool {
+        static NSArray *pair = [&]() -> NSArray * {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            auto w = (__bridge id<MTLComputePipelineState>)tensil_metal_generated_pipeline(writer, "post_vtags");
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:attention] options:options error:&error];
+            auto fn = [lib newFunctionWithName:@"prefill8"];
+            auto a = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
+                a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return nil;
+            }
+            count(1);
+            return @[w, @[a]];
+        }();
+        return (__bridge void *)pair;
     }
 }
 

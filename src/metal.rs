@@ -61,7 +61,7 @@ unsafe extern "C" {
     fn tensil_metal_reserve_mlp(workspace: *mut c_void, set: *const c_void) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_mlp_stock() -> bool;
-    fn tensil_metal_reserve_vtags(workspace: *mut c_void);
+    fn tensil_metal_reserve_vtags(workspace: *mut c_void, generated: bool) -> bool;
     fn tensil_metal_reserve_split(workspace: *mut c_void, pipelines: *const c_void);
     #[cfg(tensil_cubecl)]
     fn tensil_metal_split_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
@@ -147,6 +147,7 @@ unsafe extern "C" {
         prefill: *const Prefill,
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
+        v_tags: *const c_void,
         decode_attention: *mut c_void,
         flash_f32: *mut c_void,
         post_qkv: *mut c_void,
@@ -204,6 +205,11 @@ unsafe extern "C" {
     fn tensil_metal_prefill_generated(
         sources: *const *const std::ffi::c_char,
         len: usize,
+    ) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_vtags_generated(
+        writer: *const std::ffi::c_char,
+        attention: *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_decode_attention(generated: *const *const std::ffi::c_char) -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
@@ -371,8 +377,14 @@ impl Workspace {
                 ));
             }
         }
-        if v_tags && batch.prefill_pipeline.is_some() && batch.post_qkv.is_some() {
-            unsafe { tensil_metal_reserve_vtags(self.0.as_ptr()) }
+        if v_tags
+            && batch.prefill_pipeline.is_some()
+            && batch.post_qkv.is_some()
+            && !unsafe { tensil_metal_reserve_vtags(self.0.as_ptr(), batch.v_tags.is_some()) }
+        {
+            return Err(Error::Device(
+                "could not reserve the generated Metal V tags",
+            ));
         }
         if batch.decode_split {
             unsafe {
@@ -1092,7 +1104,7 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
         let variant = unsafe { tensil_metal_prefill_variant() };
         let sources = prefill::CAPACITIES
             .iter()
-            .map(|&cap| prefill::source(cap, variant & 1 != 0, variant & 2 != 0))
+            .map(|&cap| prefill::source(cap, variant & 1 != 0, variant & 2 != 0, false))
             .collect::<Result<Vec<_>>>()?;
         let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
         let set = unsafe { tensil_metal_prefill_generated(pointers.as_ptr(), pointers.len()) };
@@ -1101,6 +1113,26 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
         ));
     }
     Ok(stock)
+}
+
+// The generated V-tag pair under `cubecl` on M5 Max, for a plan whose 512-row V append can be tagged, built
+// once for the process; None where the stock pair serves.
+fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && tensil_metal_m5_max() {
+        let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+        let writer = prefill::tag_source()?;
+        let attention = prefill::source(520, true, reg, true)?;
+        let pair = unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) };
+        return NonNull::new(pair).map(Some).ok_or(Error::Device(
+            "could not prepare the generated Metal V-tag pipelines",
+        ));
+    }
+    Ok(None)
 }
 
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
@@ -1575,6 +1607,8 @@ pub(super) struct Batch {
     p512_swiglu: SwiGlu,
     // The limb set chosen at prepare, stock or generated; None when the plan does not run the limbs.
     limbs: Option<NonNull<c_void>>,
+    // The generated V-tag pair chosen at prepare; None where the plan has no taggable append or stock serves.
+    v_tags: Option<NonNull<c_void>>,
     bf16: Option<NonNull<Bf16Stages>>,
 }
 
@@ -1611,6 +1645,7 @@ impl Batch {
         residual: Vec<(usize, u32)>,
         p512_swiglu: SwiGlu,
         bf16: bool,
+        v_tags: bool,
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
         let prefill_pipeline = if prefill.is_empty() {
@@ -1702,6 +1737,11 @@ impl Batch {
             NonNull::new(post_qkv_pipeline(bf16.is_some()))
         };
         let post_qkv_p512_lanes = post_qkv.map_or(0, |_| tensil_metal_post_qkv_p512_lanes());
+        let v_tags = if v_tags && prefill_pipeline.is_some() && post_qkv.is_some() {
+            v_tag_pipelines()?
+        } else {
+            None
+        };
         for (first, skip) in post_bias {
             descriptors[first].param = skip;
         }
@@ -1752,6 +1792,7 @@ impl Batch {
             bf16_scratch,
             p512_swiglu,
             limbs,
+            v_tags,
             bf16,
         })
     }
@@ -1831,6 +1872,8 @@ impl Batch {
                 self.prefill.len(),
                 self.prefill_pipeline
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.v_tags
+                    .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.flash_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
@@ -4513,6 +4556,117 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
             None,
             "{chunks:?}: first (row, column) that differs"
         );
+    }
+    Ok(())
+}
+
+// The M5 Max V-tag pair against the stock pair: a 512-row chunk whose V is a projection plus bias appended
+// to an empty cache, so post_vtags writes V and its tags and prefill8_vtags reads them, with non-finite V
+// rows at several keys and none, then a one-row step that takes the untagged decode route. On the M5 Max
+// route each plan's own pair must write once and read once; under TENSIL_PREFILL_ATTN=flash the tagged V is
+// written but flash_f32 consumes it, and under TENSIL_M5_P512_SWIGLU=1 post_qkv does not run the V append.
+// Elsewhere both plans run untagged and only the bits are compared.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_v_tags_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    const IN: usize = 64;
+    // The forced M5 Max route is CI's witness for the V-tag pair, so a missing prefill8 fails there; other
+    // hosts without one check nothing.
+    let forced =
+        std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"));
+    if unsafe { tensil_metal_prefill_pipeline() }.is_null() {
+        assert!(!forced, "no prefill8 on the forced M5 Max route");
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let value = |i: usize, seed: usize| {
+        let h = ((i * 2654435761 + seed * 40503) >> 7) as u32;
+        let h = h.wrapping_mul(0x9e37_79b1) ^ (h >> 13);
+        (h >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let writes =
+        tensil_metal_m5_max() && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
+    let reads = writes && std::env::var_os("TENSIL_PREFILL_ATTN").is_none();
+    let rows = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=513)?;
+    let (q, k, x) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+        Input::new((rows, IN))?,
+    );
+    let wv = Linear::dense([256, IN], (0..256 * IN).map(|i| value(i, 4) / 8.).collect())?;
+    let bv = (0..256).map(|i| value(i, 5)).collect::<Vec<_>>();
+    for poison in [&[297usize, 298, 340, 500, 511][..], &[0, 15, 16], &[]] {
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+            let v = &Tensor::input(&x).project(&wv)? + &Tensor::constant_owned([256], bv.clone())?;
+            let (vc, vo) = v?.append_rows(keys, &mut outputs)?;
+            let qt = (&Tensor::input(&q) * 1.)
+                .reshape((rows, 2, 6, 128))?
+                .permute([1, 2, 0, 3])?;
+            let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+            let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+            let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+            let y = outputs.request(
+                &p.matmul(&vt)?
+                    .permute([2, 0, 1, 3])?
+                    .reshape((rows, 1536))?,
+            );
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut qb, mut kb, mut xb) =
+                (q.reserve(device)?, k.reserve(device)?, x.reserve(device)?);
+            let (mut kcb, mut vcb, mut yb) =
+                (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+            let mut out = Vec::new();
+            let mut cursor = 0;
+            for n in [512, 1] {
+                qb.fill([n, 1536], |i| value(cursor * 1536 + i, 1) * 4.)?;
+                kb.fill([n, 256], |i| value(cursor * 256 + i, 2))?;
+                xb.fill([n, IN], |i| match cursor + i / IN {
+                    r if poison.contains(&r) && i % IN == r % IN => f32::INFINITY,
+                    _ => value(cursor * IN + i, 3),
+                })?;
+                device.bf16_route(true);
+                plan.run(
+                    &mut ws,
+                    [q.bind(&qb), k.bind(&kb), x.bind(&xb)],
+                    [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
+                )?;
+                let route = device.bf16_route(true).unwrap();
+                for (name, on) in [("post_vtags", writes), ("prefill8_vtags", reads)] {
+                    let first = usize::from(on && n == 512);
+                    let (s, g) = (
+                        runs(&route, name),
+                        runs(&route, &format!("{name}_generated")),
+                    );
+                    assert_eq!(
+                        (s, g),
+                        if stock { (first, 0) } else { (0, first) },
+                        "{name}: {route}"
+                    );
+                }
+                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+                out.extend(vcb.read()?.iter().map(|v| v.to_bits()));
+                cursor += n;
+            }
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(at, None, "{poison:?}: first output word that differs");
     }
     Ok(())
 }

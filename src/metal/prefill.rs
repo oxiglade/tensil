@@ -51,18 +51,22 @@ fn mma8(acc: &mut Array<f32>, a0: f32, a1: f32, b0: f32, b1: f32) {
 // simdgroup-matrix tiles (the head's two 64-wide halves summed apart) with a per-key tail, each row is
 // softmaxed in place, P times V runs over the key tiles every row sees, and each output then adds its
 // remaining visible keys and turns NaN when a later masked value is not finite. `scan4` scans V four
-// keys at a time and `reg` keeps Q and P tiles in registers; neither changes a result.
+// keys at a time and `reg` keeps Q and P tiles in registers; neither changes a result. `vtags` is stock
+// `prefill8_vtags`: it reads the latest non-finite V key of each 16-key chunk from the tags `post_vtags`
+// wrote instead of scanning V, and is the only variant that reads `tags`.
 #[cube(no_debug_symbols)]
 #[allow(clippy::too_many_arguments)]
-fn prefill8(
+fn prefill8<T: CubePrimitive>(
     q: &[f32],
     k: &[f32],
     v: &[f32],
     y: &mut [f32],
     s: &[u32],
+    tags: &[T],
     #[comptime] cap: u32,
     #[comptime] scan4: bool,
     #[comptime] reg: bool,
+    #[comptime] vtags: bool,
 ) {
     let (keys, offset) = (s[KEYS], s[OFFSET]);
     let scale = f32::reinterpret(s[SCALE]);
@@ -229,7 +233,18 @@ fn prefill8(
     let lower = umin(keys, offset + row + 1);
     let mut latest = 0u32;
     let mut t = keys;
-    if comptime![scan4] {
+    if comptime![vtags] {
+        let stop = (row + 1) / 16;
+        let mut chunk = 32u32;
+        while latest == 0 && chunk > stop {
+            let last = u32::cast_from(tags[((chunk - 1) * 256 + kh * 128 + d) as usize]);
+            if last != 0 {
+                latest = (chunk - 1) * 16 + last;
+            }
+            chunk -= 1;
+        }
+    }
+    if comptime![scan4 && !vtags] {
         while latest == 0 && t - lower >= 4 {
             let at = vb + (t - 4) * vr + d;
             let (x0, x1) = (v[(at + 3 * vr) as usize], v[(at + 2 * vr) as usize]);
@@ -245,11 +260,13 @@ fn prefill8(
             }
         }
     }
-    while latest == 0 && t > lower {
-        if !finite(v[(vb + (t - 1) * vr + d) as usize]) {
-            latest = t;
+    if comptime![!vtags] {
+        while latest == 0 && t > lower {
+            if !finite(v[(vb + (t - 1) * vr + d) as usize]) {
+                latest = t;
+            }
+            t -= 1;
         }
-        t -= 1;
     }
     #[unroll]
     for r in 0..8u32 {
@@ -265,9 +282,9 @@ fn prefill8(
     }
 }
 
-// prefill8 holding `cap` keys of scores per row, with stock's V scan and register variants. Its float
-// contraction stays as Metal compiles the stock text.
-pub(super) fn source(cap: u32, scan4: bool, reg: bool) -> Result<CString> {
+// prefill8 holding `cap` keys of scores per row, with stock's V scan, register and V-tag variants. Its
+// float contraction stays as Metal compiles the stock text.
+pub(super) fn source(cap: u32, scan4: bool, reg: bool, vtags: bool) -> Result<CString> {
     if !CAPACITIES.contains(&cap) {
         return Err(Error::Unsupported("Metal prefill attention capacity"));
     }
@@ -298,10 +315,65 @@ pub(super) fn source(cap: u32, scan4: bool, reg: bool) -> Result<CString> {
         buffer!(u32, 4),
     );
     let mut y = buffer!(f32, 3);
-    prefill8::expand(scope, &q, &k, &v, &mut y, &s, cap, scan4, reg);
+    if vtags {
+        let tags = buffer!(u8, 5);
+        prefill8::expand::<u8>(scope, &q, &k, &v, &mut y, &s, &tags, cap, scan4, reg, true);
+    } else {
+        prefill8::expand::<f32>(scope, &q, &k, &v, &mut y, &s, &v, cap, scan4, reg, false);
+    }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal prefill attention"))?;
     CString::new(kernel.source)
         .map_err(|_| Error::Invalid("invalid Metal prefill attention source"))
+}
+
+// The stock `post_vtags`: V plus its bias for one column of 16 keys, and the 1-based index of the last
+// non-finite sum among them (0 for none) as that column's tag.
+#[cube(no_debug_symbols)]
+fn post_vtags(src: &[f32], dst: &mut [f32], bias: &[f32], tags: &mut [u8]) {
+    let i = ABSOLUTE_POS_X;
+    let d = i % 256;
+    let base = (i / 256) * 16 * 256 + d;
+    let b = bias[d as usize];
+    let mut last = 0u32;
+    for j in 0..16u32 {
+        let value = src[(base + j * 256) as usize] + b;
+        dst[(base + j * 256) as usize] = value;
+        if !finite(value) {
+            last = j + 1;
+        }
+    }
+    tags[i as usize] = u8::cast_from(last);
+}
+
+// post_vtags for the 8192-thread dispatch of the tagged V append, in groups of 256.
+pub(super) fn tag_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(256).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name("post_vtags"),
+    );
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (src, bias) = (buffer!(f32, 0), buffer!(f32, 2));
+    let (mut dst, mut tags) = (buffer!(f32, 1), buffer!(u8, 5));
+    post_vtags::expand(scope, &src, &mut dst, &bias, &mut tags);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal post_vtags"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal post_vtags source"))
 }
