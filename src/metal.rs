@@ -247,8 +247,11 @@ unsafe extern "C" {
     fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
     fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_install_rms_ordered(plan: *mut c_void, source: *const std::ffi::c_char)
-        -> bool;
+    fn tensil_metal_install_rms_ordered(
+        plan: *mut c_void,
+        source: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+    ) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_single(
         plan: *mut c_void,
@@ -1156,6 +1159,13 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     Ok(None)
 }
 
+// TENSIL_PREFILL_RMS=lanes runs multi-row 1536-wide RMSNorm with each row summed as the one-row
+// rms_single sums it, so a prefill row normalises bit for bit as decode does; it needs `cubecl`.
+#[cfg(tensil_cubecl)]
+fn lanes_rms() -> bool {
+    std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes")
+}
+
 // TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
 // simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
 // default kernels. Any other value makes every plan fail to prepare.
@@ -1513,6 +1523,12 @@ impl ScanPlan {
     }
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes") {
+            return Err(Error::Unsupported(
+                "TENSIL_PREFILL_RMS=lanes without cubecl",
+            ));
+        }
         let plan =
             NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
                 .map(Self)
@@ -1526,11 +1542,16 @@ impl ScanPlan {
         let stock = false;
         #[cfg(tensil_cubecl)]
         if kind == 0 && width == 1536 && group_width == width && !stock {
-            let source = norm::source(false, false)?;
-            if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
+            let (source, name) = match lanes_rms() {
+                true => (norm::source(false, false, true)?, c"rms_lanes"),
+                false => (norm::source(false, false, false)?, c"rms_ordered"),
+            };
+            if !unsafe {
+                tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr(), name.as_ptr())
+            } {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
             }
-            let (source, staged) = (norm::source(true, false)?, norm::staged_source()?);
+            let (source, staged) = (norm::source(true, false, false)?, norm::staged_source()?);
             if !unsafe {
                 tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), staged.as_ptr())
             } {
@@ -1835,8 +1856,12 @@ impl Batch {
             let generated = true;
             #[cfg(tensil_cubecl)]
             let stock = match stock {
+                Some(_) if generated && lanes_rms() => Some(
+                    generated_row(c"rms_lanes_gain", || norm::source(false, true, true))?
+                        .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
+                ),
                 Some(_) if generated => Some(
-                    generated_row(c"rms_ordered_gain", || norm::source(false, true))?
+                    generated_row(c"rms_ordered_gain", || norm::source(false, true, false))?
                         .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
                 ),
                 stock => stock,
@@ -2233,6 +2258,10 @@ thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell:
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    // TENSIL_PREFILL_RMS=lanes replaces rms_ordered; rms_lanes_matches_rms_single covers it.
+    if lanes_rms() {
+        return Ok(());
+    }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
@@ -2363,6 +2392,72 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         }
         let at = bits[0].iter().zip(&bits[1]).position(|(a, b)| a != b);
         assert_eq!(at, None, "one-row sweep {t} bits");
+    }
+    Ok(())
+}
+
+// Under TENSIL_PREFILL_RMS=lanes, every row of a multi-row 1536-wide RMSNorm, with and without gain,
+// against the one-row rms_single of that row alone, bit for bit, on the generated_rms rows. Run it on a
+// route with Apple7 families, such as TENSIL_METAL_ROUTE=m1.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rms_lanes_matches_rms_single() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    if !lanes_rms() {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 512.;
+    let row = |r: usize, i: usize, eps: f32| match r % 9 {
+        0 => sample(i + r) * f32::sqrt(eps) * (0.02 + r as f32 / 300.),
+        1 => sample(i) * 1e-30,
+        2 => sample(i) * 1e-40,
+        3 => sample(i) * 1e30,
+        4 => 0.,
+        5 if i == 700 => f32::INFINITY,
+        6 if i == 3 => f32::NEG_INFINITY,
+        7 if i == 1535 => f32::NAN,
+        _ => sample(i + r) * (1. + (r % 13) as f32),
+    };
+    let gain: Vec<f32> = (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect();
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    for (n, gained, eps) in [
+        (9, false, 1e-6f32),
+        (32, false, 1e-40),
+        (512, true, 1e-6),
+        (512, true, 1e-40),
+    ] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let normed = Tensor::input(&x).rms_norm(1, eps)?;
+        let y = outputs.request(&if gained {
+            (&normed * &Tensor::constant_owned([1536], gain.clone())?)?
+        } else {
+            normed
+        });
+        let plan = outputs.prepare(&mut ws)?;
+        let mut out = y.reserve(device)?;
+        input.fill([n, 1536], |i| row(i / 1536, i % 1536, eps))?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert!(
+            !route.contains("\"rms_ordered_dispatches\":0,"),
+            "{n} rows: {route}"
+        );
+        let rows: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+        for r in 0..n {
+            input.fill([1, 1536], |i| row(r, i, eps))?;
+            plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+            let want: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+            let at = rows[r * 1536..][..1536]
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b);
+            assert_eq!(at, None, "{n} rows, eps {eps}, row {r}");
+        }
     }
     Ok(())
 }

@@ -3165,11 +3165,11 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         auto staged = single && mode && !invalid ? rowPipeline(18) : nil;
         if (staged.threadExecutionWidth == 32 && staged.maxTotalThreadsPerThreadgroup >= 512) single = staged;
         // TENSIL_PREFILL_RMS=ordered gives any Apple7 GPU rms_ordered for multi-row 1536-wide RMSNorm,
-        // as M1 Max, M5 Max and the capability route have by default. Any other value makes every run
-        // of the plan fail.
+        // as M1 Max, M5 Max and the capability route have by default; =lanes does too, and the generated
+        // rms_lanes replaces it. Any other value makes every run of the plan fail.
         const char *rms = std::getenv("TENSIL_PREFILL_RMS");
-        const bool rmsInvalid = rms && strcmp(rms,"ordered");
-        if (rmsInvalid) NSLog(@"invalid TENSIL_PREFILL_RMS=%s: expected ordered", rms);
+        const bool rmsInvalid = rms && strcmp(rms,"ordered") && strcmp(rms,"lanes");
+        if (rmsInvalid) NSLog(@"invalid TENSIL_PREFILL_RMS=%s: expected ordered or lanes", rms);
         id<MTLComputePipelineState> ordered = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
@@ -3200,19 +3200,19 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
-// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated one; every plan shares its
-// text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
-extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source) {
+// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated kernel `name`; every plan
+// shares its text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
+extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source, const char *name) {
     @autoreleasepool {
         if (!plan->ordered) return true;
         static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
             NSError *err = nil;
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:@"rms_ordered"];
+            auto fn = [lib newFunctionWithName:@(name)];
             id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
             if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
-                NSLog(@"generated rms_ordered unavailable: %@", err);
+                NSLog(@"generated %s unavailable: %@", name, err);
                 return nil;
             }
             count(1);
