@@ -9,6 +9,8 @@ mod argsort;
 mod bank;
 mod copy;
 #[cfg(tensil_cubecl)]
+mod decode;
+#[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
@@ -45,7 +47,9 @@ unsafe extern "C" {
     fn tensil_metal_workspace_new() -> *mut c_void;
     fn tensil_metal_reserve_mlp(workspace: *mut c_void);
     fn tensil_metal_reserve_vtags(workspace: *mut c_void);
-    fn tensil_metal_reserve_split(workspace: *mut c_void);
+    fn tensil_metal_reserve_split(workspace: *mut c_void, pipelines: *const c_void);
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_split_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_reserve_fp16x2(
         workspace: *mut c_void,
         stages: *const StageDesc,
@@ -321,7 +325,14 @@ impl Workspace {
             unsafe { tensil_metal_reserve_vtags(self.0.as_ptr()) }
         }
         if batch.decode_split {
-            unsafe { tensil_metal_reserve_split(self.0.as_ptr()) }
+            unsafe {
+                tensil_metal_reserve_split(
+                    self.0.as_ptr(),
+                    batch
+                        .split_pipelines
+                        .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
+                )
+            }
         }
         if batch.p512_swiglu.fp16x2 {
             unsafe {
@@ -825,6 +836,28 @@ fn generated_row(
     Ok(None)
 }
 
+// The generated split-decode pipelines under `cubecl`, built once for the process; None keeps stock.
+fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated {
+        let sources = (0..3)
+            .map(decode::split_source)
+            .collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let pipes = unsafe { tensil_metal_split_generated(pointers.as_ptr()) };
+        return NonNull::new(pipes.cast_mut())
+            .map(Some)
+            .ok_or(Error::Device(
+                "could not prepare the generated Metal split decode",
+            ));
+    }
+    Ok(None)
+}
+
 // prefill8 for fused causal prefill attention: under `cubecl` the generated variants, one per key
 // capacity, built once for the process.
 fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
@@ -1288,6 +1321,7 @@ pub(super) struct Batch {
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
     decode_split: bool,
+    split_pipelines: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
     post_qkv_p512_lanes: u32,
     rms_gain: Option<NonNull<c_void>>,
@@ -1347,6 +1381,11 @@ impl Batch {
             None
         };
         let decode_split = !prefill.is_empty() && tensil_metal_decode_split();
+        let split_pipelines = if decode_split {
+            split_pipelines()?
+        } else {
+            None
+        };
         let constants = data
             .map(|bytes| {
                 let mut buffer = Buffer::new(bytes.len())?;
@@ -1433,6 +1472,7 @@ impl Batch {
             prefill_pipeline,
             decode_attention,
             decode_split,
+            split_pipelines,
             post_qkv,
             post_qkv_p512_lanes,
             rms_gain: rms_gain_pipeline,
@@ -3488,6 +3528,123 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
             None,
             "{chunks:?}: first (row, column) that differs"
         );
+    }
+    Ok(())
+}
+
+// Split-key decode and decode_vector against the stock kernels, under the TENSIL_DECODE_SPLIT the process
+// started with (both are read once per process); without it, or without Apple7, it checks nothing. Rising
+// scores make later keys rescale earlier ones; poked keys score -inf for a whole split or block, or NaN.
+// A BF16-input plan fuses one-row attention past 1024 keys, where decode_vector carries its running max.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_split_decode_matches_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor, WorkingPrecision};
+    if !tensil_metal_decode_split() {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let ninf = f32::NEG_INFINITY;
+    for (precision, max_keys, counts) in [
+        (
+            WorkingPrecision::F32,
+            513,
+            &[33usize, 64, 65, 255, 481, 513][..],
+        ),
+        (WorkingPrecision::Bf16Inputs, 2100, &[1025, 2048][..]),
+    ] {
+        let rows = Dim::dynamic(1..=8)?;
+        let keys = Dim::dynamic(1..=max_keys)?;
+        let (q, k, v) = (
+            Input::new((rows, 1536))?,
+            Input::new((rows, 256))?,
+            Input::new((rows, 256))?,
+        );
+        let mut plans = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace_with(precision)?;
+            let mut outputs = Outputs::new();
+            let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+            let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+            let qt = (&Tensor::input(&q) * 1.)
+                .reshape((rows, 2, 6, 128))?
+                .permute([1, 2, 0, 3])?;
+            let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+            let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+            let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+            let y = outputs.request(
+                &p.matmul(&vt)?
+                    .permute([2, 0, 1, 3])?
+                    .reshape((rows, 1536))?,
+            );
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            plans.push((plan?, ws, ko, vo, y));
+        }
+        let cases = counts.iter().flat_map(|&c| {
+            [
+                (c, false, vec![], 0f32),
+                (c, true, vec![], 0.),
+                (c, false, (0..32).collect::<Vec<_>>(), ninf),
+                (c, false, (0..c).step_by(32).collect(), ninf),
+                (c, false, vec![c / 2], f32::NAN),
+            ]
+        });
+        for (count, rising, mask, poke) in cases {
+            let cached = count - 1;
+            let query = |i: usize| match () {
+                _ if !mask.is_empty() && i.is_multiple_of(128) => 1.,
+                _ if rising => 0.1 + sample(i, count ^ 0x11).abs() / 2.,
+                _ => sample(i, count ^ 0x11),
+            };
+            let key = |i: usize| match () {
+                _ if i.is_multiple_of(128) && mask.contains(&(i / 256)) => poke,
+                _ if rising => sample(i, count ^ 0x22) / 8. + (i / 256) as f32 * 0.002,
+                _ => sample(i, count ^ 0x22),
+            };
+            let value = |i: usize| sample(i, count ^ 0x33);
+            let mut outs = Vec::new();
+            for (plan, ws, ko, vo, y) in plans.iter_mut() {
+                let (mut qb, mut kb, mut vb) =
+                    (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+                let (mut kcb, mut vcb, mut yb) =
+                    (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+                qb.fill([1, 1536], query)?;
+                kcb.fill([cached, 256], key)?;
+                vcb.fill([cached, 256], value)?;
+                kb.fill([1, 256], |i| key(cached * 256 + i))?;
+                vb.fill([1, 256], |i| value(cached * 256 + i))?;
+                device.bf16_route(true);
+                plan.run(
+                    ws,
+                    [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+                    [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
+                )?;
+                let route = device.bf16_route(true).unwrap();
+                outs.push((
+                    yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    route.contains("\"decode_split_dispatches\":1"),
+                ));
+            }
+            assert!(
+                outs[0].1 == outs[1].1,
+                "{count} keys: split dispatch differs"
+            );
+            let at = outs[0].0.iter().zip(&outs[1].0).position(|(a, b)| a != b);
+            assert_eq!(
+                at,
+                None,
+                "{precision:?}, {count} keys, rising {rising}, mask {:?}..: first channel that differs",
+                &mask[..mask.len().min(2)]
+            );
+        }
     }
     Ok(())
 }

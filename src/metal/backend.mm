@@ -607,6 +607,8 @@ struct Workspace {
     id<MTLBuffer> split;
     id<MTLCommandBuffer> open;
     id<MTLBuffer> halves;
+    // The split-decode pipelines a plan reserved this workspace with: generated ones, or null for stock.
+    const void *splitPipes;
 };
 
 // TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
@@ -3680,7 +3682,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto split = mask.shape[0] == 1 && !tagged ? decodeSplit(ws, p, mask.width) : SplitShape{};
                 if (split.splits) {
                     h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst], ws.split});
-                    if (encodeDecodeSplit(enc, split, p, slots, stages[p.end].dst, ws.split)) {
+                    if (encodeDecodeSplit(enc, split, p, slots, stages[p.end].dst, ws.split, ws.splitPipes)) {
                         i = p.end;
                         h.after(i != len-1);
                         continue;

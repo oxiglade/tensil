@@ -661,8 +661,35 @@ extern "C" bool tensil_metal_decode_split() { return splitChunk() && splitPipeli
 // Every split decode fits 192 threadgroups of 130 floats, so one buffer serves any plan.
 static constexpr size_t splitScratchBytes = 192*130*sizeof(float);
 
-extern "C" void tensil_metal_reserve_split(Workspace *ws) {
+// Generated split-decode pipelines from the partial, combine and vector `sources`, compiled once per process
+// with the stock options; null if any fails.
+extern "C" const void *tensil_metal_split_generated(const char *const *sources) {
     @autoreleasepool {
+        static const SplitPipelines *pipes = [&]() -> const SplitPipelines * {
+            auto device = sharedDevice();
+            id<MTLComputePipelineState> made[3] = {nil, nil, nil};
+            for (unsigned i = 0; i < (splitVector() ? 3 : 2); ++i) {
+                NSError *error = nil;
+                auto text = [NSString stringWithUTF8String:sources[i]];
+                auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&error];
+                auto names = @[@"decode_split_partial", @"decode_split_combine", @"decode_vector"];
+                auto fn = [lib newFunctionWithName:names[i]];
+                made[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (made[i].threadExecutionWidth != 32 || made[i].maxTotalThreadsPerThreadgroup < (i == 2 ? 1024u : 128u)) {
+                    NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                    return nullptr;
+                }
+                count(1);
+            }
+            return new SplitPipelines{made[0], made[1], made[2]};
+        }();
+        return pipes;
+    }
+}
+
+extern "C" void tensil_metal_reserve_split(Workspace *ws, const void *pipes) {
+    @autoreleasepool {
+        ws->splitPipes = pipes;
         if (ws->split || !tensil_metal_decode_split()) return;
         ws->split = [ws->queue.device newBufferWithLength:splitScratchBytes options:MTLResourceStorageModePrivate];
         if (ws->split) count(0);
@@ -686,8 +713,8 @@ static SplitShape decodeSplit(const Workspace &ws, const Prefill &p, uint32_t ke
 }
 
 static bool encodeDecodeSplit(id<MTLComputeCommandEncoder> enc, const SplitShape &s, const Prefill &p,
-                              const Slots &slots, uint32_t out, id<MTLBuffer> scratch) {
-    const auto *pipes = splitPipelines();
+                              const Slots &slots, uint32_t out, id<MTLBuffer> scratch, const void *generated) {
+    const auto *pipes = generated ? static_cast<const SplitPipelines *>(generated) : splitPipelines();
     const uint32_t heads = p.heads*p.groups;
     id<MTLBuffer> q = slots[p.q], k = slots[p.k], v = slots[p.v], y = slots[out];
     if (!scratch || q.length/4 < heads*128 || y.length/4 < heads*128 ||
