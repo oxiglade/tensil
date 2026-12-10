@@ -931,8 +931,9 @@ static id<MTLComputePipelineState> gemvExtra(id<MTLDevice> device, MTLCompileOpt
     return p;
 }
 
-// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup. Any
-// other value makes every run fail.
+// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup, and lets
+// any Apple7 GPU take the decode GEMV, which otherwise only M1 Max, M5 Max and the capability route
+// do. Any other value makes every run fail.
 static bool decodeGemvInvalid() {
     static const bool invalid = [] {
         const char *mode = std::getenv("TENSIL_DECODE_GEMV");
@@ -1153,7 +1154,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             const bool maxBf16 = tiledBf16 &&
                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
             const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
-            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits : maxBf16 || m5MaxBf16;
+            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits :
+                maxBf16 || m5MaxBf16 || (tiledBf16 && wideGemv(device));
             if (anyBf16 && !gemvMiss && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
