@@ -53,7 +53,7 @@ fn child_with(name: &str, splitk: bool) {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -352,17 +352,20 @@ fn mlp() -> Result<(), tensil::Error> {
     let xt = Tensor::input(&x);
     let gate = xt.project(&Linear::dense_bf16([n, k], gb)?)?;
     let up = xt.project(&Linear::dense_bf16([n, k], ub)?)?;
-    let down = (&gate.silu() * &up)?.project(&Linear::dense_bf16([k, n], db)?)?;
+    let swiglu = (&gate.silu() * &up)?;
+    let down = swiglu.project(&Linear::dense_bf16([k, n], db)?)?;
     let mut outputs = Outputs::new();
     let y = outputs.request(&(&down + &xt)?);
+    let hy = outputs.request(&swiglu);
     let plan = outputs.prepare(&mut ws)?;
-    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+    let (mut xb, mut yb, mut hb) = (x.reserve(device)?, y.reserve(device)?, hy.reserve(device)?);
     for rows in [40, 104] {
         let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 6)).collect();
         xb.fill([rows, k], |i| xs[i])?;
         device.bf16_route(true);
-        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb), hy.bind(&mut hb)])?;
         let out = yb.read()?.to_vec();
+        let hs = hb.read()?.to_vec();
         let route = device.bf16_route(true).unwrap();
         let ran = ["bf16_swiglu", "bf16_gemm", "residual_projection_dispatches"]
             .map(|n| counter(&route, n));
@@ -379,11 +382,20 @@ fn mlp() -> Result<(), tensil::Error> {
                     let dot = |w: &[f64]| {
                         xr.iter()
                             .zip(&w[c * k..][..k])
-                            .map(|(&a, b)| f64::from(a) * b)
-                            .sum::<f64>()
+                            .fold((0., 0.), |(s, a), (&x, w)| {
+                                let p = f64::from(x) * w;
+                                (s + p, a + p.abs())
+                            })
                     };
-                    let (g, u) = (dot(&gw), dot(&uw));
-                    g / (1. + (-g).exp()) * u
+                    let ((g, gs), (u, us)) = (dot(&gw), dot(&uw));
+                    let h = g / (1. + (-g).exp()) * u;
+                    // x rounded to BF16 misses this by up to 16 times.
+                    let got = f64::from(hs[r * n + c]);
+                    assert!(
+                        (got - h).abs() <= (gs * u.abs() + g.abs() * us) * 2f64.powi(-17),
+                        "rows {rows}, row {r}, SwiGLU column {c}: {got:e} vs {h:e}"
+                    );
+                    h
                 })
                 .collect();
             for c in 0..k {

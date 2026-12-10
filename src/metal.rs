@@ -237,7 +237,10 @@ unsafe extern "C" {
         copy: *mut c_void,
     ) -> *const c_void;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_f32_gemm_generated(
+        sources: *const *const std::ffi::c_char,
+        copy: *mut c_void,
+    ) -> *const c_void;
     fn tensil_metal_use_splitk(plan: *mut c_void, partial: *mut c_void, sum: *mut c_void) -> bool;
     fn tensil_metal_drop_splitk(plan: *mut c_void);
     fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
@@ -1198,7 +1201,8 @@ fn lanes_rms() -> bool {
 
 // TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
 // simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
-// default kernels. Any other value makes every plan fail to prepare.
+// default kernels. Any other value makes each plan that would take it fail to prepare; without `cubecl`
+// the variable is ignored.
 // TENSIL_FP32_SPLITK=1 also splits K across threadgroups in its 32-row residual projections, such as
 // down at P32, and sums the parts in a fixed order in a second pass; any other value fails the same way.
 #[cfg(tensil_cubecl)]
@@ -1216,7 +1220,7 @@ fn f32_gemm() -> Result<Option<*const c_void>> {
         .map(gemm::source)
         .collect::<Result<Vec<_>>>()?;
     let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr()) };
+    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr(), copy4()?) };
     if gemm.is_null() {
         return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
     }
@@ -1238,8 +1242,10 @@ fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
 }
 
 // TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
-// attn_f32 kernel, which sums in another order than prefill8. Any other value makes every plan fail to
-// prepare.
+// attn_f32 kernel, which sums in another order than prefill8. Every FP32 plan with fused prefill attention
+// reads it when it prepares, even one whose queries never reach 32, and any other value fails that prepare;
+// without `cubecl` it is ignored. A kernel that fails its check fails every later prepare without building
+// again.
 #[cfg(tensil_cubecl)]
 fn attn_f32() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_ATTN") {
@@ -1248,18 +1254,30 @@ fn attn_f32() -> Result<Option<NonNull<c_void>>> {
         Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_ATTN: expected simd")),
     }
     static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(&pipeline) = BUILT.get() {
-        return Ok(NonNull::new(pipeline as *mut c_void));
+    let pipeline = *BUILT.get_or_init(|| {
+        let Ok(source) = attn_f32::source() else {
+            return 0;
+        };
+        let pipeline =
+            unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
+        match !pipeline.is_null() && unsafe { tensil_metal_check_attn_f32(pipeline) } {
+            true => pipeline as usize,
+            false => 0,
+        }
+    });
+    NonNull::new(pipeline as *mut c_void)
+        .map(Some)
+        .ok_or(Error::Device("could not prepare the FP32 Metal attention"))
+}
+
+#[cfg(tensil_cubecl)]
+fn copy4() -> Result<*mut c_void> {
+    let copy = gemm::copy_source()?;
+    let copy = unsafe { tensil_metal_generated_pipeline(copy.as_ptr(), c"copy4".as_ptr()) };
+    if copy.is_null() {
+        return Err(Error::Device("could not prepare the generated Metal copy4"));
     }
-    let source = attn_f32::source()?;
-    let pipeline =
-        unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
-    if pipeline.is_null() || !unsafe { tensil_metal_check_attn_f32(pipeline) } {
-        return Err(Error::Device("could not prepare the FP32 Metal attention"));
-    }
-    Ok(NonNull::new(
-        *BUILT.get_or_init(|| pipeline as usize) as *mut c_void
-    ))
+    Ok(copy)
 }
 
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
@@ -1278,12 +1296,7 @@ fn generated_gemm() -> Result<Option<*const c_void>> {
             .map(gemm::source)
             .collect::<Result<Vec<_>>>()?;
         let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let copy = gemm::copy_source()?;
-        let copy = unsafe { tensil_metal_generated_pipeline(copy.as_ptr(), c"copy4".as_ptr()) };
-        if copy.is_null() {
-            return Err(Error::Device("could not prepare the generated Metal copy4"));
-        }
-        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy) };
+        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy4()?) };
         if gemm.is_null() {
             return Err(Error::Device(
                 "could not prepare the generated Metal BF16 GEMM",
@@ -1790,7 +1803,7 @@ impl Batch {
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
         #[cfg(tensil_cubecl)]
-        let attn_f32 = if prefill.is_empty() {
+        let attn_f32 = if prefill.is_empty() || bf16.is_some() {
             None
         } else {
             attn_f32()?
