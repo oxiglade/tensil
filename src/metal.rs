@@ -2486,7 +2486,7 @@ fn rms_lanes_matches_rms_single() -> Result<()> {
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 512.;
-    let row = |r: usize, i: usize, eps: f32| match r % 9 {
+    let row = |r: usize, i: usize, eps: f32| match r % 11 {
         0 => sample(i + r) * f32::sqrt(eps) * (0.02 + r as f32 / 300.),
         1 => sample(i) * 1e-30,
         2 => sample(i) * 1e-40,
@@ -2495,13 +2495,17 @@ fn rms_lanes_matches_rms_single() -> Result<()> {
         5 if i == 700 => f32::INFINITY,
         6 if i == 3 => f32::NEG_INFINITY,
         7 if i == 1535 => f32::NAN,
+        // Normal values that scaling puts below the normal range beside the row's largest.
+        8 => sample(i) * if i % 7 == 0 { 1e-20 } else { 1e20 },
+        // Values from 2^127 up, which scale by 2^-127, a subnormal.
+        9 => sample(i) * 8e37,
         _ => sample(i + r) * (1. + (r % 13) as f32),
     };
     let gain: Vec<f32> = (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect();
     let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
     let mut input = x.reserve(device)?;
     for (n, gained, eps) in [
-        (9, false, 1e-6f32),
+        (11, false, 1e-6f32),
         (32, false, 1e-40),
         (512, true, 1e-6),
         (512, true, 1e-40),
