@@ -70,7 +70,7 @@ impl ScanPlan {
 
     pub(crate) fn argsort(width: u32, descending: bool) -> Result<Self> {
         Ok(Self {
-            kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            kernel: row_scan(3, 0, descending)?,
             rms: None,
             width,
             op: 0,
@@ -115,7 +115,7 @@ impl ScanPlan {
 
     pub(crate) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
         Ok(Self {
-            kernel: BatchKernel::get(&SCAN_KERNEL, SCAN_PTX, c"row_scan")?,
+            kernel: row_scan(if count { 6 } else { 5 }, 0, false)?,
             rms: None,
             width,
             op: 0,
@@ -236,7 +236,8 @@ mod generated {
     pub(super) fn serves(mode: u32, op: u32) -> bool {
         match mode {
             0 | 1 => op <= 4,
-            2 => op <= 5 || op == 10 || op == 11,
+            2 => op <= 13,
+            3 | 5 | 6 => true,
             4 => op <= 2,
             _ => false,
         }
@@ -301,6 +302,177 @@ mod generated {
         squares
     }
 
+    // The stock `order_before`: NaNs last, then by value, ties by index.
+    #[cube(no_debug_symbols)]
+    fn before(x: &[f32], base: u64, i: u32, j: u32, #[comptime] descending: bool) -> bool {
+        let a = x[(base + u64::cast_from(i)) as usize];
+        let b = x[(base + u64::cast_from(j)) as usize];
+        let (an, bn) = (a.is_nan(), b.is_nan());
+        let by_value = if comptime![descending] { a > b } else { a < b };
+        select(an != bn, !an, select(!an && a != b, by_value, i < j))
+    }
+
+    // The stock `order_sift` over the indices at `base`.
+    #[cube(no_debug_symbols)]
+    fn sift(
+        x: &[f32],
+        idx: &mut [u32],
+        base: u64,
+        root: u64,
+        size: u64,
+        #[comptime] descending: bool,
+    ) {
+        let mut root = root;
+        let value = idx[(base + root) as usize];
+        let mut child = 2 * root + 1;
+        let mut done = false;
+        while !done && child < size {
+            // Nested, because CubeCL evaluates both sides of `&&` and idx[child + 1] may lie past the row.
+            if child + 1 < size {
+                let (l, r) = (
+                    idx[(base + child) as usize],
+                    idx[(base + child + 1) as usize],
+                );
+                if before(x, base, l, r, descending) {
+                    child += 1;
+                }
+            }
+            if before(x, base, value, idx[(base + child) as usize], descending) {
+                idx[(base + root) as usize] = idx[(base + child) as usize];
+                root = child;
+                child = 2 * root + 1;
+            } else {
+                done = true;
+            }
+        }
+        idx[(base + root) as usize] = value;
+    }
+
+    // Mode 3, the stock heap sort of each row's indices.
+    #[cube(no_debug_symbols)]
+    fn argsort(x: &[f32], idx: &mut [u32], rows: u32, width: u32, #[comptime] descending: bool) {
+        let row = u64::cast_from(CUBE_POS_X) * 128 + u64::cast_from(UNIT_POS_X);
+        if row < u64::cast_from(rows) && width != 0 {
+            let base = row * u64::cast_from(width);
+            let w = u64::cast_from(width);
+            for i in 0..width {
+                idx[(base + u64::cast_from(i)) as usize] = i;
+            }
+            let mut i = w / 2;
+            while i > 0 {
+                sift(x, idx, base, i - 1, w, descending);
+                i -= 1;
+            }
+            let mut end = w - 1;
+            while end > 0 {
+                let (first, last) = (idx[base as usize], idx[(base + end) as usize]);
+                idx[(base + end) as usize] = first;
+                idx[base as usize] = last;
+                sift(x, idx, base, 0, end, descending);
+                end -= 1;
+            }
+        }
+    }
+
+    // Mode 5, the stock run-length unique: the first `group_width` distinct runs, padded with `eps`. A row
+    // of width 0 still writes its padding.
+    #[cube(no_debug_symbols)]
+    fn unique(x: &[f32], y: &mut [f32], rows: u32, width: u32, group_width: u32, eps: f32) {
+        let row = u64::cast_from(CUBE_POS_X) * 128 + u64::cast_from(UNIT_POS_X);
+        if row < u64::cast_from(rows) {
+            let base = row * u64::cast_from(width);
+            let out = row * u64::cast_from(group_width);
+            let mut n = 0u32;
+            let mut prev = 0.0f32;
+            let mut i = 0u32;
+            while i < width && n < group_width {
+                let value = x[(base + u64::cast_from(i)) as usize];
+                if i == 0 || value != prev {
+                    y[(out + u64::cast_from(n)) as usize] = value;
+                    n += 1;
+                }
+                prev = value;
+                i += 1;
+            }
+            while n < group_width {
+                y[(out + u64::cast_from(n)) as usize] = eps;
+                n += 1;
+            }
+        }
+    }
+
+    // Mode 6, the stock count of distinct runs.
+    #[cube(no_debug_symbols)]
+    fn unique_count(x: &[f32], counts: &mut [u32], rows: u32, width: u32) {
+        let row = u64::cast_from(CUBE_POS_X) * 128 + u64::cast_from(UNIT_POS_X);
+        if row < u64::cast_from(rows) {
+            let base = row * u64::cast_from(width);
+            let mut n = 0u32;
+            let mut prev = 0.0f32;
+            for i in 0..width {
+                let value = x[(base + u64::cast_from(i)) as usize];
+                if i == 0 || value != prev {
+                    n += 1;
+                }
+                prev = value;
+            }
+            counts[row as usize] = n;
+        }
+    }
+
+    // Mode 2 ops 6, 7 and 12, the stock argmin, argmax and nonzero count, each a u32 per row.
+    #[cube(no_debug_symbols)]
+    fn index_reduce(x: &[f32], y: &mut [u32], rows: u32, width: u32, #[comptime] op: u32) {
+        let row = u64::cast_from(CUBE_POS_X) * 128 + u64::cast_from(UNIT_POS_X);
+        if row < u64::cast_from(rows) && width != 0 {
+            let base = row * u64::cast_from(width);
+            if comptime![op == 12] {
+                let mut n = 0u32;
+                for i in 0..width {
+                    let bits = u32::reinterpret(x[(base + u64::cast_from(i)) as usize]);
+                    n += select((bits & 0x7fffffff) != 0, 1u32, 0u32);
+                }
+                y[row as usize] = n;
+            } else {
+                let mut best = 0u32;
+                let mut a = x[base as usize];
+                let mut i = 1u32;
+                while i < width && !a.is_nan() {
+                    let b = x[(base + u64::cast_from(i)) as usize];
+                    let better = if comptime![op == 6] { b < a } else { b > a };
+                    if b.is_nan() || better {
+                        best = i;
+                        a = b;
+                    }
+                    i += 1;
+                }
+                y[row as usize] = best;
+            }
+        }
+    }
+
+    // Mode 2 ops 8 and 9, the stock all and any over a row of bytes.
+    #[cube(no_debug_symbols)]
+    fn all_any(x: &[u8], y: &mut [u8], rows: u32, width: u32, #[comptime] all: bool) {
+        let row = u64::cast_from(CUBE_POS_X) * 128 + u64::cast_from(UNIT_POS_X);
+        if row < u64::cast_from(rows) && width != 0 {
+            let base = row * u64::cast_from(width);
+            let mut acc = false;
+            if comptime![all] {
+                acc = true;
+            }
+            for i in 0..width {
+                let value = x[(base + u64::cast_from(i)) as usize] != 0;
+                acc = if comptime![all] {
+                    acc && value
+                } else {
+                    acc || value
+                };
+            }
+            y[row as usize] = u8::cast_from(select(acc, 1u32, 0u32));
+        }
+    }
+
     // The stock `row_scan` for one mode and op, one row per thread in blocks of 128. It keeps the stock
     // parameters, so the launch is unchanged: the op, direction and mode arguments are baked in.
     #[cube(no_debug_symbols)]
@@ -340,6 +512,17 @@ mod generated {
                         y[at] = f32::cast_from((f64::cast_from(x[at]) - mean) / denom);
                     }
                     start += u64::cast_from(group_width);
+                }
+            } else if comptime![mode == 2 && op == 13] {
+                let last = x[(base + u64::cast_from(width - 1)) as usize];
+                let mid = x[(base + u64::cast_from(width / 2)) as usize];
+                if last.is_nan() {
+                    y[row as usize] = last;
+                } else if width & 1 != 0 {
+                    y[row as usize] = mid;
+                } else {
+                    let low = f64::cast_from(x[(base + u64::cast_from(width / 2 - 1)) as usize]);
+                    y[row as usize] = f32::cast_from((low + f64::cast_from(mid)) * 0.5);
                 }
             } else if comptime![mode == 2 && (op == 10 || op == 11)] {
                 let mean = centered_mean(x, base, width);
@@ -408,50 +591,85 @@ mod generated {
             .kernel_name("row_scan"),
         );
         let s = &b.scope;
-        let buffer = |slot| {
-            slice::from_raw_parts::<f32>(
-                s,
-                s.global(slot, None, f32::__expand_as_type(s)),
-                0usize.into_expand(s),
-                usize::MAX.into_expand(s),
-            )
-        };
-        let (x, mut y) = (buffer(0), buffer(1));
+        macro_rules! buffer {
+            ($ty:ty, $slot:literal) => {
+                slice::from_raw_parts::<$ty>(
+                    s,
+                    s.global($slot, None, <$ty>::__expand_as_type(s)),
+                    0usize.into_expand(s),
+                    usize::MAX.into_expand(s),
+                )
+            };
+        }
         use cubecl::ir::FuncOpExt;
         let arg = |ty| {
             let id = s.state().entry_func.push_argument(s.ctx(), ty);
             s.kernel_arg(id)
         };
-        let u32_ty = u32::__expand_as_type(s);
-        // rows, width, op, reverse, mode, group_width, eps: the stock order.
-        let rows = arg(u32_ty);
-        let width = arg(u32_ty);
-        let _op = arg(u32_ty);
-        let _reverse = arg(u32_ty);
-        let _mode = arg(u32_ty);
-        let group_width = arg(u32_ty);
-        let eps = arg(f32::__expand_as_type(s));
-        row_scan::expand(
-            s,
-            &x,
-            &mut y,
-            rows.into(),
-            width.into(),
-            group_width.into(),
-            eps.into(),
-            mode,
-            op,
-            reverse,
-            init,
-        );
+        // After the two buffers: rows, width, op, reverse, mode, group_width, eps, the stock order.
+        macro_rules! scalars {
+            () => {{
+                let u = u32::__expand_as_type(s);
+                let (rows, width) = (arg(u), arg(u));
+                let _ = (arg(u), arg(u), arg(u));
+                let group_width = arg(u);
+                let eps = arg(f32::__expand_as_type(s));
+                (rows.into(), width.into(), group_width.into(), eps.into())
+            }};
+        }
+        match (mode, op) {
+            (3, _) => {
+                let (x, mut y) = (buffer!(f32, 0), buffer!(u32, 1));
+                let (rows, width, _, _): (_, _, NativeExpand<u32>, NativeExpand<f32>) = scalars!();
+                argsort::expand(s, &x, &mut y, rows, width, reverse);
+            }
+            (5, _) => {
+                let (x, mut y) = (buffer!(f32, 0), buffer!(f32, 1));
+                let (rows, width, group_width, eps) = scalars!();
+                unique::expand(s, &x, &mut y, rows, width, group_width, eps);
+            }
+            (6, _) => {
+                let (x, mut y) = (buffer!(f32, 0), buffer!(u32, 1));
+                let (rows, width, _, _): (_, _, NativeExpand<u32>, NativeExpand<f32>) = scalars!();
+                unique_count::expand(s, &x, &mut y, rows, width);
+            }
+            (2, 6 | 7 | 12) => {
+                let (x, mut y) = (buffer!(f32, 0), buffer!(u32, 1));
+                let (rows, width, _, _): (_, _, NativeExpand<u32>, NativeExpand<f32>) = scalars!();
+                index_reduce::expand(s, &x, &mut y, rows, width, op);
+            }
+            (2, 8 | 9) => {
+                let (x, mut y) = (buffer!(u8, 0), buffer!(u8, 1));
+                let (rows, width, _, _): (_, _, NativeExpand<u32>, NativeExpand<f32>) = scalars!();
+                all_any::expand(s, &x, &mut y, rows, width, op == 8);
+            }
+            _ => {
+                let (x, mut y) = (buffer!(f32, 0), buffer!(f32, 1));
+                let (rows, width, group_width, eps) = scalars!();
+                row_scan::expand(
+                    s,
+                    &x,
+                    &mut y,
+                    rows,
+                    width,
+                    group_width,
+                    eps,
+                    mode,
+                    op,
+                    reverse,
+                    init,
+                );
+            }
+        }
         let kernel = CppCompiler::<Cuda>::default()
             .compile(b.build(), &Default::default())
             .map_err(|_| Error::Device("could not lower CUDA row_scan"))?;
         CString::new(kernel.source).map_err(|_| Error::Invalid("invalid CUDA row_scan source"))
     }
 
-    // Scans, float reductions and normalization, generated against stock `row_scan` in the same process,
-    // bit for bit, over rows of specials, subnormals, ties, huge values and near-constant runs.
+    // Every row_scan mode, generated against stock in the same process, bit for bit, over rows of specials,
+    // subnormals, ties, huge values and near-constant runs: scans, reductions, argsort, unique and
+    // normalization.
     #[cfg(test)]
     #[test]
     #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
@@ -501,7 +719,7 @@ mod generated {
             let before = LOWERED.get();
             let got = f();
             STOCK_SCAN.set(false);
-            assert_eq!(LOWERED.get() - before, u32::from(!stock));
+            assert_eq!(LOWERED.get() > before, !stock);
             got
         };
         let x = Input::new((Dim::dynamic(1..=8)?, W))?;
@@ -558,6 +776,103 @@ mod generated {
                 })?);
             }
             assert_eq!(runs[0], runs[1], "{op:?}");
+        }
+        let row = || RowProgram::new(&slot);
+        for name in ["argmin", "argmax", "count"] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                runs.push(lowered(stock, &mut || {
+                    let mut ws = device.workspace()?;
+                    let program = match name {
+                        "argmin" => row()?.argmin(),
+                        "argmax" => row()?.argmax(),
+                        _ => row()?.count_nonzero(),
+                    };
+                    let plan = program.prepare(&mut ws, usize::MAX)?;
+                    let mut y = device.reserve_io::<u32>(8)?;
+                    plan.run_into(&mut ws, &xs, &mut y)?;
+                    Ok(y.read()?.to_vec())
+                })?);
+            }
+            assert_eq!(runs[0], runs[1], "{name}");
+        }
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            runs.push(lowered(stock, &mut || {
+                let mut ws = device.workspace()?;
+                let plan = row()?.median()?.prepare(&mut ws, usize::MAX)?;
+                let mut y = device.reserve_io::<f32>(8)?;
+                plan.run_into(&mut ws, &xs, &mut y)?;
+                Ok(y.read()?.iter().map(|v| v.to_bits()).collect())
+            })?);
+        }
+        assert_eq!(runs[0], runs[1], "median");
+        let mut masks = device.reserve_io(8 * W)?;
+        masks.fill(8 * W, |i| match i / W {
+            2 => 1u8,
+            5 => 0,
+            _ => data[i].to_bits() as u8 & 3,
+        })?;
+        for all in [true, false] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                runs.push(lowered(stock, &mut || {
+                    let mut ws = device.workspace()?;
+                    let mask = RowProgram::<u8>::typed(&slot)?;
+                    let plan = if all { mask.all() } else { mask.any() }.prepare(&mut ws, 0)?;
+                    let mut y = device.reserve_io::<u8>(8)?;
+                    plan.run_into(&mut ws, &masks, &mut y)?;
+                    Ok(y.read()?.iter().map(|&v| v.into()).collect())
+                })?);
+            }
+            assert_eq!(runs[0], runs[1], "all {all}");
+        }
+        for descending in [false, true] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                runs.push(lowered(stock, &mut || {
+                    let mut ws = device.workspace()?;
+                    let mut outputs = Outputs::new();
+                    let y = outputs.request(&Tensor::input(&x).argsort(1, descending)?);
+                    let plan = outputs.prepare(&mut ws)?;
+                    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+                    let mut got = Vec::new();
+                    for n in [8, 1, 5] {
+                        xb.fill([n, W], |i| data[i + W * (8 - n)])?;
+                        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                        got.extend(yb.read()?.iter().copied());
+                    }
+                    Ok(got)
+                })?);
+            }
+            assert_eq!(runs[0], runs[1], "argsort descending {descending}");
+        }
+        // Runs of repeats, with NaNs, signed zeros and a row of one value.
+        let mut dup = device.reserve_io(8 * W)?;
+        dup.fill(8 * W, |i| match i / W {
+            7 => 2.5,
+            _ => [f32::NAN, 0., -0., 1., 1., 3e-41, 3e-41, 7.][(i * 5 / 7 + i / W) % 8],
+        })?;
+        for capacity in [3, W, 40] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                runs.push(lowered(stock, &mut || {
+                    let mut ws = device.workspace()?;
+                    let (values, count) = row()?.unique(capacity, 9.5)?;
+                    let (values, count) = (
+                        values.prepare(&mut ws, usize::MAX)?,
+                        count.prepare(&mut ws, usize::MAX)?,
+                    );
+                    let mut y = device.reserve_io::<f32>(8 * capacity)?;
+                    values.run_into(&mut ws, &dup, &mut y)?;
+                    let mut n = device.reserve_io::<u32>(8)?;
+                    count.run_into(&mut ws, &dup, &mut n)?;
+                    let mut got: Vec<u32> = y.read()?.iter().map(|v| v.to_bits()).collect();
+                    got.extend(n.read()?.iter().copied());
+                    Ok(got)
+                })?);
+            }
+            assert_eq!(runs[0], runs[1], "unique {capacity}");
         }
         let groups = RowInput::matrix(1..=8, 36)?;
         let mut xg = device.reserve_io(8 * 36)?;
