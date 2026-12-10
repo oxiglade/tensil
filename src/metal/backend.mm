@@ -2334,7 +2334,8 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 }
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
-// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant.
+// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant and vec's
+// (16 + its columns). singleDown's generated kernel is installed by tensil_metal_install_dense_one.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
     kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
@@ -2346,18 +2347,19 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[7] = plan->gemvWide != nil;
     kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
     kernels[9] = plan->projectVariant;
+    kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot == 9 ? 32 : 128))
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot >= 9 && slot <= 10 ? 32 : 128))
         return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
-                                                     &plan->gemvQkv, &plan->project};
+                                                     &plan->gemvQkv, &plan->project, &plan->vec};
     *slots[slot] = p;
     return true;
 }

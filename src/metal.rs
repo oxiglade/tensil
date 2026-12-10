@@ -638,7 +638,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 10];
+            let mut variants = [0u32; 11];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
@@ -655,6 +655,7 @@ impl Plan {
                         let name = match variant {
                             1 | 2 => c"project_f32",
                             3 | 4 => c"project_fp4",
+                            17 | 20 => c"project_mx_vec",
                             _ => c"project_int",
                         };
                         generated_row(name, || project::source(variant))?
@@ -3543,7 +3544,8 @@ fn generated_tile_matches_the_stock_kernel() -> Result<()> {
 }
 
 // The fallback projections against the stock kernels: FP32 and BF16 weights at widths and depths no tile
-// takes, MXFP4 at a width the tile skips (1 row runs the vector kernel), NVFP4, and 2- to 8-bit integers
+// takes, MXFP4 at a width the tile skips and below its four rows on the one- and four-column vector
+// kernels, a one-row BF16 down projection from 4096 inputs (project_dense_vec), NVFP4, and 2- to 8-bit integers
 // over an odd depth, whose codes cross bytes and whose 4-bit rows end on a lone code in a last group of
 // fewer than 32 outputs; plain and with the fused residual ReLU. Inputs and FP32 weights are thirds, so
 // products round and a fused multiply-add shows.
@@ -3589,6 +3591,26 @@ fn generated_projection_matches_the_stock_kernels() -> Result<()> {
             .map(Linear::from)?,
         ),
     ];
+    layers.push((
+        "mx wide".to_string(),
+        MxFp4::from_parts(
+            [2048, 2048],
+            codes(2048 * 1024, 8),
+            (0..2048 * 64)
+                .map(|j| 120 + (hash(j, 9) % 15) as u8)
+                .collect(),
+        )
+        .map(Linear::from)?,
+    ));
+    layers.push((
+        "bf16 down".to_string(),
+        Linear::dense_bf16(
+            [64, 4096],
+            (0..64 * 4096)
+                .map(|i| (value(i, 10).to_bits() >> 16) as u16)
+                .collect(),
+        )?,
+    ));
     for bits in 2..=8u8 {
         let values = (0..7070)
             .map(|i| value(i, 7 + bits as usize))
@@ -3603,7 +3625,7 @@ fn generated_projection_matches_the_stock_kernels() -> Result<()> {
         let mut input = device.buffer_for(&x)?;
         let mut residual = device.buffer_for(&r)?;
         for fused in [false, true] {
-            for n in [1, 5, 33] {
+            for n in [1, 3, 5, 33] {
                 let mut runs = Vec::new();
                 for stock in [true, false] {
                     STOCK_COPY.set(stock);

@@ -1,4 +1,4 @@
-use super::mx::e2m1;
+use super::mx::{e2m1, unpack, Quad};
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -141,15 +141,79 @@ fn int(
     }
 }
 
+// The power-of-two scale of MXFP4 code `pos`'s block of eight.
+#[cube(no_debug_symbols)]
+fn mx_scale(scales: &[u8], pos: u32) -> f32 {
+    f32::reinterpret(u32::cast_from(scales[(pos / 8) as usize]) << 23)
+}
+
+// project_mx_vec: one simdgroup per output, or per four outputs with `four`, and row, over MXFP4 codes.
+#[cube(no_debug_symbols)]
+fn mx_vec(
+    x: &[Quad],
+    codes: &[u16],
+    y: &mut [f32],
+    d: &[u32],
+    scales: &[u8],
+    #[comptime] four: bool,
+) {
+    let lane = UNIT_POS % 32;
+    let mut table = e2m1(lane);
+    let (k4, row) = (d[1] * 8, CUBE_POS_Y);
+    if comptime![four] {
+        let col = CUBE_POS_X * 4;
+        let mut sums = Array::<f32>::new(4usize);
+        #[unroll]
+        for j in 0..4usize {
+            sums[j] = 0.0f32;
+        }
+        let mut k = 2 * lane;
+        while k < k4 {
+            let (a, b) = (x[(row * k4 + k) as usize], x[(row * k4 + k + 1) as usize]);
+            #[unroll]
+            for j in 0..4u32 {
+                let pos = (col + j) * k4 + k;
+                let s = mx_scale(scales, pos);
+                sums[j as usize] += unpack(codes[pos as usize], s, &mut table).dot(a)
+                    + unpack(codes[(pos + 1) as usize], s, &mut table).dot(b);
+            }
+            k += 64;
+        }
+        #[unroll]
+        for j in 0..4u32 {
+            let sum = plane_sum(sums[j as usize]);
+            if lane == 0 {
+                y[(row * d[2] + col + j) as usize] = sum;
+            }
+        }
+    } else {
+        let col = CUBE_POS_X;
+        let mut sum = 0.0f32;
+        let mut k = lane;
+        while k < k4 {
+            let pos = col * k4 + k;
+            sum += unpack(codes[pos as usize], mx_scale(scales, pos), &mut table)
+                .dot(x[(row * k4 + k) as usize]);
+            k += 32;
+        }
+        sum = plane_sum(sum);
+        if lane == 0 {
+            y[(row * d[2] + col) as usize] = sum;
+        }
+    }
+}
+
 // The stock fallback projection a plan reports as `variant`: 1 project_f32, 2 project_f32 over BF16
-// weights, 3 project_fp4 over MXFP4, 4 over NVFP4, and 8 + bits project_int. NVFP4 and int keep the
-// stock's `fp contract(off)`; the others' contraction stays as Metal compiles the stock text.
+// weights, 3 project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int, 17 and 20 project_mx_vec over one
+// and four outputs. NVFP4 and int keep the stock's `fp contract(off)`; the
+// others' contraction stays as Metal compiles the stock text.
 pub(super) fn source(variant: u32) -> Result<CString> {
     let (name, contract) = match variant {
         1 | 2 => ("project_f32", true),
         3 => ("project_fp4", true),
         4 => ("project_fp4", false),
         10..=16 => ("project_int", false),
+        17 | 20 => ("project_mx_vec", true),
         _ => return Err(Error::Unsupported("Metal projection variant")),
     };
     let settings = KernelSettings::new(
@@ -184,21 +248,27 @@ pub(super) fn source(variant: u32) -> Result<CString> {
             usize::MAX.into_expand(scope),
         )
     };
-    let gx = global(0);
-    let (x, r) = (view(gx), buffer!(f32, 1));
     let mut y = buffer!(f32, 3);
     let d = buffer!(u32, 4);
-    match variant {
-        1 => dense::expand::<f32>(scope, &x, &r, &buffer!(f32, 2), &mut y, &d, false),
-        2 => dense::expand::<u16>(scope, &x, &r, &buffer!(u16, 2), &mut y, &d, true),
-        3 | 4 => {
-            let (w, scales) = (buffer!(u8, 2), buffer!(u8, 5));
-            let table = view(if variant == 4 { global(6) } else { gx });
-            fp4::expand(scope, &x, &r, &w, &mut y, &d, &scales, &table, variant == 4)
-        }
-        _ => {
-            let (w, scales) = (buffer!(u8, 2), buffer!(f32, 5));
-            int::expand(scope, &x, &r, &w, &mut y, &d, &scales, variant - 8)
+    if variant > 16 {
+        let x = buffer!(Quad, 0);
+        let (codes, scales) = (buffer!(u16, 2), buffer!(u8, 5));
+        mx_vec::expand(scope, &x, &codes, &mut y, &d, &scales, variant == 20)
+    } else {
+        let gx = global(0);
+        let (x, r) = (view(gx), buffer!(f32, 1));
+        match variant {
+            1 => dense::expand::<f32>(scope, &x, &r, &buffer!(f32, 2), &mut y, &d, false),
+            2 => dense::expand::<u16>(scope, &x, &r, &buffer!(u16, 2), &mut y, &d, true),
+            3 | 4 => {
+                let (w, scales) = (buffer!(u8, 2), buffer!(u8, 5));
+                let table = view(if variant == 4 { global(6) } else { gx });
+                fp4::expand(scope, &x, &r, &w, &mut y, &d, &scales, &table, variant == 4)
+            }
+            _ => {
+                let (w, scales) = (buffer!(u8, 2), buffer!(f32, 5));
+                int::expand(scope, &x, &r, &w, &mut y, &d, &scales, variant - 8)
+            }
         }
     }
     let kernel = CppCompiler::<Metal>::default()
