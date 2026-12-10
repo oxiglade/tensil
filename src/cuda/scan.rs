@@ -667,6 +667,22 @@ mod generated {
         CString::new(kernel.source).map_err(|_| Error::Invalid("invalid CUDA row_scan source"))
     }
 
+    // Every mode and op the plans generate lowers, so CI sees a lowering failure before a device does.
+    #[cfg(test)]
+    #[test]
+    fn every_served_row_scan_lowers() -> Result<()> {
+        for mode in 0..=6 {
+            for op in 0..=13 {
+                if serves(mode, op) && (op == 0 || !matches!(mode, 3 | 5 | 6)) {
+                    for reverse in [false, true] {
+                        source(mode, op, reverse)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Every row_scan mode, generated against stock in the same process, bit for bit, over rows of specials,
     // subnormals, ties, huge values and near-constant runs: scans, reductions, argsort, unique and
     // normalization.

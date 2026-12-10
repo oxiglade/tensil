@@ -144,6 +144,34 @@ impl IndexPlan {
     }
 }
 
+// Every op and element size the plan accepts lowers, so CI sees a lowering failure before a device does.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn every_index_op_lowers() -> Result<()> {
+    for op in 0..=15 {
+        for &size in if matches!(op, 0 | 14) {
+            &[1, 2, 4][..]
+        } else {
+            &[4][..]
+        } {
+            let spec = crate::rows::IndexSpec {
+                op,
+                width: 9,
+                count: 3,
+                b: 2,
+                c: 3,
+                br: 1,
+                cr: 1,
+                size,
+                start: 1,
+                step: 2,
+            };
+            generated::source(spec)?;
+        }
+    }
+    Ok(())
+}
+
 // Gathers, scatters, slice and masked updates, searches and the masked argmax, generated against stock
 // `row_index` in the same process, bit for bit, with in-range and out-of-range indices.
 #[cfg(all(test, tensil_cubecl))]

@@ -320,6 +320,33 @@ mod generated {
             .map_err(|_| Error::Invalid("invalid CUDA indexed projection source"))
     }
 
+    // Every bank kind, input layout, check and block size lowers, so CI sees a lowering failure before a
+    // device does.
+    #[cfg(test)]
+    #[test]
+    fn every_bank_variant_lowers() -> Result<()> {
+        for packed in [false, true] {
+            for route_stride in [0, 64] {
+                for checked in [0, 1] {
+                    for threads in [128, 64, 32] {
+                        let spec = BankSpec {
+                            inputs: 64,
+                            outputs: 128,
+                            experts: 4,
+                            routes: 2,
+                            route_stride,
+                            ids: 2,
+                            id_stride: 2,
+                            checked,
+                        };
+                        source(spec, packed, threads)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // FP32 and MXFP4 banks, generated against stock `indexed_projection` in the same process, bit for bit:
     // shared and routed inputs, good and out-of-range IDs, and an output count no block size divides.
     #[cfg(test)]
