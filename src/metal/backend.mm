@@ -2321,6 +2321,29 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
     return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
 }
 
+extern "C" bool tensil_metal_plan_simdgroup_gemm(const ResidualPlan *plan) {
+    return plan->bf16Gemm && !strcmp(plan->bf16Gemm->path, "simdgroup-matrix");
+}
+
+// The simdgroup-matrix GEMM variants compiled from `sources`, once per process, after the stock
+// self-check passes on them; null if they do not.
+extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sources) {
+    @autoreleasepool {
+        static const Bf16Gemm *gemm = [&]() -> const Bf16Gemm * {
+            auto device = sharedDevice();
+            const Bf16Gemm *stock = bf16Gemm(device);
+            if (!stock) return nullptr;
+            Bf16Gemm made = makeBf16Gemm(device, false, sources, stock->copy);
+            return made.plain ? new Bf16Gemm(made) : nullptr;
+        }();
+        return gemm;
+    }
+}
+
+extern "C" void tensil_metal_use_gemm(ResidualPlan *plan, const void *gemm) {
+    plan->bf16Gemm = static_cast<const Bf16Gemm *>(gemm);
+}
+
 extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(const ResidualPlan *plan, unsigned *cols) {
     *cols = plan->vec ? plan->vecCols : 0;
     return plan->one != nil;

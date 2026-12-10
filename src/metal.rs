@@ -14,6 +14,8 @@ mod dense;
 mod embed;
 mod fp;
 mod gate;
+#[cfg(tensil_cubecl)]
+mod gemm;
 mod index;
 mod mx;
 #[cfg(tensil_cubecl)]
@@ -167,6 +169,10 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
+    fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_bf16_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
@@ -582,6 +588,14 @@ impl Plan {
                 ));
             }
         }
+        let gemm = if unsafe { tensil_metal_plan_simdgroup_gemm(handle.as_ptr()) } {
+            generated_gemm()?
+        } else {
+            None
+        };
+        if let Some(gemm) = gemm {
+            unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+        }
         Ok(plan)
     }
 
@@ -768,6 +782,33 @@ fn generated_row(
         return NonNull::new(pipeline)
             .map(Some)
             .ok_or(Error::Device("could not prepare a generated Metal kernel"));
+    }
+    Ok(None)
+}
+
+// The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
+fn generated_gemm() -> Result<Option<*const c_void>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated {
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if let Some(&gemm) = BUILT.get() {
+            return Ok(Some(gemm as *const c_void));
+        }
+        let sources = (0..gemm::VARIANTS)
+            .map(gemm::source)
+            .collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr()) };
+        if gemm.is_null() {
+            return Err(Error::Device(
+                "could not prepare the generated Metal BF16 GEMM",
+            ));
+        }
+        return Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void));
     }
     Ok(None)
 }
@@ -2808,6 +2849,141 @@ fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
         }
         assert_eq!(runs[0], runs[1], "{what}");
     }
+    Ok(())
+}
+
+// The simdgroup-matrix BF16 GEMM against the stock kernels in a BF16-input workspace: plain, residual and
+// joined three-way projections of an input that another output also reads (FP32 x rounded in the kernel),
+// the 1536-to-8960 SwiGLU MLP, and residual, joined and MLP projections of an RMSNorm-with-gain output
+// that the plan stages as BF16, at row counts that take the split-K and full tiles with row tails. Inputs
+// include ties between BF16 neighbours and ±0.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_bf16_gemm_matches_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor, WorkingPrecision};
+    let device = Device::Metal;
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 9) as u32;
+    let dense = |n: usize, k: usize, seed: usize| {
+        let data = (0..n * k)
+            .map(|i| {
+                (0x3c00 + (hash(i, seed) % 0x700)) as u16 | (hash(i, seed + 1) & 0x8000) as u16
+            })
+            .collect();
+        Linear::dense_bf16([n, k], data)
+    };
+    let value = |i: usize, k: usize| match hash(i, 3) % 9 {
+        0 => -0.,
+        1 => 1. + 1. / 256.,
+        2 => -3. - 3. / 128.,
+        3 if i / k % 13 == 5 => 3e30,
+        j => (hash(i, 4) % 2001) as f32 * 0.013 - 13. + j as f32,
+    };
+    macro_rules! check {
+        ($what:expr, $xs:expr, $rs:expr, [$($v:expr),+], $counts:expr) => {{
+            let (xs, rs): (&Input<2>, Option<&Input<2>>) = ($xs, $rs);
+            let k = xs.dims()[1].max();
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace_with(WorkingPrecision::Bf16Inputs)?;
+                let mut outputs = Outputs::new();
+                let outs = [$(outputs.request(&$v)),+];
+                let plan = outputs.prepare(&mut ws);
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let mut xb = xs.reserve(device)?;
+                let mut rb = rs.map(|r| r.reserve(device)).transpose()?;
+                let mut obs = outs.each_ref().map(|o| o.reserve(device));
+                let mut got = Vec::new();
+                for n in $counts {
+                    xb.fill([n, k], |i| value(i, k))?;
+                    let mut dests = obs.iter_mut();
+                    let dests = outs.each_ref().map(|o| {
+                        let buf = dests.next().unwrap().as_mut().unwrap();
+                        o.bind(buf)
+                    });
+                    match (rs, rb.as_mut()) {
+                        (Some(r), Some(b)) => {
+                            let w = r.dims()[1].max();
+                            b.fill([n, w], |i| (hash(i, 5) % 97) as f32 * 0.5 - 24.)?;
+                            plan.run(&mut ws, [xs.bind(&xb), r.bind(b)], dests)?
+                        }
+                        _ => plan.run(&mut ws, [xs.bind(&xb)], dests)?,
+                    }
+                    for o in obs.iter_mut() {
+                        let o = o.as_mut().unwrap();
+                        got.push(o.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                    }
+                }
+                runs.push(got);
+            }
+            assert_eq!(runs[0], runs[1], "{}", $what);
+        }};
+    }
+    let (w, w64, w128) = (dense(192, 128, 1)?, dense(64, 128, 7)?, dense(128, 128, 9)?);
+    let rows = Dim::dynamic(1..=104)?;
+    let (xs, rs) = (Input::new((rows, 128))?, Input::new((rows, 192))?);
+    let (x, r) = (Tensor::input(&xs), Tensor::input(&rs));
+    let counts = [40, 104, 33];
+    check!("plain", &xs, None, [x.project(&w)?, &x * 2.], counts);
+    check!(
+        "residual",
+        &xs,
+        Some(&rs),
+        [(&x.project(&w)? + &r)?, &x * 2.],
+        counts
+    );
+    check!(
+        "multi",
+        &xs,
+        None,
+        [x.project(&w)?, x.project(&w64)?, x.project(&w128)?, &x * 2.],
+        counts
+    );
+    let (gate, up, down) = (
+        dense(8960, 1536, 11)?,
+        dense(8960, 1536, 13)?,
+        dense(1536, 8960, 15)?,
+    );
+    let hs = Input::new((Dim::dynamic(1..=72)?, 1536))?;
+    let h = Tensor::input(&hs);
+    let mlp = |h: &Tensor<2>| -> Result<Tensor<2>> {
+        (&h.project(&gate)?.silu() * &h.project(&up)?)?.project(&down)
+    };
+    check!("SwiGLU", &hs, None, [mlp(&h)?, &h * 2.], [40, 72]);
+    // RMSNorm times a gain is the value the plan stages as BF16 when only GEMMs read it.
+    let gain = (0..1536).map(|i| 0.5 + (i % 7) as f32 * 0.125).collect();
+    let normed = (&h.rms_norm(1, 1e-6)? * &Tensor::constant_owned([1536], gain)?)?;
+    let (wo, wk, wv) = (
+        dense(1536, 1536, 17)?,
+        dense(256, 1536, 19)?,
+        dense(256, 1536, 21)?,
+    );
+    check!(
+        "BF16 x residual",
+        &hs,
+        None,
+        [(&h + &normed.project(&wo)?)?],
+        [40, 72]
+    );
+    check!(
+        "BF16 x multi",
+        &hs,
+        None,
+        [
+            normed.project(&wo)?,
+            normed.project(&wk)?,
+            normed.project(&wv)?
+        ],
+        [40, 72]
+    );
+    check!(
+        "BF16 x SwiGLU",
+        &hs,
+        None,
+        [(&h + &mlp(&normed)?)?],
+        [40, 72]
+    );
     Ok(())
 }
 

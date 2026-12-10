@@ -1,0 +1,509 @@
+use super::gate::gated;
+use crate::{Error, Result};
+use cubecl_core::{
+    self as cubecl,
+    cmma::{MatrixIdent, MmaDefinition},
+    prelude::*,
+    Compiler,
+};
+use cubecl_cpp::{shared::CppCompiler, target::Metal};
+use std::ffi::CString;
+
+// Tile pitches in BF16 elements: the unsplit kernel stages 16-wide K slabs, the split one 64-wide,
+// each padded by 8.
+const LDS: u32 = 24;
+const LDK: u32 = 72;
+
+#[cube(no_debug_symbols)]
+fn round_bf16(v: f32) -> u32 {
+    let u = u32::reinterpret(v);
+    select(
+        v.is_nan(),
+        (u >> 16) | 0x40,
+        (u + 0x7fff + ((u >> 16) & 1)) >> 16,
+    )
+}
+
+#[cube(no_debug_symbols)]
+fn silu_mul(g: f32, u: f32) -> f32 {
+    gated(g, g) * u
+}
+
+// The BF16 element `at` of a tile staged as packed pairs.
+#[cube(no_debug_symbols)]
+fn tile_value(tile: &Shared<[u32]>, at: u32) -> f32 {
+    let half = (tile[(at / 2) as usize] >> ((at % 2) * 16)) & 0xffff;
+    f32::reinterpret(half << 16)
+}
+
+// Eight BF16 values of row `row` of x from column `k` into the tile at element `at`; rows past M
+// stage zeros. FP32 x rounds to BF16 here.
+#[cube(no_debug_symbols)]
+fn stage_x(
+    tile: &mut Shared<[u32]>,
+    at: u32,
+    x: &[u32],
+    row: u32,
+    d: &[u32],
+    k: u32,
+    #[comptime] xb: bool,
+) {
+    let (m, kk) = (d[0], d[1]);
+    #[unroll]
+    for p in 0..4u32 {
+        let mut word = 0u32;
+        if row < m {
+            if comptime![xb] {
+                word = x[((row * kk + k) / 2 + p) as usize];
+            } else {
+                let lo = f32::reinterpret(x[(row * kk + k + 2 * p) as usize]);
+                let hi = f32::reinterpret(x[(row * kk + k + 2 * p + 1) as usize]);
+                word = round_bf16(lo) | (round_bf16(hi) << 16);
+            }
+        }
+        tile[(at / 2 + p) as usize] = word;
+    }
+}
+
+#[cube(no_debug_symbols)]
+fn stage_w(tile: &mut Shared<[u32]>, at: u32, w: &[u32], col: u32, kk: u32, k: u32) {
+    #[unroll]
+    for p in 0..4u32 {
+        tile[(at / 2 + p) as usize] = w[((col * kk + k) / 2 + p) as usize];
+    }
+}
+
+// The multi kernel's weights for projection `which`.
+#[cube(no_debug_symbols)]
+fn stage_w_of(
+    tile: &mut Shared<[u32]>,
+    at: u32,
+    w: &[u32],
+    wb: &[u32],
+    wc: &[u32],
+    which: u32,
+    col: u32,
+    kk: u32,
+    k: u32,
+) {
+    if which == 0 {
+        stage_w(tile, at, w, col, kk, k);
+    } else if which == 1 {
+        stage_w(tile, at, wb, col, kk, k);
+    } else {
+        stage_w(tile, at, wc, col, kk, k);
+    }
+}
+
+// c[i][j] += a[i] · b[j] for one simdgroup's T×T fragments spaced by `stride`, over one 16-wide K
+// slab of tiles with pitch `ld`, as the stock `tile_mma`. Fragment (i, j) keeps its two cells at
+// acc[(i*T + j)*2 ..].
+#[cube(no_debug_symbols)]
+fn tile_mma(
+    acc: &mut Array<f32>,
+    a_tile: &Shared<[u32]>,
+    b_tile: &Shared<[u32]>,
+    a_at: u32,
+    b_at: u32,
+    sm: u32,
+    sn: u32,
+    #[comptime] t: u32,
+    #[comptime] stride: u32,
+    #[comptime] ld: u32,
+) {
+    let def = MmaDefinition::<f32, f32, f32>::new(8usize, 8usize, 8usize);
+    let size!(NA) = def.vector_size(MatrixIdent::A);
+    let size!(NB) = def.vector_size(MatrixIdent::B);
+    let size!(NC) = def.vector_size(MatrixIdent::Accumulator);
+    let na = def.vector_size(MatrixIdent::A);
+    let nb = def.vector_size(MatrixIdent::B);
+    let nc = def.vector_size(MatrixIdent::Accumulator);
+    #[unroll]
+    for kk in 0..2u32 {
+        let mut a = Array::<f32>::new(comptime![2 * t as usize]);
+        let mut b = Array::<f32>::new(comptime![2 * t as usize]);
+        #[unroll]
+        for i in 0..t {
+            let at = a_at + (stride * i + sm) * ld + 8 * kk + sn;
+            a[(2 * i) as usize] = tile_value(a_tile, at);
+            a[(2 * i + 1) as usize] = tile_value(a_tile, at + 1);
+            let at = b_at + (stride * i + sn) * ld + 8 * kk + sm;
+            b[(2 * i) as usize] = tile_value(b_tile, at);
+            b[(2 * i + 1) as usize] = tile_value(b_tile, at + ld);
+        }
+        #[unroll]
+        for i in 0..t {
+            #[unroll]
+            for j in 0..t {
+                let cell = ((i * t + j) * 2) as usize;
+                let mut ra = Array::<Vector<f32, NA>>::new(def.vectors_per_lane(MatrixIdent::A));
+                let mut rb = Array::<Vector<f32, NB>>::new(def.vectors_per_lane(MatrixIdent::B));
+                let mut rc =
+                    Array::<Vector<f32, NC>>::new(def.vectors_per_lane(MatrixIdent::Accumulator));
+                #[unroll]
+                for v in 0..comptime![2 / na] {
+                    let mut reg = Vector::empty();
+                    #[unroll]
+                    for e in 0..na {
+                        reg.insert(e, a[(2 * i) as usize + v * na + e]);
+                    }
+                    ra[v] = reg;
+                }
+                #[unroll]
+                for v in 0..comptime![2 / nb] {
+                    let mut reg = Vector::empty();
+                    #[unroll]
+                    for e in 0..nb {
+                        reg.insert(e, b[(2 * j) as usize + v * nb + e]);
+                    }
+                    rb[v] = reg;
+                }
+                #[unroll]
+                for v in 0..comptime![2 / nc] {
+                    let mut reg = Vector::empty();
+                    #[unroll]
+                    for e in 0..nc {
+                        reg.insert(e, acc[cell + v * nc + e]);
+                    }
+                    rc[v] = reg;
+                }
+                let rd = def.execute(&ra, &rb, &rc);
+                #[unroll]
+                for v in 0..comptime![2 / nc] {
+                    #[unroll]
+                    for e in 0..nc {
+                        acc[cell + v * nc + e] = rd[v].extract(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Adds simdgroups 1-3's tiles into simdgroup 0's in a fixed order, through `mem` reused as floats.
+#[cube(no_debug_symbols)]
+fn reduce_split(acc: &mut Array<f32>, mem: &mut Shared<[u32]>, sg: u32, lane: u32) {
+    sync_cube();
+    if sg != 0 {
+        #[unroll]
+        for i in 0..32u32 {
+            let cell = (((i / 8) * 4 + (i / 2) % 4) * 2 + i % 2) as usize;
+            mem[(((sg - 1) * 32 + i) * 32 + lane) as usize] = u32::reinterpret(acc[cell]);
+        }
+    }
+    sync_cube();
+    if sg == 0 {
+        #[unroll]
+        for i in 0..32u32 {
+            let cell = (((i / 8) * 4 + (i / 2) % 4) * 2 + i % 2) as usize;
+            let p0 = f32::reinterpret(mem[(i * 32 + lane) as usize]);
+            let p1 = f32::reinterpret(mem[((32 + i) * 32 + lane) as usize]);
+            let p2 = f32::reinterpret(mem[((64 + i) * 32 + lane) as usize]);
+            acc[cell] += (p0 + p1) + p2;
+        }
+    }
+}
+
+// Two adjacent outputs at `at`, as FP32 or, for a BF16 SwiGLU, as one BF16 pair.
+#[cube(no_debug_symbols)]
+fn put(y: &mut [u32], at: u32, v0: f32, v1: f32, #[comptime] bf16: bool) {
+    if comptime![bf16] {
+        y[(at / 2) as usize] = round_bf16(v0) | (round_bf16(v1) << 16);
+    } else {
+        y[at as usize] = u32::reinterpret(v0);
+        y[(at + 1) as usize] = u32::reinterpret(v1);
+    }
+}
+
+#[cube(no_debug_symbols)]
+fn put_of(
+    y: &mut [u32],
+    yb: &mut [u32],
+    yc: &mut [u32],
+    which: u32,
+    at: u32,
+    v0: f32,
+    v1: f32,
+    #[comptime] bf16: bool,
+) {
+    if which == 0 {
+        put(y, at, v0, v1, bf16);
+    } else if which == 1 {
+        put(yb, at, v0, v1, bf16);
+    } else {
+        put(yc, at, v0, v1, bf16);
+    }
+}
+
+// The stock `gemm_bf16` simdgroup-matrix path: 128 threads as 2x2 simdgroups over a 64x64 tile (32
+// wide for SwiGLU, whose B tile stacks gate rows over up rows), or with `split` four simdgroups that
+// each sum a quarter of every 64-wide K slab of one 32x32 tile. d holds M, K, N.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn gemm(
+    x: &[u32],
+    w: &[u32],
+    y: &mut [u32],
+    d: &[u32],
+    w2: &[u32],
+    wb: &[u32],
+    wc: &[u32],
+    yb: &mut [u32],
+    yc: &mut [u32],
+    seg: &[u32],
+    r: &[u32],
+    #[comptime] split: bool,
+    #[comptime] swiglu: bool,
+    #[comptime] multi: bool,
+    #[comptime] residual: bool,
+    #[comptime] xb: bool,
+) {
+    let (m, kk) = (d[0], d[1]);
+    let mut n = d[2];
+    let mut gx = CUBE_POS_X;
+    let mut which = 0u32;
+    if comptime![multi] && gx >= seg[0] {
+        gx -= seg[0];
+        if gx >= seg[1] {
+            gx -= seg[1];
+            which = 2;
+            n = seg[3];
+        } else {
+            which = 1;
+            n = seg[2];
+        }
+    }
+    let tid = UNIT_POS;
+    let (sg, lane) = (tid / 32, tid % 32);
+    let qid = lane / 4;
+    let sm = (qid & 4) + (lane / 2) % 4;
+    let sn = (qid & 2) * 2 + (lane % 2) * 2;
+    let bf16_out = comptime![xb && swiglu];
+    let mut c = Array::<f32>::new(32usize);
+    let mut c2 = Array::<f32>::new(32usize);
+    #[unroll]
+    for e in 0..32usize {
+        c[e] = f32::reinterpret(0u32);
+        c2[e] = f32::reinterpret(0u32);
+    }
+    if comptime![split] {
+        let mut mem = Shared::<[u32]>::new_slice(comptime![(3 * 32 * LDK / 2) as usize]);
+        let row = CUBE_POS_Y * 32;
+        let col = gx * 32;
+        let mut k = 0u32;
+        while k < kk {
+            sync_cube();
+            #[unroll]
+            for h in 0..2u32 {
+                let (rr, v) = (tid / 8 + 16 * h, 8 * (tid % 8));
+                stage_x(&mut mem, rr * LDK + v, x, row + rr, d, k + v, xb);
+                stage_w_of(
+                    &mut mem,
+                    (32 + rr) * LDK + v,
+                    w,
+                    wb,
+                    wc,
+                    which,
+                    col + rr,
+                    kk,
+                    k + v,
+                );
+                if comptime![swiglu] {
+                    stage_w(&mut mem, (64 + rr) * LDK + v, w2, col + rr, kk, k + v);
+                }
+            }
+            sync_cube();
+            tile_mma(
+                &mut c,
+                &mem,
+                &mem,
+                16 * sg,
+                32 * LDK + 16 * sg,
+                sm,
+                sn,
+                4u32,
+                8u32,
+                LDK,
+            );
+            if comptime![swiglu] {
+                tile_mma(
+                    &mut c2,
+                    &mem,
+                    &mem,
+                    16 * sg,
+                    64 * LDK + 16 * sg,
+                    sm,
+                    sn,
+                    4u32,
+                    8u32,
+                    LDK,
+                );
+            }
+            k += 64;
+        }
+        reduce_split(&mut c, &mut mem, sg, lane);
+        if comptime![swiglu] {
+            reduce_split(&mut c2, &mut mem, sg, lane);
+        }
+        if sg == 0 {
+            #[unroll]
+            for i in 0..4u32 {
+                let rr = row + sm + 8 * i;
+                if rr < m {
+                    #[unroll]
+                    for j in 0..4u32 {
+                        let cell = ((i * 4 + j) * 2) as usize;
+                        let mut v0 = c[cell];
+                        let mut v1 = c[cell + 1];
+                        if comptime![swiglu] {
+                            v0 = silu_mul(v0, c2[cell]);
+                            v1 = silu_mul(v1, c2[cell + 1]);
+                        }
+                        let at = rr * n + col + sn + 8 * j;
+                        if comptime![residual] {
+                            v0 += f32::reinterpret(r[at as usize]);
+                            v1 += f32::reinterpret(r[(at + 1) as usize]);
+                        }
+                        put_of(y, yb, yc, which, at, v0, v1, bf16_out);
+                    }
+                }
+            }
+        }
+    } else {
+        let mut a_tile = Shared::<[u32]>::new_slice(comptime![(64 * LDS / 2) as usize]);
+        let mut b_tile = Shared::<[u32]>::new_slice(comptime![(64 * LDS / 2) as usize]);
+        let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
+        let (bi, bj) = (tid / 2, 8 * (tid % 2));
+        let row = CUBE_POS_Y * 64;
+        let col = if comptime![swiglu] { gx * 32 } else { gx * 64 };
+        let mut k = 0u32;
+        while k < kk {
+            sync_cube();
+            stage_x(&mut a_tile, bi * LDS + bj, x, row + bi, d, k + bj, xb);
+            if comptime![swiglu] {
+                if bi < 32 {
+                    stage_w(&mut b_tile, bi * LDS + bj, w, col + bi, kk, k + bj);
+                } else {
+                    stage_w(&mut b_tile, bi * LDS + bj, w2, col + bi - 32, kk, k + bj);
+                }
+            } else {
+                stage_w_of(
+                    &mut b_tile,
+                    bi * LDS + bj,
+                    w,
+                    wb,
+                    wc,
+                    which,
+                    col + bi,
+                    kk,
+                    k + bj,
+                );
+            }
+            sync_cube();
+            tile_mma(
+                &mut c,
+                &a_tile,
+                &b_tile,
+                tm * LDS,
+                tn * LDS,
+                sm,
+                sn,
+                4u32,
+                16u32,
+                LDS,
+            );
+            k += 16;
+        }
+        #[unroll]
+        for i in 0..4u32 {
+            let rr = row + tm + sm + 16 * i;
+            if rr < m {
+                if comptime![swiglu] {
+                    #[unroll]
+                    for j in 0..2u32 {
+                        let g = ((i * 4 + j) * 2) as usize;
+                        let u = ((i * 4 + j + 2) * 2) as usize;
+                        let at = rr * n + col + tn + sn + 16 * j;
+                        let v0 = silu_mul(c[g], c[u]);
+                        let v1 = silu_mul(c[g + 1], c[u + 1]);
+                        put(y, at, v0, v1, bf16_out);
+                    }
+                } else {
+                    #[unroll]
+                    for j in 0..4u32 {
+                        let cell = ((i * 4 + j) * 2) as usize;
+                        let mut v0 = c[cell];
+                        let mut v1 = c[cell + 1];
+                        let at = rr * n + col + tn + sn + 16 * j;
+                        if comptime![residual] {
+                            v0 += f32::reinterpret(r[at as usize]);
+                            v1 += f32::reinterpret(r[(at + 1) as usize]);
+                        }
+                        put_of(y, yb, yc, which, at, v0, v1, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) const VARIANTS: u32 = 14;
+
+// Variant order as the stock `makeBf16Gemm`: plain, SwiGLU, multi and residual, then BF16-x SwiGLU,
+// multi and residual, each unsplit (even) and split (odd).
+pub(super) fn source(variant: u32) -> Result<CString> {
+    if variant >= VARIANTS {
+        return Err(Error::Unsupported("Metal BF16 GEMM variant"));
+    }
+    let kind = if variant < 8 {
+        variant / 2
+    } else {
+        variant / 2 - 3
+    };
+    let (split, xb) = (variant & 1 != 0, variant >= 8);
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(128).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name("gemm_bf16"),
+    );
+    let scope = &builder.scope;
+    let global = |slot| scope.global(slot, None, <u32>::__expand_as_type(scope));
+    let view = |global| {
+        slice::from_raw_parts::<u32>(
+            scope,
+            global,
+            0usize.into_expand(scope),
+            usize::MAX.into_expand(scope),
+        )
+    };
+    let (swiglu, multi, residual) = (kind == 1, kind == 2, kind == 3);
+    let (gx, gw, gy, gd) = (global(0), global(2), global(3), global(4));
+    let gw2 = if swiglu { global(5) } else { gw };
+    let (gwb, gwc, gseg) = if multi {
+        (global(6), global(7), global(10))
+    } else {
+        (gw, gw, gd)
+    };
+    let (gyb, gyc) = if multi {
+        (global(8), global(9))
+    } else {
+        (gy, gy)
+    };
+    let gr = if residual { global(11) } else { gw };
+    let (x, w, d, w2) = (view(gx), view(gw), view(gd), view(gw2));
+    let (wb, wc, seg, r) = (view(gwb), view(gwc), view(gseg), view(gr));
+    let (mut y, mut yb, mut yc) = (view(gy), view(gyb), view(gyc));
+    gemm::expand(
+        scope, &x, &w, &mut y, &d, &w2, &wb, &wc, &mut yb, &mut yc, &seg, &r, split, swiglu, multi,
+        residual, xb,
+    );
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal BF16 GEMM"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal BF16 GEMM source"))
+}

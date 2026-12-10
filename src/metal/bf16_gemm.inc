@@ -617,12 +617,15 @@ static bool checkBf16Gemm(const Bf16Gemm &g) {
     return true;
 }
 
-static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax) {
+// With `sources`, the variants compile from that text instead, in variant order, and take `copy` as their
+// copy pipeline; the route receipt keeps the stock self-check result.
+static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *sources = nullptr,
+                             id<MTLComputePipelineState> copy = nil) {
     auto options = [MTLCompileOptions new];
     if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
     else options.fastMathEnabled = NO;
     constexpr unsigned tm = 2, tn = 2;
-    gemmChecks[nax] = Unavailable;
+    if (!sources) gemmChecks[nax] = Unavailable;
     if (nax) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) options.languageVersion = MTLLanguageVersion4_0;
@@ -641,7 +644,8 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax) {
                                        @"TENSIL_TN": @(tn), @"TENSIL_SPLIT": @(int(split)), @"TENSIL_MULTI": @(int(multi)),
                                        @"TENSIL_RESIDUAL": @(int(residual)), @"TENSIL_XB": @(int(xb))};
         NSError *error = nil;
-        auto lib = [device newLibraryWithSource:bf16GemmShader options:options error:&error];
+        auto text = sources ? [NSString stringWithUTF8String:sources[variant]] : bf16GemmShader;
+        auto lib = [device newLibraryWithSource:text options:options error:&error];
         auto fn = [lib newFunctionWithName:@"gemm_bf16"];
         auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
         if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
@@ -653,7 +657,8 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax) {
                                                             {&g.multi, &g.splitMulti}, {&g.residual, &g.splitResidual}};
         if (xb) g.bf16X[kind - 1][split] = p;
         else *slot[kind][split] = p;
-        if (!variant) {
+        if (!variant && sources) g.copy = copy;
+        else if (!variant) {
             g.copy = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copy4"] error:&error];
             if (!g.copy) return {};
             count(1);
@@ -661,10 +666,10 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax) {
     }
     if (!checkBf16Gemm(g)) {
         NSLog(@"BF16 GEMM %s failed its self-check", g.path);
-        gemmChecks[nax] = Failed;
+        if (!sources) gemmChecks[nax] = Failed;
         return {};
     }
-    gemmChecks[nax] = Passed;
+    if (!sources) gemmChecks[nax] = Passed;
     return g;
 }
 
