@@ -30,6 +30,8 @@ mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
 #[cfg(tensil_cubecl)]
+mod packed_int;
+#[cfg(tensil_cubecl)]
 mod pair;
 mod pointwise;
 #[cfg(tensil_cubecl)]
@@ -828,6 +830,10 @@ impl Plan {
             let loaded = fp4::load()?;
             plan.kernel = loaded.function;
             plan.dense.push(loaded);
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Int(_)) && !packed_int::stock() {
+            packed_int::select(&mut plan)?;
         }
         Ok(plan)
     }
