@@ -239,6 +239,7 @@ unsafe extern "C" {
         up: *mut c_void,
         down: *mut c_void,
         rows: u32,
+        generated: *const *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_drop_steps(steps: *mut c_void);
     fn tensil_metal_scratch(elements: usize) -> *mut c_void;
@@ -1708,6 +1709,8 @@ impl Expert {
     ) -> Result<Self> {
         let up = Plan::new(up, rows, false, false)?;
         let down = Plan::new(down, rows, false, false)?;
+        let sources = expert_step_sources()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
         let steps = NonNull::new(unsafe {
             tensil_metal_expert_steps(
                 b1.as_ptr(),
@@ -1715,6 +1718,11 @@ impl Expert {
                 up.handle.as_ptr(),
                 down.handle.as_ptr(),
                 *rows.end() as u32,
+                if pointers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    pointers.as_ptr()
+                },
             )
         })
         .ok_or(Error::Device("could not prepare Metal expert"))?;
@@ -1787,6 +1795,19 @@ unsafe extern "C" {
     ) -> bool;
     fn tensil_metal_attention_reset(plan: *mut c_void);
     fn tensil_metal_attention_drop(plan: *mut c_void);
+}
+
+// The expert's activate and add_bias text under `cubecl`; empty keeps stock.
+fn expert_step_sources() -> Result<Vec<std::ffi::CString>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated {
+        return (0..2).map(mlp::steps_source).collect();
+    }
+    Ok(Vec::new())
 }
 
 // The window attention's attention, attention_online and commit_kv text under `cubecl`; empty keeps stock.
@@ -3753,6 +3774,62 @@ fn generated_flash_matches_the_stock_kernels() -> Result<()> {
         );
         assert!(outs[0].iter().any(|&b| f32::from_bits(b).is_nan()));
     }
+    Ok(())
+}
+
+// The gpt-oss expert's activate and add_bias against the stock kernels: gates and linear halves past both
+// clamps, and row counts on both sides of the 4..=64 rows where an Apple10 route splits the MXFP4 down
+// projection's K in three and add_bias sums the partials.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_expert_steps_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Linear, MxFp4};
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let hash = |i: usize| (i as u32).wrapping_mul(0x9e3779b1) >> 16;
+    let rows = |n: usize, salt: usize| {
+        (0..n)
+            .map(|r| std::array::from_fn::<f32, 64, _>(|c| sample(r * 64 + c, salt)))
+            .collect::<Vec<_>>()
+    };
+    let up = Linear::from_rows(rows(1536, 1))?;
+    let down: Linear = MxFp4::from_parts(
+        [128, 768],
+        (0..128 * 384).map(|i| (hash(i) >> 8) as u8).collect(),
+        (0..128 * 24)
+            .map(|i| 118 + (hash(i) >> 4) as u8 % 6)
+            .collect(),
+    )?
+    .into();
+    let b1: Vec<_> = (0..1536).map(|i| sample(i, 3) * 4.).collect();
+    let b2: Vec<_> = (0..128).map(|i| sample(i, 4)).collect();
+    let x = up.input(1..=64);
+    let p = up.forward(&x);
+    let mut outs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let expert = Device::Metal.prepare_gpt_oss_expert(&p, &b1, &down, &b2);
+        STOCK_COPY.set(false);
+        let mut expert = expert?;
+        let mut input = Device::Metal.buffer_for(&x)?;
+        let mut output = expert.output_buffer()?;
+        let mut out = Vec::new();
+        for n in [1usize, 3, 4, 33, 64] {
+            let active = input.fill_rows(..n, |i, r| {
+                r.iter_mut()
+                    .enumerate()
+                    .for_each(|(c, v)| *v = sample((n * 64 + i) * 64 + c, 5) * 3.)
+            })?;
+            let y = expert.run_into(x.bind(&active), &mut output)?;
+            out.extend(y.as_flat().iter().map(|v| v.to_bits()));
+        }
+        outs.push(out);
+    }
+    let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+    assert_eq!(at, None, "first output that differs");
     Ok(())
 }
 

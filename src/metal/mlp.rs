@@ -183,3 +183,77 @@ pub(super) fn source(wide: bool) -> Result<CString> {
         .map_err(|_| Error::Device("could not lower Metal MLP tile"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal MLP tile source"))
 }
+
+// The stock expert `activate`: each pair of the up projection plus its bias, the first clamped above at
+// 7 through a sigmoid-weighted linear unit, times the second clamped to ±7 plus one.
+#[cube(no_debug_symbols)]
+fn activate(z: &[f32], bias: &[f32], h: &mut [f32], width: &[u32]) {
+    let x = CUBE_POS_X * 32 + UNIT_POS;
+    let w = width[0];
+    if x < w {
+        let i = CUBE_POS_Y * w + x;
+        let a = z[(2 * i) as usize] + bias[(2 * x) as usize];
+        let b = z[(2 * i + 1) as usize] + bias[(2 * x + 1) as usize];
+        let g = select(a > 7.0f32, 7.0f32, a);
+        let l = select(b < -7.0f32, -7.0f32, select(b > 7.0f32, 7.0f32, b));
+        h[i as usize] = (g * (1.0f32 / (1.0f32 + f32::exp(-1.702f32 * g)))) * (l + 1.0f32);
+    }
+}
+
+// The stock expert `add_bias`: the down projection, plus its two split-K partials when d[1] says where
+// the second starts, plus the bias.
+#[cube(no_debug_symbols)]
+fn add_bias(y: &mut [f32], bias: &[f32], d: &[u32], partial: &[f32]) {
+    let x = CUBE_POS_X * 32 + UNIT_POS;
+    if x < d[0] {
+        let i = CUBE_POS_Y * d[0] + x;
+        let mut v = y[i as usize];
+        if d[1] != 0 {
+            v = (v + partial[i as usize]) + partial[(d[1] + i) as usize];
+        }
+        y[i as usize] = v + bias[x as usize];
+    }
+}
+
+// The expert steps by index: `activate`, then `add_bias`. Float contraction stays as Metal compiles the
+// stock text.
+pub(super) fn steps_source(kernel: u32) -> Result<CString> {
+    let name = match kernel {
+        0 => "activate",
+        1 => "add_bias",
+        _ => return Err(Error::Unsupported("Metal expert step")),
+    };
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(32).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name(name),
+    );
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    if kernel == 0 {
+        let (z, bias, width) = (buffer!(f32, 0), buffer!(f32, 1), buffer!(u32, 3));
+        let mut h = buffer!(f32, 2);
+        activate::expand(scope, &z, &bias, &mut h, &width);
+    } else {
+        let (bias, d, partial) = (buffer!(f32, 1), buffer!(u32, 2), buffer!(f32, 3));
+        let mut y = buffer!(f32, 0);
+        add_bias::expand(scope, &mut y, &bias, &d, &partial);
+    }
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal expert step"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal expert step source"))
+}

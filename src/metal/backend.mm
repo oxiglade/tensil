@@ -4017,7 +4017,9 @@ struct ExpertSteps {
     uint64_t generation;
 };
 
-extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *b2, ResidualPlan *up, ResidualPlan *down, unsigned rows) {
+// With `generated`, activate and add_bias build from that text instead of the stock.
+extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *b2, ResidualPlan *up, ResidualPlan *down, unsigned rows,
+                                                  const char *const *generated) {
     @autoreleasepool {
         unsigned pairs = up->width/2;
         unsigned width = down->width;
@@ -4052,8 +4054,11 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
 }
 )" options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
-        auto activate = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"activate"] error:&err];
-        auto bias = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add_bias"] error:&err];
+        auto steps = [&](unsigned i) {
+            return generated ? [device newLibraryWithSource:[NSString stringWithUTF8String:generated[i]] options:options error:&err] : lib;
+        };
+        auto activate = [device newComputePipelineStateWithFunction:[steps(0) newFunctionWithName:@"activate"] error:&err];
+        auto bias = [device newComputePipelineStateWithFunction:[steps(1) newFunctionWithName:@"add_bias"] error:&err];
         if (!activate || !bias) { NSLog(@"%@", err); return nullptr; }
         auto mode = MTLResourceStorageModeShared;
         auto a = [device newBufferWithBytes:b1 length:size_t(pairs)*8 options:mode];
