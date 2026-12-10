@@ -398,6 +398,8 @@ struct ResidualPlan {
     // `project`'s kernel for tensil_metal_plan_kernels, or 0 without one: 1 project_f32, 2 over BF16, 3
     // project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int.
     unsigned projectVariant;
+    // TENSIL_FP32_SPLITK's partial and sum kernels for this projection, set while it prepares; nil when off.
+    id<MTLComputePipelineState> splitkPartial, splitkSum;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -613,6 +615,7 @@ struct Workspace {
     id<MTLBuffer> halves;
     // The split-decode pipelines a plan reserved this workspace with: generated ones, or null for stock.
     const void *splitPipes;
+    id<MTLBuffer> splitk;
 };
 
 // TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
@@ -811,6 +814,15 @@ extern "C" void *tensil_metal_workspace_new() {
         auto queue = [sharedDevice() newCommandQueue];
         if (!queue) return nullptr;
         return new Workspace{queue};
+    }
+}
+
+// Grows the workspace's split-K planes to `bytes`, the most one batch's split projections need.
+extern "C" void tensil_metal_reserve_splitk(Workspace *ws, size_t bytes) {
+    @autoreleasepool {
+        if (ws->splitk.length >= bytes) return;
+        ws->splitk = [ws->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (ws->splitk) count(0);
     }
 }
 
@@ -4024,8 +4036,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     h.opaque();
                     ++residualRuns;
                     scratchReads += wide(i);
-                    encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups,
-                                   plan->width, other, wide(i));
+                    if (wide(i) || !encodeBf16SplitK(enc, *plan, x, out, other, ws.splitk, n))
+                        encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups,
+                                       plan->width, other, wide(i));
                     ++i;
                     h.after(i != len-1);
                     continue;

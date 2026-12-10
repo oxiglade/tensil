@@ -9,7 +9,8 @@ use tensil::{Device, Dim, Input, Linear, Outputs, Tensor};
 // FP32 inputs, which x rounded to BF16 would miss. An MLP whose down projection adds its input checks
 // the fused gate/up SwiGLU against the same host product, and its residual epilogue. The fused product of a
 // subnormal SiLU must match the unfused graph's. A Q/K/V triple runs as one multi GEMM and an O projection
-// adds its residual in the epilogue; 8 rows take neither.
+// adds its residual in the epilogue; 8 rows take neither. With TENSIL_FP32_SPLITK=1 the 40-row O and down
+// projections split K and must meet the same bounds.
 const CHILD: &str = "TENSIL_FP32_GEMM_CHILD";
 
 fn sample(i: usize, salt: u32) -> f32 {
@@ -36,7 +37,15 @@ fn bf16_weights(rows: usize, cols: usize, salt: u32) -> (Vec<u16>, Vec<f64>) {
 }
 
 fn child(name: &str) {
-    let out = Command::new(std::env::current_exe().unwrap())
+    child_with(name, false)
+}
+
+fn child_with(name: &str, splitk: bool) {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    if splitk {
+        cmd.env("TENSIL_FP32_SPLITK", "1");
+    }
+    let out = cmd
         .args([name, "--exact", "--nocapture", "--test-threads=2"])
         .env(CHILD, "1")
         .env("TENSIL_FP32_GEMM", "mma")
@@ -84,6 +93,61 @@ fn fp32_x_qkv_and_residual_match_fp64() -> Result<(), tensil::Error> {
         return attention_projections();
     }
     child("fp32_x_qkv_and_residual_match_fp64");
+    Ok(())
+}
+
+#[test]
+fn fp32_x_splitk_residual_matches_fp64() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_some() {
+        attention_projections()?;
+        return mlp();
+    }
+    child_with("fp32_x_splitk_residual_matches_fp64", true);
+    Ok(())
+}
+
+// Split-K's planes come out of the plan's scratch budget: at the smallest budget that prepares, no room
+// is left for them, so the 40-row residual projection runs unsplit; unlimited, it splits. Both stay
+// within the bound of the host FP64 product.
+#[test]
+fn fp32_x_splitk_fits_the_scratch_budget() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_none() {
+        child_with("fp32_x_splitk_fits_the_scratch_budget", true);
+        return Ok(());
+    }
+    let (k, rows) = (1536, 40);
+    let (bits, w) = bf16_weights(k, k, 12);
+    let device = Device::Metal;
+    let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 13)).collect();
+    let mut xb = x.reserve(device)?;
+    xb.fill([rows, k], |i| xs[i])?;
+    let prepare = |limit: usize| {
+        let xt = Tensor::input(&x);
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&(&xt.project(&Linear::dense_bf16([k, k], bits.clone())?)? + &xt)?);
+        let mut ws = device.workspace()?;
+        outputs
+            .prepare_with_limit(&mut ws, limit)
+            .map(|plan| (y, plan, ws))
+    };
+    let tight = [0, 512 * k * 4]
+        .into_iter()
+        .find(|&limit| prepare(limit).is_ok())
+        .expect("a budget that fits the scratch");
+    for (limit, splits) in [(tight, 0), (usize::MAX, 1)] {
+        let (y, plan, mut ws) = prepare(limit)?;
+        let mut yb = y.reserve(device)?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert_eq!(
+            counter(&route, "fp32_splitk_dispatches"),
+            splits,
+            "limit {limit}: {route}"
+        );
+        check("O", &yb.read()?.to_vec(), &xs, &w, Some(&xs), k, k);
+    }
     Ok(())
 }
 
@@ -138,6 +202,10 @@ fn fp32_x_plans_fit_their_old_budgets() -> Result<(), tensil::Error> {
         .position(|(a, b)| !((a - b).abs() <= 1e-3 * (1. + a.abs())));
     assert_eq!(at, None, "tight 512-row MLP");
     Ok(())
+}
+
+fn splitk(rows: usize) -> usize {
+    usize::from(std::env::var_os("TENSIL_FP32_SPLITK").is_some() && (32..=64).contains(&rows))
 }
 
 fn check(what: &str, got: &[f32], x: &[f32], w: &[f64], add: Option<&[f32]>, k: usize, n: usize) {
@@ -199,6 +267,11 @@ fn attention_projections() -> Result<(), tensil::Error> {
         ]
         .map(|n| counter(&route, n));
         assert_eq!(ran, [fused, fused], "rows {rows}: {route}");
+        assert_eq!(
+            counter(&route, "fp32_splitk_dispatches"),
+            splitk(rows),
+            "rows {rows}: {route}"
+        );
         let qs = qy.read()?.to_vec();
         check(&format!("q, rows {rows}"), &qs, &xs, &qw, None, k, k);
         check(
@@ -294,6 +367,11 @@ fn mlp() -> Result<(), tensil::Error> {
         let ran = ["bf16_swiglu", "bf16_gemm", "residual_projection_dispatches"]
             .map(|n| counter(&route, n));
         assert_eq!(ran, [1, 1, 1], "rows {rows}: {route}");
+        assert_eq!(
+            counter(&route, "fp32_splitk_dispatches"),
+            splitk(rows),
+            "rows {rows}: {route}"
+        );
         for r in 0..rows {
             let xr = &xs[r * k..][..k];
             let h: Vec<f64> = (0..n)

@@ -372,6 +372,7 @@ fn gemm(
     #[comptime] xb: bool,
     #[comptime] af32: bool,
     #[comptime] rope: bool,
+    #[comptime] splitk: bool,
 ) {
     let (m, kk) = (d[0], d[1]);
     let mut n = d[2];
@@ -414,8 +415,14 @@ fn gemm(
         } else {
             gx * 32
         };
+        // With `splitk`, CUBE_POS_Z sums only its d[3] columns of K.
         let mut k = 0u32;
-        while k < kk {
+        let mut end = kk;
+        if comptime![splitk] {
+            k = CUBE_POS_Z * d[3];
+            end = u32::min(kk, k + d[3]);
+        }
+        while k < end {
             sync_cube();
             #[unroll]
             for h in 0..2u32 {
@@ -582,11 +589,15 @@ fn gemm(
                             v1 = silu_mul(v1, c2[cell + 1], af32);
                         }
                         let at = rr * n + col + sn + 8 * j;
-                        if comptime![residual] {
-                            v0 += f32::reinterpret(r[at as usize]);
-                            v1 += f32::reinterpret(r[(at + 1) as usize]);
+                        if comptime![splitk] {
+                            put(y, CUBE_POS_Z * m * n + at, v0, v1, false);
+                        } else {
+                            if comptime![residual] {
+                                v0 += f32::reinterpret(r[at as usize]);
+                                v1 += f32::reinterpret(r[(at + 1) as usize]);
+                            }
+                            put_of(y, yb, yc, which, at, v0, v1, bf16_out);
                         }
-                        put_of(y, yb, yc, which, at, v0, v1, bf16_out);
                     }
                 }
             }
@@ -898,20 +909,25 @@ pub(super) const F32_VARIANTS: u32 = 10;
 
 // Variant order as the stock `makeBf16Gemm`: plain, SwiGLU, multi and residual, then BF16-x SwiGLU,
 // multi and residual, each unsplit (even) and split (odd). The F32_VARIANTS after them repeat plain,
-// SwiGLU, multi and residual with FP32 x, then RoPE multi.
+// SwiGLU, multi and residual with FP32 x, then RoPE multi. SPLITK, the last, is the split FP32-x plain
+// tile summing one part of K into its own plane of y, for `splitk_sum`.
+pub(super) const SPLITK: u32 = VARIANTS + F32_VARIANTS;
+
 pub(super) fn source(variant: u32) -> Result<CString> {
-    if variant >= VARIANTS + F32_VARIANTS {
+    if variant > SPLITK {
         return Err(Error::Unsupported("Metal BF16 GEMM variant"));
     }
-    let af32 = variant >= VARIANTS;
-    let kind = if af32 {
+    let (af32, splitk) = (variant >= VARIANTS, variant == SPLITK);
+    let kind = if splitk {
+        0
+    } else if af32 {
         (variant - VARIANTS) / 2
     } else if variant < 8 {
         variant / 2
     } else {
         variant / 2 - 3
     };
-    let (split, xb) = (variant & 1 != 0, (8..VARIANTS).contains(&variant));
+    let (split, xb) = (splitk || variant & 1 != 0, (8..VARIANTS).contains(&variant));
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(128).into(),
@@ -959,7 +975,7 @@ pub(super) fn source(variant: u32) -> Result<CString> {
     );
     gemm::expand(
         scope, &x, &w, &mut y, &d, &w2, &wb, &wc, &mut yb, &mut yc, &seg, &r, &bq, &bk, &bv, &rot,
-        split, swiglu, multi, residual, xb, af32, rope,
+        split, swiglu, multi, residual, xb, af32, rope, splitk,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
@@ -998,4 +1014,46 @@ pub(super) fn copy_source() -> Result<CString> {
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal copy4"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal copy4 source"))
+}
+
+// Sums the d[1] planes of d[0] values that SPLITK tiles wrote to p, in plane order, then adds r.
+#[cube(no_debug_symbols)]
+fn splitk_sum(p: &[u32], r: &[u32], y: &mut [u32], d: &[u32]) {
+    let (len, parts) = (d[0], d[1]);
+    let e = CUBE_POS_X * 256 + UNIT_POS;
+    if e < len {
+        let mut v = f32::reinterpret(p[e as usize]);
+        for z in 1..parts {
+            v += f32::reinterpret(p[(z * len + e) as usize]);
+        }
+        y[e as usize] = u32::reinterpret(v + f32::reinterpret(r[e as usize]));
+    }
+}
+
+pub(super) fn splitk_sum_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(256).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name("splitk_sum"),
+    );
+    let scope = &builder.scope;
+    let view = |slot| {
+        slice::from_raw_parts::<u32>(
+            scope,
+            scope.global(slot, None, <u32>::__expand_as_type(scope)),
+            0usize.into_expand(scope),
+            usize::MAX.into_expand(scope),
+        )
+    };
+    let mut y = view(2);
+    splitk_sum::expand(scope, &view(0), &view(1), &mut y, &view(3));
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal split-K sum"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal split-K sum source"))
 }

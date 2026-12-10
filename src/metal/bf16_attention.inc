@@ -671,6 +671,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"joined_projection_dispatches": @(reset ? joinedRuns.exchange(0) : joinedRuns.load()),
             @"rope_qkv_dispatches": @(reset ? ropeQkvRuns.exchange(0) : ropeQkvRuns.load()),
             @"residual_projection_dispatches": @(reset ? residualRuns.exchange(0) : residualRuns.load()),
+            @"fp32_splitk_dispatches": @(reset ? splitkRuns.exchange(0) : splitkRuns.load()),
             @"residual_gemv_dispatches": @(reset ? residualGemvRuns.exchange(0) : residualGemvRuns.load()),
             @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),
             @"bf16_scratch_reads": @(reset ? scratchReads.exchange(0) : scratchReads.load()),

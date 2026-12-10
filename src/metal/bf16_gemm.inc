@@ -504,6 +504,67 @@ static void encodeBf16Gemm(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, 
     else [enc dispatchThreadgroups:MTLSizeMake(width/cols,(n+rows-1)/rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
+static std::atomic_uint splitkRuns;
+
+// Gives a projection TENSIL_FP32_SPLITK's partial and sum kernels, or false, leaving it unsplit, when they
+// do not have the 32-wide SIMD groups and 128 and 256 threads their dispatches use.
+extern "C" bool tensil_metal_use_splitk(ResidualPlan *plan, void *partial, void *sum) {
+    auto p = (__bridge id<MTLComputePipelineState>)partial, s = (__bridge id<MTLComputePipelineState>)sum;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128 || s.maxTotalThreadsPerThreadgroup < 256)
+        return false;
+    plan->splitkPartial = p;
+    plan->splitkSum = s;
+    return true;
+}
+
+extern "C" void tensil_metal_drop_splitk(ResidualPlan *plan) {
+    plan->splitkPartial = plan->splitkSum = nil;
+}
+
+// K cut into parts of at least four 64-wide slabs, at most 16; 0 parts when an n-row call would not split.
+static unsigned splitkParts(const ResidualPlan &plan, unsigned n) {
+    const auto *g = plan.bf16Gemm;
+    if (!plan.splitkSum || !g || strcmp(g->path, "simdgroup-f32") || n < 32 || !splitBf16Gemm(*g, n, plan.groups)) return 0;
+    const unsigned slabs = plan.groups/64, chunk = std::max(4u, (slabs+15)/16), parts = (slabs+chunk-1)/chunk;
+    return parts < 2 ? 0 : parts;
+}
+
+// The planes the projection's largest split call, of at most `rows` rows, writes.
+extern "C" size_t tensil_metal_splitk_bytes(const ResidualPlan *plan, unsigned rows) {
+    const unsigned n = plan->bf16Gemm ? std::min(rows, plan->bf16Gemm->splitRows) : 0;
+    return size_t(splitkParts(*plan, n))*n*plan->width*sizeof(float);
+}
+
+// A split FP32-x residual projection, each part written to its own plane of `scratch`, then summed in
+// plane order with the residual. False, encoding nothing, when the call would not split or its planes do
+// not fit.
+static bool encodeBf16SplitK(id<MTLComputeCommandEncoder> enc, const ResidualPlan &plan, id<MTLBuffer> x, id<MTLBuffer> y,
+                             id<MTLBuffer> residual, id<MTLBuffer> scratch, unsigned n) {
+    const unsigned parts = splitkParts(plan, n), k = plan.groups, width = plan.width;
+    const unsigned slabs = k/64, chunk = std::max(4u, (slabs+15)/16);
+    const unsigned len = n*width;
+    const auto &g = *plan.bf16Gemm;
+    if (!parts || !scratch || size_t(parts)*len*sizeof(float) > scratch.length) return false;
+    [enc setComputePipelineState:plan.splitkPartial];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:plan.weights offset:plan.weightOffset atIndex:2];
+    [enc setBuffer:scratch offset:0 atIndex:3];
+    const unsigned dims[] = {n, k, width, 64*chunk};
+    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(width/(g.cols/2),(n+g.rows/2-1)/(g.rows/2),parts)
+        threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:plan.splitkSum];
+    [enc setBuffer:scratch offset:0 atIndex:0];
+    [enc setBuffer:residual offset:0 atIndex:1];
+    [enc setBuffer:y offset:0 atIndex:2];
+    const unsigned sum[] = {len, parts};
+    [enc setBytes:sum length:sizeof(sum) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((len+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    ++splitkRuns;
+    return true;
+}
+
 struct Bf16Part { id<MTLBuffer> w; size_t wOffset; id<MTLBuffer> y; size_t yOffset; unsigned width; };
 
 // Three projections of x, each width a multiple of the tile width, in one dispatch.

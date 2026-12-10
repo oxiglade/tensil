@@ -238,6 +238,10 @@ unsafe extern "C" {
     ) -> *const c_void;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_use_splitk(plan: *mut c_void, partial: *mut c_void, sum: *mut c_void) -> bool;
+    fn tensil_metal_drop_splitk(plan: *mut c_void);
+    fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
+    fn tensil_metal_reserve_splitk(workspace: *mut c_void, bytes: usize);
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
     #[cfg(tensil_cubecl)]
     fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
@@ -405,6 +409,9 @@ impl Workspace {
                         .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 )
             }
+        }
+        if batch.splitk_bytes != 0 {
+            unsafe { tensil_metal_reserve_splitk(self.0.as_ptr(), batch.splitk_bytes) }
         }
         if batch.p512_swiglu.fp16x2 {
             unsafe {
@@ -753,9 +760,27 @@ impl Plan {
         {
             if let Some(gemm) = f32_gemm()? {
                 unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+                if let Some((partial, sum)) = f32_splitk()? {
+                    if !unsafe {
+                        tensil_metal_use_splitk(handle.as_ptr(), partial.as_ptr(), sum.as_ptr())
+                    } {
+                        return Err(Error::Device("could not prepare the FP32 split-K GEMM"));
+                    }
+                }
             }
         }
         Ok(plan)
+    }
+
+    // The scratch this projection's split-K planes need for calls of at most `rows` rows; 0 unsplit.
+    pub(super) fn splitk_bytes(&self, rows: usize) -> usize {
+        unsafe {
+            tensil_metal_splitk_bytes(self.handle.as_ptr(), rows.min(u32::MAX as usize) as u32)
+        }
+    }
+
+    pub(super) fn drop_splitk(&self) {
+        unsafe { tensil_metal_drop_splitk(self.handle.as_ptr()) }
     }
 
     pub(super) fn gate_up(
@@ -1174,6 +1199,8 @@ fn lanes_rms() -> bool {
 // TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
 // simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
 // default kernels. Any other value makes every plan fail to prepare.
+// TENSIL_FP32_SPLITK=1 also splits K across threadgroups in its 32-row residual projections, such as
+// down at P32, and sums the parts in a fixed order in a second pass; any other value fails the same way.
 #[cfg(tensil_cubecl)]
 fn f32_gemm() -> Result<Option<*const c_void>> {
     match std::env::var_os("TENSIL_FP32_GEMM") {
@@ -1194,6 +1221,20 @@ fn f32_gemm() -> Result<Option<*const c_void>> {
         return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
     }
     Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
+}
+
+#[cfg(tensil_cubecl)]
+fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
+    match std::env::var_os("TENSIL_FP32_SPLITK") {
+        None => Ok(None),
+        Some(v) if v == "1" => {
+            let partial = generated_row(c"gemm_bf16", || gemm::source(gemm::SPLITK))?;
+            let sum = generated_row(c"splitk_sum", gemm::splitk_sum_source)?;
+            // Tests that pin stock kernels get no generated ones, so no split.
+            Ok(partial.zip(sum))
+        }
+        Some(_) => Err(Error::Invalid("invalid TENSIL_FP32_SPLITK: expected 1")),
+    }
 }
 
 // TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
@@ -1708,6 +1749,7 @@ pub(super) struct Batch {
     // The generated V-tag pair chosen at prepare; None where the plan has no taggable append or stock serves.
     v_tags: Option<NonNull<c_void>>,
     bf16: Option<NonNull<Bf16Stages>>,
+    splitk_bytes: usize,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -1744,6 +1786,7 @@ impl Batch {
         p512_swiglu: SwiGlu,
         bf16: bool,
         v_tags: bool,
+        splitk_bytes: usize,
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
         #[cfg(tensil_cubecl)]
@@ -1905,6 +1948,7 @@ impl Batch {
             limbs,
             v_tags,
             bf16,
+            splitk_bytes,
         })
     }
 
