@@ -4,7 +4,7 @@ pub(crate) struct Gated {
     gate: Plan,
     up: Plan,
     pair: (Arc<BatchKernel>, u32),
-    act: Arc<BatchKernel>,
+    act: (Arc<BatchKernel>, u32),
 }
 
 #[cfg(all(test, tensil_cubecl))]
@@ -20,19 +20,32 @@ impl Gated {
         #[cfg(all(not(test), tensil_cubecl))]
         let stock = false;
         #[cfg(tensil_cubecl)]
-        let pair = if stock {
-            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0)
+        let (pair, act) = if stock {
+            (
+                (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
+                (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
+            )
         } else {
             let (source, shared) = super::pair::source()?;
-            (super::nvrtc::load(&source, c"gated32")?, shared)
+            let act = super::pair::act_source()?;
+            (
+                (super::nvrtc::load(&source, c"gated32")?, shared),
+                (
+                    super::nvrtc::load(&act, c"actmul")?,
+                    super::pair::ACT_THREADS,
+                ),
+            )
         };
         #[cfg(not(tensil_cubecl))]
-        let pair = (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0);
+        let (pair, act) = (
+            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
+            (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
+        );
         Ok(Self {
             gate: Plan::new(g, false)?,
             up: Plan::new(u, false)?,
             pair,
-            act: BatchKernel::get(&ACT, PTX, c"actmul")?,
+            act,
         })
     }
     pub(super) fn reserve(ws: &mut Workspace, max: usize) -> Result<()> {
@@ -116,11 +129,11 @@ impl Gated {
         check(
             unsafe {
                 (ws.context.api.launch)(
-                    self.act.function,
-                    count.div_ceil(256),
+                    self.act.0.function,
+                    count.div_ceil(self.act.1),
                     1,
                     1,
-                    256,
+                    self.act.1,
                     1,
                     1,
                     0,

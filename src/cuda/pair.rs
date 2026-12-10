@@ -77,6 +77,53 @@ fn gated32(x: &[f32], gate: &[u16], up: &[u16], y: &mut [f32]) {
     }
 }
 
+// The stock `actmul`: SiLU(g) * u over four values per thread. Each block of 64 takes 256 values, so a
+// launch of 35 blocks per row covers 8960 outputs exactly and needs no bound.
+#[cube(no_debug_symbols)]
+fn actmul(g: &[f32], u: &[f32], y: &mut [f32]) {
+    let i = (CUBE_POS_X * 64 + UNIT_POS_X) * 4;
+    #[unroll]
+    for k in 0..4u32 {
+        let at = (i + k) as usize;
+        let a = g[at];
+        let e = f32::exp(-f32::abs(a));
+        let one = 1.0f32;
+        y[at] = (a * (select(a < 0.0, e, one) / (one + e))) * u[at];
+    }
+}
+
+pub(super) const ACT_THREADS: u32 = 64;
+
+pub(super) fn act_source() -> Result<CString> {
+    #[cfg(test)]
+    LOWERED.set(LOWERED.get() + 1);
+    let b = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(ACT_THREADS).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name("actmul"),
+    );
+    let s = &b.scope;
+    let view = |slot| {
+        slice::from_raw_parts::<f32>(
+            s,
+            s.global(slot, None, f32::__expand_as_type(s)),
+            0usize.into_expand(s),
+            usize::MAX.into_expand(s),
+        )
+    };
+    let (g, u, mut y) = (view(0), view(1), view(2));
+    actmul::expand(s, &g, &u, &mut y);
+    let kernel = CppCompiler::<Cuda>::default()
+        .compile(b.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower CUDA actmul"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid CUDA actmul source"))
+}
+
 // The text and its dynamic shared memory bytes, which the launch must pass.
 pub(super) fn source() -> Result<(CString, u32)> {
     #[cfg(test)]
@@ -116,8 +163,18 @@ pub(super) fn source() -> Result<(CString, u32)> {
 #[cfg(test)]
 thread_local!(static LOWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
-// The 32-row BF16 gate and up product with SiLU, generated against stock `gated32` in the same process,
-// bit for bit.
+// The BF16 gate and up product with SiLU, generated against stock in the same process, bit for bit:
+// `gated32` at 32 rows, and the projections then `actmul` at other row counts.
+#[cfg(test)]
+#[test]
+fn act_lowers_to_the_checked_in_source() -> Result<()> {
+    crate::broadcast_binary::assert_source(
+        &act_source()?,
+        include_str!("../../tests/generated/actmul.cu"),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
@@ -141,7 +198,7 @@ fn generated_gated32_matches_the_stock_kernel() -> Result<()> {
         )
     };
     let (gate, up) = (bf16(3, false)?, bf16(11, true)?);
-    let x = Input::new([32, 1536])?;
+    let x = Input::new((crate::Dim::dynamic(1..=64)?, 1536))?;
     let prepare = |stock: bool, ws: &mut _| -> Result<_> {
         STOCK_PAIR.set(stock);
         let before = LOWERED.get();
@@ -156,17 +213,28 @@ fn generated_gated32_matches_the_stock_kernel() -> Result<()> {
     let (stock, stock_y, lowered) = prepare(true, &mut ws)?;
     assert_eq!(lowered, 0);
     let (generated, y, lowered) = prepare(false, &mut ws)?;
-    assert_eq!(lowered, 1);
+    assert_eq!(lowered, 2);
     let mut input = x.reserve(device)?;
     let (mut want, mut got) = (stock_y.reserve(device)?, y.reserve(device)?);
-    for scale in [1., 1e-20, 3e15] {
-        input.fill([32, 1536], |i| sample(i * 7 + 1) * scale)?;
+    for (rows, scale) in [
+        (32, 1.),
+        (32, 1e-20),
+        (32, 3e15),
+        (7, 1.),
+        (1, 3e15),
+        (64, 1e-20),
+    ] {
+        input.fill([rows, 1536], |i| sample(i * 7 + 1) * scale)?;
         stock.run(&mut ws, [x.bind(&input)], [stock_y.bind(&mut want)])?;
         generated.run(&mut ws, [x.bind(&input)], [y.bind(&mut got)])?;
         let (want, got) = (want.read()?, got.read()?);
-        assert_eq!(got.len(), 32 * 8960);
+        assert_eq!(got.len(), rows * 8960);
         for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
-            assert_eq!(g.to_bits(), w.to_bits(), "scale {scale:e}, [{i}]");
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{rows} rows, scale {scale:e}, [{i}]"
+            );
         }
     }
     Ok(())
