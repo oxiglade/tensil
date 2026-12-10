@@ -230,6 +230,63 @@ fn reduce_split(acc: &mut Array<f32>, mem: &mut Shared<[u32]>, sg: u32, lane: u3
     }
 }
 
+#[cube(no_debug_symbols)]
+fn bias_of(bq: &[u32], bk: &[u32], bv: &[u32], which: u32, at: u32) -> f32 {
+    let mut bits = bv[at as usize];
+    if which == 0 {
+        bits = bq[at as usize];
+    } else if which == 1 {
+        bits = bk[at as usize];
+    }
+    f32::reinterpret(bits)
+}
+
+// Row `rr`'s two adjacent outputs at column `ca` of projection `which` and their partners 64 columns
+// on, as the stock `post_qkv` makes them: the bias, then for Q and K (`which` 0 and 1) RoPE by the
+// row's 2x2 rotations, each product added to 0 as stock does; V takes the bias alone.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn put_rope(
+    y: &mut [u32],
+    yb: &mut [u32],
+    yc: &mut [u32],
+    bq: &[u32],
+    bk: &[u32],
+    bv: &[u32],
+    rot: &[u32],
+    which: u32,
+    n: u32,
+    rr: u32,
+    ca: u32,
+    ga0: f32,
+    ga1: f32,
+    gb0: f32,
+    gb1: f32,
+) {
+    let a0 = ga0 + bias_of(bq, bk, bv, which, ca);
+    let a1 = ga1 + bias_of(bq, bk, bv, which, ca + 1);
+    let b0 = gb0 + bias_of(bq, bk, bv, which, ca + 64);
+    let b1 = gb1 + bias_of(bq, bk, bv, which, ca + 65);
+    let at = rr * n + ca;
+    if which == 2 {
+        put_of(y, yb, yc, which, at, a0, a1, false);
+        put_of(y, yb, yc, which, at + 64, b0, b1, false);
+    } else {
+        let m = rr * 256 + (ca % 128) * 4;
+        let mut r = Array::<f32>::new(8usize);
+        #[unroll]
+        for i in 0..8u32 {
+            r[i as usize] = f32::reinterpret(rot[(m + i) as usize]);
+        }
+        let o0 = (0.0 + r[0] * a0) + (0.0 + r[1] * b0);
+        let p0 = (0.0 + r[2] * a0) + (0.0 + r[3] * b0);
+        let o1 = (0.0 + r[4] * a1) + (0.0 + r[5] * b1);
+        let p1 = (0.0 + r[6] * a1) + (0.0 + r[7] * b1);
+        put_of(y, yb, yc, which, at, o0, o1, false);
+        put_of(y, yb, yc, which, at + 64, p0, p1, false);
+    }
+}
+
 // Two adjacent outputs at `at`, as FP32 or, for a BF16 SwiGLU, as one BF16 pair.
 #[cube(no_debug_symbols)]
 pub(super) fn put(y: &mut [u32], at: u32, v0: f32, v1: f32, #[comptime] bf16: bool) {
@@ -264,7 +321,8 @@ fn put_of(
 // The stock `gemm_bf16` simdgroup-matrix path: 128 threads as 2x2 simdgroups over a 64x64 tile (32
 // wide for SwiGLU, whose B tile stacks gate rows over up rows), or with `split` four simdgroups that
 // each sum a quarter of every 64-wide K slab of one 32x32 tile. d holds M, K, N. With `af32`, x stays
-// FP32 in its own A tile instead of rounding to BF16.
+// FP32 in its own A tile instead of rounding to BF16. With `rope`, a multi tile holds columns 64 apart, a 32-wide half of a 128-wide head and its partners,
+// and its epilogue is `post_qkv`'s, with biases bq, bk and bv and rotations rot.
 #[cube(no_debug_symbols)]
 #[allow(clippy::too_many_arguments)]
 fn gemm(
@@ -279,12 +337,17 @@ fn gemm(
     yc: &mut [u32],
     seg: &[u32],
     r: &[u32],
+    bq: &[u32],
+    bk: &[u32],
+    bv: &[u32],
+    rot: &[u32],
     #[comptime] split: bool,
     #[comptime] swiglu: bool,
     #[comptime] multi: bool,
     #[comptime] residual: bool,
     #[comptime] xb: bool,
     #[comptime] af32: bool,
+    #[comptime] rope: bool,
 ) {
     let (m, kk) = (d[0], d[1]);
     let mut n = d[2];
@@ -322,7 +385,11 @@ fn gemm(
             A_WORDS as usize
         }]);
         let row = CUBE_POS_Y * 32;
-        let col = gx * 32;
+        let col = if comptime![rope] {
+            (gx / 2) * 128 + (gx % 2) * 32
+        } else {
+            gx * 32
+        };
         let mut k = 0u32;
         while k < kk {
             sync_cube();
@@ -357,6 +424,19 @@ fn gemm(
                 if comptime![swiglu] {
                     stage_w(&mut mem, (64 + rr) * LDK + v, w2, col + rr, kk, k + v);
                 }
+                if comptime![rope] {
+                    stage_w_of(
+                        &mut mem,
+                        (64 + rr) * LDK + v,
+                        w,
+                        wb,
+                        wc,
+                        which,
+                        col + 64 + rr,
+                        kk,
+                        k + v,
+                    );
+                }
             }
             sync_cube();
             if comptime![af32] {
@@ -388,7 +468,7 @@ fn gemm(
                     af32,
                 );
             }
-            if comptime![swiglu] {
+            if comptime![swiglu || rope] {
                 if comptime![af32] {
                     tile_mma(
                         &mut c2,
@@ -422,14 +502,38 @@ fn gemm(
             k += 64;
         }
         reduce_split(&mut c, &mut mem, sg, lane);
-        if comptime![swiglu] {
+        if comptime![swiglu || rope] {
             reduce_split(&mut c2, &mut mem, sg, lane);
         }
         if sg == 0 {
             #[unroll]
             for i in 0..4u32 {
                 let rr = row + sm + 8 * i;
-                if rr < m {
+                if comptime![rope] {
+                    if rr < m {
+                        #[unroll]
+                        for j in 0..4u32 {
+                            let cell = ((i * 4 + j) * 2) as usize;
+                            put_rope(
+                                y,
+                                yb,
+                                yc,
+                                bq,
+                                bk,
+                                bv,
+                                rot,
+                                which,
+                                n,
+                                rr,
+                                col + sn + 8 * j,
+                                c[cell],
+                                c[cell + 1],
+                                c2[cell],
+                                c2[cell + 1],
+                            );
+                        }
+                    }
+                } else if rr < m {
                     #[unroll]
                     for j in 0..4u32 {
                         let cell = ((i * 4 + j) * 2) as usize;
@@ -459,12 +563,21 @@ fn gemm(
         let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
         let (bi, bj) = (tid / 2, 8 * (tid % 2));
         let row = CUBE_POS_Y * 64;
-        let col = if comptime![swiglu] { gx * 32 } else { gx * 64 };
+        let col = if comptime![rope] {
+            (gx / 2) * 128 + (gx % 2) * 32
+        } else if comptime![swiglu] {
+            gx * 32
+        } else {
+            gx * 64
+        };
         let mut k = 0u32;
         while k < kk {
             sync_cube();
             stage_x(&mut a_tile, bi * LDS + bj, x, row + bi, d, k + bj, xb, af32);
-            if comptime![swiglu] {
+            if comptime![rope] {
+                let at = select(bi < 32, col + bi, col + 32 + bi);
+                stage_w_of(&mut b_tile, bi * LDS + bj, w, wb, wc, which, at, kk, k + bj);
+            } else if comptime![swiglu] {
                 if bi < 32 {
                     stage_w(&mut b_tile, bi * LDS + bj, w, col + bi, kk, k + bj);
                 } else {
@@ -502,7 +615,32 @@ fn gemm(
         #[unroll]
         for i in 0..4u32 {
             let rr = row + tm + sm + 16 * i;
-            if rr < m {
+            if comptime![rope] {
+                if rr < m {
+                    #[unroll]
+                    for j in 0..2u32 {
+                        let a = ((i * 4 + j) * 2) as usize;
+                        let b = ((i * 4 + j + 2) * 2) as usize;
+                        put_rope(
+                            y,
+                            yb,
+                            yc,
+                            bq,
+                            bk,
+                            bv,
+                            rot,
+                            which,
+                            n,
+                            rr,
+                            col + tn + sn + 16 * j,
+                            c[a],
+                            c[a + 1],
+                            c[b],
+                            c[b + 1],
+                        );
+                    }
+                }
+            } else if rr < m {
                 if comptime![swiglu] {
                     #[unroll]
                     for j in 0..2u32 {
@@ -533,11 +671,11 @@ fn gemm(
 }
 
 pub(super) const VARIANTS: u32 = 14;
-pub(super) const F32_VARIANTS: u32 = 8;
+pub(super) const F32_VARIANTS: u32 = 10;
 
 // Variant order as the stock `makeBf16Gemm`: plain, SwiGLU, multi and residual, then BF16-x SwiGLU,
 // multi and residual, each unsplit (even) and split (odd). The F32_VARIANTS after them repeat plain,
-// SwiGLU, multi and residual with FP32 x.
+// SwiGLU, multi and residual with FP32 x, then RoPE multi.
 pub(super) fn source(variant: u32) -> Result<CString> {
     if variant >= VARIANTS + F32_VARIANTS {
         return Err(Error::Unsupported("Metal BF16 GEMM variant"));
@@ -571,7 +709,8 @@ pub(super) fn source(variant: u32) -> Result<CString> {
             usize::MAX.into_expand(scope),
         )
     };
-    let (swiglu, multi, residual) = (kind == 1, kind == 2, kind == 3);
+    let (swiglu, multi) = (kind == 1, kind == 2 || kind == 4);
+    let (residual, rope) = (kind == 3, kind == 4);
     let (gx, gw, gy, gd) = (global(0), global(2), global(3), global(4));
     let gw2 = if swiglu { global(5) } else { gw };
     let (gwb, gwc, gseg) = if multi {
@@ -588,9 +727,16 @@ pub(super) fn source(variant: u32) -> Result<CString> {
     let (x, w, d, w2) = (view(gx), view(gw), view(gd), view(gw2));
     let (wb, wc, seg, r) = (view(gwb), view(gwc), view(gseg), view(gr));
     let (mut y, mut yb, mut yc) = (view(gy), view(gyb), view(gyc));
+    let rope_views = |slot| view(if rope { global(slot) } else { gw });
+    let (bq, bk, bv, rot) = (
+        rope_views(14),
+        rope_views(15),
+        rope_views(16),
+        rope_views(17),
+    );
     gemm::expand(
-        scope, &x, &w, &mut y, &d, &w2, &wb, &wc, &mut yb, &mut yc, &seg, &r, split, swiglu, multi,
-        residual, xb, af32,
+        scope, &x, &w, &mut y, &d, &w2, &wb, &wc, &mut yb, &mut yc, &seg, &r, &bq, &bk, &bv, &rot,
+        split, swiglu, multi, residual, xb, af32, rope,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())

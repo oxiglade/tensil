@@ -669,6 +669,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"prefill8_variant": !scan ? NSNull.null : prefillReg ? @"reg" : @"base",
             @"qkv_p32_tile_dispatches": @(reset ? qkvTileRuns.exchange(0) : qkvTileRuns.load()),
             @"joined_projection_dispatches": @(reset ? joinedRuns.exchange(0) : joinedRuns.load()),
+            @"rope_qkv_dispatches": @(reset ? ropeQkvRuns.exchange(0) : ropeQkvRuns.load()),
             @"residual_projection_dispatches": @(reset ? residualRuns.exchange(0) : residualRuns.load()),
             @"residual_gemv_dispatches": @(reset ? residualGemvRuns.exchange(0) : residualGemvRuns.load()),
             @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),

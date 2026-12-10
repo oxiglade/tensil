@@ -2558,6 +2558,164 @@ fn generated_post_qkv_matches_the_stock_kernel() -> Result<()> {
 }
 
 #[cfg(all(test, tensil_cubecl))]
+unsafe extern "C" {
+    safe fn tensil_metal_test_rope_qkv_off(off: bool);
+}
+
+// Q, K and V projections of one input, each with its bias, RoPE on Q and K and the K/V appends, through the
+// RoPE GEMM against the joined GEMM and stock post_qkv it replaces, bit for bit. Run it with
+// TENSIL_FP32_GEMM=mma TENSIL_POST_QKV=prefill on a route with Apple7 families, such as m1; without both
+// switches neither path runs and it checks nothing.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rope_qkv_matches_post_qkv() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const IN: usize = 1536;
+    if std::env::var_os("TENSIL_FP32_GEMM").is_none()
+        || std::env::var_os("TENSIL_POST_QKV").is_none()
+    {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut random = |n: usize, zeros: bool| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.;
+                if zeros && seed.is_multiple_of(5) {
+                    0.
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
+    let widths = [1536, 256, 256];
+    let weights: Vec<_> = widths
+        .iter()
+        .map(|&w| {
+            let bits = random(w * IN, false)
+                .iter()
+                .map(|v| ((v / 64.).to_bits() >> 16) as u16)
+                .collect::<Vec<_>>();
+            (bits, random(w, false))
+        })
+        .collect();
+    let tokens = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=1024)?;
+    let slot = Input::new((tokens, IN))?;
+    let rot_slot = Input::new((tokens, 1, 64, 2, 2))?;
+    let inputs: Vec<_> = [32, 512]
+        .map(|n| (n, random(n * IN, false), random(n * 256, true)))
+        .into();
+    let mut runs = Vec::new();
+    // Built in Q, K, V order, then K, V, Q, then Q, V, K as Qwen2.5's layers schedule them.
+    let orders = ["qkv", "kvq", "qvk"];
+    for (order, off) in orders.iter().flat_map(|o| [(o, true), (o, false)]) {
+        tensil_metal_test_rope_qkv_off(off);
+        // x comes from a kernel, as the model's RMSNorm output does, so its slot is free for reuse
+        // once the last projection has read it.
+        let x = (&Tensor::input(&slot) + &Tensor::input(&slot))?;
+        let project = |k: usize| -> Result<Tensor<2>> {
+            let (bits, bias) = &weights[k];
+            let p = x.project(&Linear::dense_bf16([widths[k], IN], bits.clone())?)?;
+            &p + &Tensor::constant_owned([widths[k]], bias.clone())?
+        };
+        let rope = |t: Tensor<2>, heads: usize| -> Result<Tensor<2>> {
+            let pairs = t
+                .reshape((tokens, heads, 2, 64, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            Tensor::input(&rot_slot)
+                .matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((tokens, heads * 128))
+        };
+        // As in the model, Q and K's rows feed later kernels, so they sit in scratch.
+        let mut outputs = Outputs::new();
+        let (mut q, mut k, mut key, mut value) = (None, None, None, None);
+        for part in order.chars() {
+            match part {
+                'q' => q = Some(rope(project(0)?, 12)?),
+                'k' => {
+                    let (rows, cache) = rope(project(1)?, 2)?.append_rows(keys, &mut outputs)?;
+                    (k, key) = (Some(rows), Some(cache));
+                }
+                _ => value = Some(project(2)?.append_rows(keys, &mut outputs)?.1),
+            }
+        }
+        let (q, k) = (q.unwrap(), k.unwrap());
+        let (q, k) = (outputs.request(&(&q + &q)?), outputs.request(&(&k + &k)?));
+        let [key, value] = [key, value].map(Option::unwrap);
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut qc, mut kr, mut kc, mut vc) = (
+            q.reserve(device)?,
+            k.reserve(device)?,
+            key.reserve(device)?,
+            value.reserve(device)?,
+        );
+        let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+        let mut bits = Vec::new();
+        device.bf16_route(true);
+        for (n, xs, rot) in &inputs {
+            let n = *n;
+            xb.fill([n, IN], |i| xs[i])?;
+            rb.fill([n, 1, 64, 2, 2], |i| rot[i])?;
+            plan.run(
+                &mut ws,
+                (slot.bind(&xb), rot_slot.bind(&rb)),
+                [
+                    q.bind(&mut qc),
+                    k.bind(&mut kr),
+                    key.bind(&mut kc),
+                    value.bind(&mut vc),
+                ],
+            )?;
+            bits.push(qc.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            bits.push(kr.read()?.iter().map(|v| v.to_bits()).collect());
+        }
+        let route = device.bf16_route(true).unwrap();
+        let want = if off {
+            "\"rope_qkv_dispatches\":0,"
+        } else {
+            "\"rope_qkv_dispatches\":2,"
+        };
+        assert!(route.contains(want), "off {off}, order {order}: {route}");
+        assert!(
+            route.contains(if off {
+                "\"post_qkv_dispatches\":6,"
+            } else {
+                "\"post_qkv_dispatches\":0,"
+            }),
+            "off {off}: {route}"
+        );
+        bits.push(kc.read()?.iter().map(|v| v.to_bits()).collect());
+        bits.push(vc.read()?.iter().map(|v| v.to_bits()).collect());
+        runs.push(bits);
+    }
+    tensil_metal_test_rope_qkv_off(false);
+    let names = [
+        "Q at 32",
+        "K rows at 32",
+        "Q at 512",
+        "K rows at 512",
+        "K cache",
+        "V cache",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        for pair in runs.chunks(2) {
+            let at = pair[0][i].iter().zip(&pair[1][i]).position(|(a, b)| a != b);
+            assert_eq!(at, None, "{name} bits");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
 thread_local!(static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[cfg(test)]

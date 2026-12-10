@@ -3929,6 +3929,38 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const ResidualPlan *p[3];
                 for (unsigned k = 0; k < 3; ++k) p[k] = static_cast<const ResidualPlan *>(stages[at[k]].plan);
                 if (i == J.first) {
+                    // Q, K and V in any order, each followed by its post_qkv stages, so one RoPE GEMM writes all
+                    // three results where post_qkv would and nothing between them runs. The tiles rotate their
+                    // first two parts, so V, the one unrotated, goes last.
+                    const Bf16Gemm *g = p[0]->bf16Gemm;
+                    PostQkv post[3];
+                    bool rope = g && g->rope[0] && !bf16 && !ws.vTags && !ropeQkvOff && !wide(i);
+                    for (size_t k = 0, next = i; k < 3 && rope; next = post[k++].end + 1)
+                        rope = at[k] == next && stages[at[k]].kind == 1 && p[k]->bf16Gemm == g && p[k]->groups == p[0]->groups &&
+                            stages[at[k]].src == stages[i].src && sizes[at[k]].rows == n && postQkvAt(at[k]+1, post[k]) &&
+                            post[k].src == slots[stages[at[k]].dst] && post[k].width == p[k]->width && post[k].width % 128 == 0 &&
+                            post[k].dst != slots[stages[i].src];
+                    unsigned order[3], rotated = 0;
+                    for (unsigned k = 0; k < 3 && rope; ++k) {
+                        if (!post[k].rotate) order[2] = k;
+                        else if (rotated++ < 2) order[rotated-1] = k;
+                    }
+                    if (rope && rotated == 2 && post[order[0]].rot == post[order[1]].rot) {
+                        h.opaque();
+                        Bf16Part parts[3];
+                        id<MTLBuffer> bias[3];
+                        for (unsigned j = 0; j < 3; ++j) {
+                            const unsigned k = order[j];
+                            parts[j] = {p[k]->weights, p[k]->weightOffset, post[k].dst, size_t(post[k].shape[1])*sizeof(float), p[k]->width};
+                            bias[j] = post[k].b;
+                            noteGemm(*g, false, n, p[0]->groups, p[k]->width);
+                        }
+                        encodeBf16Rope(enc, *g, slots[stages[i].src], parts, bias, post[order[0]].rot, n, p[0]->groups);
+                        ++ropeQkvRuns;
+                        i = post[2].end;
+                        h.after(i != len-1);
+                        continue;
+                    }
                     joinedRan = p[0]->bf16Gemm && p[0]->bf16Gemm->multi &&
                         size_t(n)*(p[1]->width + p[2]->width)*sizeof(float) <= buffer.length;
                     for (unsigned k = 0; k < 3 && joinedRan; ++k)

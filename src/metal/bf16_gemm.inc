@@ -439,6 +439,8 @@ struct Bf16Gemm {
     // SwiGLU, multi and residual tiles, unsplit and split, that load BF16 x; SwiGLU also
     // writes BF16.
     id<MTLComputePipelineState> bf16X[3][2];
+    // FP32-x Q/K/V multi tiles ending in post_qkv's bias and RoPE, unsplit and split.
+    id<MTLComputePipelineState> rope[2];
 };
 
 // Route receipt, read by tensil_metal_route: self-check results and the GEMM shapes and
@@ -452,7 +454,11 @@ static std::atomic_uint gemmCounts[16];
 // Set when a shape could not be recorded: a 17th distinct key, or a field too wide for its bits.
 static std::atomic_bool gemmOverflow;
 // Projections of 32 rows or more in a BF16-input plan that ran an FP32 kernel instead.
-static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns, decodeMmaRuns;
+static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns, decodeMmaRuns,
+    ropeQkvRuns;
+// Set only by tests, to run the joined GEMM and post_qkv that the RoPE GEMM replaces.
+static std::atomic_bool ropeQkvOff;
+extern "C" void tensil_metal_test_rope_qkv_off(bool off) { ropeQkvOff = off; }
 // BF16 values written for, and loaded by, BF16 GEMMs.
 static std::atomic_uint scratchWrites, scratchReads;
 
@@ -619,9 +625,91 @@ static bool checkBf16Gemm(const Bf16Gemm &g, bool f32 = false) {
     return true;
 }
 
+// Q, K and V as one GEMM whose epilogue is post_qkv's: each projection's bias, then RoPE on Q's and K's
+// 128-wide heads by each row's 2x2 rotations, 256 floats per row in `rot`. Every width is a multiple of
+// 128; p[1] and p[2] may sit at a cache offset.
+static void encodeBf16Rope(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, id<MTLBuffer> x, const Bf16Part (&p)[3],
+                           id<MTLBuffer> const (&bias)[3], id<MTLBuffer> rot, unsigned n, unsigned k) {
+    const bool split = splitBf16Gemm(g, n, k);
+    [enc setComputePipelineState:g.rope[split]];
+    [enc setBuffer:x offset:0 atIndex:0];
+    const unsigned wSlots[] = {2, 6, 7}, ySlots[] = {3, 8, 9};
+    for (unsigned i = 0; i < 3; ++i) {
+        [enc setBuffer:p[i].w offset:p[i].wOffset atIndex:wSlots[i]];
+        [enc setBuffer:p[i].y offset:p[i].yOffset atIndex:ySlots[i]];
+        [enc setBuffer:bias[i] offset:0 atIndex:14 + i];
+    }
+    [enc setBuffer:rot offset:0 atIndex:17];
+    const unsigned dims[] = {n, k, p[0].width, 0}, seg[] = {p[0].width/64, p[1].width/64, p[1].width, p[2].width};
+    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+    [enc setBytes:seg length:sizeof(seg) atIndex:10];
+    const unsigned rows = split ? g.rows/2 : g.rows, tiles = (p[0].width + p[1].width + p[2].width)/64;
+    [enc dispatchThreadgroups:MTLSizeMake(tiles,(n+rows-1)/rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+}
+
+// The RoPE tiles against the multi tile of the same x followed by post_qkv's arithmetic on the host, bit
+// for bit, with zero rotations whose -0 products must come out +0, on 40 and 104 rows, with K and V
+// written 3 rows into their caches.
+static bool checkRopeGemm(const Bf16Gemm &g) {
+    const unsigned M = 104, K = 64, W[3] = {256, 128, 128}, at = 3;
+    auto device = g.plain.device;
+    auto round = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); };
+    auto shared = [&](size_t bytes) { return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared]; };
+    auto x = shared(M*K*4), w = shared(512*K*2), rot = shared(M*256*4);
+    id<MTLBuffer> bias[3], ref[3], got[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        bias[i] = shared(W[i]*4);
+        ref[i] = shared((M + at)*W[i]*4);
+        got[i] = shared((M + at)*W[i]*4);
+        if (!bias[i] || !ref[i] || !got[i]) return false;
+        for (unsigned j = 0; j < W[i]; ++j) static_cast<float *>(bias[i].contents)[j] = std::sin(0.71f*j + i);
+    }
+    if (!x || !w || !rot) return false;
+    auto xs = static_cast<float *>(x.contents), rs = static_cast<float *>(rot.contents);
+    for (unsigned i = 0; i < M*K; ++i) xs[i] = std::sin(0.37f*i + 0.1f) * (1.f + i%7);
+    for (unsigned i = 0; i < 512*K; ++i) static_cast<uint16_t *>(w.contents)[i] = round(std::cos(0.91f*i) * 0.5f);
+    for (unsigned i = 0; i < M*256; ++i) rs[i] = (i/2)%7 == 0 ? 0.f : std::sin(0.29f*i);
+    auto queue = [device newCommandQueue];
+    for (unsigned rows : {40u, M}) {
+        Bf16Part refParts[3], gotParts[3];
+        size_t wOffset = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            const size_t yOffset = i ? at*W[i]*4 : 0;
+            refParts[i] = {w, wOffset, ref[i], yOffset, W[i]};
+            gotParts[i] = {w, wOffset, got[i], yOffset, W[i]};
+            wOffset += W[i]*K*2;
+            std::memset(ref[i].contents, 0xff, ref[i].length);
+            std::memset(got[i].contents, 0xff, got[i].length);
+        }
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        encodeBf16Multi(enc, g, x, refParts, rows, K);
+        encodeBf16Rope(enc, g, x, gotParts, bias, rot, rows, K);
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            const size_t base = i ? at*W[i] : 0;
+            auto r = static_cast<float *>(ref[i].contents) + base;
+            const auto *b = static_cast<const float *>(bias[i].contents);
+            for (unsigned m = 0; m < rows; ++m) for (unsigned c = 0; c < W[i]; c += 128) for (unsigned e = 0; e < 64; ++e) {
+                float *ra = r + m*W[i] + c + e, *rb = ra + 64;
+                const float a = *ra + b[c+e], v = *rb + b[c+e+64];
+                if (i == 2) { *ra = a; *rb = v; continue; }
+                const float *q = rs + m*256 + e*4;
+                const float p0 = q[0]*a, p1 = q[1]*v, p2 = q[2]*a, p3 = q[3]*v;
+                const float s0 = 0.f + p0, s1 = 0.f + p1, s2 = 0.f + p2, s3 = 0.f + p3;
+                *ra = s0 + s1;
+                *rb = s2 + s3;
+            }
+            if (std::memcmp(ref[i].contents, got[i].contents, ref[i].length)) return false;
+        }
+    }
+    return true;
+}
+
 // With `sources`, the variants compile from that text instead, in variant order, and take `copy` as their
 // copy pipeline; the route receipt keeps the stock self-check result. With `f32` the sources are only the
-// four FP32-x kinds, unsplit and split, and there are no BF16-x variants.
+// five FP32-x kinds, unsplit and split, and there are no BF16-x variants.
 static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *sources = nullptr,
                              id<MTLComputePipelineState> copy = nil, bool f32 = false) {
     auto options = [MTLCompileOptions new];
@@ -638,11 +726,11 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
 #endif
     }
     Bf16Gemm g{nil, nil, nil, 32*tm, 32*tn, f32 ? "simdgroup-f32" : nax ? "mpp-matmul2d" : "simdgroup-matrix", nil, nil, 64, nil, nil, nil, nil, !nax};
-    // Variants: plain, SwiGLU, multi and residual, then BF16-x SwiGLU, multi and residual,
-    // each unsplit (even) and split (odd).
-    for (unsigned variant = 0; variant < (f32 ? 8 : 14); ++variant) {
-        const unsigned kind = variant < 8 ? variant/2 : variant/2 - 3;
-        const bool split = variant & 1, fused = kind == 1, multi = kind == 2, residual = kind == 3, xb = variant >= 8;
+    // Variants: plain, SwiGLU, multi and residual, then BF16-x SwiGLU, multi and residual, or with
+    // `f32` RoPE multi, each unsplit (even) and split (odd).
+    for (unsigned variant = 0; variant < (f32 ? 10u : 14u); ++variant) {
+        const unsigned kind = variant < 8 || f32 ? variant/2 : variant/2 - 3;
+        const bool split = variant & 1, fused = kind == 1, multi = kind == 2, residual = kind == 3, xb = !f32 && variant >= 8;
         options.preprocessorMacros = @{@"TENSIL_NAX": @(int(nax)), @"TENSIL_SWIGLU": @(int(fused)), @"TENSIL_TM": @(tm),
                                        @"TENSIL_TN": @(tn), @"TENSIL_SPLIT": @(int(split)), @"TENSIL_MULTI": @(int(multi)),
                                        @"TENSIL_RESIDUAL": @(int(residual)), @"TENSIL_XB": @(int(xb))};
@@ -659,6 +747,7 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
         id<MTLComputePipelineState> __strong *slot[][2] = {{&g.plain, &g.splitPlain}, {&g.swiglu, &g.splitSwiglu},
                                                             {&g.multi, &g.splitMulti}, {&g.residual, &g.splitResidual}};
         if (xb) g.bf16X[kind - 1][split] = p;
+        else if (kind == 4) g.rope[split] = p;
         else *slot[kind][split] = p;
         if (!variant && sources) g.copy = copy;
         else if (!variant) {
@@ -667,7 +756,7 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
             count(1);
         }
     }
-    if (!checkBf16Gemm(g, f32)) {
+    if (!checkBf16Gemm(g, f32) || (f32 && !checkRopeGemm(g))) {
         NSLog(@"BF16 GEMM %s failed its self-check", g.path);
         if (!sources) gemmChecks[nax] = Failed;
         return {};
