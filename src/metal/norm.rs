@@ -125,8 +125,81 @@ fn rms(
     }
 }
 
+// The rest of `lanes` for a row whose values each scale exactly by multiplying by `power`.
+#[cube(no_debug_symbols)]
+fn lanes_fast(
+    dst: &mut [f32],
+    gain: &[f32],
+    v: &Array<f32>,
+    base: u32,
+    lane: u32,
+    power: f32,
+    limit: f32,
+    #[comptime] gained: bool,
+) {
+    let mut sum = 0.0f32;
+    let mut correction = 0.0f32;
+    #[unroll]
+    for j in 0..WIDTH / 32 {
+        let x = v[j as usize] * power;
+        let y = x * x - correction;
+        let next = sum + y;
+        correction = (next - sum) - y;
+        sum = next;
+    }
+    let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
+    #[unroll]
+    for j in 0..WIDTH / 32 {
+        let x = v[j as usize] * power;
+        let out = select(den == 0.0, x, x / den);
+        if comptime![gained] {
+            dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+        } else {
+            dst[(base + 32 * j) as usize] = out;
+        }
+    }
+}
+
+// The rest of `lanes` for any other row. It rereads the row in rolled loops; unrolled beside
+// lanes_fast, a second copy of norm_scale per value made the kernel slower on every row.
+#[cube(no_debug_symbols)]
+fn lanes_slow(
+    src: &[f32],
+    dst: &mut [f32],
+    gain: &[f32],
+    base: u32,
+    lane: u32,
+    shift: i32,
+    limit: f32,
+    #[comptime] gained: bool,
+) {
+    let mut sum = 0.0f32;
+    let mut correction = 0.0f32;
+    let mut j = 0u32;
+    while j < WIDTH / 32 {
+        let x = norm_scale(src[(base + 32 * j) as usize], shift);
+        let y = x * x - correction;
+        let next = sum + y;
+        correction = (next - sum) - y;
+        sum = next;
+        j += 1;
+    }
+    let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
+    let mut j = 0u32;
+    while j < WIDTH / 32 {
+        let x = norm_scale(src[(base + 32 * j) as usize], shift);
+        let out = select(den == 0.0, x, x / den);
+        if comptime![gained] {
+            dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+        } else {
+            dst[(base + 32 * j) as usize] = out;
+        }
+        j += 1;
+    }
+}
+
 // Multi-row `rms_lanes`: each row summed as `rms_single` sums its one row, with each lane's 48 values
-// read once into registers. With `gained` it is `rms_lanes_gain`.
+// read into registers, and read again only by lanes_slow. With `gained` it is `rms_lanes_gain`.
 #[cube(no_debug_symbols)]
 fn lanes(
     src: &[f32],
@@ -139,13 +212,17 @@ fn lanes(
     let base = CUBE_POS_X * WIDTH + lane;
     let mut v = Array::<f32>::new(comptime![(WIDTH / 32) as usize]);
     let mut largest = 0u32;
+    let mut smallest = 0xffffffffu32;
     #[unroll]
     for j in 0..WIDTH / 32 {
         let x = src[(base + 32 * j) as usize];
         v[j as usize] = x;
-        largest = largest.max(u32::reinterpret(x) & 0x7fffffff);
+        let magnitude = u32::reinterpret(x) & 0x7fffffff;
+        largest = largest.max(magnitude);
+        smallest = smallest.min(select(magnitude == 0, 0xffffffffu32, magnitude));
     }
     largest = plane_max(largest);
+    smallest = plane_min(smallest);
     if largest == 0 || largest >= 0x7f800000 {
         #[unroll]
         for j in 0..WIDTH / 32 {
@@ -176,27 +253,18 @@ fn lanes(
             i32::cast_from(scale_bits.leading_zeros()) + 118,
             127 - i32::cast_from(scale_bits >> 23),
         );
-        let mut sum = 0.0f32;
-        let mut correction = 0.0f32;
-        #[unroll]
-        for j in 0..WIDTH / 32 {
-            let x = norm_scale(v[j as usize], shift);
-            let y = x * x - correction;
-            let next = sum + y;
-            correction = (next - sum) - y;
-            sum = next;
-        }
         let limit = norm_scale(floor, shift);
-        let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
-        #[unroll]
-        for j in 0..WIDTH / 32 {
-            let x = norm_scale(v[j as usize], shift);
-            let out = select(den == 0.0, x, x / den);
-            if comptime![gained] {
-                dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
-            } else {
-                dst[(base + 32 * j) as usize] = out;
-            }
+        // Multiplying by 2^shift gives norm_scale's bits when 2^shift is normal and every nonzero value
+        // is normal and stays normal.
+        let exact = smallest >= 0x00800000
+            && shift >= -126
+            && shift <= 127
+            && i32::cast_from(smallest >> 23) + shift >= 1;
+        if exact {
+            let power = f32::reinterpret(u32::cast_from(shift + 127) << 23);
+            lanes_fast(dst, gain, &v, base, lane, power, limit, gained);
+        } else {
+            lanes_slow(src, dst, gain, base, lane, shift, limit, gained);
         }
     }
 }
