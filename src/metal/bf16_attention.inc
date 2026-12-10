@@ -347,6 +347,40 @@ extern "C" const Bf16Stages *tensil_metal_bf16_stages() {
     return stages;
 }
 
+// The BF16 stages with flash_bf16 and flash_bf16_out compiled from `sources` once per process and the
+// stock RMSNorms; null if they fail to build or the stock self-check.
+extern "C" const Bf16Stages *tensil_metal_bf16_stages_generated(const char *const *sources) {
+    static const Bf16Stages *stages = [&]() -> const Bf16Stages * {
+        @autoreleasepool {
+            const Bf16Stages *stock = tensil_metal_bf16_stages();
+            if (!stock) return nullptr;
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            id<MTLComputePipelineState> p[2];
+            NSString *names[] = {@"flash_bf16", @"flash_bf16_out"};
+            for (unsigned i = 0; i < 2; ++i) {
+                NSError *error = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
+                auto fn = [lib newFunctionWithName:names[i]];
+                p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < 128) {
+                    NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                    return nullptr;
+                }
+                count(1);
+            }
+            if (!checkBf16Attention(p[0], p[1])) {
+                NSLog(@"generated BF16 attention failed its self-check");
+                return nullptr;
+            }
+            return new Bf16Stages{(__bridge_retained void *)p[0], stock->rms, (__bridge_retained void *)p[1], stock->rmsOut};
+        }
+    }();
+    return stages;
+}
+
 // Preparing a BF16-input plan needs every GEMM variant its schedule may route to.
 extern "C" bool tensil_metal_bf16_inputs_available() {
     const Bf16Gemm *g = bf16Gemm(sharedDevice());
@@ -420,9 +454,33 @@ static id<MTLComputePipelineState> flashF32Pipeline() {
     return pipeline;
 }
 
-static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, const Prefill &p, uint32_t queries, uint32_t keys,
-                           const Slots &slots, uint32_t out) {
-    const auto pipeline = flashF32Pipeline();
+// flash_f32 for a plan: the stock pipeline, or with `source` one compiled from it once per process; null
+// without TENSIL_PREFILL_ATTN=flash.
+extern "C" void *tensil_metal_flash_f32(const char *source) {
+    @autoreleasepool {
+        if (!source || !flashF32Pipeline()) return (__bridge void *)flashF32Pipeline();
+        static const id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+            auto fn = [lib newFunctionWithName:@"flash_f32"];
+            auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
+                NSLog(@"generated flash_f32 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return nil;
+            }
+            count(1);
+            return pso;
+        }();
+        return (__bridge void *)pipeline;
+    }
+}
+
+static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const Prefill &p,
+                           uint32_t queries, uint32_t keys, const Slots &slots, uint32_t out) {
     if (!pipeline || queries < 32 || keys < queries) return false;
     const uint32_t heads = p.heads*p.groups;
     const FlashShape s{queries, keys, heads, p.heads, heads*128, p.heads*128, p.scale};

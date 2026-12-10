@@ -73,6 +73,8 @@ jobs:
           TENSIL_METAL_ROUTE=m1 TENSIL_PREFILL8=reg cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_prefill_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_prefill_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m5max TENSIL_M5_D513_ATTENTION=partitioned cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_prefill_matches_the_stock_kernel -- --exact
+          TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_flash_matches_the_stock_kernels -- --exact
+          TENSIL_METAL_ROUTE=m1 TENSIL_PREFILL_ATTN=flash cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_flash_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m1 TENSIL_DECODE_SPLIT=32 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_split_decode_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m1 TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_split_decode_matches_the_stock_kernels -- --exact
           grep -Fx 'test metal::generated_embedding_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"

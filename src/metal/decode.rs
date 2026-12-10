@@ -485,7 +485,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32], #[compti
                 odd += p[(i + 1) as usize] * v[((i + 1) * kv + kh + t) as usize];
                 i += 2;
             }
-            if keys % 2 == 1 {
+            if (keys & 1) == 1 {
                 even += p[(keys - 1) as usize] * v[((keys - 1) * kv + kh + t) as usize];
             }
             y[(qb + t) as usize] = even + odd;

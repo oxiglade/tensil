@@ -3551,7 +3551,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, void *postQkv, uint32_t postQkvP512Lanes,
+                                       void *prefillPipeline, void *decodeAttention, void *flashF32, void *postQkv, uint32_t postQkvP512Lanes,
                                        void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
@@ -3690,7 +3690,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (mask.shape[0] == 1 && !tagged) h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst]});
                 else h.opaque();
-                if (!bf16 && encodeFlashF32(enc, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
+                if (!bf16 && encodeFlashF32(enc, (__bridge id<MTLComputePipelineState>)flashF32, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
                     i = p.end;
                     h.after(i != len-1);
                     continue;

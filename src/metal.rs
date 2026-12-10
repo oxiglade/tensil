@@ -14,6 +14,8 @@ mod decode;
 mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
+#[cfg(tensil_cubecl)]
+mod flash;
 mod fp;
 mod gate;
 #[cfg(tensil_cubecl)]
@@ -132,6 +134,7 @@ unsafe extern "C" {
         prefill_len: usize,
         prefill_pipeline: *mut c_void,
         decode_attention: *mut c_void,
+        flash_f32: *mut c_void,
         post_qkv: *mut c_void,
         post_qkv_p512_lanes: u32,
         rms_gain: *mut c_void,
@@ -162,6 +165,11 @@ unsafe extern "C" {
     safe fn tensil_metal_post_qkv_p512_lanes() -> u32;
     safe fn tensil_metal_rms_gain_pipeline() -> *mut c_void;
     safe fn tensil_metal_bf16_stages() -> *const Bf16Stages;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_bf16_stages_generated(
+        sources: *const *const std::ffi::c_char,
+    ) -> *const Bf16Stages;
+    fn tensil_metal_flash_f32(source: *const std::ffi::c_char) -> *mut c_void;
     safe fn tensil_metal_post_qkv_any() -> *mut c_void;
     fn tensil_metal_route(out: *mut u8, cap: usize, reset: bool) -> usize;
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
@@ -878,6 +886,46 @@ fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
     }))
 }
 
+// The BF16-input stages: under `cubecl` with generated flash_bf16 and flash_bf16_out, built once for the
+// process.
+fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
+    let stock = NonNull::new(tensil_metal_bf16_stages().cast_mut());
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && stock.is_some() {
+        let sources = [flash::source(1)?, flash::source(2)?];
+        let pointers = sources.each_ref().map(|s| s.as_ptr());
+        let stages = unsafe { tensil_metal_bf16_stages_generated(pointers.as_ptr()) };
+        return NonNull::new(stages.cast_mut())
+            .map(Some)
+            .ok_or(Error::Device(
+                "could not prepare the generated Metal BF16 attention",
+            ));
+    }
+    Ok(stock)
+}
+
+// flash_f32 under TENSIL_PREFILL_ATTN=flash: under `cubecl` generated, built once for the process.
+fn flash_f32_pipeline() -> Result<Option<NonNull<c_void>>> {
+    let stock = NonNull::new(unsafe { tensil_metal_flash_f32(std::ptr::null()) });
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && stock.is_some() {
+        let source = flash::source(0)?;
+        let pipeline = unsafe { tensil_metal_flash_f32(source.as_ptr()) };
+        return NonNull::new(pipeline).map(Some).ok_or(Error::Device(
+            "could not prepare the generated Metal flash attention",
+        ));
+    }
+    Ok(stock)
+}
+
 // prefill8 for fused causal prefill attention: under `cubecl` the generated variants, one per key
 // capacity, built once for the process.
 fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
@@ -1340,6 +1388,7 @@ pub(super) struct Batch {
     prefill: Vec<Prefill>,
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
+    flash_f32: Option<NonNull<c_void>>,
     decode_split: bool,
     split_pipelines: Option<NonNull<c_void>>,
     post_qkv: Option<NonNull<c_void>>,
@@ -1387,13 +1436,16 @@ impl Batch {
         p512_swiglu: SwiGlu,
         bf16: bool,
     ) -> Result<Self> {
-        let bf16 = bf16
-            .then(|| NonNull::new(tensil_metal_bf16_stages().cast_mut()))
-            .flatten();
+        let bf16 = if bf16 { bf16_stages()? } else { None };
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
             prefill_pipeline()?
+        };
+        let flash_f32 = if prefill.is_empty() || bf16.is_some() {
+            None
+        } else {
+            flash_f32_pipeline()?
         };
         let decode_attention = if prefill.iter().any(|p| p.heads == 2 && p.groups == 6) {
             decode_pipeline()?
@@ -1491,6 +1543,7 @@ impl Batch {
             prefill,
             prefill_pipeline,
             decode_attention,
+            flash_f32,
             decode_split,
             split_pipelines,
             post_qkv,
@@ -1582,6 +1635,7 @@ impl Batch {
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.flash_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv_p512_lanes,
                 self.rms_gain.map_or(std::ptr::null_mut(), NonNull::as_ptr),
@@ -3553,6 +3607,120 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
             None,
             "{chunks:?}: first (row, column) that differs"
         );
+    }
+    Ok(())
+}
+
+// flash_f32, under the TENSIL_PREFILL_ATTN=flash the process started with, and flash_bf16 of a BF16-input
+// plan against the stock kernels: causal chunks appended to K/V caches, so query blocks end inside a row
+// group and key steps end inside a 16-key tile, past 513 keys under BF16 inputs. flash_f32 must give NaN
+// where V is not finite at a key past a block's last tile and keep finite rows that cannot see one.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_flash_matches_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor, WorkingPrecision};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let flash_f32 = unsafe { !tensil_metal_flash_f32(std::ptr::null()).is_null() };
+    let bf16 = !tensil_metal_bf16_stages().is_null();
+    for (precision, kernel, chunks) in [
+        (
+            WorkingPrecision::F32,
+            "flash_f32_dispatches",
+            &[40usize, 33, 64, 5, 300][..],
+        ),
+        (
+            WorkingPrecision::Bf16Inputs,
+            "flash_bf16_dispatches",
+            &[40, 33, 64, 5, 300, 600, 47],
+        ),
+    ] {
+        if !(if precision == WorkingPrecision::F32 {
+            flash_f32
+        } else {
+            bf16
+        }) {
+            continue;
+        }
+        let cap = chunks.iter().sum::<usize>();
+        let (rows, keys) = (Dim::dynamic(1..=cap)?, Dim::dynamic(1..=cap)?);
+        let (q, k, v) = (
+            Input::new((rows, 1536))?,
+            Input::new((rows, 256))?,
+            Input::new((rows, 256))?,
+        );
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace_with(precision)?;
+            let mut outputs = Outputs::new();
+            let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+            let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+            let qt = (&Tensor::input(&q) * 1.)
+                .reshape((rows, 2, 6, 128))?
+                .permute([1, 2, 0, 3])?;
+            let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+            let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+            let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+            let y = outputs.request(
+                &p.matmul(&vt)?
+                    .permute([2, 0, 1, 3])?
+                    .reshape((rows, 1536))?,
+            );
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut qb, mut kb, mut vb) =
+                (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+            let (mut kcb, mut vcb, mut yb) =
+                (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+            let mut out = Vec::new();
+            let mut cursor = 0;
+            for &n in chunks {
+                qb.fill([n, 1536], |i| sample(cursor * 1536 + i, 1) * 4.)?;
+                kb.fill([n, 256], |i| sample(cursor * 256 + i, 2))?;
+                vb.fill([n, 256], |i| match cursor * 256 + i {
+                    j if j == 100 * 256 + 9 => f32::NAN,
+                    j if j == 140 * 256 + 130 => f32::INFINITY,
+                    j if j == 400 * 256 + 20 => f32::NAN,
+                    j if j == 420 * 256 + 200 => f32::NEG_INFINITY,
+                    j => sample(j, 3),
+                })?;
+                device.bf16_route(true);
+                plan.run(
+                    &mut ws,
+                    [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+                    [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
+                )?;
+                let route = device.bf16_route(true).unwrap();
+                assert_eq!(
+                    runs(&route, kernel),
+                    usize::from(n >= 32),
+                    "{precision:?}, {n} rows after {cursor}: {route}"
+                );
+                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+                cursor += n;
+            }
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(
+            at.map(|i| (i / 1536, i % 1536)),
+            None,
+            "{precision:?}: first (row, column) that differs"
+        );
+        assert!(outs[0].iter().any(|&b| f32::from_bits(b).is_nan()));
     }
     Ok(())
 }

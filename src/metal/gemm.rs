@@ -206,7 +206,7 @@ fn reduce_split(acc: &mut Array<f32>, mem: &mut Shared<[u32]>, sg: u32, lane: u3
 
 // Two adjacent outputs at `at`, as FP32 or, for a BF16 SwiGLU, as one BF16 pair.
 #[cube(no_debug_symbols)]
-fn put(y: &mut [u32], at: u32, v0: f32, v1: f32, #[comptime] bf16: bool) {
+pub(super) fn put(y: &mut [u32], at: u32, v0: f32, v1: f32, #[comptime] bf16: bool) {
     if comptime![bf16] {
         y[(at / 2) as usize] = round_bf16(v0) | (round_bf16(v1) << 16);
     } else {
