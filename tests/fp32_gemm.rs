@@ -53,7 +53,7 @@ fn child_with(name: &str, splitk: bool) {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
