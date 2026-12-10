@@ -20,6 +20,8 @@ mod fp;
 mod gate;
 #[cfg(tensil_cubecl)]
 mod gemm;
+#[cfg(tensil_cubecl)]
+mod gemv;
 mod index;
 #[cfg(tensil_cubecl)]
 mod mlp;
@@ -629,7 +631,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 5];
+            let mut variants = [0u32; 9];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
@@ -637,7 +639,11 @@ impl Plan {
                     (0 | 1, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
                     (3, _) => generated_row(c"expand16", || mlp::source(true))?,
-                    _ => generated_row(c"gate_up_prefill", || gate::source(true))?,
+                    (4, _) => generated_row(c"gate_up_prefill", || gate::source(true))?,
+                    (5, _) => generated_row(c"decode_gemv", || gemv::source(0))?,
+                    (6, _) => generated_row(c"decode_gemv_residual", || gemv::source(1))?,
+                    (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
+                    _ => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
                 };
                 if let Some(pipeline) = pipeline {
                     if !unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), slot) }
@@ -3491,6 +3497,141 @@ fn generated_tile_matches_the_stock_kernel() -> Result<()> {
         }
         assert_eq!(runs[0], runs[1], "expert, {n} rows");
     }
+    Ok(())
+}
+
+// The decode GEMVs against the stock kernels: one-row BF16 projections at every width they serve, alone
+// and followed by a residual add, under the TENSIL_DECODE_GEMV and TENSIL_METAL_FUSE_RESIDUAL the process
+// started with. Only an M1 Max or M5 Max route, or capability, prepares them.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_decode_gemv_matches_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    for (k, n) in [(1536, 256), (1536, 1536), (1536, 8960), (8960, 1536)] {
+        let bits = (0..n * k)
+            .map(|i| ((sample(i, k) / 16.).to_bits() >> 16) as u16)
+            .collect();
+        let layer = Linear::dense_bf16([n, k], bits)?;
+        let row = Dim::dynamic(1..=1)?;
+        let (slot, res) = (Input::new((row, k))?, Input::new((row, n))?);
+        let mut xb = slot.reserve(device)?;
+        let mut rb = res.reserve(device)?;
+        xb.fill([1, k], |i| sample(i, 5) * 3.)?;
+        rb.fill([1, n], |i| sample(i, 6) * 2.)?;
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let projected = Tensor::input(&slot).project(&layer)?;
+            let y = outputs.request(&projected);
+            let z =
+                outputs.request(&(&Tensor::input(&slot).project(&layer)? + &Tensor::input(&res))?);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
+            plan.run(
+                &mut ws,
+                [slot.bind(&xb), res.bind(&rb)],
+                [y.bind(&mut yb), z.bind(&mut zb)],
+            )?;
+            let mut out = yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            out.extend(zb.read()?.iter().map(|v| v.to_bits()));
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(at, None, "{k} to {n}: first output that differs");
+    }
+    Ok(())
+}
+
+// decode_gemv_qkv against the stock kernel: one decode token's Q, K and V projections with bias, RoPE on
+// Q and K, and K and V appended three rows into their caches, under the TENSIL_DECODE_FUSE_QKV the process
+// started with. With it and the capability route, K's and V's projections end in the fused kernel, with
+// and without rotation.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_fused_qkv_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    let runs = |route: &str, name: &str| {
+        let key = format!("\"{name}\":");
+        let at = route.find(&key).expect(name) + key.len();
+        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        route[at..at + digits].parse::<usize>().unwrap()
+    };
+    let rows = Dim::dynamic(1..=8)?;
+    let keys = Dim::dynamic(1..=8)?;
+    let (x, rot) = (Input::new((rows, 1536))?, Input::new((rows, 1, 64, 2, 2))?);
+    let (mut xb, mut rb) = (x.reserve(device)?, rot.reserve(device)?);
+    xb.fill([1, 1536], |i| sample(i, 3))?;
+    rb.fill([1, 1, 64, 2, 2], |i| {
+        let (s, c) = ((i / 4) as f32 * 0.37).sin_cos();
+        [c, -s, s, c][i % 4] * (i % 7 != 0) as u8 as f32
+    })?;
+    let mut outs = Vec::new();
+    for stock in [true, false] {
+        STOCK_COPY.set(stock);
+        let mut ws = device.workspace()?;
+        let xt = Tensor::input(&x);
+        let rotation = Tensor::input(&rot);
+        let project = |salt: usize, width: usize| -> Result<Tensor<2>> {
+            let bits = (0..width * 1536)
+                .map(|i| ((sample(i, salt) / 16.).to_bits() >> 16) as u16)
+                .collect();
+            let bias = (0..width).map(|i| sample(i, salt ^ 0x55)).collect();
+            let p = xt.project(&Linear::dense_bf16([width, 1536], bits)?)?;
+            &p + &Tensor::constant_owned([width], bias)?
+        };
+        let rope = |sum: Tensor<2>, heads: usize| -> Result<Tensor<2>> {
+            let pairs = sum
+                .reshape((rows, heads, 2, 64, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            rotation
+                .matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((rows, heads * 128))
+        };
+        let mut outputs = Outputs::new();
+        let q = outputs.request(&rope(project(6, 1536)?, 12)?);
+        let (_, k) = rope(project(1, 256)?, 2)?.append_rows(keys, &mut outputs)?;
+        let (_, v) = project(2, 256)?.append_rows(keys, &mut outputs)?;
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+        kb.fill([3, 256], |i| sample(i, 4))?;
+        vb.fill([3, 256], |i| sample(i, 5))?;
+        device.bf16_route(true);
+        plan.run(
+            &mut ws,
+            (x.bind(&xb), rot.bind(&rb)),
+            [q.bind(&mut qb), k.bind(&mut kb), v.bind(&mut vb)],
+        )?;
+        let route = device.bf16_route(true).unwrap();
+        let mut out = Vec::new();
+        for b in [qb.read()?, kb.read()?, vb.read()?] {
+            out.extend(b.iter().map(|v| v.to_bits()));
+        }
+        outs.push((out, runs(&route, "fused_qkv_dispatches")));
+    }
+    assert_eq!(outs[0].1, outs[1].1, "fused dispatches differ");
+    let at = outs[0].0.iter().zip(&outs[1].0).position(|(a, b)| a != b);
+    assert_eq!(at, None, "first output that differs");
     Ok(())
 }
 

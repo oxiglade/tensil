@@ -393,6 +393,8 @@ struct ResidualPlan {
     // project_tile's switches for `tile`, or 0 without one: TILE_COLS, then MX, GROUP_LOAD, FUSED and BF16
     // from bit 8.
     unsigned tileVariant;
+    // A generated decode_gemv_qkv for this plan's fused K or V decode, in place of the stock one.
+    id<MTLComputePipelineState> gemvQkv;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -2335,16 +2337,22 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[2] = plan->mlpP512 != nil;
     kernels[3] = plan->expand16 != nil;
     kernels[4] = plan->gateUpPrefill != nil;
+    kernels[5] = plan->gemv != nil;
+    kernels[6] = plan->gemvResidual != nil;
+    kernels[7] = plan->gemvWide != nil;
+    kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 ? 256 : 128)) return false;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : 128))
+        return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
-                                                     &plan->gateUpPrefill};
+                                                     &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
+                                                     &plan->gemvQkv};
     *slots[slot] = p;
     return true;
 }
@@ -3856,7 +3864,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 q.n == 1 && q.src == slots[stages[i].dst] && q.dst != slots[stages[i].src] && q.append) {
                 const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
                 auto x = slots[stages[i].src];
-                auto pipeline = fusedQkvGemv(ws.queue.device);
+                auto pipeline = plan->gemvQkv ?: fusedQkvGemv(ws.queue.device);
                 if (pipeline && plan->gemvWide && plan->groups == 1536 && plan->width == q.width) {
                     h.use({x, q.b, q.rot}, {q.dst});
                     [enc setComputePipelineState:pipeline];

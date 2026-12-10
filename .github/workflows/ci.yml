@@ -77,6 +77,9 @@ jobs:
           TENSIL_METAL_ROUTE=m1 TENSIL_PREFILL_ATTN=flash cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_flash_matches_the_stock_kernels -- --exact
           cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_window_attention_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_expert_steps_match_the_stock_kernels -- --exact
+          TENSIL_METAL_ROUTE=m1max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_decode_gemv_matches_the_stock_kernels -- --exact
+          TENSIL_METAL_ROUTE=m1max TENSIL_DECODE_GEMV=wide4 TENSIL_METAL_FUSE_RESIDUAL=1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_decode_gemv_matches_the_stock_kernels -- --exact
+          TENSIL_METAL_ROUTE=m1+capability TENSIL_DECODE_GEMV=wide4 TENSIL_METAL_FUSE_RESIDUAL=1 TENSIL_DECODE_FUSE_QKV=1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_fused_qkv_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m1 TENSIL_DECODE_SPLIT=32 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_split_decode_matches_the_stock_kernels -- --exact
           TENSIL_METAL_ROUTE=m1 TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_split_decode_matches_the_stock_kernels -- --exact
           grep -Fx 'test metal::generated_embedding_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
