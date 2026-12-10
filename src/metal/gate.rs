@@ -31,16 +31,29 @@ fn gate_up(joined: &[f32], dst: &mut [f32], d: &[u32]) {
     dst[i] = multiply(gated(g, g), joined[d[0] as usize + i]);
 }
 
-pub(super) fn source() -> Result<CString> {
+// The stock `gate_up_prefill`: SiLU of each gate value times its up value.
+#[cube(no_debug_symbols)]
+fn gate_up_split(gate: &[f32], up: &[f32], dst: &mut [f32]) {
+    let i = ABSOLUTE_POS_X as usize;
+    let g = gate[i];
+    dst[i] = multiply(gated(g, g), up[i]);
+}
+
+// `gate_up_direct`, or with `split` `gate_up_prefill`.
+pub(super) fn source(split: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
-            CubeDim::new_1d(32).into(),
+            CubeDim::new_1d(if split { 256 } else { 32 }).into(),
             ExecutionMode::Unchecked,
             AddressType::U32,
         )
         .no_contraction()
         .no_debug_info()
-        .kernel_name("gate_up_direct"),
+        .kernel_name(if split {
+            "gate_up_prefill"
+        } else {
+            "gate_up_direct"
+        }),
     );
     let scope = &builder.scope;
     macro_rules! buffer {
@@ -53,8 +66,13 @@ pub(super) fn source() -> Result<CString> {
             )
         };
     }
-    let mut dst = buffer!(f32, 1);
-    gate_up::expand(scope, &buffer!(f32, 0), &mut dst, &buffer!(u32, 2));
+    if split {
+        let mut dst = buffer!(f32, 2);
+        gate_up_split::expand(scope, &buffer!(f32, 0), &buffer!(f32, 1), &mut dst);
+    } else {
+        let mut dst = buffer!(f32, 1);
+        gate_up::expand(scope, &buffer!(f32, 0), &mut dst, &buffer!(u32, 2));
+    }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal gate and up"))?;

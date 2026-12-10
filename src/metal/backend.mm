@@ -2325,22 +2325,24 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
     return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
 }
 
-// The plan's tiled pipelines by slot, 0 for each it lacks: the project_tile variants of its tile and
-// narrow pipelines, then 1 for mlp_k64 and expand16.
-extern "C" void tensil_metal_tile_variants(const ResidualPlan *plan, unsigned *variants) {
-    variants[0] = plan->tileVariant;
-    variants[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
-    variants[2] = plan->mlpP512 != nil;
-    variants[3] = plan->expand16 != nil;
+// The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
+// pipelines, then 1 for mlp_k64, expand16 and gate_up_prefill.
+extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
+    kernels[0] = plan->tileVariant;
+    kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
+    kernels[2] = plan->mlpP512 != nil;
+    kernels[3] = plan->expand16 != nil;
+    kernels[4] = plan->gateUpPrefill != nil;
 }
 
-// Replaces the plan's pipeline in `slot`, as tensil_metal_tile_variants numbers them, with a generated one.
-extern "C" bool tensil_metal_use_tile(ResidualPlan *plan, void *pipeline, unsigned slot) {
+// Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
+extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 ? 256 : 128)) return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
-    id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16};
+    id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
+                                                     &plan->gateUpPrefill};
     *slots[slot] = p;
     return true;
 }

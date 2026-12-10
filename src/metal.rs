@@ -175,9 +175,9 @@ unsafe extern "C" {
     fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_tile_variants(plan: *const c_void, variants: *mut u32);
+    fn tensil_metal_plan_kernels(plan: *const c_void, kernels: *mut u32);
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_use_tile(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
+    fn tensil_metal_use_kernel(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_bf16_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
@@ -598,19 +598,21 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 4];
-            unsafe { tensil_metal_tile_variants(handle.as_ptr(), variants.as_mut_ptr()) };
+            let mut variants = [0u32; 5];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
                     (_, 0) => continue,
                     (0 | 1, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
-                    _ => generated_row(c"expand16", || mlp::source(true))?,
+                    (3, _) => generated_row(c"expand16", || mlp::source(true))?,
+                    _ => generated_row(c"gate_up_prefill", || gate::source(true))?,
                 };
                 if let Some(pipeline) = pipeline {
-                    if !unsafe { tensil_metal_use_tile(handle.as_ptr(), pipeline.as_ptr(), slot) } {
+                    if !unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), slot) }
+                    {
                         return Err(Error::Device(
-                            "could not prepare the generated Metal tiled projection",
+                            "could not prepare a generated Metal projection kernel",
                         ));
                     }
                 }
@@ -907,7 +909,8 @@ impl SwiGlu {
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
         let stock = NonNull::new(unsafe { tensil_metal_gate_up_pipeline() })?;
-        let pipeline = row_pipeline(stock.as_ptr(), c"gate_up_direct", gate::source).ok()?;
+        let pipeline =
+            row_pipeline(stock.as_ptr(), c"gate_up_direct", || gate::source(false)).ok()?;
         NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
@@ -3107,8 +3110,9 @@ fn generated_bank_projection_matches_the_stock_kernel() -> Result<()> {
     Ok(())
 }
 
-// The one-row fused SiLU-times-up against the stock kernel, on 1536-to-8960 BF16 gate and up
-// projections whose outputs span the exp tail below -80, the plain sigmoid and large positives.
+// The one-row fused SiLU-times-up and the 512-row gate_up_prefill against the stock kernels, on 1536-to-8960
+// BF16 gate and up projections whose outputs span the exp tail below -80, the plain sigmoid and large
+// positives. Only TENSIL_METAL_ROUTE=m1max prepares gate_up_prefill on a GPU that is not an M1 Max.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_gate_up_matches_the_stock_kernel() -> Result<()> {
@@ -3125,34 +3129,46 @@ fn generated_gate_up_matches_the_stock_kernel() -> Result<()> {
             .collect();
         Linear::dense_bf16([M, H], data)
     };
-    let slot = Input::new((Dim::dynamic(1..=4)?, H))?;
-    let x = Tensor::input(&slot);
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let prefill =
+        std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m1max"));
     let (gw, uw) = (weights(1)?, weights(2)?);
-    let product = (&x.project(&gw)?.silu() * &x.project(&uw)?)?;
-    let mut xb = slot.reserve(device)?;
-    xb.fill([1, H], |i| (i * 37 % 61) as f32 - 30.)?;
-    let mut runs = Vec::new();
-    for stock in [true, false] {
-        STOCK_COPY.set(stock);
-        let mut ws = device.workspace()?;
-        let mut outputs = Outputs::new();
-        let y = outputs.request(&product);
-        let plan = outputs.prepare(&mut ws);
-        STOCK_COPY.set(false);
-        let plan = plan?;
-        let mut yb = y.reserve(device)?;
-        plan.run(&mut ws, [slot.bind(&xb)], [y.bind(&mut yb)])?;
-        runs.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    for (rows, max) in [(1, 4), (512, 512)] {
+        let slot = Input::new((Dim::dynamic(1..=max)?, H))?;
+        let x = Tensor::input(&slot);
+        let product = (&x.project(&gw)?.silu() * &x.project(&uw)?)?;
+        let mut xb = slot.reserve(device)?;
+        xb.fill([rows, H], |i| ((i % H) * 37 % 61 + i / H % 7) as f32 - 30.)?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&product);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut yb = y.reserve(device)?;
+            device.bf16_route(true);
+            plan.run(&mut ws, [slot.bind(&xb)], [y.bind(&mut yb)])?;
+            let route = device.bf16_route(true).unwrap();
+            let want = usize::from(rows == 512 && prefill);
+            assert!(
+                route.contains(&format!("\"gate_up_prefill\":{want}")),
+                "{rows} rows: {route}"
+            );
+            runs.push(yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        let tail = runs[0]
+            .iter()
+            .filter(|&&v| f32::from_bits(v).abs() < 1e-20)
+            .count();
+        assert!(
+            tail > 100 && tail < rows * M - 100,
+            "{rows} rows: {tail} outputs in the exp tail"
+        );
+        assert_eq!(runs[0], runs[1], "{rows} rows");
     }
-    let tail = runs[0]
-        .iter()
-        .filter(|&&v| f32::from_bits(v).abs() < 1e-20)
-        .count();
-    assert!(
-        tail > 100 && tail < M - 100,
-        "{tail} outputs in the exp tail"
-    );
-    assert_eq!(runs[0], runs[1]);
     Ok(())
 }
 
