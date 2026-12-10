@@ -105,7 +105,7 @@ fn lowers_to_the_checked_in_source() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
-    use super::scan::STOCK_RMS;
+    use super::scan::STOCK_SCAN;
     use crate::{Device, Dim, Input, Outputs, Tensor};
     let device = Device::Cuda;
     let mut ws = device.workspace()?;
@@ -129,12 +129,12 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     };
     for eps in [1e-6, 1e-40] {
         let prepare = |stock: bool, ws: &mut _| -> Result<_> {
-            STOCK_RMS.set(stock);
+            STOCK_SCAN.set(stock);
             let before = LOWERED.get();
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).rms_norm(1, eps)?);
             let plan = outputs.prepare(ws);
-            STOCK_RMS.set(false);
+            STOCK_SCAN.set(false);
             Ok((plan?, y, LOWERED.get() - before))
         };
         let (stock, stock_y, lowered) = prepare(true, &mut ws)?;
