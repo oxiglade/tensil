@@ -148,7 +148,8 @@ fn finite_rows_match_within_bound() -> Result<(), tensil::Error> {
         .map(|&h| f64::from(f32::from_bits(u32::from(h) << 16)))
         .collect();
     for (i, (x, y)) in a.iter().zip(&b).enumerate() {
-        let (row, col) = (i / 1536, i % 1536);
+        let (j, col) = (i / 1536, i % 1536);
+        let row = if j < 16 { j } else { 480 + j };
         let sum: f64 = (0..8960)
             .map(|k| (f64::from(dense_input(row * 8960 + k, false)) * w[col * 8960 + k]).abs())
             .sum();
@@ -191,12 +192,14 @@ fn non_finite() -> Result<(), tensil::Error> {
         if fp16x2 && skip(&route) {
             return Ok(());
         }
+        // 32 rows keep the default kernels, so their bits match without the switch.
         let ran = ["fp16x2_swiglu", "fp16x2_down", "fp16x2_fallbacks"].map(|n| counter(&route, n));
-        assert_eq!(
-            ran,
-            if fp16x2 { [1, 1, 2] } else { [0, 0, 0] },
-            "rows {rows}: {route}"
-        );
+        let expected = if fp16x2 && rows == 512 {
+            [1, 1, 2]
+        } else {
+            [0; 3]
+        };
+        assert_eq!(ran, expected, "rows {rows}: {route}");
         assert_eq!(out.len(), rows * 1536);
         assert!(out.iter().any(|v| v.is_nan()) && out.iter().any(|v| v.is_finite()));
         let hash = out.iter().fold(0xcbf29ce484222325u64, |h, v| {
@@ -225,7 +228,10 @@ fn finite() -> Result<(), tensil::Error> {
     let down = outputs.prepare(&mut ws)?;
     let (mut xb, mut ab) = (x.reserve(device)?, a.reserve(device)?);
     let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
-    xb.fill([32, 1536], |i| sample(i, 4) + sample(i, 7) / 4096.)?;
+    // fp16x2 runs only at 512 rows. Rows 0..16 and 496..512 are printed and checked: a threadgroup
+    // covers 32 rows, so these sit in the first and last rows of its grid.
+    let ends = |out: &[f32]| [&out[..16 * 1536], &out[496 * 1536..512 * 1536]].concat();
+    xb.fill([512, 1536], |i| sample(i, 4) + sample(i, 7) / 4096.)?;
     let check = |route: String, expected: [usize; 3]| {
         if fp16x2 && skip(&route) {
             return false;
@@ -240,13 +246,13 @@ fn finite() -> Result<(), tensil::Error> {
     if !check(device.bf16_route(true).unwrap(), [1, 1, 0]) {
         return Ok(());
     }
-    println!("bits {}", hex(&out));
+    println!("bits {}", hex(&ends(&out)));
     for huge in [false, true] {
-        ab.fill([32, 8960], |i| dense_input(i, huge))?;
+        ab.fill([512, 8960], |i| dense_input(i, huge))?;
         down.run(&mut ws, [a.bind(&ab)], [z.bind(&mut zb)])?;
         let out = zb.read()?.to_vec();
         check(device.bf16_route(true).unwrap(), [0, 1, huge as usize]);
-        println!("bits {}", hex(&out));
+        println!("bits {}", hex(&ends(&out)));
     }
     Ok(())
 }

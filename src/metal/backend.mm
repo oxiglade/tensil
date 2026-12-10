@@ -946,11 +946,11 @@ static bool fuseQkv() {
     return on;
 }
 
-// TENSIL_M5_PREFILL_GEMM=fp16x2 runs the 32- and 512-row MLP projections of stage runs on M5 Max as two
-// FP16 activation planes, each with a power-of-two scale per row, times the BF16 weights. Gate/up takes it
-// only at strict_swiglu's site, which the planner marks in plans whose row range includes 512, so a
-// 32-row gate/up uses it only in such plans; tensil_metal_run never does. Any other value makes every
-// stage run fail.
+// TENSIL_M5_PREFILL_GEMM=fp16x2 runs the 512-row MLP projections of stage runs on M5 Max as two FP16
+// activation planes, each with a power-of-two scale per row, times the BF16 weights. Gate/up takes it
+// only at strict_swiglu's site; tensil_metal_run never does. At 32 rows one row of threadgroups runs
+// both planes' matmuls in turn, slower than the default kernels, so those keep them. Any other value
+// makes every stage run fail.
 static bool prefillGemmInvalid() {
     static const bool invalid = [] {
         const char *mode = std::getenv("TENSIL_M5_PREFILL_GEMM");
@@ -3651,7 +3651,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             if (nextSwiGlu < p512SwiGluLen && i == p512SwiGlu[nextSwiGlu].first) {
                 const auto &match = p512SwiGlu[nextSwiGlu++];
                 const unsigned rows = sizes[i].rows;
-                if (fp16x2Plan && strict && (rows == 32 || rows == 512) && sizes[i+2].rows == rows &&
+                if (fp16x2Plan && strict && rows == 512 && sizes[i+2].rows == rows &&
                     fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 1536, 8960) &&
                     fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && fp16x2()) {
                     h.opaque();
@@ -3678,7 +3678,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     }
                 }
             }
-            if (fp16x2Plan && stages[i].kind == 1 && (sizes[i].rows == 32 || sizes[i].rows == 512) &&
+            if (fp16x2Plan && stages[i].kind == 1 && sizes[i].rows == 512 &&
                 fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && fp16x2()) {
                 h.opaque();
                 if (encodeFp16x2Down(enc,*fp16x2(),ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
