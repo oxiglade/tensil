@@ -18,7 +18,7 @@ pub type Pair = Vector<u16, Const<2>>;
 // On the M2, Metal reads a decode table faster than it computes the value, and CubeCL cannot
 // declare a `constant` table, so lanes 0 to 15 fill one in threadgroup memory before the loop.
 #[cube(no_debug_symbols)]
-fn e2m1(lane: u32) -> Shared<[f32]> {
+pub(super) fn e2m1(lane: u32) -> Shared<[f32]> {
     let mut table = Shared::<[f32]>::new_slice(16usize);
     if lane < 16 {
         let halves = (0xc8643210u32 >> ((lane & 7) * 4)) & 15;
@@ -30,7 +30,7 @@ fn e2m1(lane: u32) -> Shared<[f32]> {
 }
 
 #[cube(no_debug_symbols)]
-fn unpack(bits: u16, scale: f32, table: &mut [f32]) -> Quad {
+pub(super) fn unpack(bits: u16, scale: f32, table: &mut [f32]) -> Quad {
     let mut values = Quad::empty();
     #[unroll]
     for i in 0..4usize {

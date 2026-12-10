@@ -390,6 +390,14 @@ struct ResidualPlan {
     id<MTLComputePipelineState> gemvWide;
     unsigned narrowCols;
     id<MTLComputePipelineState> one;
+    // project_tile's switches for `tile`, or 0 without one: TILE_COLS, then MX, GROUP_LOAD, FUSED and BF16
+    // from bit 8.
+    unsigned tileVariant;
+    // A generated decode_gemv_qkv for this plan's fused K or V decode, in place of the stock one.
+    id<MTLComputePipelineState> gemvQkv;
+    // `project`'s kernel for tensil_metal_plan_kernels, or 0 without one: 1 project_f32, 2 over BF16, 3
+    // project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int.
+    unsigned projectVariant;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -398,10 +406,11 @@ enum MlpKernel { MlpExpansion, MlpExpand16, MlpK64, MlpGate32, MlpTile, MlpProje
 static const char *const mlpKernelNames[MlpKernels] = {"expansion", "expand16", "mlp_k64", "gate_p32_tile32", "project_tile",
                                                        "project", "gate_up_prefill", "project_vec", "bf16_gemm", "bf16_swiglu",
                                                        "strict_swiglu", "p512_swiglu_limbs", "fp16x2_swiglu", "fp16x2_down"};
-static std::atomic_uint mlpKernelRuns[MlpKernels];
+static std::atomic_uint mlpKernelRuns[MlpKernels], generatedLimbRuns;
 static std::atomic_uint qkvTileRuns;
 
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
+static MTLCompileOptions *rowMathOptions();
 
 // TENSIL_QKV32=tile16|tile32 runs 32-row projections from 1536 inputs to 256 or 1536 outputs, such as Q, K
 // and V at P32, with 16- or 32-column tiles instead of 64, for more threadgroups; each output keeps its
@@ -597,12 +606,13 @@ struct MlpPipelines {
 struct Workspace {
     id<MTLCommandQueue> queue;
     id<MTLBuffer> limbs, limbGuard;
-    const MlpPipelines *mlp;
     id<MTLBuffer> vTags;
     id<MTLComputePipelineState> tagWriter, tagAttention;
     id<MTLBuffer> split;
     id<MTLCommandBuffer> open;
     id<MTLBuffer> halves;
+    // The split-decode pipelines a plan reserved this workspace with: generated ones, or null for stock.
+    const void *splitPipes;
 };
 
 // TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
@@ -743,21 +753,56 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
     return {};
 }
 
-extern "C" void tensil_metal_reserve_mlp(Workspace *ws) {
+// With `generated`, mlp_guard_reset, mlp_decompose, mlp_local_three, mlp_native_fallback and gate_up_prefill
+// pipelines in that order, the workspace runs those; without, the stock set.
+// The stock P512 limb set, built once per process; null where it does not build.
+static const MlpPipelines *stockMlp() {
+    static const MlpPipelines *stock = [] () -> const MlpPipelines * {
+        static const auto p = makeMlpPipelines(sharedDevice());
+        return p.reset && p.decompose && p.multiply && p.fallback && p.point.maxTotalThreadsPerThreadgroup >= 256 ? &p : nullptr;
+    }();
+    return stock;
+}
+
+extern "C" bool tensil_metal_mlp_stock() {
+    @autoreleasepool { return stockMlp() != nullptr; }
+}
+
+// The limb set a plan runs: the stock set, or with `generated` (mlp_guard_reset, mlp_decompose, mlp_local_three,
+// mlp_native_fallback and gate_up_prefill, in that order) the generated one. Null without a stock set, or
+// when the generated set is rejected.
+extern "C" const void *tensil_metal_mlp_set(void *const *generated) {
     @autoreleasepool {
-        if (ws->mlp) return;
+        if (!stockMlp() || !generated) return stockMlp();
+        static const MlpPipelines *built = [&]() -> const MlpPipelines * {
+            auto device = sharedDevice();
+            id<MTLComputePipelineState> k[5];
+            for (unsigned i = 0; i < 5; ++i) {
+                k[i] = (__bridge id<MTLComputePipelineState>)generated[i];
+                if (k[i].threadExecutionWidth != 32 || k[i].maxTotalThreadsPerThreadgroup < (i == 3 ? 128 : 256) ||
+                    k[i].staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nullptr;
+            }
+            return new MlpPipelines{k[0], k[1], k[2], k[3], k[4]};
+        }();
+        return built;
+    }
+}
+
+// The limb buffers every set shares. False when they could not be made for a generated set; the stock set
+// then keeps the unfused route.
+extern "C" bool tensil_metal_reserve_mlp(Workspace *ws, const void *set) {
+    @autoreleasepool {
+        if (ws->limbs) return true;
         auto device = ws->queue.device;
-        static const auto p = makeMlpPipelines(device);
-        if (!p.reset || !p.decompose || !p.multiply || !p.fallback || p.point.maxTotalThreadsPerThreadgroup < 256) return;
         const auto storage = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
         auto guard = [device newBufferWithLength:sizeof(uint32_t) options:storage];
         auto planes = [device newBufferWithLength:512*1536*3*sizeof(uint16_t) options:storage];
-        if (!guard || !planes) return;
+        if (!guard || !planes) return set == stockMlp();
         count(0);
         count(0);
         ws->limbGuard = guard;
         ws->limbs = planes;
-        ws->mlp = &p;
+        return true;
     }
 }
 
@@ -775,7 +820,7 @@ extern "C" void tensil_metal_workspace_drop(void *workspace) {
 
 extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape, const int64_t *strides,
                                            uint64_t offset, uint32_t input_dtype, uint32_t output_dtype,
-                                           uint32_t numeric_cast) {
+                                           uint32_t numeric_cast, const char *source) {
     @autoreleasepool {
         auto device = sharedDevice();
         size_t bytes = (5+2*size_t(rank))*sizeof(uint64_t);
@@ -786,7 +831,8 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:copyShader options:options error:&err];
+        auto lib = source ? [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err]
+                          : [device newLibraryWithSource:copyShader options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
         auto pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"strided_copy"] error:&err];
         if (!pipeline) { NSLog(@"%@", err); return nullptr; }
@@ -969,7 +1015,7 @@ static id<MTLComputePipelineState> fusedQkvGemv(id<MTLDevice> device) {
 struct Fp16x2;
 static const Fp16x2 *fp16x2();
 
-extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols) {
+extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols, bool gemvMiss) {
     @autoreleasepool {
         auto device = sharedDevice();
         auto w = shared ? (__bridge id<MTLBuffer>)shared : storage->codes;
@@ -1108,7 +1154,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
             const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
             const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits : maxBf16 || m5MaxBf16;
-            if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
+            if (anyBf16 && !gemvMiss && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:gemvShader options:options error:&error];
@@ -1208,7 +1254,9 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             uint64_t(maxRows)*std::max(inputs,width) <= UINT32_MAX && uint64_t(inputs)*width <= UINT32_MAX ? bf16Gemm(device) : nullptr;
         if (gemm && width%gemm->cols) gemm = nullptr;
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
-                                bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil};
+                                bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
+                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
+                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0};
     }
 }
 
@@ -1218,17 +1266,17 @@ extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
     }
 }
 
-static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const ResidualPlan *plan,
-                           id<MTLBuffer> src, id<MTLBuffer> dst, bool reuse) {
+static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const MlpPipelines &mlp,
+                           const ResidualPlan *plan, id<MTLBuffer> src, id<MTLBuffer> dst, bool reuse) {
     const unsigned rows = 512, k = plan->groups, n = plan->width;
     const unsigned dims[] = {rows, k, n, 3};
 
     if (!reuse) {
-        [enc setComputePipelineState:ws.mlp->reset];
+        [enc setComputePipelineState:mlp.reset];
         [enc setBuffer:ws.limbGuard offset:0 atIndex:0];
         [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:ws.mlp->decompose];
+        [enc setComputePipelineState:mlp.decompose];
         [enc setBuffer:src offset:0 atIndex:0];
         [enc setBuffer:ws.limbs offset:0 atIndex:1];
         [enc setBytes:dims length:sizeof(dims) atIndex:2];
@@ -1237,7 +1285,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    [enc setComputePipelineState:ws.mlp->multiply];
+    [enc setComputePipelineState:mlp.multiply];
     [enc setBuffer:ws.limbs offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -1245,7 +1293,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     [enc setBuffer:ws.limbGuard offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(n/128,rows/64,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:ws.mlp->fallback];
+    [enc setComputePipelineState:mlp.fallback];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -1291,6 +1339,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (narrow && !expansion && !mlpP512)
         ++qkvTileRuns;
     const bool widened = gemv && plan->gemvWide;
+    if (decode && !gemv) ++decodeMmaRuns;
     [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
@@ -2319,6 +2368,64 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
     return isGpu(sharedDevice(), @"Apple M1 Max", @"applegpu_g13s");
 }
 
+// The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
+// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant, vec's
+// (16 + its columns), for expansion its inputs, and 1 for decode_mma. singleDown's generated kernel is installed by
+// tensil_metal_install_dense_one.
+extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
+    kernels[0] = plan->tileVariant;
+    kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
+    kernels[2] = plan->mlpP512 != nil;
+    kernels[3] = plan->expand16 != nil;
+    kernels[4] = plan->gateUpPrefill != nil;
+    kernels[5] = plan->gemv != nil;
+    kernels[6] = plan->gemvResidual != nil;
+    kernels[7] = plan->gemvWide != nil;
+    kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
+    kernels[9] = plan->projectVariant;
+    kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
+    kernels[11] = plan->expansion ? plan->groups : 0;
+    kernels[12] = plan->decode != nil;
+}
+
+// Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
+extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
+    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot >= 9 && slot <= 10 ? 32 : 128))
+        return false;
+    if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
+        return false;
+    id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
+                                                     &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
+                                                     &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
+                                                     &plan->decode};
+    *slots[slot] = p;
+    return true;
+}
+
+extern "C" bool tensil_metal_plan_simdgroup_gemm(const ResidualPlan *plan) {
+    return plan->bf16Gemm && !strcmp(plan->bf16Gemm->path, "simdgroup-matrix");
+}
+
+// The simdgroup-matrix GEMM variants compiled from `sources` with `copy` for copy4, once per process, after
+// the stock self-check passes on them; null if they do not.
+extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sources, void *copy) {
+    @autoreleasepool {
+        static const Bf16Gemm *gemm = [&]() -> const Bf16Gemm * {
+            auto device = sharedDevice();
+            const Bf16Gemm *stock = bf16Gemm(device);
+            if (!stock) return nullptr;
+            Bf16Gemm made = makeBf16Gemm(device, false, sources, (__bridge id<MTLComputePipelineState>)copy);
+            return made.plain ? new Bf16Gemm(made) : nullptr;
+        }();
+        return gemm;
+    }
+}
+
+extern "C" void tensil_metal_use_gemm(ResidualPlan *plan, const void *gemm) {
+    plan->bf16Gemm = static_cast<const Bf16Gemm *>(gemm);
+}
+
 extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(const ResidualPlan *plan, unsigned *cols) {
     *cols = plan->vec ? plan->vecCols : 0;
     return plan->one != nil;
@@ -2410,6 +2517,40 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
             return {product, copy};
         }();
         return pipelines.product ? &pipelines : nullptr;
+    }
+#endif
+    return nullptr;
+}
+
+// The strict_swiglu set compiled from `product` and `copy` once per process, as the stock set builds; null
+// without the stock set or if a generated kernel fails its options.
+extern "C" const void *tensil_metal_strict_swiglu_generated(const char *product, const char *copy) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static const StrictSwiGlu *made = [&]() -> const StrictSwiGlu * {
+                if (!tensil_metal_strict_swiglu()) return nullptr;
+                auto device = sharedDevice();
+                auto options = rowMathOptions();
+                options.languageVersion = MTLLanguageVersion4_0;
+                auto build = [&](const char *text, NSString *name) -> id<MTLComputePipelineState> {
+                    NSError *error = nil;
+                    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:options error:&error];
+                    auto fn = [lib newFunctionWithName:name];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128 ||
+                        p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                        NSLog(@"generated %@ unavailable: %@", name, error.localizedDescription ?: @"incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return p;
+                };
+                auto p = build(product, @"strict_swiglu"), c = build(copy, @"strict_swiglu_copy");
+                return p && c ? new StrictSwiGlu{p, c} : nullptr;
+            }();
+            return made;
+        }
     }
 #endif
     return nullptr;
@@ -2725,6 +2866,43 @@ static const Fp16x2 *fp16x2() {
     return nullptr;
 }
 
+// The fp16x2 kernels compiled from `sources` once per process, in Fp16x2's order; null without the stock
+// set or if a generated kernel fails the stock options.
+extern "C" const void *tensil_metal_fp16x2_generated(const char *const *sources) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static const Fp16x2 *made = [&]() -> const Fp16x2 * {
+                const Fp16x2 *stock = fp16x2();
+                if (!stock) return nullptr;
+                auto device = sharedDevice();
+                auto options = rowMathOptions();
+                options.languageVersion = MTLLanguageVersion4_0;
+                NSString *const names[] = {@"fp16x2_split", @"fp16x2_swiglu", @"fp16x2_project", @"fp16x2_swiglu_default",
+                                           @"fp16x2_project_default"};
+                id<MTLComputePipelineState> kernels[5];
+                for (unsigned i = 0; i < 5; ++i) {
+                    NSError *error = nil;
+                    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
+                    auto fn = [lib newFunctionWithName:names[i]];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (i ? 128 : 256) ||
+                        p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                        NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                        return nullptr;
+                    }
+                    count(1);
+                    kernels[i] = p;
+                }
+                return new Fp16x2{kernels[0], kernels[1], kernels[2], kernels[3], kernels[4]};
+            }();
+            return made;
+        }
+    }
+#endif
+    return nullptr;
+}
+
 static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     static std::mutex mutex;
     static id<MTLLibrary> lib;
@@ -2789,6 +2967,66 @@ extern "C" void *tensil_metal_embedding_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(17); }
 }
 
+// Compiles a generated kernel's text once and keeps its pipeline for the process, like rowPipeline's, because
+// plans borrow it.
+extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
+    @autoreleasepool {
+        static std::mutex mutex;
+        static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary new];
+        std::lock_guard lock(mutex);
+        auto text = [NSString stringWithUTF8String:source];
+        id<MTLComputePipelineState> pipeline = pipelines[text];
+        if (!pipeline) {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+            pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
+            pipelines[text] = pipeline;
+            count(1);
+        }
+        return (__bridge void *)pipeline;
+    }
+}
+
+// tensil_metal_generated_pipeline for a kernel that runs MPP `matmul2d`: the Metal 4 language and safe
+// math, as the stock MPP kernels build; null before macOS 26.
+// The generated MPP text fails to compile on macOS 26.3 with the Xcode 26.1.1 SDK; 27.2 is the oldest
+// release it has built on.
+extern "C" bool tensil_metal_generated_mpp_allowed() {
+    @autoreleasepool { return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:{27, 2, 0}]; }
+}
+
+extern "C" void *tensil_metal_mpp_pipeline(const char *source, const char *name) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        @autoreleasepool {
+            static std::mutex mutex;
+            static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary new];
+            std::lock_guard lock(mutex);
+            auto text = [NSString stringWithUTF8String:source];
+            id<MTLComputePipelineState> pipeline = pipelines[text];
+            if (!pipeline) {
+                auto device = sharedDevice();
+                auto options = [MTLCompileOptions new];
+                options.languageVersion = MTLLanguageVersion4_0;
+                options.mathMode = MTLMathModeSafe;
+                NSError *err = nil;
+                auto lib = [device newLibraryWithSource:text options:options error:&err];
+                auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+                pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
+                pipelines[text] = pipeline;
+                count(1);
+            }
+            return (__bridge void *)pipeline;
+        }
+    }
+#endif
+    return nullptr;
+}
+
 extern "C" void *tensil_metal_append_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(10); }
 }
@@ -2817,6 +3055,10 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
 
 extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_point_generated(const PointPlan *plan) {
     return plan->generatedAdd;
+}
+
+extern "C" void tensil_metal_point_use(PointPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
 }
 
 extern "C" void tensil_metal_point_drop(PointPlan *plan) {
@@ -2942,6 +3184,66 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
+// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated one; every plan shares its
+// text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
+extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source) {
+    @autoreleasepool {
+        if (!plan->ordered) return true;
+        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:@"rms_ordered"];
+            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                NSLog(@"generated rms_ordered unavailable: %@", err);
+                return nil;
+            }
+            count(1);
+            return p;
+        }();
+        if (!pipeline) return false;
+        plan->ordered = pipeline;
+        return true;
+    }
+}
+
+// Replaces a 1536-wide RMSNorm plan's one-row rms_single, or its rms_single_staged, with the generated
+// one from `source` or `staged`. A plan without one (no Apple7) keeps what it has.
+extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source, const char *staged) {
+    @autoreleasepool {
+        if (!plan->single) return true;
+        auto build = [](const char *text, NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:rowMathOptions() error:&err];
+            auto fn = [lib newFunctionWithName:name];
+            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) {
+                NSLog(@"generated %@ unavailable: %@", name, err);
+                return nil;
+            }
+            count(1);
+            return p;
+        };
+        auto pipeline = plan->staged ? [&] {
+            static id<MTLComputePipelineState> p = build(staged, @"rms_single_staged", 512);
+            return p;
+        }() : [&] {
+            static id<MTLComputePipelineState> p = build(source, @"rms_single", 32);
+            return p;
+        }();
+        if (!pipeline) return false;
+        plan->single = pipeline;
+        return true;
+    }
+}
+
+// Gives a scan, reduce or argsort plan a generated pipeline in place of its stock row pipeline.
+extern "C" void tensil_metal_scan_use(ScanPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }
@@ -3028,6 +3330,10 @@ extern "C" IndexPlan *tensil_metal_index_prepare(const IndexSpec *spec) {
     }
 }
 
+extern "C" void tensil_metal_index_use(IndexPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+}
+
 extern "C" void tensil_metal_index_drop(IndexPlan *plan) {
     @autoreleasepool { delete plan; }
 }
@@ -3045,6 +3351,10 @@ extern "C" BankPlan *tensil_metal_bank_prepare(const BankSpec *spec, void *weigh
         auto pipeline = rowPipeline(7);
         return pipeline ? new BankPlan{pipeline, (__bridge id<MTLBuffer>)weights, (__bridge id<MTLBuffer>)scales, *spec} : nullptr;
     }
+}
+
+extern "C" void tensil_metal_bank_use(BankPlan *plan, void *pipeline) {
+    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
 }
 
 extern "C" void tensil_metal_bank_drop(BankPlan *plan) {
@@ -3265,17 +3575,19 @@ extern "C" void tensil_metal_reserve_fp16x2(Workspace *ws, const Stage *stages, 
     }
 }
 
-static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const Stage *s, const Slots &slots) {
+static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &ws, const MlpPipelines *mlp,
+                             const Stage *s, const Slots &slots) {
     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
     const auto *up = static_cast<const ResidualPlan *>(s[2].plan);
-    if (!ws.mlp || !gate->expansion || !up->expansion) return false;
+    if (!mlp || !ws.limbs || !gate->expansion || !up->expansion) return false;
     auto g = slots[s[1].dst], u = slots[s[2].dst], out = slots[s[3].dst];
     auto x = slots[s[0].src];
     if (g == x || u == x || g == u) return false;
-    encodeMlpLimbs(enc, ws, gate, x, g, false);
-    encodeMlpLimbs(enc, ws, up, x, u, true);
+    if (mlp != stockMlp()) ++generatedLimbRuns;
+    encodeMlpLimbs(enc, ws, *mlp, gate, x, g, false);
+    encodeMlpLimbs(enc, ws, *mlp, up, x, u, true);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:ws.mlp->point];
+    [enc setComputePipelineState:mlp->point];
     [enc setBuffer:g offset:0 atIndex:0];
     [enc setBuffer:u offset:0 atIndex:1];
     [enc setBuffer:out offset:0 atIndex:2];
@@ -3410,14 +3722,16 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, void *decodeAttention, void *postQkv, uint32_t postQkvP512Lanes,
+                                       void *prefillPipeline, void *decodeAttention, void *flashF32, void *postQkv, uint32_t postQkvP512Lanes,
                                        void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
-                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict,
-                                       bool fp16x2Plan, const Bf16Stages *bf16, void **submitted, bool idle) {
+                                       const P512SwiGlu *p512SwiGlu, size_t p512SwiGluLen, const StrictSwiGlu *strict, const MlpPipelines *limbs,
+                                       bool fp16x2Plan, const void *fp16x2Generated, const Bf16Stages *bf16, void **submitted,
+                                       bool idle) {
     @autoreleasepool {
         auto &ws = *static_cast<Workspace *>(workspace);
+        const Fp16x2 *f16 = fp16x2Generated ? static_cast<const Fp16x2 *>(fp16x2Generated) : fp16x2();
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
         // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
@@ -3541,7 +3855,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto split = mask.shape[0] == 1 && !tagged ? decodeSplit(ws, p, mask.width) : SplitShape{};
                 if (split.splits) {
                     h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst], ws.split});
-                    if (encodeDecodeSplit(enc, split, p, slots, stages[p.end].dst, ws.split)) {
+                    if (encodeDecodeSplit(enc, split, p, slots, stages[p.end].dst, ws.split, ws.splitPipes)) {
                         i = p.end;
                         h.after(i != len-1);
                         continue;
@@ -3549,16 +3863,18 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (mask.shape[0] == 1 && !tagged) h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst]});
                 else h.opaque();
-                if (!bf16 && encodeFlashF32(enc, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
+                if (!bf16 && encodeFlashF32(enc, (__bridge id<MTLComputePipelineState>)flashF32, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
                     i = p.end;
                     h.after(i != len-1);
                     continue;
                 }
                 // Under BF16 inputs the schedule admits more than 513 keys for flash_bf16;
                 // shorter chunks past that, unless split above, run the unfused FP32 stages.
-                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : (__bridge id<MTLComputePipelineState>)prefillPipeline,
+                id prefillObject = (__bridge id)prefillPipeline;
+                NSArray *generated = !tagged && [prefillObject isKindOfClass:NSArray.class] ? prefillObject : nil;
+                const bool fused = !(bf16 && mask.width > 513) && encodePrefill(enc, tagged ? ws.tagAttention : generated ? nil : prefillObject,
                                                  (__bridge id<MTLComputePipelineState>)decodeAttention, p,
-                                                 mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil);
+                                                 mask.shape[0], mask.width, slots, stages[p.end].dst, tagged ? ws.vTags : nil, generated);
                 if (fused) {
                     if (mask.shape[0] == 1 && !tagged) ++unsplitRuns;
                     i = p.end;
@@ -3653,9 +3969,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const unsigned rows = sizes[i].rows;
                 if (fp16x2Plan && strict && (rows == 32 || rows == 512) && sizes[i+2].rows == rows &&
                     fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 1536, 8960) &&
-                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && fp16x2()) {
+                    fp16x2Weights(static_cast<const ResidualPlan *>(stages[i+2].plan), 1536, 8960) && f16) {
                     h.opaque();
-                    if (encodeFp16x2SwiGlu(enc,*fp16x2(),*strict,ws,stages+i,slots,rows)) {
+                    if (encodeFp16x2SwiGlu(enc,*f16,*strict,ws,stages+i,slots,rows)) {
                         ++mlpKernelRuns[MlpFp16x2SwiGlu];
                         i += 3;
                         h.after(i != len-1);
@@ -3667,7 +3983,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     const Stage *down = match.forwardDown && sizes[i+4].rows == 512 && (stages[i+4].kind == 1 || stages[i+4].param == 0)
                         ? stages+i+4 : nullptr;
                     unsigned consumed = strict ? encodeStrictSwiGlu(enc,*strict,stages+i,slots,down)
-                                               : encodeP512SwiGlu(enc,ws,stages+i,slots) ? 4 : 0;
+                                               : encodeP512SwiGlu(enc,ws,limbs,stages+i,slots) ? 4 : 0;
                     if (consumed) {
                         ++mlpKernelRuns[strict ? MlpStrictSwiGlu : MlpP512Limbs];
                         for (unsigned j : {0u, 2u})
@@ -3679,9 +3995,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
             }
             if (fp16x2Plan && stages[i].kind == 1 && (sizes[i].rows == 32 || sizes[i].rows == 512) &&
-                fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && fp16x2()) {
+                fp16x2Weights(static_cast<const ResidualPlan *>(stages[i].plan), 8960, 1536) && f16) {
                 h.opaque();
-                if (encodeFp16x2Down(enc,*fp16x2(),ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
+                if (encodeFp16x2Down(enc,*f16,ws,static_cast<const ResidualPlan *>(stages[i].plan),slots[stages[i].src],
                                      slots[stages[i].dst],sizes[i].rows)) {
                     ++mlpKernelRuns[MlpFp16x2Down];
                     h.after(i != len-1);
@@ -3713,7 +4029,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 q.n == 1 && q.src == slots[stages[i].dst] && q.dst != slots[stages[i].src] && q.append) {
                 const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
                 auto x = slots[stages[i].src];
-                auto pipeline = fusedQkvGemv(ws.queue.device);
+                auto pipeline = plan->gemvQkv ?: fusedQkvGemv(ws.queue.device);
                 if (pipeline && plan->gemvWide && plan->groups == 1536 && plan->width == q.width) {
                     h.use({x, q.b, q.rot}, {q.dst});
                     [enc setComputePipelineState:pipeline];
@@ -3874,7 +4190,9 @@ struct ExpertSteps {
     uint64_t generation;
 };
 
-extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *b2, ResidualPlan *up, ResidualPlan *down, unsigned rows) {
+// With `generated`, activate and add_bias build from that text instead of the stock.
+extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *b2, ResidualPlan *up, ResidualPlan *down, unsigned rows,
+                                                  const char *const *generated) {
     @autoreleasepool {
         unsigned pairs = up->width/2;
         unsigned width = down->width;
@@ -3909,8 +4227,11 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
 }
 )" options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
-        auto activate = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"activate"] error:&err];
-        auto bias = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add_bias"] error:&err];
+        auto steps = [&](unsigned i) {
+            return generated ? [device newLibraryWithSource:[NSString stringWithUTF8String:generated[i]] options:options error:&err] : lib;
+        };
+        auto activate = [device newComputePipelineStateWithFunction:[steps(0) newFunctionWithName:@"activate"] error:&err];
+        auto bias = [device newComputePipelineStateWithFunction:[steps(1) newFunctionWithName:@"add_bias"] error:&err];
         if (!activate || !bias) { NSLog(@"%@", err); return nullptr; }
         auto mode = MTLResourceStorageModeShared;
         auto a = [device newBufferWithBytes:b1 length:size_t(pairs)*8 options:mode];
@@ -4138,7 +4459,8 @@ struct AttentionPlan {
 
 extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned kh, unsigned dim,
                                                           unsigned window, unsigned capacity,
-                                                          float scale, const float *sinks) {
+                                                          float scale, const float *sinks,
+                                                          const char *const *generated) {
     @autoreleasepool {
         auto device = sharedDevice();
         if (!device || !qh || !kh || qh%kh || !dim || !window || !capacity ||
@@ -4156,11 +4478,16 @@ extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned k
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:attentionShader options:options error:&err];
-        if (!lib) { NSLog(@"%@",err); return nullptr; }
+        // `generated` holds attention, attention_online and commit_kv text to build instead of the stock.
+        auto library = [&](unsigned i) {
+            auto text = generated ? [NSString stringWithUTF8String:generated[i]] : attentionShader;
+            return [device newLibraryWithSource:text options:options error:&err];
+        };
+        auto lib = library(shared ? 0 : 1), commitLib = generated ? library(2) : lib;
+        if (!lib || !commitLib) { NSLog(@"%@",err); return nullptr; }
         auto a = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:(shared ? @"attention" : @"attention_online")] error:&err];
         if (!a) { NSLog(@"%@",err); return nullptr; }
-        auto c = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"commit_kv"] error:&err];
+        auto c = [device newComputePipelineStateWithFunction:[commitLib newFunctionWithName:@"commit_kv"] error:&err];
         if (!c) { NSLog(@"%@",err); return nullptr; }
         if (a.threadExecutionWidth != 32 || a.maxTotalThreadsPerThreadgroup < 128 ||
             c.maxTotalThreadsPerThreadgroup < 128 || shared+a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nullptr;
@@ -4214,7 +4541,7 @@ extern "C" bool tensil_metal_attention_run(AttentionPlan *p, unsigned rows, cons
         [enc setBuffer:p->sinks offset:0 atIndex:5];
         [enc setBuffer:p->y offset:0 atIndex:6];
         [enc setBytes:&s length:sizeof(s) atIndex:7];
-        if (p->shared) [enc setThreadgroupMemoryLength:p->shared atIndex:0];
+        if (p->shared && !p->attention.staticThreadgroupMemoryLength) [enc setThreadgroupMemoryLength:p->shared atIndex:0];
         size_t slices = p->shared ? 1 : (size_t(s.d)+127)/128;
         [enc dispatchThreadgroups:MTLSizeMake(s.qh,rows,slices) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

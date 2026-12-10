@@ -1297,7 +1297,7 @@ impl PreparedRows {
                     queue.reserve_index_error()?;
                 }
                 ws.1.reserve_metal(&self.scratch)?;
-                queue.reserve_fusions(batch, self.v_tags);
+                queue.reserve_fusions(batch, self.v_tags)?;
                 Ok(())
             }
             #[cfg(tensil_cuda)]

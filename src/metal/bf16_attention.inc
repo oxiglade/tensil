@@ -347,6 +347,39 @@ extern "C" const Bf16Stages *tensil_metal_bf16_stages() {
     return stages;
 }
 
+// The BF16 stages compiled from `sources`, in Bf16Stages order, once per process; null if they fail to
+// build or the stock self-checks.
+extern "C" const Bf16Stages *tensil_metal_bf16_stages_generated(const char *const *sources) {
+    static const Bf16Stages *stages = [&]() -> const Bf16Stages * {
+        @autoreleasepool {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            id<MTLComputePipelineState> p[4];
+            NSString *names[] = {@"flash_bf16", @"rms_gain_bf16", @"flash_bf16_out", @"rms_gain_bf16_out"};
+            for (unsigned i = 0; i < 4; ++i) {
+                NSError *error = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
+                auto fn = [lib newFunctionWithName:names[i]];
+                p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < (i % 2 ? 32u : 128u)) {
+                    NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                    return nullptr;
+                }
+                count(1);
+            }
+            if (!checkBf16Attention(p[0], p[2]) || !checkBf16Rms(p[1], p[3])) {
+                NSLog(@"generated BF16 stages failed their self-check");
+                return nullptr;
+            }
+            return new Bf16Stages{(__bridge_retained void *)p[0], (__bridge_retained void *)p[1],
+                                  (__bridge_retained void *)p[2], (__bridge_retained void *)p[3]};
+        }
+    }();
+    return stages;
+}
+
 // Preparing a BF16-input plan needs every GEMM variant its schedule may route to.
 extern "C" bool tensil_metal_bf16_inputs_available() {
     const Bf16Gemm *g = bf16Gemm(sharedDevice());
@@ -420,9 +453,33 @@ static id<MTLComputePipelineState> flashF32Pipeline() {
     return pipeline;
 }
 
-static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, const Prefill &p, uint32_t queries, uint32_t keys,
-                           const Slots &slots, uint32_t out) {
-    const auto pipeline = flashF32Pipeline();
+// flash_f32 for a plan: the stock pipeline, or with `source` one compiled from it once per process; null
+// without TENSIL_PREFILL_ATTN=flash.
+extern "C" void *tensil_metal_flash_f32(const char *source) {
+    @autoreleasepool {
+        if (!source || !flashF32Pipeline()) return (__bridge void *)flashF32Pipeline();
+        static const id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
+            auto device = sharedDevice();
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+            else options.fastMathEnabled = NO;
+            NSError *error = nil;
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+            auto fn = [lib newFunctionWithName:@"flash_f32"];
+            auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
+                NSLog(@"generated flash_f32 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                return nil;
+            }
+            count(1);
+            return pso;
+        }();
+        return (__bridge void *)pipeline;
+    }
+}
+
+static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const Prefill &p,
+                           uint32_t queries, uint32_t keys, const Slots &slots, uint32_t out) {
     if (!pipeline || queries < 32 || keys < queries) return false;
     const uint32_t heads = p.heads*p.groups;
     const FlashShape s{queries, keys, heads, p.heads, heads*128, p.heads*128, p.scale};
@@ -507,6 +564,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"metal_command_buffers": @(created[2]),
             @"metal_encoders": @(created[3]),
             @"gemm_shapes_overflow": @(reset ? gemmOverflow.exchange(false) : gemmOverflow.load()),
+            @"generated_mpp_below_os_floor": @(!tensil_metal_generated_mpp_allowed()),
             @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
             @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),
@@ -516,6 +574,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
             @"fp16x2_fallbacks": @(fp16x2FallbackRuns(reset)),
             @"fp32_projections": @(reset ? fp32Projections.exchange(0) : fp32Projections.load()),
+            @"decode_mma_dispatches": @(reset ? decodeMmaRuns.exchange(0) : decodeMmaRuns.load()),
             @"decode_split_dispatches": @(splitCount+vectorCount),
             @"decode_attn_dispatches": @{@"split": @(splitCount), @"decode_vector": @(vectorCount), @"unsplit": @(unsplitCount)},
             @"decode_attn_fn": attn.count ? [attn componentsJoinedByString:@"+"] : NSNull.null,
@@ -524,6 +583,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"decode_rms_dispatches": @{@"rms_single": @(rmsSingle), @"rms_single_staged": @(rmsStaged)},
             @"prefill_mlp_fn": mlp.count ? [mlp componentsJoinedByString:@"+"] : NSNull.null,
             @"prefill_mlp_dispatches": mlpRuns,
+            @"p512_limbs_generated_dispatches": @(reset ? generatedLimbRuns.exchange(0) : generatedLimbRuns.load()),
             @"prefill_scan": scan ?: NSNull.null,
             @"prefill_scan_dispatches": @{@"scan1": @(scan1), @"scan4": @(scan4)},
             @"prefill8_variant": !scan ? NSNull.null : prefillReg ? @"reg" : @"base",

@@ -1562,6 +1562,7 @@ version = "0.0.1"
 dependencies = [
  "cubecl-core",
  "cubecl-cpp",
+ "half",
 ]
 
 [[package]]

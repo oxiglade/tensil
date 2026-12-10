@@ -505,7 +505,9 @@ impl Value {
                         gate_up = Some((i, 2 * gate.widths().1));
                     }
                     if try_p512 && row.min() <= 512 && row.max() >= 512 {
-                        if strict && p512_swiglu.stages.is_empty() && !p512_swiglu.prepare_strict()
+                        if strict
+                            && p512_swiglu.stages.is_empty()
+                            && !p512_swiglu.prepare_strict()?
                         {
                             try_p512 = false;
                             continue;
