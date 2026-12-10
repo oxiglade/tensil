@@ -34,6 +34,8 @@ mod scan;
 #[cfg(tensil_cubecl)]
 mod softmax;
 mod storage;
+#[cfg(tensil_cubecl)]
+mod strided;
 mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;

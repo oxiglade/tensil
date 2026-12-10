@@ -13,8 +13,16 @@ impl MatmulPlan {
     pub(crate) fn new(allow_blas: bool) -> Result<Self> {
         Ok(Self {
             allow_blas,
-            kernel: BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul")?,
+            kernel: Self::kernel()?,
         })
+    }
+
+    fn kernel() -> Result<Arc<BatchKernel>> {
+        #[cfg(tensil_cubecl)]
+        if !super::strided::stock() {
+            return super::strided::matmul_kernel();
+        }
+        BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul")
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.

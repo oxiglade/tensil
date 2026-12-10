@@ -22,6 +22,10 @@ impl BatchStep {
 
     pub(crate) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
         static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(tensil_cubecl)]
+        if !super::strided::stock() {
+            return Ok(Self::Concat(super::strided::concat_kernel()?, bytes, sides));
+        }
         Ok(Self::Concat(
             BatchKernel::get(&KERNEL, VIEW_PTX, c"concat_rows")?,
             bytes,
@@ -39,6 +43,13 @@ impl ViewPlan {
     pub(crate) fn new(element_bytes: u32) -> Result<Self> {
         if !matches!(element_bytes, 1 | 2 | 4) {
             return Err(Error::Invalid("invalid CUDA view element size"));
+        }
+        #[cfg(tensil_cubecl)]
+        if !super::strided::stock() {
+            return Ok(Self {
+                kernel: super::strided::view_kernel()?,
+                element_bytes,
+            });
         }
         Ok(Self {
             kernel: BatchKernel::get(&VIEW_KERNEL, VIEW_PTX, c"view_copy")?,
