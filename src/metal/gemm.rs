@@ -85,11 +85,27 @@ fn stage_x(
     }
 }
 
+// Eight BF16 weights of row `col` from column `k` into the tile at element `at`, as packed pairs or,
+// with `wide`, widened to one FP32 word per element.
 #[cube(no_debug_symbols)]
-fn stage_w(tile: &mut Shared<[u32]>, at: u32, w: &[u32], col: u32, kk: u32, k: u32) {
+fn stage_w(
+    tile: &mut Shared<[u32]>,
+    at: u32,
+    w: &[u32],
+    col: u32,
+    kk: u32,
+    k: u32,
+    #[comptime] wide: bool,
+) {
     #[unroll]
     for p in 0..4u32 {
-        tile[(at / 2 + p) as usize] = w[((col * kk + k) / 2 + p) as usize];
+        let pair = w[((col * kk + k) / 2 + p) as usize];
+        if comptime![wide] {
+            tile[(at + 2 * p) as usize] = pair << 16;
+            tile[(at + 2 * p + 1) as usize] = pair & 0xffff0000;
+        } else {
+            tile[(at / 2 + p) as usize] = pair;
+        }
     }
 }
 
@@ -105,19 +121,20 @@ fn stage_w_of(
     col: u32,
     kk: u32,
     k: u32,
+    #[comptime] wide: bool,
 ) {
     if which == 0 {
-        stage_w(tile, at, w, col, kk, k);
+        stage_w(tile, at, w, col, kk, k, wide);
     } else if which == 1 {
-        stage_w(tile, at, wb, col, kk, k);
+        stage_w(tile, at, wb, col, kk, k, wide);
     } else {
-        stage_w(tile, at, wc, col, kk, k);
+        stage_w(tile, at, wc, col, kk, k, wide);
     }
 }
 
 // c[i][j] += a[i] · b[j] for one simdgroup's T×T fragments spaced by `stride`, over one 16-wide K
 // slab of tiles with pitch `ld`, as the stock `tile_mma`. Fragment (i, j) keeps its two cells at
-// acc[(i*T + j)*2 ..].
+// acc[(i*T + j)*2 ..]. `af32` and `bf32` read a tile staged as FP32 words.
 #[cube(no_debug_symbols)]
 fn tile_mma(
     acc: &mut Array<f32>,
@@ -131,6 +148,7 @@ fn tile_mma(
     #[comptime] stride: u32,
     #[comptime] ld: u32,
     #[comptime] af32: bool,
+    #[comptime] bf32: bool,
 ) {
     let def = MmaDefinition::<f32, f32, f32>::new(8usize, 8usize, 8usize);
     let size!(NA) = def.vector_size(MatrixIdent::A);
@@ -154,8 +172,13 @@ fn tile_mma(
                 a[(2 * i + 1) as usize] = tile_value(a_tile, at + 1);
             }
             let at = b_at + (stride * i + sn) * ld + 8 * kk + sm;
-            b[(2 * i) as usize] = tile_value(b_tile, at);
-            b[(2 * i + 1) as usize] = tile_value(b_tile, at + ld);
+            if comptime![bf32] {
+                b[(2 * i) as usize] = f32::reinterpret(b_tile[at as usize]);
+                b[(2 * i + 1) as usize] = f32::reinterpret(b_tile[(at + ld) as usize]);
+            } else {
+                b[(2 * i) as usize] = tile_value(b_tile, at);
+                b[(2 * i + 1) as usize] = tile_value(b_tile, at + ld);
+            }
         }
         #[unroll]
         for i in 0..t {
@@ -420,9 +443,18 @@ fn gemm(
                     col + rr,
                     kk,
                     k + v,
+                    false,
                 );
                 if comptime![swiglu] {
-                    stage_w(&mut mem, (64 + rr) * LDK + v, w2, col + rr, kk, k + v);
+                    stage_w(
+                        &mut mem,
+                        (64 + rr) * LDK + v,
+                        w2,
+                        col + rr,
+                        kk,
+                        k + v,
+                        false,
+                    );
                 }
                 if comptime![rope] {
                     stage_w_of(
@@ -435,6 +467,7 @@ fn gemm(
                         col + 64 + rr,
                         kk,
                         k + v,
+                        false,
                     );
                 }
             }
@@ -452,6 +485,7 @@ fn gemm(
                     8u32,
                     LDK,
                     af32,
+                    false,
                 );
             } else {
                 tile_mma(
@@ -466,6 +500,7 @@ fn gemm(
                     8u32,
                     LDK,
                     af32,
+                    false,
                 );
             }
             if comptime![swiglu || rope] {
@@ -482,6 +517,7 @@ fn gemm(
                         8u32,
                         LDK,
                         af32,
+                        false,
                     );
                 } else {
                     tile_mma(
@@ -496,6 +532,7 @@ fn gemm(
                         8u32,
                         LDK,
                         af32,
+                        false,
                     );
                 }
             }
@@ -559,7 +596,11 @@ fn gemm(
         } else {
             (64 * LDS / 2) as usize
         }]);
-        let mut b_tile = Shared::<[u32]>::new_slice(comptime![(64 * LDS / 2) as usize]);
+        let mut b_tile = Shared::<[u32]>::new_slice(comptime![if af32 {
+            (64 * LDS) as usize
+        } else {
+            (64 * LDS / 2) as usize
+        }]);
         let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
         let (bi, bj) = (tid / 2, 8 * (tid % 2));
         let row = CUBE_POS_Y * 64;
@@ -576,12 +617,31 @@ fn gemm(
             stage_x(&mut a_tile, bi * LDS + bj, x, row + bi, d, k + bj, xb, af32);
             if comptime![rope] {
                 let at = select(bi < 32, col + bi, col + 32 + bi);
-                stage_w_of(&mut b_tile, bi * LDS + bj, w, wb, wc, which, at, kk, k + bj);
+                stage_w_of(
+                    &mut b_tile,
+                    bi * LDS + bj,
+                    w,
+                    wb,
+                    wc,
+                    which,
+                    at,
+                    kk,
+                    k + bj,
+                    af32,
+                );
             } else if comptime![swiglu] {
                 if bi < 32 {
-                    stage_w(&mut b_tile, bi * LDS + bj, w, col + bi, kk, k + bj);
+                    stage_w(&mut b_tile, bi * LDS + bj, w, col + bi, kk, k + bj, af32);
                 } else {
-                    stage_w(&mut b_tile, bi * LDS + bj, w2, col + bi - 32, kk, k + bj);
+                    stage_w(
+                        &mut b_tile,
+                        bi * LDS + bj,
+                        w2,
+                        col + bi - 32,
+                        kk,
+                        k + bj,
+                        af32,
+                    );
                 }
             } else {
                 stage_w_of(
@@ -594,6 +654,7 @@ fn gemm(
                     col + bi,
                     kk,
                     k + bj,
+                    af32,
                 );
             }
             sync_cube();
@@ -608,6 +669,7 @@ fn gemm(
                 4u32,
                 16u32,
                 LDS,
+                af32,
                 af32,
             );
             k += 16;
