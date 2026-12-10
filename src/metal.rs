@@ -40,6 +40,8 @@ mod strided;
 mod tile;
 mod unique;
 mod view;
+#[cfg(tensil_cubecl)]
+mod window;
 use pending::Pending;
 pub(crate) use pending::Usage;
 
@@ -1773,6 +1775,7 @@ unsafe extern "C" {
         max_rows: u32,
         scale: f32,
         sinks: *const f32,
+        generated: *const *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_attention_run(
         plan: *mut c_void,
@@ -1784,6 +1787,19 @@ unsafe extern "C" {
     ) -> bool;
     fn tensil_metal_attention_reset(plan: *mut c_void);
     fn tensil_metal_attention_drop(plan: *mut c_void);
+}
+
+// The window attention's attention, attention_online and commit_kv text under `cubecl`; empty keeps stock.
+fn window_sources() -> Result<Vec<std::ffi::CString>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated {
+        return (0..3).map(window::source).collect();
+    }
+    Ok(Vec::new())
 }
 
 pub(super) struct Attention(NonNull<c_void>);
@@ -1806,8 +1822,17 @@ impl Attention {
         } else {
             sinks.as_ptr()
         };
+        let sources = window_sources()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let generated = if pointers.is_empty() {
+            std::ptr::null()
+        } else {
+            pointers.as_ptr()
+        };
         let plan = unsafe {
-            tensil_metal_attention_prepare(q_heads, kv_heads, dim, window, max_rows, scale, sinks)
+            tensil_metal_attention_prepare(
+                q_heads, kv_heads, dim, window, max_rows, scale, sinks, generated,
+            )
         };
         NonNull::new(plan)
             .map(Self)
@@ -3727,6 +3752,59 @@ fn generated_flash_matches_the_stock_kernels() -> Result<()> {
             "{precision:?}: first (row, column) that differs"
         );
         assert!(outs[0].iter().any(|&b| f32::from_bits(b).is_nan()));
+    }
+    Ok(())
+}
+
+// The window attention against the stock kernels: windows that keep scores in threadgroup memory and
+// windows that tile them, head dims that leave lanes and slices idle, with and without sinks (one -inf),
+// fed in chunks until the cache ring wraps more than once.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_window_attention_matches_the_stock_kernels() -> Result<()> {
+    use crate::{CausalAttention, Device};
+    let sample = |i: usize, salt: usize| {
+        let x = (i as u32 ^ salt as u32).wrapping_mul(0x9e3779b1);
+        let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+        (x >> 8) as f32 / 4194304. - 2.
+    };
+    for (window, dim, sinks) in [
+        (13usize, 72usize, &[][..]),
+        (128, 40, &[0.5f32, f32::NEG_INFINITY, 3., -1.][..]),
+        (129, 160, &[][..]),
+        (300, 64, &[1.5, -2., f32::NEG_INFINITY, 0.][..]),
+    ] {
+        let mut outs = Vec::new();
+        for stock in [true, false] {
+            STOCK_COPY.set(stock);
+            let plan = CausalAttention::prepare(Device::Metal, [4, 2], dim, window, 40, sinks);
+            STOCK_COPY.set(false);
+            let mut plan = plan?;
+            let mut out = Vec::new();
+            let mut cursor = 0;
+            for rows in [1usize, 5, 37, 40, 1, 33, 40, 40, 40, 40, 40, 40, 7] {
+                let q: Vec<_> = (0..rows * 4 * dim)
+                    .map(|i| sample(cursor * 4 * dim + i, 1))
+                    .collect();
+                let k: Vec<_> = (0..rows * 2 * dim)
+                    .map(|i| sample(cursor * 2 * dim + i, 2))
+                    .collect();
+                let v: Vec<_> = (0..rows * 2 * dim)
+                    .map(|i| sample(cursor * 2 * dim + i, 3))
+                    .collect();
+                let mut y = vec![0f32; rows * 4 * dim];
+                plan.run_into(&q, &k, &v, &mut y)?;
+                out.extend(y.iter().map(|v| v.to_bits()));
+                cursor += rows;
+            }
+            outs.push(out);
+        }
+        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+        assert_eq!(
+            at.map(|i| (i / (4 * dim), i % (4 * dim))),
+            None,
+            "window {window}, dim {dim}: first (row, column) that differs"
+        );
     }
     Ok(())
 }

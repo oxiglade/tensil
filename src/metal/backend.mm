@@ -4281,7 +4281,8 @@ struct AttentionPlan {
 
 extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned kh, unsigned dim,
                                                           unsigned window, unsigned capacity,
-                                                          float scale, const float *sinks) {
+                                                          float scale, const float *sinks,
+                                                          const char *const *generated) {
     @autoreleasepool {
         auto device = sharedDevice();
         if (!device || !qh || !kh || qh%kh || !dim || !window || !capacity ||
@@ -4299,11 +4300,16 @@ extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned k
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:attentionShader options:options error:&err];
-        if (!lib) { NSLog(@"%@",err); return nullptr; }
+        // `generated` holds attention, attention_online and commit_kv text to build instead of the stock.
+        auto library = [&](unsigned i) {
+            auto text = generated ? [NSString stringWithUTF8String:generated[i]] : attentionShader;
+            return [device newLibraryWithSource:text options:options error:&err];
+        };
+        auto lib = library(shared ? 0 : 1), commitLib = generated ? library(2) : lib;
+        if (!lib || !commitLib) { NSLog(@"%@",err); return nullptr; }
         auto a = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:(shared ? @"attention" : @"attention_online")] error:&err];
         if (!a) { NSLog(@"%@",err); return nullptr; }
-        auto c = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"commit_kv"] error:&err];
+        auto c = [device newComputePipelineStateWithFunction:[commitLib newFunctionWithName:@"commit_kv"] error:&err];
         if (!c) { NSLog(@"%@",err); return nullptr; }
         if (a.threadExecutionWidth != 32 || a.maxTotalThreadsPerThreadgroup < 128 ||
             c.maxTotalThreadsPerThreadgroup < 128 || shared+a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nullptr;
@@ -4357,7 +4363,7 @@ extern "C" bool tensil_metal_attention_run(AttentionPlan *p, unsigned rows, cons
         [enc setBuffer:p->sinks offset:0 atIndex:5];
         [enc setBuffer:p->y offset:0 atIndex:6];
         [enc setBytes:&s length:sizeof(s) atIndex:7];
-        if (p->shared) [enc setThreadgroupMemoryLength:p->shared atIndex:0];
+        if (p->shared && !p->attention.staticThreadgroupMemoryLength) [enc setThreadgroupMemoryLength:p->shared atIndex:0];
         size_t slices = p->shared ? 1 : (size_t(s.d)+127)/128;
         [enc dispatchThreadgroups:MTLSizeMake(s.qh,rows,slices) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
