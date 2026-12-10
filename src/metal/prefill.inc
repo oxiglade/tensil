@@ -234,11 +234,13 @@ static D513Attention d513Attention() {
     return route;
 }
 
-extern "C" void *tensil_metal_decode_attention() {
+// The fused decode attention on the GPUs whose route takes it, or null. With `generated` the decode_attention,
+// ordered-peak and partitioned sources, it builds the one the route takes from that text instead.
+extern "C" void *tensil_metal_decode_attention(const char *const *generated) {
     @autoreleasepool {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
-            static id<MTLComputePipelineState> pipeline = []() -> id<MTLComputePipelineState> {
+            auto make = [](const char *const *generated) -> id<MTLComputePipelineState> {
                 auto device = sharedDevice();
                 if (!hasFamily(device, MTLGPUFamilyApple7)) return nil;
                 // Needs only Apple7's simdgroup ops and 2 KB of threadgroup memory per 513 keys; the
@@ -252,7 +254,7 @@ extern "C" void *tensil_metal_decode_attention() {
                 if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
                 else if (route == D513Attention::Paired)
                     options.preprocessorMacros = @{@"TENSIL_D513_ORDERED_PEAK": @1};
-                NSString *source = [pointShader stringByAppendingString:@R"msl(
+                NSString *source = generated ? [NSString stringWithUTF8String:generated[int(route)]] : [pointShader stringByAppendingString:@R"msl(
 #ifdef TENSIL_D513_PARTITIONED
 #define DECODE_KERNEL decode_attention_partitioned
 #define DECODE_THREADS (keys == 513 ? 256u : 128u)
@@ -414,7 +416,12 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
                 }
                 count(1);
                 return pso;
-            }();
+            };
+            if (generated) {
+                static id<MTLComputePipelineState> pipeline = make(generated);
+                return (__bridge void *)pipeline;
+            }
+            static id<MTLComputePipelineState> pipeline = make(nullptr);
             return (__bridge void *)pipeline;
         }
 #endif
@@ -432,6 +439,8 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     if (decode) pipeline = single;
     const uint32_t padded = (keys+7)&~7u;
     size_t scratch = ((decode ? 1 : 8)*padded + (partition ? 8*131 : 0))*sizeof(float);
+    // A generated decode holds its 520 scores, and the partition summaries, in fixed threadgroup memory.
+    if (decode && pipeline.staticThreadgroupMemoryLength >= 520*sizeof(float)) scratch = 0;
     // A generated variant holds its scores in fixed threadgroup memory: the smallest that fits.
     if (!decode && generated) {
         pipeline = nil;

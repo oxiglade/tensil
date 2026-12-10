@@ -174,7 +174,7 @@ unsafe extern "C" {
         sources: *const *const std::ffi::c_char,
         len: usize,
     ) -> *mut c_void;
-    fn tensil_metal_decode_attention() -> *mut c_void;
+    fn tensil_metal_decode_attention(generated: *const *const std::ffi::c_char) -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_concat_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
@@ -858,6 +858,26 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     Ok(None)
 }
 
+// The fused decode attention: under `cubecl` generated from the route's mode, built once for the process.
+fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = !STOCK_COPY.get();
+    #[cfg(all(not(test), tensil_cubecl))]
+    let generated = true;
+    #[cfg(tensil_cubecl)]
+    if generated && unsafe { !tensil_metal_decode_attention(std::ptr::null()).is_null() } {
+        let sources = (0..3).map(decode::source).collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let pipeline = unsafe { tensil_metal_decode_attention(pointers.as_ptr()) };
+        return NonNull::new(pipeline).map(Some).ok_or(Error::Device(
+            "could not prepare the generated Metal decode attention",
+        ));
+    }
+    Ok(NonNull::new(unsafe {
+        tensil_metal_decode_attention(std::ptr::null())
+    }))
+}
+
 // prefill8 for fused causal prefill attention: under `cubecl` the generated variants, one per key
 // capacity, built once for the process.
 fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
@@ -1376,7 +1396,7 @@ impl Batch {
             prefill_pipeline()?
         };
         let decode_attention = if prefill.iter().any(|p| p.heads == 2 && p.groups == 6) {
-            NonNull::new(unsafe { tensil_metal_decode_attention() })
+            decode_pipeline()?
         } else {
             None
         };
@@ -3431,8 +3451,9 @@ fn generated_mlp_tiles_match_the_stock_kernels() -> Result<()> {
 // prefill8 against the stock kernel: causal chunks appended to K/V caches, so the generated kernel runs at
 // every key capacity up to the 513 keys the FP32 schedule fuses, with infinite and NaN values the masked V
 // scan must find or skip at every key offset in a group of four. One-row chunks take the decode path,
-// and seven of them leave every later row group a seven-key scalar tail. Without Apple7 there is no stock
-// prefill8 and it checks nothing.
+// and seven of them leave every later row group a seven-key scalar tail. Nine decode steps after 504 keys
+// reach 513 keys, odd and even, with and without non-finite values, for the routes that fuse decode.
+// Without Apple7 there is no stock prefill8 and it checks nothing.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
@@ -3461,11 +3482,14 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
         Input::new((rows, 256))?,
         Input::new((rows, 256))?,
     );
-    for chunks in [
-        &[8usize, 136, 200, 16][..],
-        &[1, 512],
-        &[504, 8],
-        &[1, 1, 1, 1, 1, 1, 1, 128, 64, 304],
+    let steps = [504, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    for (chunks, poison) in [
+        (&[8usize, 136, 200, 16][..], true),
+        (&[1, 512], true),
+        (&[504, 8], true),
+        (&[1, 1, 1, 1, 1, 1, 1, 128, 64, 304], true),
+        (&steps, true),
+        (&steps, false),
     ] {
         let mut outs = Vec::new();
         for stock in [true, false] {
@@ -3498,6 +3522,7 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
                 qb.fill([n, 1536], |i| value(cursor * 1536 + i, 1) * 4.)?;
                 kb.fill([n, 256], |i| value(cursor * 256 + i, 2))?;
                 vb.fill([n, 256], |i| match cursor * 256 + i {
+                    j if !poison => value(j, 3),
                     j if j == 297 * 256 + 9 || j == 299 * 256 + 11 => f32::NAN,
                     j if j == 298 * 256 + 10 => f32::INFINITY,
                     j if j == 300 * 256 + 5 => f32::INFINITY,

@@ -1,4 +1,4 @@
-use super::fp::{exp_tail, maximum, multiply};
+use super::fp::{add, exp_tail, maximum, multiply, order_key};
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -235,6 +235,308 @@ fn vector(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32]) {
         }
         y[(h * 128 + t) as usize] = out / denominator[0];
     }
+}
+
+// PrefillShape words the unsplit decode reads: the K/V row width, keys, Q and K/V heads and the FP32 scale.
+const ROW: usize = 4;
+const ROW_KEYS: usize = 9;
+const Q_HEADS: usize = 10;
+const KV_HEADS: usize = 11;
+const ROW_SCALE: usize = 13;
+
+#[cube(no_debug_symbols)]
+fn finite(x: f32) -> bool {
+    !(x.is_nan() || x.is_inf())
+}
+
+// Of two float words the NaN, else the larger by `order_key`.
+#[cube(no_debug_symbols)]
+fn peak_pair(a: u32, b: u32) -> u32 {
+    select(
+        (a & 0x7fffffff) > 0x7f800000,
+        a,
+        select(
+            (b & 0x7fffffff) > 0x7f800000,
+            b,
+            select(
+                order_key(f32::reinterpret(a)) > order_key(f32::reinterpret(b)),
+                a,
+                b,
+            ),
+        ),
+    )
+}
+
+// The stock `decode_attention` for one head and up to 513 keys: scores to threadgroup memory, one
+// thread's sequential peak and sum, then each output's even and odd keys summed apart. Mode 1 takes a
+// 513-key peak by `peak_pair` over 32 lane ranges and an xor butterfly. Mode 2 is
+// `decode_attention_partitioned`: at 513 keys 256 threads softmax eight 65-key partitions and merge
+// them, falling back to the one-pass schedule when a partition saw a non-finite score or value.
+#[cube(no_debug_symbols)]
+fn attention(q: &[f32], k: &[f32], v: &[f32], y: &mut [f32], s: &[u32], #[comptime] mode: u32) {
+    let mut p = Shared::<[f32]>::new_slice(comptime![if mode == 2 { 1568usize } else { 520usize }]);
+    let mut stats = Shared::<[f32]>::new_slice(2usize);
+    let t = UNIT_POS;
+    let (sg, lane) = (t / 32, t % 32);
+    let h = CUBE_POS_X;
+    let (keys, kv) = (s[ROW_KEYS], s[ROW]);
+    let scale = f32::reinterpret(s[ROW_SCALE]);
+    let kh = (h / (s[Q_HEADS] / s[KV_HEADS])) * 128;
+    let qb = h * 128;
+    let mut threads = 128u32;
+    let mut done = false;
+    if comptime![mode == 2] {
+        threads = select(keys == 513, 256u32, 128u32);
+        if keys == 513 {
+            let first = sg * 65;
+            let last = select(first + 65 < keys, first + 65, keys);
+            let local = 520 + 131 * sg;
+            let mut i = first + lane;
+            while i < last {
+                let mut even = 0.0f32;
+                let mut odd = 0.0f32;
+                let mut j = 0u32;
+                while j < 128 {
+                    even += q[(qb + j) as usize] * k[(i * kv + kh + j) as usize];
+                    odd += q[(qb + j + 1) as usize] * k[(i * kv + kh + j + 1) as usize];
+                    j += 2;
+                }
+                p[i as usize] = multiply(even + odd, scale);
+                i += 32;
+            }
+            sync_cube();
+            if lane == 0 {
+                let mut peak = p[first as usize];
+                let mut bad = false;
+                let mut i = first;
+                while i < last {
+                    bad = bad || !finite(p[i as usize]);
+                    peak = maximum(peak, p[i as usize]);
+                    i += 1;
+                }
+                p[(local + 128) as usize] = peak;
+                p[(local + 130) as usize] = select(bad, 1.0f32, 0.0f32);
+            }
+            sync_cube();
+            i = first + lane;
+            while i < last {
+                p[i as usize] = weight(p[i as usize] - p[(local + 128) as usize]);
+                i += 32;
+            }
+            sync_cube();
+            if lane == 0 {
+                let mut sum = 0.0f32;
+                let mut i = first;
+                while i < last {
+                    sum = add(sum, p[i as usize]);
+                    i += 1;
+                }
+                p[(local + 129) as usize] = sum;
+            }
+            sync_cube();
+            i = first + lane;
+            while i < last {
+                p[i as usize] /= p[(local + 129) as usize];
+                i += 32;
+            }
+            sync_cube();
+            let mut value = Array::<f32>::new(4usize);
+            #[unroll]
+            for c in 0..4usize {
+                value[c] = 0.0f32;
+            }
+            let mut bad = false;
+            i = first;
+            while i < last {
+                let at = i * kv + kh + 4 * lane;
+                #[unroll]
+                for c in 0..4u32 {
+                    let x = v[(at + c) as usize];
+                    bad = bad || !finite(x);
+                    value[c as usize] += p[i as usize] * x;
+                }
+                i += 1;
+            }
+            #[unroll]
+            for c in 0..4usize {
+                bad = bad || !finite(value[c]);
+            }
+            bad = plane_any(bad);
+            #[unroll]
+            for c in 0..4u32 {
+                p[(local + 4 * lane + c) as usize] = value[c as usize];
+            }
+            if lane == 0 {
+                p[(local + 130) as usize] =
+                    select(bad || p[(local + 130) as usize] != 0.0f32, 1.0f32, 0.0f32);
+            }
+            sync_cube();
+            // Every thread reads the same flags, so all take the same path to the next barrier.
+            let mut ok = true;
+            for g in 0..8u32 {
+                if p[(520 + 131 * g + 130) as usize] != 0.0f32 {
+                    ok = false;
+                }
+            }
+            if ok {
+                if t < 8 {
+                    let mut peak = p[(520 + 128) as usize];
+                    for g in 1..8u32 {
+                        peak = maximum(peak, p[(520 + 131 * g + 128) as usize]);
+                    }
+                    let x = p[(520 + 131 * t + 128) as usize] - peak;
+                    p[t as usize] = weight(x) * p[(520 + 131 * t + 129) as usize];
+                }
+                sync_cube();
+                if t < 128 {
+                    let mut sum = 0.0f32;
+                    let mut out = 0.0f32;
+                    for g in 0..8u32 {
+                        sum += p[g as usize];
+                    }
+                    for g in 0..8u32 {
+                        out += (p[g as usize] / sum) * p[(520 + 131 * g + t) as usize];
+                    }
+                    y[(qb + t) as usize] = out;
+                }
+                done = true;
+            }
+        }
+    }
+    if !done {
+        let mut i = t;
+        while i < keys {
+            let mut even = 0.0f32;
+            let mut odd = 0.0f32;
+            let mut j = 0u32;
+            while j < 128 {
+                even += q[(qb + j) as usize] * k[(i * kv + kh + j) as usize];
+                odd += q[(qb + j + 1) as usize] * k[(i * kv + kh + j + 1) as usize];
+                j += 2;
+            }
+            p[i as usize] = multiply(even + odd, scale);
+            i += threads;
+        }
+        sync_cube();
+        let mut ordered = false;
+        if comptime![mode == 1] {
+            ordered = keys == 513;
+        }
+        if ordered {
+            if sg == 0 {
+                let first = 513 * lane / 32;
+                let end = 513 * (lane + 1) / 32;
+                let mut word = u32::reinterpret(p[first as usize]);
+                let mut i = first + 1;
+                while i < end {
+                    word = peak_pair(word, u32::reinterpret(p[i as usize]));
+                    i += 1;
+                }
+                #[unroll]
+                for e in 0..5u32 {
+                    let step = 1u32 << e;
+                    let sibling = plane_shuffle_xor(word, step);
+                    if (lane & (2 * step - 1)) == 0 {
+                        word = peak_pair(word, sibling);
+                    }
+                }
+                if lane == 0 {
+                    stats[0] = f32::reinterpret(word);
+                }
+            }
+        } else if t == 0 {
+            let mut a = p[0];
+            let mut i = 1u32;
+            while i < keys {
+                a = maximum(a, p[i as usize]);
+                i += 1;
+            }
+            stats[0] = a;
+        }
+        sync_cube();
+        i = t;
+        while i < keys {
+            p[i as usize] = weight(p[i as usize] - stats[0]);
+            i += threads;
+        }
+        sync_cube();
+        if t == 0 {
+            let mut a = 0.0f32;
+            let mut i = 0u32;
+            while i < keys {
+                a = add(a, p[i as usize]);
+                i += 1;
+            }
+            stats[1] = a;
+        }
+        sync_cube();
+        i = t;
+        while i < keys {
+            p[i as usize] /= stats[1];
+            i += threads;
+        }
+        sync_cube();
+        if t < 128 {
+            let mut even = 0.0f32;
+            let mut odd = 0.0f32;
+            let mut i = 0u32;
+            while i + 1 < keys {
+                even += p[i as usize] * v[(i * kv + kh + t) as usize];
+                odd += p[(i + 1) as usize] * v[((i + 1) * kv + kh + t) as usize];
+                i += 2;
+            }
+            if keys % 2 == 1 {
+                even += p[(keys - 1) as usize] * v[((keys - 1) * kv + kh + t) as usize];
+            }
+            y[(qb + t) as usize] = even + odd;
+        }
+    }
+}
+
+// The unsplit decode attention: mode 0 `decode_attention`, 1 its ordered 513-key peak, 2
+// `decode_attention_partitioned`.
+pub(super) fn source(mode: u32) -> Result<CString> {
+    if mode > 2 {
+        return Err(Error::Unsupported("Metal decode attention mode"));
+    }
+    let name = if mode == 2 {
+        "decode_attention_partitioned"
+    } else {
+        "decode_attention"
+    };
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(if mode == 2 { 256 } else { 128 }).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name(name),
+    );
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (q, k, v, s) = (
+        buffer!(f32, 0),
+        buffer!(f32, 1),
+        buffer!(f32, 2),
+        buffer!(u32, 4),
+    );
+    let mut y = buffer!(f32, 3);
+    attention::expand(scope, &q, &k, &v, &mut y, &s, mode);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal decode attention"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal decode attention source"))
 }
 
 // The split-decode kernels by index: decode_split_partial, decode_split_combine, decode_vector.
