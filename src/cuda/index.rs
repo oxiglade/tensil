@@ -173,7 +173,7 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
     let mut x = device.reserve_io(36)?;
     x.fill(36, |i| values[(i * 5 + i / 9) % values.len()])?;
     let mut good = device.reserve_io(20)?;
-    good.fill(20, |i| [3u32, 0, 8, 3, 5][i % 5] ^ ((i as u32 / 5) & 1))?;
+    good.fill(20, |i| [3u32, 0, 7, 3, 5][i % 5] ^ ((i as u32 / 5) & 1))?;
     let mut bad = device.reserve_io(20)?;
     bad.fill(20, |i| if i == 13 { 9 } else { (i % 9) as u32 })?;
     let mut updates = device.reserve_io(20)?;
@@ -182,6 +182,8 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
     })?;
     let mut masks = device.reserve_io(36)?;
     masks.fill(36, |i| u8::from(i % 4 == 1 || i % 7 == 0))?;
+    // Every good ID is inside the width; the bad IDs hold one out-of-range ID, which must fail the run.
+    let mut valid;
     macro_rules! case {
         ($what:expr, $prog:expr, [$($b:expr),*], $out:ty, $key:expr) => {{
             let mut runs = Vec::new();
@@ -198,11 +200,17 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
                 runs.push(run.and_then(|()| Ok(y.read()?.iter().map($key).collect::<Vec<u32>>())));
             }
             assert_eq!(runs[0], runs[1], "{}", $what);
+            if valid {
+                assert!(runs[0].is_ok(), "{}: {:?}", $what, runs[0]);
+            } else {
+                assert_eq!(runs[0].as_ref().err(), Some(&crate::rows::CHECKED_INDEX_ERROR), "{}", $what);
+            }
         }};
     }
     let row = || RowProgram::new(&xslot);
     let f = |v: &f32| v.to_bits();
-    for ids in [&good, &bad] {
+    for (ids, ok) in [(&good, true), (&bad, false)] {
+        valid = ok;
         let b = [xslot.bind_arg(&x), j.bind_arg(ids)];
         case!("gather f32", row()?.take_along(&j), [b[0], b[1]], f32, f);
         case!(
@@ -236,6 +244,7 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
             );
         }
     }
+    valid = true;
     let mut dup = device.reserve_io(36)?;
     dup.fill(36, |i| values[[0, 5, 0, 2, 1, 5, 0, 4, 3][(i + i / 9) % 9]])?;
     for capacity in [3, 9] {
