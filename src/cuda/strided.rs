@@ -164,6 +164,99 @@ fn concat_rows(
     }
 }
 
+// Stock `strided_copy`'s conversion between element codes F32 0, U32 1, I32 2, U16 3 and U8 4: F32 to an
+// integer truncates and saturates, NaN to 0; an integer to F32 rounds; integer to integer keeps the bits.
+#[cube(no_debug_symbols)]
+fn cast_bits(value: u32, from: u32, to: u32) -> u32 {
+    let mut out = value;
+    if from == 0 {
+        let f = f32::reinterpret(value);
+        if f.is_nan() {
+            out = 0u32;
+        } else if to == 2 {
+            out = if f <= f32::reinterpret(0xcf000000u32) {
+                0x80000000u32
+            } else if f >= f32::reinterpret(0x4f000000u32) {
+                0x7fffffffu32
+            } else {
+                u32::reinterpret(i32::cast_from(f))
+            };
+        } else if f <= 0.0 {
+            out = 0u32;
+        } else if to == 1 && f >= f32::reinterpret(0x4f800000u32) {
+            out = 0xffffffffu32;
+        } else if to == 3 && f >= 65536.0 {
+            out = 65535u32;
+        } else if to == 4 && f >= 256.0 {
+            out = 255u32;
+        } else {
+            out = u32::cast_from(f);
+        }
+    } else if to == 0 {
+        out = if from == 2 {
+            u32::reinterpret(f32::cast_from(i32::reinterpret(value)))
+        } else {
+            u32::reinterpret(f32::cast_from(value))
+        };
+    }
+    out
+}
+
+// The stock `strided_copy`: element i of the view at `offset`, through `rank` (extent, stride) pairs
+// innermost first, each stride a two's-complement word, loaded and stored at its element's width.
+#[allow(clippy::too_many_arguments)]
+#[cube(no_debug_symbols)]
+fn strided_copy(
+    in8: &[u8],
+    in16: &[u16],
+    in32: &[u32],
+    out8: &mut [u8],
+    out16: &mut [u16],
+    out32: &mut [u32],
+    metadata: &[u64],
+    offset: u64,
+    rank: u32,
+    input_width: u32,
+    output_width: u32,
+    count: u32,
+    input_dtype: u32,
+    output_dtype: u32,
+    numeric_cast: u32,
+) {
+    let i = thread();
+    if i < count {
+        let mut src = offset;
+        let mut row = i;
+        let mut axis = 0u32;
+        while axis < rank {
+            let pair = 2 * u64::cast_from(axis);
+            let extent = u32::cast_from(metadata[pair as usize]);
+            src += u64::cast_from(row % extent) * metadata[(pair + 1) as usize];
+            row /= extent;
+            axis += 1;
+        }
+        let at = src as usize;
+        let mut value = if input_width == 1 {
+            u32::cast_from(in8[at])
+        } else if input_width == 2 {
+            u32::cast_from(in16[at])
+        } else {
+            in32[at]
+        };
+        if numeric_cast != 0 {
+            value = cast_bits(value, input_dtype, output_dtype);
+        }
+        let j = i as usize;
+        if output_width == 1 {
+            out8[j] = u8::cast_from(value);
+        } else if output_width == 2 {
+            out16[j] = u16::cast_from(value);
+        } else {
+            out32[j] = value;
+        }
+    }
+}
+
 fn builder(name: &str) -> KernelBuilder {
     KernelBuilder::new(
         KernelSettings::new(
@@ -217,11 +310,11 @@ fn size_arg(s: &Scope) -> <RunSize as CubeType>::ExpandType {
     <RunSize as HostShareable>::__expand_runtime_place(s, local.into())
 }
 
-fn u32_arg(s: &Scope) -> NativeExpand<u32> {
+fn arg<T: CubePrimitive>(s: &Scope) -> NativeExpand<T> {
     let id = s
         .state()
         .entry_func
-        .push_argument(s.ctx(), u32::__expand_as_type(s));
+        .push_argument(s.ctx(), T::__expand_as_type(s));
     s.kernel_arg(id).into()
 }
 
@@ -253,7 +346,7 @@ fn view_source() -> Result<CString> {
     let x = words!(s, 0);
     let mut y = words!(s, 1);
     let size = size_arg(s);
-    let bytes = u32_arg(s);
+    let bytes = arg::<u32>(s);
     view_copy::expand(
         s, &x.0, &x.1, &x.2, &mut y.0, &mut y.1, &mut y.2, size, bytes,
     );
@@ -267,7 +360,7 @@ fn concat_source() -> Result<CString> {
     let (a, b, c) = (words!(s, 0), words!(s, 1), words!(s, 2));
     let mut y = words!(s, 3);
     let size = size_arg(s);
-    let bytes = u32_arg(s);
+    let bytes = arg::<u32>(s);
     concat_rows::expand(
         s, &a.0, &a.1, &a.2, &b.0, &b.1, &b.2, &c.0, &c.1, &c.2, &mut y.0, &mut y.1, &mut y.2,
         size, bytes,
@@ -275,8 +368,44 @@ fn concat_source() -> Result<CString> {
     lower(k, "could not lower CUDA concat_rows")
 }
 
+// Stock's eleven parameters (input, output, metadata, offset, rank, input_width, output_width, count,
+// input_dtype, output_dtype, numeric_cast).
+fn copy_source() -> Result<CString> {
+    let b = builder("strided_copy");
+    let s = &b.scope;
+    let x = words!(s, 0);
+    let mut y = words!(s, 1);
+    let metadata = slice!(s, u64, s.global(2, None, u64::__expand_as_type(s)));
+    let offset = arg::<u64>(s);
+    let [rank, input_width, output_width, count, input_dtype, output_dtype, numeric_cast] =
+        [(); 7].map(|_| arg::<u32>(s));
+    strided_copy::expand(
+        s,
+        &x.0,
+        &x.1,
+        &x.2,
+        &mut y.0,
+        &mut y.1,
+        &mut y.2,
+        &metadata,
+        offset,
+        rank,
+        input_width,
+        output_width,
+        count,
+        input_dtype,
+        output_dtype,
+        numeric_cast,
+    );
+    lower(b, "could not lower CUDA strided_copy")
+}
+
 #[cfg(test)]
 thread_local!(pub(super) static LOWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+// Generated copy plans prepared on this thread; a cached module needs no new lowering.
+#[cfg(test)]
+thread_local!(static COPIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
 #[cfg(test)]
 thread_local!(pub(super) static STOCK_STRIDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -316,6 +445,13 @@ pub(super) fn view_kernel() -> Result<Arc<BatchKernel>> {
 pub(super) fn concat_kernel() -> Result<Arc<BatchKernel>> {
     static CACHE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
     load(&CACHE, concat_source, c"concat_rows")
+}
+
+pub(super) fn copy_kernel() -> Result<Arc<BatchKernel>> {
+    #[cfg(test)]
+    COPIES.set(COPIES.get() + 1);
+    static CACHE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+    load(&CACHE, copy_source, c"strided_copy")
 }
 
 // matmul, view_copy and concat_rows against the stock kernels in the same process, bit for bit: matmul at rank 2
@@ -470,6 +606,22 @@ fn generated_strided_entries_take_stock_parameters() -> Result<()> {
                 "uint32_t const",
             ],
         ),
+        (
+            copy_source()?,
+            &[
+                "uint8_t const*",
+                "uint8_t *",
+                "uint64_t const*",
+                "uint64_t const",
+                "uint32_t const",
+                "uint32_t const",
+                "uint32_t const",
+                "uint32_t const",
+                "uint32_t const",
+                "uint32_t const",
+                "uint32_t const",
+            ],
+        ),
     ] {
         let text = source.to_str().unwrap();
         let entry = text.lines().find(|l| l.contains("__global__")).unwrap();
@@ -486,4 +638,133 @@ fn generated_strided_entries_take_stock_parameters() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// strided_copy against the stock kernel in the same process, bit for bit: every cast between the five element
+// types through a row program at 40, 1 and 17 rows, then casts and plain copies through a permuted, reversed and
+// narrowed view and through a zero-stride, negative-stride, offset view. F32 sources hold NaN, ±inf, -0, values
+// past each integer range and fractions.
+#[cfg(test)]
+#[test]
+#[ignore = "requires CUDA and a Pascal-capable NVRTC"]
+fn generated_strided_copy_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Device, Dim, Element, Input, Layout, Outputs, Tensor};
+    fn casts<T: Element>(value: impl Fn(u32) -> T) -> Result<()> {
+        let device = Device::Cuda;
+        let x = Input::<2, T>::new((Dim::dynamic(1..=40)?, 3))?;
+        let views = [
+            Layout::contiguous([4, 5, 6])?
+                .permute([2, 0, 1])?
+                .slice(1, 3, 4, -1)?
+                .narrow(2, 1, 3)?,
+            Layout::strided(120, [2, 25, 3], [0, 4, -1], 9)?,
+        ];
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            STOCK_STRIDED.set(stock);
+            let before = COPIES.get();
+            let got = (|| -> Result<Vec<Vec<u32>>> {
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let t = Tensor::input(&x);
+                let ys = (
+                    outputs.request(&t.cast::<f32>()),
+                    outputs.request(&t.cast::<u32>()),
+                    outputs.request(&t.cast::<i32>()),
+                    outputs.request(&t.cast::<u16>()),
+                    outputs.request(&t.cast::<u8>()),
+                );
+                let plan = outputs.prepare(&mut ws)?;
+                let mut xb = x.reserve(device)?;
+                let mut bufs = (
+                    ys.0.reserve(device)?,
+                    ys.1.reserve(device)?,
+                    ys.2.reserve(device)?,
+                    ys.3.reserve(device)?,
+                    ys.4.reserve(device)?,
+                );
+                let mut got = Vec::new();
+                for n in [40usize, 1, 17] {
+                    xb.fill([n, 3], |i| value((i + 5 * n) as u32))?;
+                    let byte = if stock { 0xa5 } else { 0x5a };
+                    bufs.0.poison(byte)?;
+                    bufs.1.poison(byte)?;
+                    bufs.2.poison(byte)?;
+                    bufs.3.poison(byte)?;
+                    bufs.4.poison(byte)?;
+                    plan.run(
+                        &mut ws,
+                        [x.bind(&xb)],
+                        [
+                            ys.0.bind(&mut bufs.0),
+                            ys.1.bind(&mut bufs.1),
+                            ys.2.bind(&mut bufs.2),
+                            ys.3.bind(&mut bufs.3),
+                            ys.4.bind(&mut bufs.4),
+                        ],
+                    )?;
+                    got.push(bufs.0.read()?.iter().map(|v| v.to_bits()).collect());
+                    got.push(bufs.1.read()?.to_vec());
+                    got.push(bufs.2.read()?.iter().map(|&v| v as u32).collect());
+                    got.push(bufs.3.read()?.iter().map(|&v| v.into()).collect());
+                    got.push(bufs.4.read()?.iter().map(|&v| v.into()).collect());
+                }
+                let mut src = device.reserve_io::<T>(120)?;
+                src.fill([120], |i| value(i as u32 * 3 + 1))?;
+                macro_rules! through {
+                    ($view:expr, $plan:expr, $u:ty, $key:expr) => {{
+                        let plan = $plan;
+                        let mut out = device.reserve_io::<$u>($view.numel())?;
+                        out.poison(if stock { 0xa5 } else { 0x5a })?;
+                        plan.run_into(&mut ws, &src, &mut out)?;
+                        got.push(out.read()?.iter().map($key).collect());
+                    }};
+                }
+                for view in views {
+                    through!(view, device.prepare_cast::<3, T, f32>(view)?, f32, |v| v
+                        .to_bits());
+                    through!(view, device.prepare_cast::<3, T, u32>(view)?, u32, |&v| v);
+                    through!(view, device.prepare_cast::<3, T, i32>(view)?, i32, |&v| v
+                        as u32);
+                    through!(view, device.prepare_cast::<3, T, u16>(view)?, u16, |&v| v
+                        .into());
+                    through!(view, device.prepare_cast::<3, T, u8>(view)?, u8, |&v| v
+                        .into());
+                    through!(view, device.prepare_copy::<3, T>(view)?, T, |&v| v.bits());
+                }
+                Ok(got)
+            })();
+            STOCK_STRIDED.set(false);
+            runs.push(got?);
+            assert_eq!(COPIES.get() > before, !stock, "generated copy selected");
+        }
+        assert_eq!(runs[0], runs[1], "from {}", std::any::type_name::<T>());
+        Ok(())
+    }
+    let floats = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.,
+        0.5,
+        -0.5,
+        255.9,
+        256.,
+        65535.5,
+        65536.,
+        -2147483904.,
+        2147483648.,
+        4294967296.,
+        3e9,
+        -3e9,
+        1e-40,
+        7.75,
+        -7.75,
+        123456.7,
+    ];
+    casts(|i| floats[i as usize % floats.len()])?;
+    casts(|i| i.wrapping_mul(2654435761))?;
+    casts(|i| i.wrapping_mul(2654435761) as i32)?;
+    casts(|i| i.wrapping_mul(40503) as u16)?;
+    casts(|i| i.wrapping_mul(157) as u8)
 }
