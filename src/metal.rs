@@ -2774,17 +2774,18 @@ fn rope_qkv_matches_post_qkv() -> Result<()> {
             bits.push(kr.read()?.iter().map(|v| v.to_bits()).collect());
         }
         let route = device.bf16_route(true).unwrap();
+        // The 32-row run takes split tiles, which keep the joined GEMM and post_qkv.
         let want = if off {
             "\"rope_qkv_dispatches\":0,"
         } else {
-            "\"rope_qkv_dispatches\":2,"
+            "\"rope_qkv_dispatches\":1,"
         };
         assert!(route.contains(want), "off {off}, order {order}: {route}");
         assert!(
             route.contains(if off {
                 "\"post_qkv_dispatches\":6,"
             } else {
-                "\"post_qkv_dispatches\":0,"
+                "\"post_qkv_dispatches\":3,"
             }),
             "off {off}: {route}"
         );

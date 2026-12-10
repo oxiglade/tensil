@@ -3931,10 +3931,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 if (i == J.first) {
                     // Q, K and V in any order, each followed by its post_qkv stages, so one RoPE GEMM writes all
                     // three results where post_qkv would and nothing between them runs. The tiles rotate their
-                    // first two parts, so V, the one unrotated, goes last.
+                    // first two parts, so V, the one unrotated, goes last. Split tiles, at 32 rows, ran slower than
+                    // the joined GEMM and post_qkv on the M5 Pro VM (job 25), so they keep those.
                     const Bf16Gemm *g = p[0]->bf16Gemm;
                     PostQkv post[3];
-                    bool rope = g && g->rope[0] && !bf16 && !ws.vTags && !ropeQkvOff && !wide(i);
+                    bool rope = g && g->rope[0] && !bf16 && !ws.vTags && !ropeQkvOff && !wide(i) && !splitBf16Gemm(*g, n, p[0]->groups);
                     for (size_t k = 0, next = i; k < 3 && rope; next = post[k++].end + 1)
                         rope = at[k] == next && stages[at[k]].kind == 1 && p[k]->bf16Gemm == g && p[k]->groups == p[0]->groups &&
                             stages[at[k]].src == stages[i].src && sizes[at[k]].rows == n && postQkvAt(at[k]+1, post[k]) &&
