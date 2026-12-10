@@ -1239,9 +1239,10 @@ fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
 }
 
 // TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
-// attn_f32 kernel, which sums in another order than prefill8. Every plan with fused prefill attention reads
-// it when it prepares, even one whose queries never reach 32, and any other value fails that prepare;
-// without `cubecl` it is ignored.
+// attn_f32 kernel, which sums in another order than prefill8. Every FP32 plan with fused prefill attention
+// reads it when it prepares, even one whose queries never reach 32, and any other value fails that prepare;
+// without `cubecl` it is ignored. A kernel that fails its check fails every later prepare without building
+// again.
 #[cfg(tensil_cubecl)]
 fn attn_f32() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_ATTN") {
@@ -1250,18 +1251,20 @@ fn attn_f32() -> Result<Option<NonNull<c_void>>> {
         Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_ATTN: expected simd")),
     }
     static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(&pipeline) = BUILT.get() {
-        return Ok(NonNull::new(pipeline as *mut c_void));
-    }
-    let source = attn_f32::source()?;
-    let pipeline =
-        unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
-    if pipeline.is_null() || !unsafe { tensil_metal_check_attn_f32(pipeline) } {
-        return Err(Error::Device("could not prepare the FP32 Metal attention"));
-    }
-    Ok(NonNull::new(
-        *BUILT.get_or_init(|| pipeline as usize) as *mut c_void
-    ))
+    let pipeline = *BUILT.get_or_init(|| {
+        let Ok(source) = attn_f32::source() else {
+            return 0;
+        };
+        let pipeline =
+            unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
+        match !pipeline.is_null() && unsafe { tensil_metal_check_attn_f32(pipeline) } {
+            true => pipeline as usize,
+            false => 0,
+        }
+    });
+    NonNull::new(pipeline as *mut c_void)
+        .map(Some)
+        .ok_or(Error::Device("could not prepare the FP32 Metal attention"))
 }
 
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
@@ -1792,7 +1795,7 @@ impl Batch {
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
         #[cfg(tensil_cubecl)]
-        let attn_f32 = if prefill.is_empty() {
+        let attn_f32 = if prefill.is_empty() || bf16.is_some() {
             None
         } else {
             attn_f32()?
