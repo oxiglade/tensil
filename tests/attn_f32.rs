@@ -65,6 +65,8 @@ fn attention(
 // plan prepared before it must keep prefill8 after an opted-in plan on its workspace runs, and the first
 // two opted-in plans, prepared at once, must both take attn_f32. 32 and 512 fresh rows, and 96 rows appended
 // after 32 keys, must take attn_f32 and stay within 2^-16 of a host FP64 causal attention of the same inputs.
+// Then, as tests/prefill_flash.rs checks for flash_f32, non-finite V at keys a row cannot see must still
+// reach it as NaN.
 #[test]
 fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
     if std::env::var_os("TENSIL_METAL_ROUTE").is_none() {
@@ -175,6 +177,78 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
                 }
             }
             cursor += n;
+        }
+    }
+
+    // 32 fresh rows and 64 appended after them must give NaN in a row whose V holds a non-finite value
+    // at a key it cannot see, inside its block's last tile or past it, as prefill8 and flash_f32 do.
+    const N: usize = 96;
+    let (rows, keys) = (Dim::dynamic(1..=64)?, Dim::dynamic(1..=N)?);
+    let mut ws = device.workspace()?;
+    let (q, k, v) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+        Input::new((rows, 256))?,
+    );
+    let mut outputs = Outputs::new();
+    let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+    let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+    let qt = (&Tensor::input(&q) * 1.)
+        .reshape((rows, 2, 6, 128))?
+        .permute([1, 2, 0, 3])?;
+    let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+    let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+    let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+    let y = outputs.request(
+        &p.matmul(&vt)?
+            .permute([2, 0, 1, 3])?
+            .reshape((rows, 1536))?,
+    );
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+    let (mut kb_out, mut vb_out, mut out) =
+        (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+    let fault = |col: usize| match col % 4 {
+        0 => f32::INFINITY,
+        1 => f32::NEG_INFINITY,
+        2 => f32::NAN,
+        _ => 1.,
+    };
+    let last_of = |col: usize| (col / 4 + 1) * 7 % N;
+    for (cursor, n) in [(0, 32), (32, 64)] {
+        qb.fill([n, 1536], |_| 0.)?;
+        kb.fill([n, 256], |_| 0.)?;
+        vb.fill([n, 256], |i| {
+            let (key, col) = (cursor + i / 256, i % 256);
+            let last = last_of(col);
+            if key == last || key == last / 2 || key + 1 == last {
+                fault(col)
+            } else {
+                1.
+            }
+        })?;
+        attn_runs();
+        plan.run(
+            &mut ws,
+            [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+            [ko.bind(&mut kb_out), vo.bind(&mut vb_out), y.bind(&mut out)],
+        )?;
+        assert_eq!(attn_runs(), 1);
+        for (i, &value) in out.read()?.iter().enumerate() {
+            let row = cursor + i / 1536;
+            let col = (i % 1536 / 768) * 128 + i % 128;
+            let (last, f) = (last_of(col), fault(col));
+            let keys: Vec<usize> = [last, last / 2, last.wrapping_sub(1)]
+                .into_iter()
+                .filter(|&key| key < cursor + n)
+                .collect();
+            if f.is_finite() || keys.is_empty() {
+                assert!((value - 1.).abs() < 1e-5, "{row} {col}: {value}");
+            } else if f.is_nan() || keys.iter().any(|&key| key > row) {
+                assert!(value.is_nan(), "{row} {col}: {value}");
+            } else {
+                assert_eq!(value, f, "{row} {col}");
+            }
         }
     }
     Ok(())

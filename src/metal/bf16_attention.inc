@@ -494,10 +494,57 @@ static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipeli
 
 static std::atomic_uint attnF32Runs;
 
-// True when `pipeline` runs 32-wide simdgroups in threadgroups of 128, as encodeAttnF32 dispatches it.
+// True when `pipeline` runs 32-wide simdgroups in threadgroups of 128, as encodeAttnF32 dispatches it, and
+// matches a host FP64 causal attention on 2 query heads sharing a key head, 32 queries after 16 cached
+// keys, so each row's mask ends partway through a 16-key block.
 extern "C" bool tensil_metal_check_attn_f32(void *pipeline) {
-    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
-    return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128;
+    @autoreleasepool {
+        auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+        if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
+        const unsigned Q = 32, K = 48, H = 2, D = 128;
+        auto device = p.device;
+        auto shared = [&](size_t n) { return [device newBufferWithLength:n*4 options:MTLResourceStorageModeShared]; };
+        id<MTLBuffer> q = shared(Q*H*D), k = shared(K*D), v = shared(K*D), y = shared(Q*H*D);
+        if (!q || !k || !v || !y) return false;
+        auto qs = static_cast<float *>(q.contents), ks = static_cast<float *>(k.contents), vs = static_cast<float *>(v.contents);
+        for (unsigned i = 0; i < Q*H*D; ++i) qs[i] = std::sin(0.37f*i + 0.1f);
+        for (unsigned i = 0; i < K*D; ++i) ks[i] = std::cos(0.53f*i) * (1.f + i%3);
+        for (unsigned i = 0; i < K*D; ++i) vs[i] = std::sin(0.71f*i + 0.3f) * 2;
+        const float scale = 0.0883883476f;
+        uint32_t bits;
+        std::memcpy(&bits, &scale, 4);
+        const uint32_t s[] = {Q, K, H, 1, K - Q, bits, 0, 0};
+        auto cb = [[device newCommandQueue] commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p];
+        id<MTLBuffer> buffers[] = {q, k, v, y};
+        for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+        [enc setBytes:s length:sizeof(s) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(H,Q/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        auto ys = static_cast<const float *>(y.contents);
+        for (unsigned h = 0; h < H; ++h) for (unsigned r = 0; r < Q; ++r) {
+            const unsigned last = K - Q + r;
+            double score[K], peak = -INFINITY, sum = 0;
+            for (unsigned t = 0; t <= last; ++t) {
+                double dot = 0;
+                for (unsigned d = 0; d < D; ++d) dot += double(qs[(r*H + h)*D + d])*ks[t*D + d];
+                score[t] = dot*scale;
+                peak = std::max(peak, score[t]);
+            }
+            for (unsigned t = 0; t <= last; ++t) sum += score[t] = std::exp(score[t] - peak);
+            for (unsigned d = 0; d < D; ++d) {
+                double want = 0, size = 0;
+                for (unsigned t = 0; t <= last; ++t) {
+                    want += score[t]/sum*vs[t*D + d];
+                    size += std::abs(score[t]/sum*vs[t*D + d]);
+                }
+                if (!(std::abs(ys[(r*H + h)*D + d] - want) <= 1e-5*size + 1e-6)) return false;
+            }
+        }
+        return true;
+    }
 }
 
 // The generated attn_f32 for 32-row multiples of FP32 causal prefill with 128-wide heads.
