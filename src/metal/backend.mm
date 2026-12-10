@@ -743,11 +743,16 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
     op.run(lhs,rhs,dst);
 }
 )msl" options:options error:&error];
+        if (!library) NSLog(@"M5 P512 SwiGLU limbs unavailable: library: %@", error.localizedDescription);
         auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto fn = [library newFunctionWithName:name];
-            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            NSError *pipelineError = nil;
+            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
             if (p) count(1);
-            return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256 ? p : nil;
+            if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256) return p;
+            if (library) NSLog(@"M5 P512 SwiGLU limbs unavailable: %@: %@", name,
+                               pipelineError.localizedDescription ?: @"missing or incompatible pipeline");
+            return nil;
         };
         return {pipeline(@"mlp_guard_reset"), pipeline(@"mlp_decompose"),
                 pipeline(@"mlp_local_three"), pipeline(@"mlp_native_fallback"), rowPipeline(13)};
@@ -2519,6 +2524,9 @@ struct StrictSwiGlu {
     id<MTLComputePipelineState> product, copy;
 };
 
+// The M5 Max strict SwiGLU's pipelines, for the route record: 0 not tried, 1 available, 2 unavailable.
+static std::atomic_int strictSwiGluState;
+
 extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
@@ -2528,19 +2536,24 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
             auto options = rowMathOptions();
             options.languageVersion = MTLLanguageVersion4_0;
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
-            NSError *error = nil;
+            NSError *libError = nil, *productError = nil, *copyError = nil;
             auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:strictSwiGluShader]
-                                            options:options error:&error];
+                                            options:options error:&libError];
             auto productFn = [lib newFunctionWithName:@"strict_swiglu"];
             auto copyFn = [lib newFunctionWithName:@"strict_swiglu_copy"];
-            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&error] : nil;
-            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&error] : nil;
-            if (product.threadExecutionWidth != 32 || product.maxTotalThreadsPerThreadgroup < 128 ||
-                product.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength ||
-                copy.maxTotalThreadsPerThreadgroup < 128) {
-                NSLog(@"M5 P512 strict gate/up epilogue unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&productError] : nil;
+            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&copyError] : nil;
+            const bool productOk = product.threadExecutionWidth == 32 && product.maxTotalThreadsPerThreadgroup >= 128 &&
+                product.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength;
+            if (!productOk || copy.maxTotalThreadsPerThreadgroup < 128) {
+                NSString *name = !lib ? @"library" : !productOk ? @"strict_swiglu" : @"strict_swiglu_copy";
+                NSError *error = !lib ? libError : !productOk ? productError : copyError;
+                NSLog(@"M5 P512 strict gate/up epilogue unavailable: %@: %@", name,
+                      error.localizedDescription ?: @"missing or incompatible pipeline");
+                strictSwiGluState = 2;
                 return {};
             }
+            strictSwiGluState = 1;
             count(1);
             count(1);
             return {product, copy};
@@ -2865,11 +2878,16 @@ static const Fp16x2 *fp16x2() {
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:fp16x2Shader] options:options error:&error];
+            NSString *failed = lib ? nil : @"library";
             auto pipeline = [&](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
                 auto fn = [lib newFunctionWithName:name];
-                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                NSError *pipelineError = nil;
+                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
                 if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads ||
-                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nil;
+                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                    if (!failed) failed = name, error = pipelineError;
+                    return nil;
+                }
                 count(1);
                 return p;
             };
@@ -2878,7 +2896,8 @@ static const Fp16x2 *fp16x2() {
             fp16x2Fallbacks = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
             if (fp16x2Fallbacks) count(0);
             if (!p.split || !p.swiglu || !p.project || !p.swigluDefault || !p.projectDefault || !fp16x2Fallbacks) {
-                NSLog(@"M5 fp16x2 prefill GEMM unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                NSLog(@"M5 fp16x2 prefill GEMM unavailable: %@: %@", failed ?: @"fallback counter",
+                      error.localizedDescription ?: @"missing or incompatible pipeline");
                 return {};
             }
             if (!checkFp16x2(p)) {
