@@ -160,10 +160,8 @@ mod generated {
     use cubecl_cpp::{shared::CppCompiler, target::Cuda};
     use std::ffi::CString;
 
-    // Every opcode the stock kernel runs, except erf-based GELU (4) and erfinv (30), whose libdevice calls
-    // CubeCL cannot emit.
     pub(super) fn serves(op: u32) -> bool {
-        matches!(op, 0..=45 | 64..=76 | 80..=91 | 96..=105 | 112..=116) && op != 4 && op != 30
+        matches!(op, 0..=45 | 64..=76 | 80..=91 | 96..=105 | 112..=116)
     }
 
     #[cube(no_debug_symbols)]
@@ -269,6 +267,9 @@ mod generated {
         if comptime![op == 3] {
             z = a * sigmoid(a);
         }
+        if comptime![op == 4] {
+            z = a * (0.5f32 * Erfc::erfc(-a * 0.707_106_77f32));
+        }
         if comptime![op == 5] {
             z = f32::abs(a);
         }
@@ -343,6 +344,9 @@ mod generated {
         }
         if comptime![op == 29] {
             z = Erf::erf(a);
+        }
+        if comptime![op == 30] {
+            z = a.erf_inv();
         }
         if comptime![op == 31] {
             z = sigmoid(a);
@@ -738,11 +742,7 @@ fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
             f32,
             f
         );
-        assert_eq!(
-            lowered,
-            !matches!(op, Unary::Gelu | Unary::ErfInv),
-            "{op:?}"
-        );
+        assert!(lowered, "{op:?}");
     }
     case!(
         "nan_to_num",
