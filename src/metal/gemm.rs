@@ -1,4 +1,5 @@
 use super::gate::gated;
+use super::mx::Quad;
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
@@ -506,4 +507,37 @@ pub(super) fn source(variant: u32) -> Result<CString> {
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal BF16 GEMM"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal BF16 GEMM source"))
+}
+
+#[cube(no_debug_symbols)]
+fn copy4(src: &[Quad], dst: &mut [Quad]) {
+    dst[ABSOLUTE_POS_X as usize] = src[ABSOLUTE_POS_X as usize];
+}
+
+// The stock `copy4`, which moves a SwiGLU product staged in the spare buffer into the output it aliases.
+pub(super) fn copy_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(256).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_debug_info()
+        .kernel_name("copy4"),
+    );
+    let scope = &builder.scope;
+    let view = |slot| {
+        slice::from_raw_parts::<Quad>(
+            scope,
+            scope.global(slot, None, <Quad>::__expand_as_type(scope)),
+            0usize.into_expand(scope),
+            usize::MAX.into_expand(scope),
+        )
+    };
+    let (src, mut dst) = (view(0), view(3));
+    copy4::expand(scope, &src, &mut dst);
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal copy4"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal copy4 source"))
 }

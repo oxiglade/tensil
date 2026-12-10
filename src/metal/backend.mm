@@ -2368,15 +2368,15 @@ extern "C" bool tensil_metal_plan_simdgroup_gemm(const ResidualPlan *plan) {
     return plan->bf16Gemm && !strcmp(plan->bf16Gemm->path, "simdgroup-matrix");
 }
 
-// The simdgroup-matrix GEMM variants compiled from `sources`, once per process, after the stock
-// self-check passes on them; null if they do not.
-extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sources) {
+// The simdgroup-matrix GEMM variants compiled from `sources` with `copy` for copy4, once per process, after
+// the stock self-check passes on them; null if they do not.
+extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sources, void *copy) {
     @autoreleasepool {
         static const Bf16Gemm *gemm = [&]() -> const Bf16Gemm * {
             auto device = sharedDevice();
             const Bf16Gemm *stock = bf16Gemm(device);
             if (!stock) return nullptr;
-            Bf16Gemm made = makeBf16Gemm(device, false, sources, stock->copy);
+            Bf16Gemm made = makeBf16Gemm(device, false, sources, (__bridge id<MTLComputePipelineState>)copy);
             return made.plain ? new Bf16Gemm(made) : nullptr;
         }();
         return gemm;

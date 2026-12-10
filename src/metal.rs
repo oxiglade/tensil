@@ -211,7 +211,10 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_use_kernel(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_bf16_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_bf16_gemm_generated(
+        sources: *const *const std::ffi::c_char,
+        copy: *mut c_void,
+    ) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
@@ -1017,7 +1020,12 @@ fn generated_gemm() -> Result<Option<*const c_void>> {
             .map(gemm::source)
             .collect::<Result<Vec<_>>>()?;
         let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr()) };
+        let copy = gemm::copy_source()?;
+        let copy = unsafe { tensil_metal_generated_pipeline(copy.as_ptr(), c"copy4".as_ptr()) };
+        if copy.is_null() {
+            return Err(Error::Device("could not prepare the generated Metal copy4"));
+        }
+        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy) };
         if gemm.is_null() {
             return Err(Error::Device(
                 "could not prepare the generated Metal BF16 GEMM",
