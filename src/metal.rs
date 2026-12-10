@@ -5,6 +5,8 @@ use std::{
     slice,
     sync::{Arc, Mutex},
 };
+#[cfg(tensil_cubecl)]
+mod dense;
 mod mx;
 mod pending;
 use pending::Pending;
@@ -68,6 +70,10 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_apple8_only() -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_runs_single_down(plan: *const c_void) -> bool;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_install_dense_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     fn tensil_metal_run(
         plan: *mut c_void,
@@ -520,6 +526,15 @@ impl Plan {
                 && cfg!(tensil_cubecl)
             {
                 return Err(Error::Device("could not prepare one-row Metal MXFP4"));
+            }
+        }
+        #[cfg(tensil_cubecl)]
+        if can_run_one && unsafe { tensil_metal_runs_single_down(handle.as_ptr()) } {
+            let source = dense::source(inputs as u32, width as u32)?;
+            if !unsafe { tensil_metal_install_dense_one(handle.as_ptr(), source.as_ptr()) } {
+                return Err(Error::Device(
+                    "could not prepare one-row Metal dense projection",
+                ));
             }
         }
         Ok(plan)
@@ -1432,6 +1447,72 @@ impl Drop for Attention {
 
 fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
+}
+
+// The stock kernel needs Apple7, so on a GPU without it this compares the generic route with
+// itself; run it with TENSIL_METAL_ROUTE=m1 there.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_one_row_dense_matches_the_stock_kernel() -> Result<()> {
+    unsafe extern "C" {
+        fn tensil_metal_apple7() -> bool;
+        fn tensil_metal_m1_max() -> bool;
+    }
+    let apple7 = unsafe { tensil_metal_apple7() };
+    let m1_max = unsafe { tensil_metal_m1_max() };
+    let mut ws = Workspace::new()?;
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // 4128 inputs give 1032 float4 groups, so the 32 lanes run different trip counts. 1028 outputs
+    // are outside the singleDown gate, and the capability, M5 Max and M1 Max routes run gemv at
+    // 8960->1536.
+    for (inputs, outputs) in [(8960, 1536), (4096, 1024), (4128, 1024), (4096, 1028)] {
+        let gemv = (inputs, outputs) == (8960, 1536)
+            && (tensil_metal_capability() || tensil_metal_m5_max() || m1_max);
+        let want_single = apple7 && outputs % 64 == 0 && !gemv;
+        let special = [0x8000u16, 0x0001, 0x807f, 0x7f80, 0xff80, 0x7fc0, 0x0080];
+        let data = (0..outputs * inputs)
+            .map(|i| match i / inputs {
+                col if col < special.len() && i % 97 == 0 => special[col],
+                _ => (0x3c00 + (next() % 0x0400) as u16) | (next() as u16 & 0x8000),
+            })
+            .collect();
+        let layer = Linear::dense_bf16([outputs, inputs], data)?;
+        let mut x = Buffer::new(inputs)?;
+        for (i, v) in x.as_mut_slice().iter_mut().enumerate() {
+            *v = match i % 101 {
+                0 => -0.,
+                1 => f32::from_bits(0x0000_0007),
+                _ => ((next() % 2001) as f32 - 1000.) / 997.,
+            };
+        }
+        let mut results = Vec::new();
+        for generated in [false, true] {
+            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated, false)?;
+            let single = unsafe { tensil_metal_runs_single_down(plan.handle.as_ptr()) };
+            assert_eq!(single, want_single, "{inputs}->{outputs} route");
+            if generated {
+                use std::io::Write;
+                let line =
+                    format!("{inputs}->{outputs} one-row dense: runs_single_down={single}\n");
+                std::io::stderr().write_all(line.as_bytes()).unwrap();
+            }
+            let mut out = Buffer::new(outputs)?;
+            plan.run(&mut ws, &x, None, &mut out, 1)?;
+            results.push(out.as_slice().to_vec());
+        }
+        let differ = results[0]
+            .iter()
+            .zip(&results[1])
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(differ, None, "{inputs}->{outputs} bits");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
