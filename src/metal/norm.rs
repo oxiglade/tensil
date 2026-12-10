@@ -39,9 +39,8 @@ fn norm_scale(x: f32, shift: i32) -> f32 {
 }
 
 // The stock `rms_ordered`: one simdgroup per 1536-wide row, the squares staged in threadgroup memory
-// and summed in order by lane 0 with a compensated sum. Without `ordered` each row is summed as
-// `rms_single` sums its one row instead. With `gained` it is `rms_ordered_gain`, which multiplies each
-// output by its gain.
+// and summed in order by lane 0 with a compensated sum. With `gained` it is `rms_ordered_gain`, which
+// multiplies each output by its gain.
 #[cube(no_debug_symbols)]
 fn rms(
     src: &[f32],
@@ -49,7 +48,6 @@ fn rms(
     dims: &[u32],
     gain: &[f32],
     lane: u32,
-    #[comptime] ordered: bool,
     #[comptime] gained: bool,
 ) {
     let base = CUBE_POS_X * WIDTH;
@@ -91,64 +89,113 @@ fn rms(
             i32::cast_from(scale_bits.leading_zeros()) + 118,
             127 - i32::cast_from(scale_bits >> 23),
         );
-        if comptime![ordered] {
-            let mut squares = Shared::<[f32]>::new_slice(WIDTH as usize);
-            let mut i = lane;
-            while i < WIDTH {
-                let x = norm_scale(src[(base + i) as usize], shift);
-                squares[i as usize] = x * x;
-                i += 32;
-            }
-            sync_plane();
-            let mut den = 0.0f32;
-            if lane == 0 {
-                let mut sum = 0.0f32;
-                let mut correction = 0.0f32;
-                for j in 0..WIDTH {
-                    let y = squares[j as usize] - correction;
-                    let next = sum + y;
-                    correction = (next - sum) - y;
-                    sum = next;
-                }
-                let limit = norm_scale(floor, shift);
-                den = f32::sqrt(limit * limit + sum / 1536.0);
-            }
-            den = plane_broadcast(den, 0u32);
-            let mut i = lane;
-            while i < WIDTH {
-                let x = norm_scale(src[(base + i) as usize], shift);
-                if comptime![gained] {
-                    dst[(base + i) as usize] =
-                        multiply(select(den == 0.0, x, x / den), gain[i as usize]);
-                } else {
-                    dst[(base + i) as usize] = select(den == 0.0, x, x / den);
-                }
-                i += 32;
-            }
-        } else {
+        let mut squares = Shared::<[f32]>::new_slice(WIDTH as usize);
+        let mut i = lane;
+        while i < WIDTH {
+            let x = norm_scale(src[(base + i) as usize], shift);
+            squares[i as usize] = x * x;
+            i += 32;
+        }
+        sync_plane();
+        let mut den = 0.0f32;
+        if lane == 0 {
             let mut sum = 0.0f32;
             let mut correction = 0.0f32;
-            let mut i = lane;
-            while i < WIDTH {
-                let x = norm_scale(src[(base + i) as usize], shift);
-                let y = x * x - correction;
+            for j in 0..WIDTH {
+                let y = squares[j as usize] - correction;
                 let next = sum + y;
                 correction = (next - sum) - y;
                 sum = next;
-                i += 32;
             }
             let limit = norm_scale(floor, shift);
-            let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
-            let mut i = lane;
-            while i < WIDTH {
-                let x = norm_scale(src[(base + i) as usize], shift);
-                if comptime![gained] {
-                    dst[(base + i) as usize] =
-                        multiply(select(den == 0.0, x, x / den), gain[i as usize]);
-                } else {
-                    dst[(base + i) as usize] = select(den == 0.0, x, x / den);
-                }
-                i += 32;
+            den = f32::sqrt(limit * limit + sum / 1536.0);
+        }
+        den = plane_broadcast(den, 0u32);
+        let mut i = lane;
+        while i < WIDTH {
+            let x = norm_scale(src[(base + i) as usize], shift);
+            if comptime![gained] {
+                dst[(base + i) as usize] =
+                    multiply(select(den == 0.0, x, x / den), gain[i as usize]);
+            } else {
+                dst[(base + i) as usize] = select(den == 0.0, x, x / den);
+            }
+            i += 32;
+        }
+    }
+}
+
+// Multi-row `rms_lanes`: each row summed as `rms_single` sums its one row, with each lane's 48 values
+// read once into registers. With `gained` it is `rms_lanes_gain`.
+#[cube(no_debug_symbols)]
+fn lanes(
+    src: &[f32],
+    dst: &mut [f32],
+    dims: &[u32],
+    gain: &[f32],
+    lane: u32,
+    #[comptime] gained: bool,
+) {
+    let base = CUBE_POS_X * WIDTH + lane;
+    let mut v = Array::<f32>::new(comptime![(WIDTH / 32) as usize]);
+    let mut largest = 0u32;
+    #[unroll]
+    for j in 0..WIDTH / 32 {
+        let x = src[(base + 32 * j) as usize];
+        v[j as usize] = x;
+        largest = largest.max(u32::reinterpret(x) & 0x7fffffff);
+    }
+    largest = plane_max(largest);
+    if largest == 0 || largest >= 0x7f800000 {
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = v[j as usize];
+            let special = select(
+                largest > 0x7f800000,
+                f32::reinterpret(0x7fc00000u32),
+                x / f32::reinterpret(0x7f800000u32),
+            );
+            let out = select(largest == 0, x, special);
+            if comptime![gained] {
+                dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+            } else {
+                dst[(base + 32 * j) as usize] = out;
+            }
+        }
+    } else {
+        let bits = dims[3];
+        let eps = f32::reinterpret(bits);
+        let floor = select(
+            bits < 0x00800000,
+            f32::sqrt(scale_small(eps)) * f32::reinterpret(0x39800000u32),
+            f32::sqrt(eps),
+        );
+        let scale_bits = largest.max(u32::reinterpret(floor));
+        let shift = select(
+            scale_bits < 0x00800000,
+            i32::cast_from(scale_bits.leading_zeros()) + 118,
+            127 - i32::cast_from(scale_bits >> 23),
+        );
+        let mut sum = 0.0f32;
+        let mut correction = 0.0f32;
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = norm_scale(v[j as usize], shift);
+            let y = x * x - correction;
+            let next = sum + y;
+            correction = (next - sum) - y;
+            sum = next;
+        }
+        let limit = norm_scale(floor, shift);
+        let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = norm_scale(v[j as usize], shift);
+            let out = select(den == 0.0, x, x / den);
+            if comptime![gained] {
+                dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+            } else {
+                dst[(base + 32 * j) as usize] = out;
             }
         }
     }
@@ -369,10 +416,16 @@ pub(super) fn source(one_row: bool, gained: bool, lanes: bool) -> Result<CString
         single::expand(scope, &src, &mut dst, &dims, lane);
     } else if gained {
         let gain = view!(f32, global(3), u32::MAX);
-        rms::expand(scope, &src, &mut dst, &dims, &gain, lane, !lanes, true);
-    } else {
+        if lanes {
+            lanes::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
+        } else {
+            rms::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
+        }
+    } else if lanes {
         // The kernel never reads the gain without `gained`.
-        rms::expand(scope, &src, &mut dst, &dims, &src, lane, !lanes, false);
+        lanes::expand(scope, &src, &mut dst, &dims, &src, lane, false);
+    } else {
+        rms::expand(scope, &src, &mut dst, &dims, &src, lane, false);
     }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
