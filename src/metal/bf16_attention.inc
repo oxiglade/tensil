@@ -495,13 +495,13 @@ static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipeli
 static std::atomic_uint attnF32Runs;
 
 // True when `pipeline` runs 32-wide simdgroups in threadgroups of 128, as encodeAttnF32 dispatches it, and
-// matches a host FP64 causal attention on 2 query heads sharing a key head, 32 queries after 16 cached
-// keys, so each row's mask ends partway through a 16-key block.
+// matches a host FP64 causal attention on 2 query heads sharing a key head, 32 queries after 21 cached
+// keys, so the last 16-key block holds five keys and most rows' masks end partway through a block.
 extern "C" bool tensil_metal_check_attn_f32(void *pipeline) {
     @autoreleasepool {
         auto p = (__bridge id<MTLComputePipelineState>)pipeline;
         if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
-        const unsigned Q = 32, K = 48, H = 2, D = 128;
+        const unsigned Q = 32, K = 53, H = 2, D = 128;
         auto device = p.device;
         auto shared = [&](size_t n) { return [device newBufferWithLength:n*4 options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> q = shared(Q*H*D), k = shared(K*D), v = shared(K*D), y = shared(Q*H*D);
