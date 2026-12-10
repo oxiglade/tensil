@@ -36,6 +36,8 @@ mod point;
 #[cfg(tensil_cubecl)]
 mod prefill;
 #[cfg(tensil_cubecl)]
+mod project;
+#[cfg(tensil_cubecl)]
 mod qkv;
 mod reduce;
 mod scan;
@@ -636,7 +638,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 9];
+            let mut variants = [0u32; 10];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
@@ -648,7 +650,15 @@ impl Plan {
                     (5, _) => generated_row(c"decode_gemv", || gemv::source(0))?,
                     (6, _) => generated_row(c"decode_gemv_residual", || gemv::source(1))?,
                     (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
-                    _ => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
+                    (8, _) => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
+                    _ => {
+                        let name = match variant {
+                            1 | 2 => c"project_f32",
+                            3 | 4 => c"project_fp4",
+                            _ => c"project_int",
+                        };
+                        generated_row(name, || project::source(variant))?
+                    }
                 };
                 if let Some(pipeline) = pipeline {
                     if !unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), slot) }
@@ -3528,6 +3538,108 @@ fn generated_tile_matches_the_stock_kernel() -> Result<()> {
             );
         }
         assert_eq!(runs[0], runs[1], "expert, {n} rows");
+    }
+    Ok(())
+}
+
+// The fallback projections against the stock kernels: FP32 and BF16 weights at widths and depths no tile
+// takes, MXFP4 at a width the tile skips (1 row runs the vector kernel), NVFP4, and 2- to 8-bit integers
+// over an odd depth, whose codes cross bytes and whose 4-bit rows end on a lone code in a last group of
+// fewer than 32 outputs; plain and with the fused residual ReLU. Inputs and FP32 weights are thirds, so
+// products round and a fused multiply-add shows.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_projection_matches_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Linear, MxFp4, NvFp4, PackedInt, RowInput};
+    let device = Device::Metal;
+    let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
+    let value = |i: usize, seed: usize| (hash(i, seed) % 4093) as f32 / 1024. - 2.;
+    let codes = |n: usize, seed: usize| (0..n).map(|j| hash(j, seed) as u8).collect::<Vec<_>>();
+    let mut layers = vec![
+        (
+            "fp32".to_string(),
+            Linear::dense([70, 100], (0..7000).map(|i| value(i, 1) / 3.).collect())?,
+        ),
+        (
+            "bf16".to_string(),
+            Linear::dense_bf16(
+                [70, 100],
+                (0..7000)
+                    .map(|i| (value(i, 2).to_bits() >> 16) as u16)
+                    .collect(),
+            )?,
+        ),
+        (
+            "mx".to_string(),
+            MxFp4::from_parts(
+                [70, 256],
+                codes(70 * 128, 3),
+                (0..70 * 8).map(|j| 120 + (hash(j, 4) % 15) as u8).collect(),
+            )
+            .map(Linear::from)?,
+        ),
+        (
+            "nv".to_string(),
+            NvFp4::from_parts(
+                [70, 64],
+                codes(70 * 32, 5),
+                (0..70 * 4).map(|j| (hash(j, 6) % 0x7f) as u8).collect(),
+                0.75,
+            )
+            .map(Linear::from)?,
+        ),
+    ];
+    for bits in 2..=8u8 {
+        let values = (0..7070)
+            .map(|i| value(i, 7 + bits as usize))
+            .collect::<Vec<_>>();
+        let layer = PackedInt::quantize([70, 101], bits, &values).map(Linear::from)?;
+        layers.push((format!("int{bits}"), layer));
+    }
+    for (name, layer) in &layers {
+        let x = layer.input(1..=64);
+        let projected = layer.forward(&x);
+        let r = RowInput::like(&projected);
+        let mut input = device.buffer_for(&x)?;
+        let mut residual = device.buffer_for(&r)?;
+        for fused in [false, true] {
+            for n in [1, 5, 33] {
+                let mut runs = Vec::new();
+                for stock in [true, false] {
+                    STOCK_COPY.set(stock);
+                    let block = if fused {
+                        device.prepare(projected.add(&r).relu())
+                    } else {
+                        device.prepare(&projected)
+                    };
+                    STOCK_COPY.set(false);
+                    let mut block = block?;
+                    let mut out = block.output_buffer()?;
+                    let xs = input.fill_rows(..n, |i, row| {
+                        row.iter_mut()
+                            .enumerate()
+                            .for_each(|(j, v)| *v = value(j, i + 7) / 3.)
+                    })?;
+                    let rows = if fused {
+                        let rs = residual.fill_rows(..n, |i, row| {
+                            row.iter_mut()
+                                .enumerate()
+                                .for_each(|(j, v)| *v = value(j, i + 9))
+                        })?;
+                        block.run_into((r.bind(&rs), x.bind(&xs)), &mut out)?
+                    } else {
+                        block.run_into(x.bind(&xs), &mut out)?
+                    };
+                    runs.push(
+                        rows.as_flat()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                assert_eq!(runs[0], runs[1], "{name}, fused {fused}, {n} rows");
+            }
+        }
     }
     Ok(())
 }

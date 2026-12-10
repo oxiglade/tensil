@@ -395,6 +395,9 @@ struct ResidualPlan {
     unsigned tileVariant;
     // A generated decode_gemv_qkv for this plan's fused K or V decode, in place of the stock one.
     id<MTLComputePipelineState> gemvQkv;
+    // `project`'s kernel for tensil_metal_plan_kernels, or 0 without one: 1 project_f32, 2 over BF16, 3
+    // project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int.
+    unsigned projectVariant;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1218,7 +1221,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         if (gemm && width%gemm->cols) gemm = nullptr;
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
-                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0};
+                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
+                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0};
     }
 }
 
@@ -2330,7 +2334,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 }
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
-// pipelines, then 1 for mlp_k64, expand16 and gate_up_prefill.
+// pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
     kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
@@ -2341,18 +2345,19 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[6] = plan->gemvResidual != nil;
     kernels[7] = plan->gemvWide != nil;
     kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
+    kernels[9] = plan->projectVariant;
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
-    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : 128))
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot == 9 ? 32 : 128))
         return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
-                                                     &plan->gemvQkv};
+                                                     &plan->gemvQkv, &plan->project};
     *slots[slot] = p;
     return true;
 }
