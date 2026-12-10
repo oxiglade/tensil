@@ -18,6 +18,8 @@ pub(crate) use gated::Gated;
 #[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
+mod dense_f32;
+#[cfg(tensil_cubecl)]
 mod embedding;
 mod index;
 mod matmul;
@@ -812,6 +814,12 @@ impl Plan {
                     dense.push(loaded);
                 }
             }
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Dense { .. }) && !dense_f32::stock() {
+            let loaded = dense_f32::load()?;
+            plan.kernel = loaded.function;
+            plan.dense.push(loaded);
         }
         Ok(plan)
     }
