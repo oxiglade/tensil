@@ -1198,7 +1198,8 @@ fn lanes_rms() -> bool {
 
 // TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
 // simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
-// default kernels. Any other value makes every plan fail to prepare.
+// default kernels. Any other value makes each plan that would take it fail to prepare; without `cubecl`
+// the variable is ignored.
 // TENSIL_FP32_SPLITK=1 also splits K across threadgroups in its 32-row residual projections, such as
 // down at P32, and sums the parts in a fixed order in a second pass; any other value fails the same way.
 #[cfg(tensil_cubecl)]
@@ -1238,8 +1239,9 @@ fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
 }
 
 // TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
-// attn_f32 kernel, which sums in another order than prefill8. Any other value makes every plan fail to
-// prepare.
+// attn_f32 kernel, which sums in another order than prefill8. Every plan with fused prefill attention reads
+// it when it prepares, even one whose queries never reach 32, and any other value fails that prepare;
+// without `cubecl` it is ignored.
 #[cfg(tensil_cubecl)]
 fn attn_f32() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_ATTN") {
