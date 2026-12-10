@@ -492,6 +492,34 @@ static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipeli
     return true;
 }
 
+static std::atomic_uint attnF32Runs;
+
+// True when `pipeline` runs 32-wide simdgroups in threadgroups of 128, as encodeAttnF32 dispatches it.
+extern "C" bool tensil_metal_check_attn_f32(void *pipeline) {
+    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+    return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128;
+}
+
+// The generated attn_f32 for 32-row multiples of FP32 causal prefill with 128-wide heads.
+static bool encodeAttnF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const Prefill &p,
+                          uint32_t queries, uint32_t keys, const Slots &slots, uint32_t out) {
+    if (!pipeline || queries < 32 || queries % 32 || keys < queries) return false;
+    const uint32_t heads = p.heads*p.groups;
+    uint32_t bits;
+    std::memcpy(&bits, &p.scale, 4);
+    const uint32_t s[] = {queries, keys, heads, p.heads, keys - queries, bits, 0, 0};
+    id<MTLBuffer> buffers[] = {slots[p.q], slots[p.k], slots[p.v], slots[out]};
+    const size_t counts[] = {size_t(queries)*heads*128, size_t(keys)*p.heads*128, size_t(keys)*p.heads*128, size_t(queries)*heads*128};
+    for (unsigned i = 0; i < 4; ++i)
+        if (buffers[i].length/sizeof(float) < counts[i]) return false;
+    [enc setComputePipelineState:pipeline];
+    for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+    [enc setBytes:s length:sizeof(s) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,queries/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    ++attnF32Runs;
+    return true;
+}
+
 // JSON receipt of the BF16 route since the last reset; returns its length, writing at most cap bytes.
 extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
     @autoreleasepool {
@@ -568,6 +596,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
             @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),
+            @"attn_f32_dispatches": @(reset ? attnF32Runs.exchange(0) : attnF32Runs.load()),
             @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
             @"rms_ordered_dispatches": @(reset ? rmsOrderedRuns.exchange(0) : rmsOrderedRuns.load()),
             @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),

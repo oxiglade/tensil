@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod argsort;
+#[cfg(tensil_cubecl)]
+mod attn_f32;
 mod bank;
 mod copy;
 #[cfg(tensil_cubecl)]
@@ -150,6 +152,7 @@ unsafe extern "C" {
         v_tags: *const c_void,
         decode_attention: *mut c_void,
         flash_f32: *mut c_void,
+        attn_f32: *mut c_void,
         post_qkv: *mut c_void,
         post_qkv_p512_lanes: u32,
         rms_gain: *mut c_void,
@@ -236,6 +239,8 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
@@ -1176,6 +1181,31 @@ fn f32_gemm() -> Result<Option<*const c_void>> {
     Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
 }
 
+// TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
+// attn_f32 kernel, which sums in another order than prefill8. Any other value makes every plan fail to
+// prepare.
+#[cfg(tensil_cubecl)]
+fn attn_f32() -> Result<Option<NonNull<c_void>>> {
+    match std::env::var_os("TENSIL_FP32_ATTN") {
+        None => return Ok(None),
+        Some(v) if v == "simd" => {}
+        Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_ATTN: expected simd")),
+    }
+    static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&pipeline) = BUILT.get() {
+        return Ok(NonNull::new(pipeline as *mut c_void));
+    }
+    let source = attn_f32::source()?;
+    let pipeline =
+        unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
+    if pipeline.is_null() || !unsafe { tensil_metal_check_attn_f32(pipeline) } {
+        return Err(Error::Device("could not prepare the FP32 Metal attention"));
+    }
+    Ok(NonNull::new(
+        *BUILT.get_or_init(|| pipeline as usize) as *mut c_void
+    ))
+}
+
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
 fn generated_gemm() -> Result<Option<*const c_void>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -1635,6 +1665,7 @@ pub(super) struct Batch {
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
     flash_f32: Option<NonNull<c_void>>,
+    attn_f32: Option<NonNull<c_void>>,
     fp16x2: Option<NonNull<c_void>>,
     decode_split: bool,
     split_pipelines: Option<NonNull<c_void>>,
@@ -1689,6 +1720,14 @@ impl Batch {
         v_tags: bool,
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
+        #[cfg(tensil_cubecl)]
+        let attn_f32 = if prefill.is_empty() {
+            None
+        } else {
+            attn_f32()?
+        };
+        #[cfg(not(tensil_cubecl))]
+        let attn_f32 = None;
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
@@ -1821,6 +1860,7 @@ impl Batch {
             prefill_pipeline,
             decode_attention,
             flash_f32,
+            attn_f32,
             fp16x2,
             decode_split,
             split_pipelines,
@@ -1918,6 +1958,7 @@ impl Batch {
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.flash_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.attn_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv_p512_lanes,
                 self.rms_gain.map_or(std::ptr::null_mut(), NonNull::as_ptr),
