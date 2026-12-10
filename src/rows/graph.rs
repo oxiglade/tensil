@@ -389,7 +389,8 @@ impl Value {
             }
             let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             let strict = !limbs && crate::metal::tensil_metal_m5_max();
-            if strict || _bf16 {
+            let ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some();
+            if strict || _bf16 || ordered {
                 for (i, pair) in stages.windows(2).enumerate() {
                     let [(
                         Stage::Normalize {
@@ -531,7 +532,9 @@ impl Value {
             }
             // Three dense BF16 projections of one input, such as Q, K and V, run as one GEMM
             // at the first; the other two copy their results from scratch at their own stages.
-            if _bf16 {
+            // TENSIL_FP32_GEMM=mma's FP32-x GEMM has the same multi and residual variants.
+            let fp32_mma = cfg!(tensil_cubecl) && std::env::var_os("TENSIL_FP32_GEMM").is_some();
+            if _bf16 || fp32_mma {
                 let gate = gate_up.map(|(first, _)| [first, first + 2]);
                 let key = |i: usize| match &stages[i] {
                     (Stage::Project(w), [Some(x), None, None], Some(g))
@@ -588,28 +591,30 @@ impl Value {
                         bf16_residual.push(p);
                     }
                 }
-                let readers = |v: usize| {
-                    let r: Vec<_> = (v + 1..stages.len())
-                        .filter(|&j| stages[j].1.contains(&Some(S(v))))
-                        .collect();
-                    let gemm = |j: &usize| {
-                        joined.0.iter().any(|g| g.contains(j))
-                            || gate.is_some_and(|g| g.contains(j))
-                            || bf16_residual.contains(j)
+                if _bf16 {
+                    let readers = |v: usize| {
+                        let r: Vec<_> = (v + 1..stages.len())
+                            .filter(|&j| stages[j].1.contains(&Some(S(v))))
+                            .collect();
+                        let gemm = |j: &usize| {
+                            joined.0.iter().any(|g| g.contains(j))
+                                || gate.is_some_and(|g| g.contains(j))
+                                || bf16_residual.contains(j)
+                        };
+                        (!r.is_empty() && !roots.contains(&v) && r.iter().all(gemm)).then_some(r)
                     };
-                    (!r.is_empty() && !roots.contains(&v) && r.iter().all(gemm)).then_some(r)
-                };
-                gate_input = gate.and_then(|[first, _]| match stages[first].1[0] {
-                    Some(S(v)) => Some(v),
-                    _ => None,
-                });
-                bf16_values = rms_gain
-                    .iter()
-                    .map(|&i| i + 1)
-                    .chain(gate.map(|[first, _]| first + 3))
-                    .chain(prefill.iter().map(|p| p.1))
-                    .filter_map(|v| readers(v).map(|r| (v, r)))
-                    .collect();
+                    gate_input = gate.and_then(|[first, _]| match stages[first].1[0] {
+                        Some(S(v)) => Some(v),
+                        _ => None,
+                    });
+                    bf16_values = rms_gain
+                        .iter()
+                        .map(|&i| i + 1)
+                        .chain(gate.map(|[first, _]| first + 3))
+                        .chain(prefill.iter().map(|p| p.1))
+                        .filter_map(|v| readers(v).map(|r| (v, r)))
+                        .collect();
+                }
             }
         }
         #[cfg(tensil_cuda)]

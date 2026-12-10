@@ -7,8 +7,9 @@ use tensil::{Device, Dim, Input, Linear, Outputs, Tensor};
 // its one case. Rows 40 and 104 take the split and the full tiles, both with a row tail. A projection
 // must stay within 2^-17 of its sum of absolute products from a host FP64 product of the unrounded
 // FP32 inputs, which x rounded to BF16 would miss. An MLP whose down projection adds its input checks
-// the fused gate/up SwiGLU against the same host product, and the fused product of a subnormal SiLU
-// against the unfused graph's.
+// the fused gate/up SwiGLU against the same host product, and its residual epilogue. The fused product of a
+// subnormal SiLU must match the unfused graph's. A Q/K/V triple runs as one multi GEMM and an O projection
+// adds its residual in the epilogue; 8 rows take neither.
 const CHILD: &str = "TENSIL_FP32_GEMM_CHILD";
 
 fn sample(i: usize, salt: u32) -> f32 {
@@ -77,6 +78,107 @@ fn fp32_x_swiglu_keeps_subnormals() -> Result<(), tensil::Error> {
     Ok(())
 }
 
+#[test]
+fn fp32_x_qkv_and_residual_match_fp64() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_some() {
+        return attention_projections();
+    }
+    child("fp32_x_qkv_and_residual_match_fp64");
+    Ok(())
+}
+
+fn check(what: &str, got: &[f32], x: &[f32], w: &[f64], add: Option<&[f32]>, k: usize, n: usize) {
+    for r in 0..got.len() / n {
+        for c in 0..n {
+            let base = add.map_or(0., |a| f64::from(a[r * n + c]));
+            let (mut sum, mut scale) = (base, base.abs());
+            for i in 0..k {
+                let p = f64::from(x[r * k + i]) * w[c * k + i];
+                sum += p;
+                scale += p.abs();
+            }
+            let v = f64::from(got[r * n + c]);
+            assert!(
+                (v - sum).abs() <= scale * 2f64.powi(-17),
+                "{what}, row {r}, column {c}: {v:e} vs {sum:e}, scale {scale:e}"
+            );
+        }
+    }
+}
+
+fn attention_projections() -> Result<(), tensil::Error> {
+    let (k, kv) = (1536, 256);
+    let [(qb, qw), (kb, kw), (vb, vw), (ob, ow)] =
+        [(k, 7), (kv, 8), (kv, 9), (k, 10)].map(|(n, s)| bf16_weights(n, k, s));
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let xt = Tensor::input(&x);
+    let q = xt.project(&Linear::dense_bf16([k, k], qb)?)?;
+    let kt = xt.project(&Linear::dense_bf16([kv, k], kb)?)?;
+    let vt = xt.project(&Linear::dense_bf16([kv, k], vb)?)?;
+    let o = (&q.project(&Linear::dense_bf16([k, k], ob)?)? + &xt)?;
+    let mut outputs = Outputs::new();
+    let [qo, ko, vo, oo] = [&q, &kt, &vt, &o].map(|t| outputs.request(t));
+    let plan = outputs.prepare(&mut ws)?;
+    let mut xb = x.reserve(device)?;
+    let (mut qy, mut ky) = (qo.reserve(device)?, ko.reserve(device)?);
+    let (mut vy, mut oy) = (vo.reserve(device)?, oo.reserve(device)?);
+    for rows in [8, 40, 104] {
+        let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 11)).collect();
+        xb.fill([rows, k], |i| xs[i])?;
+        device.bf16_route(true);
+        plan.run(
+            &mut ws,
+            [x.bind(&xb)],
+            [
+                qo.bind(&mut qy),
+                ko.bind(&mut ky),
+                vo.bind(&mut vy),
+                oo.bind(&mut oy),
+            ],
+        )?;
+        let route = device.bf16_route(true).unwrap();
+        let fused = usize::from(rows >= 32);
+        let ran = [
+            "joined_projection_dispatches",
+            "residual_projection_dispatches",
+        ]
+        .map(|n| counter(&route, n));
+        assert_eq!(ran, [fused, fused], "rows {rows}: {route}");
+        let qs = qy.read()?.to_vec();
+        check(&format!("q, rows {rows}"), &qs, &xs, &qw, None, k, k);
+        check(
+            &format!("k, rows {rows}"),
+            ky.read()?,
+            &xs,
+            &kw,
+            None,
+            k,
+            kv,
+        );
+        check(
+            &format!("v, rows {rows}"),
+            vy.read()?,
+            &xs,
+            &vw,
+            None,
+            k,
+            kv,
+        );
+        check(
+            &format!("o, rows {rows}"),
+            oy.read()?,
+            &qs,
+            &ow,
+            Some(&xs),
+            k,
+            k,
+        );
+    }
+    Ok(())
+}
+
 fn projection() -> Result<(), tensil::Error> {
     let (k, n) = (1536, 8960);
     let (bits, w) = bf16_weights(n, k, 1);
@@ -136,8 +238,9 @@ fn mlp() -> Result<(), tensil::Error> {
         plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
         let out = yb.read()?.to_vec();
         let route = device.bf16_route(true).unwrap();
-        let ran = ["bf16_swiglu", "bf16_gemm"].map(|n| counter(&route, n));
-        assert_eq!(ran, [1, 1], "rows {rows}: {route}");
+        let ran = ["bf16_swiglu", "bf16_gemm", "residual_projection_dispatches"]
+            .map(|n| counter(&route, n));
+        assert_eq!(ran, [1, 1, 1], "rows {rows}: {route}");
         for r in 0..rows {
             let xr = &xs[r * k..][..k];
             let h: Vec<f64> = (0..n)
