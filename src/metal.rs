@@ -233,6 +233,8 @@ unsafe extern "C" {
         sources: *const *const std::ffi::c_char,
         copy: *mut c_void,
     ) -> *const c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
@@ -730,6 +732,20 @@ impl Plan {
         if let Some(gemm) = gemm {
             unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
         }
+        #[cfg(tensil_cubecl)]
+        if !bf16_inputs
+            && !fused
+            && matches!(layer.0.host, Weights::DenseBf16 { .. })
+            && *rows.end() >= 32
+            && inputs % 16 == 0
+            && width % 64 == 0
+            && (*rows.end() * inputs.max(width)) as u64 <= u32::MAX as u64
+            && (inputs * width) as u64 <= u32::MAX as u64
+        {
+            if let Some(gemm) = f32_gemm()? {
+                unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+            }
+        }
         Ok(plan)
     }
 
@@ -1133,6 +1149,31 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
         ));
     }
     Ok(None)
+}
+
+// TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
+// simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
+// default kernels. Any other value makes every plan fail to prepare.
+#[cfg(tensil_cubecl)]
+fn f32_gemm() -> Result<Option<*const c_void>> {
+    match std::env::var_os("TENSIL_FP32_GEMM") {
+        None => return Ok(None),
+        Some(v) if v == "mma" => {}
+        Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_GEMM: expected mma")),
+    }
+    static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&gemm) = BUILT.get() {
+        return Ok(Some(gemm as *const c_void));
+    }
+    let sources = (gemm::VARIANTS..gemm::VARIANTS + gemm::F32_VARIANTS)
+        .map(gemm::source)
+        .collect::<Result<Vec<_>>>()?;
+    let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr()) };
+    if gemm.is_null() {
+        return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
+    }
+    Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
 }
 
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.

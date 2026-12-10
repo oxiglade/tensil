@@ -1,5 +1,5 @@
-use super::gate::gated;
 use super::mx::Quad;
+use super::{fp::multiply, gate::gated};
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
@@ -14,6 +14,8 @@ use std::ffi::CString;
 // each padded by 8.
 const LDS: u32 = 24;
 const LDK: u32 = 72;
+// Words of the split kernel's BF16 x, weight and second weight tiles.
+const A_WORDS: u32 = 3 * 32 * LDK / 2;
 
 #[cube(no_debug_symbols)]
 fn round_bf16(v: f32) -> u32 {
@@ -25,9 +27,14 @@ fn round_bf16(v: f32) -> u32 {
     )
 }
 
+// With `exact`, as FP32 outputs need, the product keeps subnormal operands that the GPU's multiply flushes.
 #[cube(no_debug_symbols)]
-fn silu_mul(g: f32, u: f32) -> f32 {
-    gated(g, g) * u
+fn silu_mul(g: f32, u: f32, #[comptime] exact: bool) -> f32 {
+    if comptime![exact] {
+        multiply(gated(g, g), u)
+    } else {
+        gated(g, g) * u
+    }
 }
 
 // The BF16 element `at` of a tile staged as packed pairs.
@@ -38,7 +45,7 @@ fn tile_value(tile: &Shared<[u32]>, at: u32) -> f32 {
 }
 
 // Eight BF16 values of row `row` of x from column `k` into the tile at element `at`; rows past M
-// stage zeros. FP32 x rounds to BF16 here.
+// stage zeros. FP32 x rounds to BF16 here, unless `af32` stages it as one FP32 word per element.
 #[cube(no_debug_symbols)]
 fn stage_x(
     tile: &mut Shared<[u32]>,
@@ -48,21 +55,33 @@ fn stage_x(
     d: &[u32],
     k: u32,
     #[comptime] xb: bool,
+    #[comptime] af32: bool,
 ) {
     let (m, kk) = (d[0], d[1]);
-    #[unroll]
-    for p in 0..4u32 {
-        let mut word = 0u32;
-        if row < m {
-            if comptime![xb] {
-                word = x[((row * kk + k) / 2 + p) as usize];
-            } else {
-                let lo = f32::reinterpret(x[(row * kk + k + 2 * p) as usize]);
-                let hi = f32::reinterpret(x[(row * kk + k + 2 * p + 1) as usize]);
-                word = round_bf16(lo) | (round_bf16(hi) << 16);
+    if comptime![af32] {
+        #[unroll]
+        for p in 0..8u32 {
+            let mut word = 0u32;
+            if row < m {
+                word = x[(row * kk + k + p) as usize];
             }
+            tile[(at + p) as usize] = word;
         }
-        tile[(at / 2 + p) as usize] = word;
+    } else {
+        #[unroll]
+        for p in 0..4u32 {
+            let mut word = 0u32;
+            if row < m {
+                if comptime![xb] {
+                    word = x[((row * kk + k) / 2 + p) as usize];
+                } else {
+                    let lo = f32::reinterpret(x[(row * kk + k + 2 * p) as usize]);
+                    let hi = f32::reinterpret(x[(row * kk + k + 2 * p + 1) as usize]);
+                    word = round_bf16(lo) | (round_bf16(hi) << 16);
+                }
+            }
+            tile[(at / 2 + p) as usize] = word;
+        }
     }
 }
 
@@ -111,6 +130,7 @@ fn tile_mma(
     #[comptime] t: u32,
     #[comptime] stride: u32,
     #[comptime] ld: u32,
+    #[comptime] af32: bool,
 ) {
     let def = MmaDefinition::<f32, f32, f32>::new(8usize, 8usize, 8usize);
     let size!(NA) = def.vector_size(MatrixIdent::A);
@@ -126,8 +146,13 @@ fn tile_mma(
         #[unroll]
         for i in 0..t {
             let at = a_at + (stride * i + sm) * ld + 8 * kk + sn;
-            a[(2 * i) as usize] = tile_value(a_tile, at);
-            a[(2 * i + 1) as usize] = tile_value(a_tile, at + 1);
+            if comptime![af32] {
+                a[(2 * i) as usize] = f32::reinterpret(a_tile[at as usize]);
+                a[(2 * i + 1) as usize] = f32::reinterpret(a_tile[(at + 1) as usize]);
+            } else {
+                a[(2 * i) as usize] = tile_value(a_tile, at);
+                a[(2 * i + 1) as usize] = tile_value(a_tile, at + 1);
+            }
             let at = b_at + (stride * i + sn) * ld + 8 * kk + sm;
             b[(2 * i) as usize] = tile_value(b_tile, at);
             b[(2 * i + 1) as usize] = tile_value(b_tile, at + ld);
@@ -238,7 +263,8 @@ fn put_of(
 
 // The stock `gemm_bf16` simdgroup-matrix path: 128 threads as 2x2 simdgroups over a 64x64 tile (32
 // wide for SwiGLU, whose B tile stacks gate rows over up rows), or with `split` four simdgroups that
-// each sum a quarter of every 64-wide K slab of one 32x32 tile. d holds M, K, N.
+// each sum a quarter of every 64-wide K slab of one 32x32 tile. d holds M, K, N. With `af32`, x stays
+// FP32 in its own A tile instead of rounding to BF16.
 #[cube(no_debug_symbols)]
 #[allow(clippy::too_many_arguments)]
 fn gemm(
@@ -258,6 +284,7 @@ fn gemm(
     #[comptime] multi: bool,
     #[comptime] residual: bool,
     #[comptime] xb: bool,
+    #[comptime] af32: bool,
 ) {
     let (m, kk) = (d[0], d[1]);
     let mut n = d[2];
@@ -288,7 +315,12 @@ fn gemm(
         c2[e] = f32::reinterpret(0u32);
     }
     if comptime![split] {
-        let mut mem = Shared::<[u32]>::new_slice(comptime![(3 * 32 * LDK / 2) as usize]);
+        // With af32, x's FP32 words follow the BF16 tiles, from word A_WORDS.
+        let mut mem = Shared::<[u32]>::new_slice(comptime![if af32 {
+            (A_WORDS + 32 * LDK) as usize
+        } else {
+            A_WORDS as usize
+        }]);
         let row = CUBE_POS_Y * 32;
         let col = gx * 32;
         let mut k = 0u32;
@@ -297,7 +329,20 @@ fn gemm(
             #[unroll]
             for h in 0..2u32 {
                 let (rr, v) = (tid / 8 + 16 * h, 8 * (tid % 8));
-                stage_x(&mut mem, rr * LDK + v, x, row + rr, d, k + v, xb);
+                if comptime![af32] {
+                    stage_x(
+                        &mut mem,
+                        A_WORDS + rr * LDK + v,
+                        x,
+                        row + rr,
+                        d,
+                        k + v,
+                        xb,
+                        af32,
+                    );
+                } else {
+                    stage_x(&mut mem, rr * LDK + v, x, row + rr, d, k + v, xb, af32);
+                }
                 stage_w_of(
                     &mut mem,
                     (32 + rr) * LDK + v,
@@ -314,31 +359,65 @@ fn gemm(
                 }
             }
             sync_cube();
-            tile_mma(
-                &mut c,
-                &mem,
-                &mem,
-                16 * sg,
-                32 * LDK + 16 * sg,
-                sm,
-                sn,
-                4u32,
-                8u32,
-                LDK,
-            );
-            if comptime![swiglu] {
+            if comptime![af32] {
                 tile_mma(
-                    &mut c2,
+                    &mut c,
                     &mem,
                     &mem,
-                    16 * sg,
-                    64 * LDK + 16 * sg,
+                    A_WORDS + 16 * sg,
+                    32 * LDK + 16 * sg,
                     sm,
                     sn,
                     4u32,
                     8u32,
                     LDK,
+                    af32,
                 );
+            } else {
+                tile_mma(
+                    &mut c,
+                    &mem,
+                    &mem,
+                    16 * sg,
+                    32 * LDK + 16 * sg,
+                    sm,
+                    sn,
+                    4u32,
+                    8u32,
+                    LDK,
+                    af32,
+                );
+            }
+            if comptime![swiglu] {
+                if comptime![af32] {
+                    tile_mma(
+                        &mut c2,
+                        &mem,
+                        &mem,
+                        A_WORDS + 16 * sg,
+                        64 * LDK + 16 * sg,
+                        sm,
+                        sn,
+                        4u32,
+                        8u32,
+                        LDK,
+                        af32,
+                    );
+                } else {
+                    tile_mma(
+                        &mut c2,
+                        &mem,
+                        &mem,
+                        16 * sg,
+                        64 * LDK + 16 * sg,
+                        sm,
+                        sn,
+                        4u32,
+                        8u32,
+                        LDK,
+                        af32,
+                    );
+                }
             }
             k += 64;
         }
@@ -357,8 +436,8 @@ fn gemm(
                         let mut v0 = c[cell];
                         let mut v1 = c[cell + 1];
                         if comptime![swiglu] {
-                            v0 = silu_mul(v0, c2[cell]);
-                            v1 = silu_mul(v1, c2[cell + 1]);
+                            v0 = silu_mul(v0, c2[cell], af32);
+                            v1 = silu_mul(v1, c2[cell + 1], af32);
                         }
                         let at = rr * n + col + sn + 8 * j;
                         if comptime![residual] {
@@ -371,7 +450,11 @@ fn gemm(
             }
         }
     } else {
-        let mut a_tile = Shared::<[u32]>::new_slice(comptime![(64 * LDS / 2) as usize]);
+        let mut a_tile = Shared::<[u32]>::new_slice(comptime![if af32 {
+            (64 * LDS) as usize
+        } else {
+            (64 * LDS / 2) as usize
+        }]);
         let mut b_tile = Shared::<[u32]>::new_slice(comptime![(64 * LDS / 2) as usize]);
         let (tm, tn) = (8 * (sg / 2), 8 * (sg % 2));
         let (bi, bj) = (tid / 2, 8 * (tid % 2));
@@ -380,7 +463,7 @@ fn gemm(
         let mut k = 0u32;
         while k < kk {
             sync_cube();
-            stage_x(&mut a_tile, bi * LDS + bj, x, row + bi, d, k + bj, xb);
+            stage_x(&mut a_tile, bi * LDS + bj, x, row + bi, d, k + bj, xb, af32);
             if comptime![swiglu] {
                 if bi < 32 {
                     stage_w(&mut b_tile, bi * LDS + bj, w, col + bi, kk, k + bj);
@@ -412,6 +495,7 @@ fn gemm(
                 4u32,
                 16u32,
                 LDS,
+                af32,
             );
             k += 16;
         }
@@ -425,8 +509,8 @@ fn gemm(
                         let g = ((i * 4 + j) * 2) as usize;
                         let u = ((i * 4 + j + 2) * 2) as usize;
                         let at = rr * n + col + tn + sn + 16 * j;
-                        let v0 = silu_mul(c[g], c[u]);
-                        let v1 = silu_mul(c[g + 1], c[u + 1]);
+                        let v0 = silu_mul(c[g], c[u], af32);
+                        let v1 = silu_mul(c[g + 1], c[u + 1], af32);
                         put(y, at, v0, v1, bf16_out);
                     }
                 } else {
@@ -449,19 +533,24 @@ fn gemm(
 }
 
 pub(super) const VARIANTS: u32 = 14;
+pub(super) const F32_VARIANTS: u32 = 8;
 
 // Variant order as the stock `makeBf16Gemm`: plain, SwiGLU, multi and residual, then BF16-x SwiGLU,
-// multi and residual, each unsplit (even) and split (odd).
+// multi and residual, each unsplit (even) and split (odd). The F32_VARIANTS after them repeat plain,
+// SwiGLU, multi and residual with FP32 x.
 pub(super) fn source(variant: u32) -> Result<CString> {
-    if variant >= VARIANTS {
+    if variant >= VARIANTS + F32_VARIANTS {
         return Err(Error::Unsupported("Metal BF16 GEMM variant"));
     }
-    let kind = if variant < 8 {
+    let af32 = variant >= VARIANTS;
+    let kind = if af32 {
+        (variant - VARIANTS) / 2
+    } else if variant < 8 {
         variant / 2
     } else {
         variant / 2 - 3
     };
-    let (split, xb) = (variant & 1 != 0, variant >= 8);
+    let (split, xb) = (variant & 1 != 0, (8..VARIANTS).contains(&variant));
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(128).into(),
@@ -501,7 +590,7 @@ pub(super) fn source(variant: u32) -> Result<CString> {
     let (mut y, mut yb, mut yc) = (view(gy), view(gyb), view(gyc));
     gemm::expand(
         scope, &x, &w, &mut y, &d, &w2, &wb, &wc, &mut yb, &mut yc, &seg, &r, split, swiglu, multi,
-        residual, xb,
+        residual, xb, af32,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())

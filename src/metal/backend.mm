@@ -2422,6 +2422,20 @@ extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sourc
     }
 }
 
+// The FP32-x simdgroup-matrix GEMM variants compiled from `sources`, once per process, after their
+// self-check passes; null if it does not.
+extern "C" const void *tensil_metal_f32_gemm_generated(const char *const *sources) {
+    @autoreleasepool {
+        static const Bf16Gemm *gemm = [&]() -> const Bf16Gemm * {
+            auto device = sharedDevice();
+            const Bf16Gemm *stock = bf16Gemm(device);
+            Bf16Gemm made = makeBf16Gemm(device, false, sources, stock ? stock->copy : nil, true);
+            return made.plain ? new Bf16Gemm(made) : nullptr;
+        }();
+        return gemm;
+    }
+}
+
 extern "C" void tensil_metal_use_gemm(ResidualPlan *plan, const void *gemm) {
     plan->bf16Gemm = static_cast<const Bf16Gemm *>(gemm);
 }

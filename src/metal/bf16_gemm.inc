@@ -536,8 +536,9 @@ static bool checkCopy4(id<MTLComputePipelineState> copy) {
 }
 
 // Runs 40 and 104 rows (split and full tiles, both with a row tail) by 64 by two tiles and
-// compares them with a host FP64 product of the same BF16-rounded inputs.
-static bool checkBf16Gemm(const Bf16Gemm &g) {
+// compares them with a host FP64 product of the same BF16-rounded inputs, or with `f32` of the
+// unrounded FP32 inputs.
+static bool checkBf16Gemm(const Bf16Gemm &g, bool f32 = false) {
     if (!checkCopy4(g.copy)) return false;
     const unsigned M = 104, K = 64, N = 2*g.cols;
     auto device = g.plain.device;
@@ -580,7 +581,7 @@ static bool checkBf16Gemm(const Bf16Gemm &g) {
             }
             double s[2] = {0, 0}, scale = 0;
             for (unsigned k = 0; k < K; ++k) {
-                double a = widen(round(xs[m*K+k]));
+                double a = f32 ? xs[m*K+k] : widen(round(xs[m*K+k]));
                 s[0] += a*widen(ws[n*K+k]);
                 s[1] += a*widen(ws[N*K+n*K+k]);
                 scale += std::abs(a*widen(ws[n*K+k]));
@@ -592,12 +593,13 @@ static bool checkBf16Gemm(const Bf16Gemm &g) {
             if (mode == 2) {
                 const float got = static_cast<const float *>(y2.contents)[(n/half)*rows*half + m*half + n%half];
                 double upScale = 0;
-                for (unsigned k = 0; k < K; ++k) upScale += std::abs(widen(round(xs[m*K+k]))*widen(ws[N*K+n*K+k]));
+                for (unsigned k = 0; k < K; ++k)
+                    upScale += std::abs((f32 ? xs[m*K+k] : widen(round(xs[m*K+k])))*widen(ws[N*K+n*K+k]));
                 if (!(std::abs(got - s[1]) <= 1e-5*upScale + 1e-6)) return false;
             }
         }
         // The BF16-x variant of the same mode matches bit for bit; its SwiGLU output is BF16.
-        if (!mode) continue;
+        if (!mode || f32) continue;
         NSData *want = [NSData dataWithBytes:ys length:M*N*4], *want2 = [NSData dataWithBytes:rs length:M*N*4];
         std::memset(y.contents, 0xff, M*N*4);
         if (mode == 2) std::memset(y2.contents, 0xff, M*N*4);
@@ -618,9 +620,10 @@ static bool checkBf16Gemm(const Bf16Gemm &g) {
 }
 
 // With `sources`, the variants compile from that text instead, in variant order, and take `copy` as their
-// copy pipeline; the route receipt keeps the stock self-check result.
+// copy pipeline; the route receipt keeps the stock self-check result. With `f32` the sources are only the
+// four FP32-x kinds, unsplit and split, and there are no BF16-x variants.
 static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *sources = nullptr,
-                             id<MTLComputePipelineState> copy = nil) {
+                             id<MTLComputePipelineState> copy = nil, bool f32 = false) {
     auto options = [MTLCompileOptions new];
     if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
     else options.fastMathEnabled = NO;
@@ -634,10 +637,10 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
         return {};
 #endif
     }
-    Bf16Gemm g{nil, nil, nil, 32*tm, 32*tn, nax ? "mpp-matmul2d" : "simdgroup-matrix", nil, nil, 64, nil, nil, nil, nil, !nax};
+    Bf16Gemm g{nil, nil, nil, 32*tm, 32*tn, f32 ? "simdgroup-f32" : nax ? "mpp-matmul2d" : "simdgroup-matrix", nil, nil, 64, nil, nil, nil, nil, !nax};
     // Variants: plain, SwiGLU, multi and residual, then BF16-x SwiGLU, multi and residual,
     // each unsplit (even) and split (odd).
-    for (unsigned variant = 0; variant < 14; ++variant) {
+    for (unsigned variant = 0; variant < (f32 ? 8 : 14); ++variant) {
         const unsigned kind = variant < 8 ? variant/2 : variant/2 - 3;
         const bool split = variant & 1, fused = kind == 1, multi = kind == 2, residual = kind == 3, xb = variant >= 8;
         options.preprocessorMacros = @{@"TENSIL_NAX": @(int(nax)), @"TENSIL_SWIGLU": @(int(fused)), @"TENSIL_TM": @(tm),
@@ -664,7 +667,7 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
             count(1);
         }
     }
-    if (!checkBf16Gemm(g)) {
+    if (!checkBf16Gemm(g, f32)) {
         NSLog(@"BF16 GEMM %s failed its self-check", g.path);
         if (!sources) gemmChecks[nax] = Failed;
         return {};

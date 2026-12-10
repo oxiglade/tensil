@@ -1,0 +1,228 @@
+#![cfg(all(feature = "metal", feature = "cubecl", target_os = "macos"))]
+
+use std::process::Command;
+use tensil::{Device, Dim, Input, Linear, Outputs, Tensor};
+
+// TENSIL_FP32_GEMM is read when a plan prepares, so each test reruns this binary with the switch for
+// its one case. Rows 40 and 104 take the split and the full tiles, both with a row tail. A projection
+// must stay within 2^-17 of its sum of absolute products from a host FP64 product of the unrounded
+// FP32 inputs, which x rounded to BF16 would miss. An MLP whose down projection adds its input checks
+// the fused gate/up SwiGLU against the same host product, and the fused product of a subnormal SiLU
+// against the unfused graph's.
+const CHILD: &str = "TENSIL_FP32_GEMM_CHILD";
+
+fn sample(i: usize, salt: u32) -> f32 {
+    let x = (i as u32 ^ salt).wrapping_mul(0x9e3779b1);
+    let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+    ((x >> 20) & 4095) as f32 / 1024. - 2. + ((x >> 8) & 4095) as f32 / 4194304.
+}
+
+fn counter(route: &str, name: &str) -> usize {
+    let at = route.find(&format!("\"{name}\":")).expect(name) + name.len() + 3;
+    let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+    route[at..at + digits].parse().unwrap()
+}
+
+fn bf16_weights(rows: usize, cols: usize, salt: u32) -> (Vec<u16>, Vec<f64>) {
+    let bits: Vec<u16> = (0..rows * cols)
+        .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
+        .collect();
+    let w = bits
+        .iter()
+        .map(|&b| f64::from(f32::from_bits(u32::from(b) << 16)))
+        .collect();
+    (bits, w)
+}
+
+fn child(name: &str) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=2"])
+        .env(CHILD, "1")
+        .env("TENSIL_FP32_GEMM", "mma")
+        .env("TENSIL_METAL_FUSE_RESIDUAL", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fp32_x_gemm_matches_fp64() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_some() {
+        return projection();
+    }
+    child("fp32_x_gemm_matches_fp64");
+    Ok(())
+}
+
+#[test]
+fn fp32_x_mlp_matches_fp64() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_some() {
+        return mlp();
+    }
+    child("fp32_x_mlp_matches_fp64");
+    Ok(())
+}
+
+#[test]
+fn fp32_x_swiglu_keeps_subnormals() -> Result<(), tensil::Error> {
+    if std::env::var_os(CHILD).is_some() {
+        return subnormal_swiglu();
+    }
+    child("fp32_x_swiglu_keeps_subnormals");
+    Ok(())
+}
+
+fn projection() -> Result<(), tensil::Error> {
+    let (k, n) = (1536, 8960);
+    let (bits, w) = bf16_weights(n, k, 1);
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&Tensor::input(&x).project(&Linear::dense_bf16([n, k], bits)?)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+    for rows in [40, 104] {
+        let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 2)).collect();
+        xb.fill([rows, k], |i| xs[i])?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        let out = yb.read()?.to_vec();
+        let route = device.bf16_route(true).unwrap();
+        assert_eq!(counter(&route, "bf16_gemm"), 1, "rows {rows}: {route}");
+        for r in 0..rows {
+            for c in 0..n {
+                let (mut sum, mut scale) = (0f64, 0f64);
+                for i in 0..k {
+                    let p = f64::from(xs[r * k + i]) * w[c * k + i];
+                    sum += p;
+                    scale += p.abs();
+                }
+                let got = f64::from(out[r * n + c]);
+                assert!(
+                    (got - sum).abs() <= scale * 2f64.powi(-17),
+                    "rows {rows}, row {r}, column {c}: {got:e} vs {sum:e}, scale {scale:e}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mlp() -> Result<(), tensil::Error> {
+    let (k, n) = (1536, 8960);
+    let [(gb, gw), (ub, uw), (db, dw)] =
+        [(n, k, 3), (n, k, 4), (k, n, 5)].map(|(r, c, s)| bf16_weights(r, c, s));
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let xt = Tensor::input(&x);
+    let gate = xt.project(&Linear::dense_bf16([n, k], gb)?)?;
+    let up = xt.project(&Linear::dense_bf16([n, k], ub)?)?;
+    let down = (&gate.silu() * &up)?.project(&Linear::dense_bf16([k, n], db)?)?;
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&(&down + &xt)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+    for rows in [40, 104] {
+        let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 6)).collect();
+        xb.fill([rows, k], |i| xs[i])?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        let out = yb.read()?.to_vec();
+        let route = device.bf16_route(true).unwrap();
+        let ran = ["bf16_swiglu", "bf16_gemm"].map(|n| counter(&route, n));
+        assert_eq!(ran, [1, 1], "rows {rows}: {route}");
+        for r in 0..rows {
+            let xr = &xs[r * k..][..k];
+            let h: Vec<f64> = (0..n)
+                .map(|c| {
+                    let dot = |w: &[f64]| {
+                        xr.iter()
+                            .zip(&w[c * k..][..k])
+                            .map(|(&a, b)| f64::from(a) * b)
+                            .sum::<f64>()
+                    };
+                    let (g, u) = (dot(&gw), dot(&uw));
+                    g / (1. + (-g).exp()) * u
+                })
+                .collect();
+            for c in 0..k {
+                let (mut sum, mut scale) = (f64::from(xr[c]), f64::from(xr[c]).abs());
+                for (i, &hi) in h.iter().enumerate() {
+                    let p = hi * dw[c * n + i];
+                    sum += p;
+                    scale += p.abs();
+                }
+                let got = f64::from(out[r * k + c]);
+                assert!(
+                    (got - sum).abs() <= scale * 2f64.powi(-12),
+                    "rows {rows}, row {r}, column {c}: {got:e} vs {sum:e}, scale {scale:e}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// x = [1, 0, ...] makes every gate -93 and every up 2^127 exactly, so SiLU(gate) is subnormal and the
+// product is about -0.6455 where the multiply keeps it, -0 where it flushes. Requesting gate as well keeps
+// the unfused graph off the fused SwiGLU.
+fn subnormal_swiglu() -> Result<(), tensil::Error> {
+    let (k, n) = (1536, 8960);
+    let first = |bits: u16| -> Vec<u16> {
+        (0..n * k)
+            .map(|i| if i % k == 0 { bits } else { 0 })
+            .collect()
+    };
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let xt = Tensor::input(&x);
+    let gate = xt.project(&Linear::dense_bf16([n, k], first(0xc2ba))?)?;
+    let up = xt.project(&Linear::dense_bf16([n, k], first(0x7f00))?)?;
+    let h = (&gate.silu() * &up)?;
+    let (mut fused, mut unfused) = (Outputs::new(), Outputs::new());
+    let (hf, hu, g) = (
+        fused.request(&h),
+        unfused.request(&h),
+        unfused.request(&gate),
+    );
+    let (fused, unfused) = (fused.prepare(&mut ws)?, unfused.prepare(&mut ws)?);
+    let (mut xb, mut hfb, mut hub, mut gb) = (
+        x.reserve(device)?,
+        hf.reserve(device)?,
+        hu.reserve(device)?,
+        g.reserve(device)?,
+    );
+    let want = -93. / (1. + 93f64.exp()) * 2f64.powi(127);
+    for rows in [40, 104] {
+        xb.fill([rows, k], |i| if i % k == 0 { 1. } else { 0. })?;
+        device.bf16_route(true);
+        fused.run(&mut ws, [x.bind(&xb)], [hf.bind(&mut hfb)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert_eq!(counter(&route, "bf16_swiglu"), 1, "rows {rows}: {route}");
+        unfused.run(&mut ws, [x.bind(&xb)], [hu.bind(&mut hub), g.bind(&mut gb)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert_eq!(counter(&route, "bf16_swiglu"), 0, "rows {rows}: {route}");
+        let (have, base) = (hfb.read()?.to_vec(), hub.read()?.to_vec());
+        for i in 0..rows * n {
+            assert_eq!(
+                have[i].to_bits(),
+                base[i].to_bits(),
+                "rows {rows}, element {i}"
+            );
+            assert!(
+                (f64::from(have[i]) - want).abs() <= want.abs() * 2f64.powi(-16),
+                "rows {rows}, element {i}: {} vs {want:e}",
+                have[i]
+            );
+        }
+    }
+    Ok(())
+}
