@@ -182,7 +182,7 @@ unsafe extern "C" {
     ) -> *const Bf16Stages;
     fn tensil_metal_flash_f32(source: *const std::ffi::c_char) -> *mut c_void;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_fp16x2_generated(split: *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_fp16x2_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     safe fn tensil_metal_post_qkv_any() -> *mut c_void;
     fn tensil_metal_route(out: *mut u8, cap: usize, reset: bool) -> usize;
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
@@ -987,7 +987,7 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     Ok(stock)
 }
 
-// The fp16x2 kernels under `cubecl` with a generated fp16x2_split, built once for the process; None keeps
+// The fp16x2 kernels under `cubecl`, all generated, built once for the process; None keeps
 // stock, as does a process without the stock set.
 fn fp16x2_kernels() -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -995,11 +995,18 @@ fn fp16x2_kernels() -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
-    if generated && tensil_metal_fp16x2_bytes() != 0 {
-        let source = fp16x2::split_source()?;
-        let set = unsafe { tensil_metal_fp16x2_generated(source.as_ptr()) };
+    if generated && tensil_metal_fp16x2_bytes() != 0 && mpp_allowed() {
+        let sources = [
+            fp16x2::split_source()?,
+            mpp::fp16x2_source(0)?,
+            mpp::fp16x2_source(1)?,
+            mpp::fp16x2_source(2)?,
+            mpp::fp16x2_source(3)?,
+        ];
+        let pointers = sources.each_ref().map(|s| s.as_ptr());
+        let set = unsafe { tensil_metal_fp16x2_generated(pointers.as_ptr()) };
         return NonNull::new(set.cast_mut()).map(Some).ok_or(Error::Device(
-            "could not prepare the generated Metal fp16x2 split",
+            "could not prepare the generated Metal fp16x2 kernels",
         ));
     }
     Ok(None)
@@ -4278,8 +4285,8 @@ fn generated_expert_steps_match_the_stock_kernels() -> Result<()> {
 // process started with; without the stock kernels it checks nothing. MLP and down projections at 32 and
 // 512 rows whose row scales span 2^-120 to 2^100 and a row whose small elements sit 2^30 under its peak,
 // so planes go subnormal, with a zero row and a row just under the 0x1.ffep127 limit; then calls with an
-// element at the limit, in the threadgroup's seventh simdgroup, or a NaN, which send the call to the
-// default kernels. The 2^100 rows overflow the MLP's hidden values, so its down call falls back too.
+// element at the limit, in the threadgroup's seventh simdgroup, or a NaN, the last in row 500, which only
+// the GEMMs' last simdgroup and the final 32 rows see, which send the call to the default kernels. The 2^100 rows overflow the MLP's hidden values, so its down call falls back too.
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_fp16x2_split_matches_the_stock_kernel() -> Result<()> {
@@ -4312,6 +4319,7 @@ fn generated_fp16x2_split_matches_the_stock_kernel() -> Result<()> {
         match row % 16 {
             _ if bad == 1 && i == 5 * width + 200 => f32::from_bits(0x7f7ff000),
             _ if bad == 2 && i == 9 * width + 1 => f32::NAN,
+            _ if bad == 3 && i == 500 * width + 3 => f32::NAN,
             8 if col == 0 => 3.,
             8 => v * 2f32.powi(-30),
             2 if col == 7 => f32::from_bits(0x7f7fefff),
@@ -4343,7 +4351,10 @@ fn generated_fp16x2_split_matches_the_stock_kernel() -> Result<()> {
         let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
         let mut out = Vec::new();
         for n in [32usize, 512] {
-            for bad in [0u32, 1, 2] {
+            for bad in [0u32, 1, 2, 3] {
+                if bad == 3 && n < 512 {
+                    continue;
+                }
                 xb.fill([n, 1536], |i| input(i, 1536, bad))?;
                 ab.fill([n, 8960], |i| input(i, 8960, bad))?;
                 device.bf16_route(true);

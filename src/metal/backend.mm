@@ -2795,9 +2795,9 @@ static const Fp16x2 *fp16x2() {
     return nullptr;
 }
 
-// The fp16x2 kernels with fp16x2_split compiled from `split` once per process and the stock others; null
-// without the stock set or if the generated split fails the stock options or the exactness check.
-extern "C" const void *tensil_metal_fp16x2_generated(const char *split) {
+// The fp16x2 kernels compiled from `sources` once per process, in Fp16x2's order; null without the stock
+// set or if a generated kernel fails the stock options.
+extern "C" const void *tensil_metal_fp16x2_generated(const char *const *sources) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         @autoreleasepool {
@@ -2807,18 +2807,23 @@ extern "C" const void *tensil_metal_fp16x2_generated(const char *split) {
                 auto device = sharedDevice();
                 auto options = rowMathOptions();
                 options.languageVersion = MTLLanguageVersion4_0;
-                NSError *error = nil;
-                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:split] options:options error:&error];
-                auto fn = [lib newFunctionWithName:@"fp16x2_split"];
-                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-                if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
-                    NSLog(@"generated fp16x2_split unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
-                    return nullptr;
+                NSString *const names[] = {@"fp16x2_split", @"fp16x2_swiglu", @"fp16x2_project", @"fp16x2_swiglu_default",
+                                           @"fp16x2_project_default"};
+                id<MTLComputePipelineState> kernels[5];
+                for (unsigned i = 0; i < 5; ++i) {
+                    NSError *error = nil;
+                    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
+                    auto fn = [lib newFunctionWithName:names[i]];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (i ? 128 : 256) ||
+                        p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                        NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
+                        return nullptr;
+                    }
+                    count(1);
+                    kernels[i] = p;
                 }
-                count(1);
-                auto set = new Fp16x2(*stock);
-                set->split = p;
-                return set;
+                return new Fp16x2{kernels[0], kernels[1], kernels[2], kernels[3], kernels[4]};
             }();
             return made;
         }

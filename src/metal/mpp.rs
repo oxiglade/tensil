@@ -1,3 +1,4 @@
+use super::{fp::multiply, gate::gated};
 use crate::{Error, Result};
 use cubecl_core::{
     self as cubecl,
@@ -9,7 +10,7 @@ use cubecl_core::{
     Compiler,
 };
 use cubecl_cpp::{metal::register_cube_mma_metal, shared::CppCompiler, target::Metal};
-use half::bf16;
+use half::{bf16, f16};
 use std::{ffi::CString, sync::Arc};
 
 // What the kernels' cube-scoped matrices need to lower to MPP `matmul2d` reading their operands in
@@ -45,20 +46,26 @@ fn properties() -> Arc<DeviceProperties> {
     Arc::new(props)
 }
 
-// The stock `expand`: a 32 by 32 tile of x · wᵀ per threadgroup of four simdgroups, x FP32 rows of `k`
-// and w BF16 rows of `k`, written over y. The tile accumulates onto -0, which adds nothing to any sum;
+// The 32 by 32 tile at column block `gx` of a · wᵀ over `k`: a row-major from element `at`, w BF16 rows of
+// `k`, written to `dst` rows `stride` apart. The tile accumulates onto -0, which adds nothing to any sum;
 // CubeCL prints a -0.0 literal as +0, so it is spelled as bits.
 #[cube(no_debug_symbols)]
-fn expand(x: &[f32], w: &[bf16], y: &mut [f32], d: &[u32], #[comptime] k: u32) {
-    let (m, n) = (d[0], d[2]);
-    let (col, row) = (CUBE_POS_X * 32, CUBE_POS_Y * 32);
-    let a = cmma::MatrixView::new(
-        x.slice((row * k) as usize, (m * k) as usize),
+fn product<A: CubePrimitive>(
+    a: &[A],
+    at: u32,
+    w: &[bf16],
+    gx: u32,
+    dst: &mut [f32],
+    stride: u32,
+    #[comptime] k: u32,
+) {
+    let lhs = cmma::MatrixView::new(
+        a.slice(at as usize, (at + 32 * k) as usize),
         k,
         MatrixLayout::RowMajor,
     );
-    let b = cmma::MatrixView::new(
-        w.slice((col * k) as usize, (n * k) as usize),
+    let rhs = cmma::MatrixView::new(
+        w.slice((gx * 32 * k) as usize, ((gx + 1) * 32 * k) as usize),
         k,
         MatrixLayout::ColMajor,
     );
@@ -70,13 +77,283 @@ fn expand(x: &[f32], w: &[bf16], y: &mut [f32], d: &[u32], #[comptime] k: u32) {
         MatrixLayout::Undefined,
         f32::reinterpret(0x80000000u32),
     );
-    cmma::execute(&a, &b, &c, &c);
-    cmma::store(
-        y.slice_mut((row * n + col) as usize, (m * n) as usize),
-        &c,
+    cmma::execute(&lhs, &rhs, &c, &c);
+    cmma::store(dst, &c, stride, MatrixLayout::RowMajor);
+}
+
+// The stock `expand`: a 32 by 32 tile of x · wᵀ per threadgroup of four simdgroups, x FP32 rows of `k`,
+// written over y.
+#[cube(no_debug_symbols)]
+fn expand(x: &[f32], w: &[bf16], y: &mut [f32], d: &[u32], #[comptime] k: u32) {
+    let (m, n) = (d[0], d[2]);
+    let (gx, gy) = (CUBE_POS_X, CUBE_POS_Y);
+    let at = gy * 32 * n + gx * 32;
+    product::<f32>(
+        x,
+        gy * 32 * k,
+        w,
+        gx,
+        y.slice_mut(at as usize, (m * n) as usize),
         n,
-        MatrixLayout::RowMajor,
+        k,
     );
+}
+
+// Whether any of `rows` rows of the call was flagged by fp16x2_split, across the threadgroup's four
+// simdgroups.
+#[cube(no_debug_symbols)]
+fn any_bad(bad: &[u32], rows: u32) -> bool {
+    let mut part = Shared::<[u32]>::new_slice(4usize);
+    let t = UNIT_POS;
+    let mut b = 0u32;
+    let mut i = t;
+    while i < rows {
+        b |= bad[i as usize];
+        i += 128;
+    }
+    let any = plane_any(b != 0);
+    if t.is_multiple_of(32) {
+        part[(t / 32) as usize] = select(any, 1u32, 0u32);
+    }
+    sync_cube();
+    (part[0] | part[1] | part[2] | part[3]) != 0
+}
+
+// The stock fp16x2_swiglu, with `gate_up`, or fp16x2_project: x's hi and lo FP16 planes, each row scaled
+// by its exponent, against BF16 weights, run when no row of the call was flagged.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn fp16x2(
+    planes: &[f16],
+    exps: &[i32],
+    gate: &[bf16],
+    up: &[bf16],
+    out: &mut [f32],
+    d: &[u32],
+    bad: &[u32],
+    #[comptime] k: u32,
+    #[comptime] gate_up: bool,
+) {
+    let (rows, n) = (d[0], d[2]);
+    let (gx, gy) = (CUBE_POS_X, CUBE_POS_Y);
+    if !any_bad(bad, rows) {
+        let mut tiles =
+            Shared::<[f32]>::new_slice(comptime![if gate_up { 4096usize } else { 2048usize }]);
+        let (hi, lo) = (32 * gy * k, (rows + 32 * gy) * k);
+        product::<f16>(
+            planes,
+            hi,
+            gate,
+            gx,
+            tiles.slice_mut(0usize, 1024usize),
+            32u32,
+            k,
+        );
+        product::<f16>(
+            planes,
+            lo,
+            gate,
+            gx,
+            tiles.slice_mut(1024usize, 2048usize),
+            32u32,
+            k,
+        );
+        if comptime![gate_up] {
+            product::<f16>(
+                planes,
+                hi,
+                up,
+                gx,
+                tiles.slice_mut(2048usize, 3072usize),
+                32u32,
+                k,
+            );
+            product::<f16>(
+                planes,
+                lo,
+                up,
+                gx,
+                tiles.slice_mut(3072usize, 4096usize),
+                32u32,
+                k,
+            );
+        }
+        sync_cube();
+        let mut i = UNIT_POS;
+        while i < 1024 {
+            let r = 32 * gy + i / 32;
+            let (e, f) = (exps[r as usize], exps[(rows + r) as usize]);
+            let g = tiles[i as usize].ldexp(e) + tiles[(i + 1024) as usize].ldexp(f);
+            let at = (r * n + 32 * gx + i % 32) as usize;
+            if comptime![gate_up] {
+                let u = tiles[(i + 2048) as usize].ldexp(e) + tiles[(i + 3072) as usize].ldexp(f);
+                out[at] = multiply(gated(g, g), u);
+            } else {
+                out[at] = g;
+            }
+            i += 128;
+        }
+    }
+}
+
+// The stock fp16x2_swiglu_default, with `gate_up`, or fp16x2_project_default: FP32 x against the BF16
+// weights, run only when a row of the call was flagged, counting the call in `fallbacks`.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn fallback(
+    x: &[f32],
+    bad: &[u32],
+    gate: &[bf16],
+    up: &[bf16],
+    out: &mut [f32],
+    d: &[u32],
+    fallbacks: &[Atomic<u32>],
+    #[comptime] k: u32,
+    #[comptime] gate_up: bool,
+) {
+    let (rows, n) = (d[0], d[2]);
+    let (gx, gy) = (CUBE_POS_X, CUBE_POS_Y);
+    if any_bad(bad, rows) {
+        if UNIT_POS == 0 && gx == 0 && gy == 0 {
+            fallbacks[0].fetch_add(1u32);
+        }
+        if comptime![gate_up] {
+            let mut tiles = Shared::<[f32]>::new_slice(2048usize);
+            product::<f32>(
+                x,
+                32 * gy * k,
+                gate,
+                gx,
+                tiles.slice_mut(0usize, 1024usize),
+                32u32,
+                k,
+            );
+            product::<f32>(
+                x,
+                32 * gy * k,
+                up,
+                gx,
+                tiles.slice_mut(1024usize, 2048usize),
+                32u32,
+                k,
+            );
+            sync_cube();
+            let mut i = UNIT_POS;
+            while i < 1024 {
+                let g = tiles[i as usize];
+                out[((32 * gy + i / 32) * n + 32 * gx + i % 32) as usize] =
+                    multiply(gated(g, g), tiles[(i + 1024) as usize]);
+                i += 128;
+            }
+        } else {
+            let at = 32 * gy * n + 32 * gx;
+            product::<f32>(
+                x,
+                32 * gy * k,
+                gate,
+                gx,
+                out.slice_mut(at as usize, (rows * n) as usize),
+                n,
+                k,
+            );
+        }
+    }
+}
+
+// The fp16x2 kernel `kind`: 0 fp16x2_swiglu, 1 fp16x2_project, 2 fp16x2_swiglu_default and 3
+// fp16x2_project_default, the SwiGLU over 1536 inputs and the projection over 8960, as the stock encoders
+// run them. Float contraction is off, as in the stock text.
+pub(super) fn fp16x2_source(kind: u32) -> Result<CString> {
+    #[cfg(test)]
+    LOWERED.set(LOWERED.get() + 1);
+    let (name, k) = match kind {
+        0 => ("fp16x2_swiglu", 1536),
+        1 => ("fp16x2_project", 8960),
+        2 => ("fp16x2_swiglu_default", 1536),
+        3 => ("fp16x2_project_default", 8960),
+        _ => return Err(Error::Unsupported("Metal fp16x2 kernel")),
+    };
+    let mut builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(128).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name(name),
+    );
+    builder.device_properties(properties());
+    let scope = &builder.scope;
+    macro_rules! buffer {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let weights = |global| {
+        slice::from_raw_parts::<bf16>(
+            scope,
+            global,
+            0usize.into_expand(scope),
+            usize::MAX.into_expand(scope),
+        )
+    };
+    let gw = scope.global(2, None, <bf16>::__expand_as_type(scope));
+    let gate = weights(gw);
+    let gate_up = kind.is_multiple_of(2);
+    match kind {
+        0 | 1 => {
+            let (planes, exps) = (buffer!(f16, 0), buffer!(i32, 1));
+            let (up, mut out, d, bad) = if gate_up {
+                (
+                    buffer!(bf16, 3),
+                    buffer!(f32, 4),
+                    buffer!(u32, 5),
+                    buffer!(u32, 6),
+                )
+            } else {
+                (
+                    weights(gw),
+                    buffer!(f32, 3),
+                    buffer!(u32, 4),
+                    buffer!(u32, 5),
+                )
+            };
+            fp16x2::expand(
+                scope, &planes, &exps, &gate, &up, &mut out, &d, &bad, k, gate_up,
+            );
+        }
+        _ => {
+            let (x, bad) = (buffer!(f32, 0), buffer!(u32, 1));
+            let (up, mut out, d, fallbacks) = if gate_up {
+                (
+                    buffer!(bf16, 3),
+                    buffer!(f32, 4),
+                    buffer!(u32, 5),
+                    buffer!(Atomic<u32>, 6),
+                )
+            } else {
+                (
+                    weights(gw),
+                    buffer!(f32, 3),
+                    buffer!(u32, 4),
+                    buffer!(Atomic<u32>, 5),
+                )
+            };
+            fallback::expand(
+                scope, &x, &bad, &gate, &up, &mut out, &d, &fallbacks, k, gate_up,
+            );
+        }
+    }
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal fp16x2 kernel"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal fp16x2 source"))
 }
 
 // expand over `k` inputs.
