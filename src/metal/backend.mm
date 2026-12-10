@@ -398,6 +398,8 @@ struct ResidualPlan {
     // `project`'s kernel for tensil_metal_plan_kernels, or 0 without one: 1 project_f32, 2 over BF16, 3
     // project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int.
     unsigned projectVariant;
+    // TENSIL_FP32_SPLITK's partial and sum kernels for this projection, set while it prepares; nil when off.
+    id<MTLComputePipelineState> splitkPartial, splitkSum;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -613,6 +615,7 @@ struct Workspace {
     id<MTLBuffer> halves;
     // The split-decode pipelines a plan reserved this workspace with: generated ones, or null for stock.
     const void *splitPipes;
+    id<MTLBuffer> splitk;
 };
 
 // TENSIL_DECODE_ONE_CB=1: a submitted stage run on a workspace with nothing pending is committed at
@@ -814,6 +817,17 @@ extern "C" void *tensil_metal_workspace_new() {
     }
 }
 
+// Grows the workspace's split-K planes to `bytes`, the most one batch's split projections need.
+extern "C" void tensil_metal_reserve_splitk(Workspace *ws, size_t bytes) {
+    @autoreleasepool {
+        if (ws->splitk.length >= bytes) return;
+        auto grown = [ws->queue.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!grown) return;
+        ws->splitk = grown;
+        count(0);
+    }
+}
+
 extern "C" void tensil_metal_workspace_drop(void *workspace) {
     @autoreleasepool { delete static_cast<Workspace *>(workspace); }
 }
@@ -931,8 +945,9 @@ static id<MTLComputePipelineState> gemvExtra(id<MTLDevice> device, MTLCompileOpt
     return p;
 }
 
-// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup. Any
-// other value makes every run fail.
+// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup, and lets
+// any Apple7 GPU take the decode GEMV, which otherwise only M1 Max, M5 Max and the capability route
+// do. Any other value makes every run fail.
 static bool decodeGemvInvalid() {
     static const bool invalid = [] {
         const char *mode = std::getenv("TENSIL_DECODE_GEMV");
@@ -1153,7 +1168,8 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             const bool maxBf16 = tiledBf16 &&
                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
             const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
-            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits : maxBf16 || m5MaxBf16;
+            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits :
+                maxBf16 || m5MaxBf16 || (tiledBf16 && wideGemv(device));
             if (anyBf16 && !gemvMiss && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
@@ -2422,6 +2438,20 @@ extern "C" const void *tensil_metal_bf16_gemm_generated(const char *const *sourc
     }
 }
 
+// The FP32-x simdgroup-matrix GEMM variants compiled from `sources`, once per process, after their
+// self-check passes; null if it does not.
+extern "C" const void *tensil_metal_f32_gemm_generated(const char *const *sources) {
+    @autoreleasepool {
+        static const Bf16Gemm *gemm = [&]() -> const Bf16Gemm * {
+            auto device = sharedDevice();
+            const Bf16Gemm *stock = bf16Gemm(device);
+            Bf16Gemm made = makeBf16Gemm(device, false, sources, stock ? stock->copy : nil, true);
+            return made.plain ? new Bf16Gemm(made) : nullptr;
+        }();
+        return gemm;
+    }
+}
+
 extern "C" void tensil_metal_use_gemm(ResidualPlan *plan, const void *gemm) {
     plan->bf16Gemm = static_cast<const Bf16Gemm *>(gemm);
 }
@@ -3149,11 +3179,11 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         auto staged = single && mode && !invalid ? rowPipeline(18) : nil;
         if (staged.threadExecutionWidth == 32 && staged.maxTotalThreadsPerThreadgroup >= 512) single = staged;
         // TENSIL_PREFILL_RMS=ordered gives any Apple7 GPU rms_ordered for multi-row 1536-wide RMSNorm,
-        // as M1 Max, M5 Max and the capability route have by default. Any other value makes every run
-        // of the plan fail.
+        // as M1 Max, M5 Max and the capability route have by default; =lanes does too, and the generated
+        // rms_lanes replaces it. Any other value makes every run of the plan fail.
         const char *rms = std::getenv("TENSIL_PREFILL_RMS");
-        const bool rmsInvalid = rms && strcmp(rms,"ordered");
-        if (rmsInvalid) NSLog(@"invalid TENSIL_PREFILL_RMS=%s: expected ordered", rms);
+        const bool rmsInvalid = rms && strcmp(rms,"ordered") && strcmp(rms,"lanes");
+        if (rmsInvalid) NSLog(@"invalid TENSIL_PREFILL_RMS=%s: expected ordered or lanes", rms);
         id<MTLComputePipelineState> ordered = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
@@ -3184,25 +3214,30 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
-// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated one; every plan shares its
-// text, so it compiles once. A plan whose route did not pick rms_ordered keeps normalize_rows.
-extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source) {
+// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated kernel `name`; each name
+// compiles once and every plan with it shares the pipeline. A plan whose route did not pick
+// rms_ordered keeps normalize_rows.
+extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source, const char *name) {
     @autoreleasepool {
         if (!plan->ordered) return true;
-        static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
-            auto device = sharedDevice();
-            NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:@"rms_ordered"];
-            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
-                NSLog(@"generated rms_ordered unavailable: %@", err);
-                return nil;
+        static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *built = [NSMutableDictionary new];
+        id<MTLComputePipelineState> pipeline;
+        @synchronized (built) {
+            pipeline = built[@(name)];
+            if (!pipeline) {
+                auto device = sharedDevice();
+                NSError *err = nil;
+                auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
+                auto fn = [lib newFunctionWithName:@(name)];
+                id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
+                    NSLog(@"generated %s unavailable: %@", name, err);
+                    return false;
+                }
+                count(1);
+                built[@(name)] = pipeline = p;
             }
-            count(1);
-            return p;
-        }();
-        if (!pipeline) return false;
+        }
         plan->ordered = pipeline;
         return true;
     }
@@ -3730,7 +3765,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                                        void *const *outputs, size_t outputsLen, void *const *scratch, const RunSize *sizes,
                                        void *const *args, size_t argsLen, void *const *constants, size_t constantsLen,
                                        void *indexError, const Prefill *prefill, size_t prefillLen,
-                                       void *prefillPipeline, const void *vTags, void *decodeAttention, void *flashF32, void *postQkv, uint32_t postQkvP512Lanes,
+                                       void *prefillPipeline, const void *vTags, void *decodeAttention, void *flashF32, void *attnF32, void *postQkv, uint32_t postQkvP512Lanes,
                                        void *rmsGain, const GateUp *gateUp, const Joined *joined, size_t joinedLen,
                                        const size_t *residual, size_t residualLen,
                                        const size_t *bf16Out, size_t bf16OutLen, const size_t *bf16In, size_t bf16InLen,
@@ -3879,6 +3914,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (mask.shape[0] == 1 && !tagged) h.use({slots[p.q], slots[p.k], slots[p.v]}, {slots[stages[p.end].dst]});
                 else h.opaque();
+                if (!bf16 && !tagged && encodeAttnF32(enc, (__bridge id<MTLComputePipelineState>)attnF32, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
+                    i = p.end;
+                    h.after(i != len-1);
+                    continue;
+                }
                 if (!bf16 && encodeFlashF32(enc, (__bridge id<MTLComputePipelineState>)flashF32, p, mask.shape[0], mask.width, slots, stages[p.end].dst)) {
                     i = p.end;
                     h.after(i != len-1);
@@ -3908,6 +3948,51 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const ResidualPlan *p[3];
                 for (unsigned k = 0; k < 3; ++k) p[k] = static_cast<const ResidualPlan *>(stages[at[k]].plan);
                 if (i == J.first) {
+                    // Q, K and V in any order, each followed by its post_qkv stages, so one RoPE GEMM writes all
+                    // three results where post_qkv would and nothing between them runs. The tiles rotate their
+                    // first two parts, so V, the one unrotated, goes last. Split tiles, at 32 rows, ran slower than
+                    // the joined GEMM and post_qkv on the M5 Pro VM (job 25), so they keep those.
+                    const Bf16Gemm *g = p[0]->bf16Gemm;
+                    PostQkv post[3];
+                    bool rope = g && g->rope[0] && !bf16 && !ws.vTags && !ropeQkvOff && !wide(i) && !splitBf16Gemm(*g, n, p[0]->groups);
+                    // Each projection must be its bias add's only reader and not an output (bit 8), since
+                    // the GEMM never writes it.
+                    for (size_t k = 0, next = i; k < 3 && rope; ++k) {
+                        rope = at[k] == next && stages[at[k]].kind == 1 && p[k]->bf16Gemm == g && p[k]->groups == p[0]->groups &&
+                            stages[at[k]].src == stages[i].src && sizes[at[k]].rows == n && postQkvAt(at[k]+1, post[k]) &&
+                            (stages[at[k]+1].param & 8) && post[k].src == slots[stages[at[k]].dst] && post[k].width == p[k]->width &&
+                            post[k].width % 128 == 0 && post[k].dst != slots[stages[i].src];
+                        if (rope) next = post[k].end + 1;
+                    }
+                    // The GEMM reads every bias and rotation before it writes any result, so none may be made
+                    // or overwritten by a stage it replaces, and no result may land on another's buffer.
+                    for (size_t j = i; rope && j <= post[2].end; ++j)
+                        for (unsigned k = 0; k < 3 && rope; ++k)
+                            rope = slots[stages[j].dst] != post[k].b && (!post[k].rotate || slots[stages[j].dst] != post[k].rot);
+                    for (unsigned k = 0; k < 3 && rope; ++k)
+                        for (unsigned l = 0; l < 3 && rope; ++l)
+                            rope = post[k].dst != post[l].b && (!post[l].rotate || post[k].dst != post[l].rot) && (k == l || post[k].dst != post[l].dst);
+                    unsigned order[3], rotated = 0;
+                    for (unsigned k = 0; k < 3 && rope; ++k) {
+                        if (!post[k].rotate) order[2] = k;
+                        else if (rotated++ < 2) order[rotated-1] = k;
+                    }
+                    if (rope && rotated == 2 && post[order[0]].rot == post[order[1]].rot) {
+                        h.opaque();
+                        Bf16Part parts[3];
+                        id<MTLBuffer> bias[3];
+                        for (unsigned j = 0; j < 3; ++j) {
+                            const unsigned k = order[j];
+                            parts[j] = {p[k]->weights, p[k]->weightOffset, post[k].dst, size_t(post[k].shape[1])*sizeof(float), p[k]->width};
+                            bias[j] = post[k].b;
+                            noteGemm(*g, false, n, p[0]->groups, p[k]->width);
+                        }
+                        encodeBf16Rope(enc, *g, slots[stages[i].src], parts, bias, post[order[0]].rot, n, p[0]->groups);
+                        ++ropeQkvRuns;
+                        i = post[2].end;
+                        h.after(i != len-1);
+                        continue;
+                    }
                     joinedRan = p[0]->bf16Gemm && p[0]->bf16Gemm->multi &&
                         size_t(n)*(p[1]->width + p[2]->width)*sizeof(float) <= buffer.length;
                     for (unsigned k = 0; k < 3 && joinedRan; ++k)
@@ -3953,8 +4038,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     h.opaque();
                     ++residualRuns;
                     scratchReads += wide(i);
-                    encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups,
-                                   plan->width, other, wide(i));
+                    if (wide(i) || !encodeBf16SplitK(enc, *plan, x, out, other, ws.splitk, n))
+                        encodeBf16Gemm(enc, *plan->bf16Gemm, false, x, plan->weights, plan->weightOffset, 0, out, n, plan->groups,
+                                       plan->width, other, wide(i));
                     ++i;
                     h.after(i != len-1);
                     continue;

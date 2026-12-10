@@ -39,6 +39,64 @@ fn fused_qkv_writes_requested_projection() -> Result<(), tensil::Error> {
     check("fused_qkv_writes_requested_projection", true)
 }
 
+// TENSIL_DECODE_GEMV=wide4 alone opens the decode GEMV on any Apple7 GPU: the forced m1 route, which
+// no name gate admits, must fuse the residual like the capability route and write the same bits.
+#[test]
+fn wide4_runs_without_capability() -> Result<(), tensil::Error> {
+    const NAME: &str = "wide4_runs_without_capability";
+    if std::env::var_os(CHILD).is_some() {
+        return run_residual();
+    }
+    let [plain, capability] = ["m1", "m1+capability"].map(|route| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=2"])
+            .env(CHILD, "1")
+            .env("TENSIL_METAL_ROUTE", route)
+            .env("TENSIL_DECODE_GEMV", "wide4")
+            .env("TENSIL_METAL_FUSE_RESIDUAL", "1")
+            .env_remove("TENSIL_DECODE_FUSE_QKV")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{route}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("bits "))
+            .expect(route)
+            .to_owned()
+    });
+    assert_eq!(plain, capability);
+    Ok(())
+}
+
+fn run_residual() -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=8)?, 1536))?;
+    let xt = Tensor::input(&x);
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&(&xt.project(&weights(1536, 1536, 7, 1. / 16.)?)? + &xt)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut xb = x.reserve(device)?;
+    xb.fill([1, 1536], |i| sample(i, 8))?;
+    let mut yb = y.reserve(device)?;
+    device.bf16_route(true);
+    plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+    let route = device.bf16_route(true).unwrap();
+    assert_eq!(counter(&route, "residual_gemv_dispatches"), 1, "{route}");
+    let bits: String = yb
+        .read()?
+        .iter()
+        .map(|v| format!("{:08x}", v.to_bits()))
+        .collect();
+    println!("bits {bits}");
+    Ok(())
+}
+
 fn check(name: &str, request_projection: bool) -> Result<(), tensil::Error> {
     if std::env::var_os(CHILD).is_some() {
         return run_qkv(request_projection);

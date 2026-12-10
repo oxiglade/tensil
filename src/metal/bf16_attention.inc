@@ -492,6 +492,81 @@ static bool encodeFlashF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipeli
     return true;
 }
 
+static std::atomic_uint attnF32Runs;
+
+// True when `pipeline` runs 32-wide simdgroups in threadgroups of 128, as encodeAttnF32 dispatches it, and
+// matches a host FP64 causal attention on 2 query heads sharing a key head, 32 queries after 16 cached
+// keys, so each row's mask ends partway through a 16-key block.
+extern "C" bool tensil_metal_check_attn_f32(void *pipeline) {
+    @autoreleasepool {
+        auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+        if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return false;
+        const unsigned Q = 32, K = 48, H = 2, D = 128;
+        auto device = p.device;
+        auto shared = [&](size_t n) { return [device newBufferWithLength:n*4 options:MTLResourceStorageModeShared]; };
+        id<MTLBuffer> q = shared(Q*H*D), k = shared(K*D), v = shared(K*D), y = shared(Q*H*D);
+        if (!q || !k || !v || !y) return false;
+        auto qs = static_cast<float *>(q.contents), ks = static_cast<float *>(k.contents), vs = static_cast<float *>(v.contents);
+        for (unsigned i = 0; i < Q*H*D; ++i) qs[i] = std::sin(0.37f*i + 0.1f);
+        for (unsigned i = 0; i < K*D; ++i) ks[i] = std::cos(0.53f*i) * (1.f + i%3);
+        for (unsigned i = 0; i < K*D; ++i) vs[i] = std::sin(0.71f*i + 0.3f) * 2;
+        const float scale = 0.0883883476f;
+        uint32_t bits;
+        std::memcpy(&bits, &scale, 4);
+        const uint32_t s[] = {Q, K, H, 1, K - Q, bits, 0, 0};
+        auto cb = [[device newCommandQueue] commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p];
+        id<MTLBuffer> buffers[] = {q, k, v, y};
+        for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+        [enc setBytes:s length:sizeof(s) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(H,Q/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        auto ys = static_cast<const float *>(y.contents);
+        for (unsigned h = 0; h < H; ++h) for (unsigned r = 0; r < Q; ++r) {
+            const unsigned last = K - Q + r;
+            double score[K], peak = -INFINITY, sum = 0;
+            for (unsigned t = 0; t <= last; ++t) {
+                double dot = 0;
+                for (unsigned d = 0; d < D; ++d) dot += double(qs[(r*H + h)*D + d])*ks[t*D + d];
+                score[t] = dot*scale;
+                peak = std::max(peak, score[t]);
+            }
+            for (unsigned t = 0; t <= last; ++t) sum += score[t] = std::exp(score[t] - peak);
+            for (unsigned d = 0; d < D; ++d) {
+                double want = 0, size = 0;
+                for (unsigned t = 0; t <= last; ++t) {
+                    want += score[t]/sum*vs[t*D + d];
+                    size += std::abs(score[t]/sum*vs[t*D + d]);
+                }
+                if (!(std::abs(ys[(r*H + h)*D + d] - want) <= 1e-5*size + 1e-6)) return false;
+            }
+        }
+        return true;
+    }
+}
+
+// The generated attn_f32 for 32-row multiples of FP32 causal prefill with 128-wide heads.
+static bool encodeAttnF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const Prefill &p,
+                          uint32_t queries, uint32_t keys, const Slots &slots, uint32_t out) {
+    if (!pipeline || queries < 32 || queries % 32 || keys < queries) return false;
+    const uint32_t heads = p.heads*p.groups;
+    uint32_t bits;
+    std::memcpy(&bits, &p.scale, 4);
+    const uint32_t s[] = {queries, keys, heads, p.heads, keys - queries, bits, 0, 0};
+    id<MTLBuffer> buffers[] = {slots[p.q], slots[p.k], slots[p.v], slots[out]};
+    const size_t counts[] = {size_t(queries)*heads*128, size_t(keys)*p.heads*128, size_t(keys)*p.heads*128, size_t(queries)*heads*128};
+    for (unsigned i = 0; i < 4; ++i)
+        if (buffers[i].length/sizeof(float) < counts[i]) return false;
+    [enc setComputePipelineState:pipeline];
+    for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+    [enc setBytes:s length:sizeof(s) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(heads,queries/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    ++attnF32Runs;
+    return true;
+}
+
 // JSON receipt of the BF16 route since the last reset; returns its length, writing at most cap bytes.
 extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
     @autoreleasepool {
@@ -568,6 +643,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"flash_bf16_dispatches": @(reset ? flashRuns.exchange(0) : flashRuns.load()),
             @"flash_bf16_declined": @(reset ? flashSkips.exchange(0) : flashSkips.load()),
             @"flash_f32_dispatches": @(reset ? flashF32Runs.exchange(0) : flashF32Runs.load()),
+            @"attn_f32_dispatches": @(reset ? attnF32Runs.exchange(0) : attnF32Runs.load()),
             @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
             @"rms_ordered_dispatches": @(reset ? rmsOrderedRuns.exchange(0) : rmsOrderedRuns.load()),
             @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),
@@ -593,7 +669,9 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"prefill8_variant": !scan ? NSNull.null : prefillReg ? @"reg" : @"base",
             @"qkv_p32_tile_dispatches": @(reset ? qkvTileRuns.exchange(0) : qkvTileRuns.load()),
             @"joined_projection_dispatches": @(reset ? joinedRuns.exchange(0) : joinedRuns.load()),
+            @"rope_qkv_dispatches": @(reset ? ropeQkvRuns.exchange(0) : ropeQkvRuns.load()),
             @"residual_projection_dispatches": @(reset ? residualRuns.exchange(0) : residualRuns.load()),
+            @"fp32_splitk_dispatches": @(reset ? splitkRuns.exchange(0) : splitkRuns.load()),
             @"residual_gemv_dispatches": @(reset ? residualGemvRuns.exchange(0) : residualGemvRuns.load()),
             @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),
             @"bf16_scratch_reads": @(reset ? scratchReads.exchange(0) : scratchReads.load()),

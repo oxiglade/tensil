@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod argsort;
+#[cfg(tensil_cubecl)]
+mod attn_f32;
 mod bank;
 mod copy;
 #[cfg(tensil_cubecl)]
@@ -150,6 +152,7 @@ unsafe extern "C" {
         v_tags: *const c_void,
         decode_attention: *mut c_void,
         flash_f32: *mut c_void,
+        attn_f32: *mut c_void,
         post_qkv: *mut c_void,
         post_qkv_p512_lanes: u32,
         rms_gain: *mut c_void,
@@ -233,15 +236,26 @@ unsafe extern "C" {
         sources: *const *const std::ffi::c_char,
         copy: *mut c_void,
     ) -> *const c_void;
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_f32_gemm_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
+    fn tensil_metal_use_splitk(plan: *mut c_void, partial: *mut c_void, sum: *mut c_void) -> bool;
+    fn tensil_metal_drop_splitk(plan: *mut c_void);
+    fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
+    fn tensil_metal_reserve_splitk(workspace: *mut c_void, bytes: usize);
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
     fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
     fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
     #[cfg(tensil_cubecl)]
-    fn tensil_metal_install_rms_ordered(plan: *mut c_void, source: *const std::ffi::c_char)
-        -> bool;
+    fn tensil_metal_install_rms_ordered(
+        plan: *mut c_void,
+        source: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+    ) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_single(
         plan: *mut c_void,
@@ -395,6 +409,9 @@ impl Workspace {
                         .map_or(std::ptr::null(), |p| p.as_ptr().cast_const()),
                 )
             }
+        }
+        if batch.splitk_bytes != 0 {
+            unsafe { tensil_metal_reserve_splitk(self.0.as_ptr(), batch.splitk_bytes) }
         }
         if batch.p512_swiglu.fp16x2 {
             unsafe {
@@ -730,7 +747,40 @@ impl Plan {
         if let Some(gemm) = gemm {
             unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
         }
+        #[cfg(tensil_cubecl)]
+        if !bf16_inputs
+            && !fused
+            && matches!(layer.0.host, Weights::DenseBf16 { .. })
+            && *rows.end() >= 32
+            && inputs % 16 == 0
+            && offset % 16 == 0
+            && width % 64 == 0
+            && (*rows.end() * inputs.max(width)) as u64 <= u32::MAX as u64
+            && (inputs * width) as u64 <= u32::MAX as u64
+        {
+            if let Some(gemm) = f32_gemm()? {
+                unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+                if let Some((partial, sum)) = f32_splitk()? {
+                    if !unsafe {
+                        tensil_metal_use_splitk(handle.as_ptr(), partial.as_ptr(), sum.as_ptr())
+                    } {
+                        return Err(Error::Device("could not prepare the FP32 split-K GEMM"));
+                    }
+                }
+            }
+        }
         Ok(plan)
+    }
+
+    // The scratch this projection's split-K planes need for calls of at most `rows` rows; 0 unsplit.
+    pub(super) fn splitk_bytes(&self, rows: usize) -> usize {
+        unsafe {
+            tensil_metal_splitk_bytes(self.handle.as_ptr(), rows.min(u32::MAX as usize) as u32)
+        }
+    }
+
+    pub(super) fn drop_splitk(&self) {
+        unsafe { tensil_metal_drop_splitk(self.handle.as_ptr()) }
     }
 
     pub(super) fn gate_up(
@@ -1135,6 +1185,83 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     Ok(None)
 }
 
+// TENSIL_PREFILL_RMS=lanes runs multi-row 1536-wide RMSNorm with each row summed as the one-row
+// rms_single sums it, so a prefill row normalises bit for bit as decode does; it needs `cubecl`.
+#[cfg(tensil_cubecl)]
+fn lanes_rms() -> bool {
+    #[cfg(test)]
+    if let Some(lanes) = LANES_RMS.get() {
+        return lanes;
+    }
+    std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes")
+}
+
+// TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
+// simdgroup-matrix GEMM with FP32 x, built once for the process. It sums in another order than the
+// default kernels. Any other value makes every plan fail to prepare.
+// TENSIL_FP32_SPLITK=1 also splits K across threadgroups in its 32-row residual projections, such as
+// down at P32, and sums the parts in a fixed order in a second pass; any other value fails the same way.
+#[cfg(tensil_cubecl)]
+fn f32_gemm() -> Result<Option<*const c_void>> {
+    match std::env::var_os("TENSIL_FP32_GEMM") {
+        None => return Ok(None),
+        Some(v) if v == "mma" => {}
+        Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_GEMM: expected mma")),
+    }
+    static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&gemm) = BUILT.get() {
+        return Ok(Some(gemm as *const c_void));
+    }
+    let sources = (gemm::VARIANTS..gemm::VARIANTS + gemm::F32_VARIANTS)
+        .map(gemm::source)
+        .collect::<Result<Vec<_>>>()?;
+    let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr()) };
+    if gemm.is_null() {
+        return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
+    }
+    Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
+}
+
+#[cfg(tensil_cubecl)]
+fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
+    match std::env::var_os("TENSIL_FP32_SPLITK") {
+        None => Ok(None),
+        Some(v) if v == "1" => {
+            let partial = generated_row(c"gemm_bf16", || gemm::source(gemm::SPLITK))?;
+            let sum = generated_row(c"splitk_sum", gemm::splitk_sum_source)?;
+            // Tests that pin stock kernels get no generated ones, so no split.
+            Ok(partial.zip(sum))
+        }
+        Some(_) => Err(Error::Invalid("invalid TENSIL_FP32_SPLITK: expected 1")),
+    }
+}
+
+// TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
+// attn_f32 kernel, which sums in another order than prefill8. Any other value makes every plan fail to
+// prepare.
+#[cfg(tensil_cubecl)]
+fn attn_f32() -> Result<Option<NonNull<c_void>>> {
+    match std::env::var_os("TENSIL_FP32_ATTN") {
+        None => return Ok(None),
+        Some(v) if v == "simd" => {}
+        Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_ATTN: expected simd")),
+    }
+    static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&pipeline) = BUILT.get() {
+        return Ok(NonNull::new(pipeline as *mut c_void));
+    }
+    let source = attn_f32::source()?;
+    let pipeline =
+        unsafe { tensil_metal_generated_pipeline(source.as_ptr(), c"attn_f32".as_ptr()) };
+    if pipeline.is_null() || !unsafe { tensil_metal_check_attn_f32(pipeline) } {
+        return Err(Error::Device("could not prepare the FP32 Metal attention"));
+    }
+    Ok(NonNull::new(
+        *BUILT.get_or_init(|| pipeline as usize) as *mut c_void
+    ))
+}
+
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
 fn generated_gemm() -> Result<Option<*const c_void>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -1442,6 +1569,12 @@ impl ScanPlan {
     }
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes") {
+            return Err(Error::Unsupported(
+                "TENSIL_PREFILL_RMS=lanes without cubecl",
+            ));
+        }
         let plan =
             NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
                 .map(Self)
@@ -1455,11 +1588,16 @@ impl ScanPlan {
         let stock = false;
         #[cfg(tensil_cubecl)]
         if kind == 0 && width == 1536 && group_width == width && !stock {
-            let source = norm::source(false, false)?;
-            if !unsafe { tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr()) } {
+            let (source, name) = match lanes_rms() {
+                true => (norm::source(false, false, true)?, c"rms_lanes"),
+                false => (norm::source(false, false, false)?, c"rms_ordered"),
+            };
+            if !unsafe {
+                tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr(), name.as_ptr())
+            } {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
             }
-            let (source, staged) = (norm::source(true, false)?, norm::staged_source()?);
+            let (source, staged) = (norm::source(true, false, false)?, norm::staged_source()?);
             if !unsafe {
                 tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), staged.as_ptr())
             } {
@@ -1594,6 +1732,7 @@ pub(super) struct Batch {
     prefill_pipeline: Option<NonNull<c_void>>,
     decode_attention: Option<NonNull<c_void>>,
     flash_f32: Option<NonNull<c_void>>,
+    attn_f32: Option<NonNull<c_void>>,
     fp16x2: Option<NonNull<c_void>>,
     decode_split: bool,
     split_pipelines: Option<NonNull<c_void>>,
@@ -1610,6 +1749,7 @@ pub(super) struct Batch {
     // The generated V-tag pair chosen at prepare; None where the plan has no taggable append or stock serves.
     v_tags: Option<NonNull<c_void>>,
     bf16: Option<NonNull<Bf16Stages>>,
+    splitk_bytes: usize,
 }
 
 // SAFETY: Descriptors point to owned plans or cached immutable pipelines. Batch exposes only
@@ -1646,8 +1786,17 @@ impl Batch {
         p512_swiglu: SwiGlu,
         bf16: bool,
         v_tags: bool,
+        splitk_bytes: usize,
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
+        #[cfg(tensil_cubecl)]
+        let attn_f32 = if prefill.is_empty() {
+            None
+        } else {
+            attn_f32()?
+        };
+        #[cfg(not(tensil_cubecl))]
+        let attn_f32 = None;
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
@@ -1755,8 +1904,12 @@ impl Batch {
             let generated = true;
             #[cfg(tensil_cubecl)]
             let stock = match stock {
+                Some(_) if generated && lanes_rms() => Some(
+                    generated_row(c"rms_lanes_gain", || norm::source(false, true, true))?
+                        .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
+                ),
                 Some(_) if generated => Some(
-                    generated_row(c"rms_ordered_gain", || norm::source(false, true))?
+                    generated_row(c"rms_ordered_gain", || norm::source(false, true, false))?
                         .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
                 ),
                 stock => stock,
@@ -1780,6 +1933,7 @@ impl Batch {
             prefill_pipeline,
             decode_attention,
             flash_f32,
+            attn_f32,
             fp16x2,
             decode_split,
             split_pipelines,
@@ -1794,6 +1948,7 @@ impl Batch {
             limbs,
             v_tags,
             bf16,
+            splitk_bytes,
         })
     }
 
@@ -1877,6 +2032,7 @@ impl Batch {
                 self.decode_attention
                     .map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.flash_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                self.attn_f32.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 self.post_qkv_p512_lanes,
                 self.rms_gain.map_or(std::ptr::null_mut(), NonNull::as_ptr),
@@ -2151,6 +2307,10 @@ thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell:
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    // TENSIL_PREFILL_RMS=lanes replaces rms_ordered; rms_lanes_matches_rms_single covers it.
+    if lanes_rms() {
+        return Ok(());
+    }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
@@ -2282,6 +2442,135 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         let at = bits[0].iter().zip(&bits[1]).position(|(a, b)| a != b);
         assert_eq!(at, None, "one-row sweep {t} bits");
     }
+    Ok(())
+}
+
+// Under TENSIL_PREFILL_RMS=lanes, every row of a multi-row 1536-wide RMSNorm, with and without gain,
+// against the one-row rms_single of that row alone, bit for bit, on the generated_rms rows. Run it on a
+// route with Apple7 families, such as TENSIL_METAL_ROUTE=m1.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rms_lanes_matches_rms_single() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    if !lanes_rms() {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 512.;
+    let row = |r: usize, i: usize, eps: f32| match r % 9 {
+        0 => sample(i + r) * f32::sqrt(eps) * (0.02 + r as f32 / 300.),
+        1 => sample(i) * 1e-30,
+        2 => sample(i) * 1e-40,
+        3 => sample(i) * 1e30,
+        4 => 0.,
+        5 if i == 700 => f32::INFINITY,
+        6 if i == 3 => f32::NEG_INFINITY,
+        7 if i == 1535 => f32::NAN,
+        _ => sample(i + r) * (1. + (r % 13) as f32),
+    };
+    let gain: Vec<f32> = (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect();
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    for (n, gained, eps) in [
+        (9, false, 1e-6f32),
+        (32, false, 1e-40),
+        (512, true, 1e-6),
+        (512, true, 1e-40),
+    ] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let normed = Tensor::input(&x).rms_norm(1, eps)?;
+        let y = outputs.request(&if gained {
+            (&normed * &Tensor::constant_owned([1536], gain.clone())?)?
+        } else {
+            normed
+        });
+        let plan = outputs.prepare(&mut ws)?;
+        let mut out = y.reserve(device)?;
+        input.fill([n, 1536], |i| row(i / 1536, i % 1536, eps))?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert!(
+            !route.contains("\"rms_ordered_dispatches\":0,"),
+            "{n} rows: {route}"
+        );
+        let rows: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+        for r in 0..n {
+            input.fill([1, 1536], |i| row(r, i, eps))?;
+            plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+            let want: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+            let at = rows[r * 1536..][..1536]
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b);
+            assert_eq!(at, None, "{n} rows, eps {eps}, row {r}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static LANES_RMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+// Plans prepared without and with TENSIL_PREFILL_RMS=lanes, alternating in one process, each keep their
+// own kernel: every lanes run matches rms_single row by row, and the ordered runs match each other but
+// not the lanes run. Run it with TENSIL_PREFILL_RMS=ordered on a route with Apple7 families, such as
+// TENSIL_METAL_ROUTE=m1.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rms_variants_prepare_in_either_order() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const ROWS: usize = 128;
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let values: Vec<f32> = (0..ROWS * 1536)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * (1. + (i / 1536 % 7) as f32)
+        })
+        .collect();
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    let mut runs = Vec::new();
+    for lanes in [false, true, false, true] {
+        LANES_RMS.set(Some(lanes));
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
+        let plan = outputs.prepare(&mut ws);
+        LANES_RMS.set(None);
+        let plan = plan?;
+        let mut out = y.reserve(device)?;
+        input.fill([ROWS, 1536], |i| values[i])?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+        if device
+            .bf16_route(true)
+            .unwrap()
+            .contains("\"rms_ordered_dispatches\":0,")
+        {
+            return Ok(());
+        }
+        let bits: Vec<u32> = out.read()?.iter().map(|v| v.to_bits()).collect();
+        let mut single = Vec::new();
+        if lanes {
+            for r in 0..ROWS {
+                input.fill([1, 1536], |i| values[r * 1536 + i])?;
+                plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                single.extend(out.read()?.iter().map(|v| v.to_bits()));
+            }
+            let at = bits.iter().zip(&single).position(|(a, b)| a != b);
+            assert_eq!(at, None, "lanes plan {} against rms_single", runs.len());
+        }
+        runs.push(bits);
+    }
+    assert_eq!(runs[0], runs[2], "ordered plans");
+    assert_ne!(runs[0], runs[1], "ordered and lanes plans");
     Ok(())
 }
 
@@ -2472,6 +2761,302 @@ fn generated_post_qkv_matches_the_stock_kernel() -> Result<()> {
     assert_eq!(at, None, "K bits");
     assert_eq!(runs[0].1, runs[1].1, "V bits");
     assert_eq!(runs[0].2, runs[1].2, "post_qkv dispatches");
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+unsafe extern "C" {
+    safe fn tensil_metal_test_rope_qkv_off(off: bool);
+}
+
+// Q, K and V projections of one input, each with its bias, RoPE on Q and K and the K/V appends, through the
+// RoPE GEMM against the joined GEMM and stock post_qkv it replaces, bit for bit. Run it with
+// TENSIL_FP32_GEMM=mma TENSIL_POST_QKV=prefill on a route with Apple7 families, such as m1; without both
+// switches neither path runs and it checks nothing.
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rope_qkv_matches_post_qkv() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const IN: usize = 1536;
+    if std::env::var_os("TENSIL_FP32_GEMM").is_none()
+        || std::env::var_os("TENSIL_POST_QKV").is_none()
+    {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut random = |n: usize, zeros: bool| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.;
+                if zeros && seed.is_multiple_of(5) {
+                    0.
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
+    let widths = [1536, 256, 256];
+    let weights: Vec<_> = widths
+        .iter()
+        .map(|&w| {
+            let bits = random(w * IN, false)
+                .iter()
+                .map(|v| ((v / 64.).to_bits() >> 16) as u16)
+                .collect::<Vec<_>>();
+            (bits, random(w, false))
+        })
+        .collect();
+    let tokens = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=1024)?;
+    let slot = Input::new((tokens, IN))?;
+    let rot_slot = Input::new((tokens, 1, 64, 2, 2))?;
+    let inputs: Vec<_> = [32, 512]
+        .map(|n| (n, random(n * IN, false), random(n * 256, true)))
+        .into();
+    let mut runs = Vec::new();
+    // Built in Q, K, V order, then K, V, Q, then Q, V, K as Qwen2.5's layers schedule them.
+    let orders = ["qkv", "kvq", "qvk"];
+    for (order, off) in orders.iter().flat_map(|o| [(o, true), (o, false)]) {
+        tensil_metal_test_rope_qkv_off(off);
+        // x comes from a kernel, as the model's RMSNorm output does, so its slot is free for reuse
+        // once the last projection has read it.
+        let x = (&Tensor::input(&slot) + &Tensor::input(&slot))?;
+        let project = |k: usize| -> Result<Tensor<2>> {
+            let (bits, bias) = &weights[k];
+            let p = x.project(&Linear::dense_bf16([widths[k], IN], bits.clone())?)?;
+            &p + &Tensor::constant_owned([widths[k]], bias.clone())?
+        };
+        let rope = |t: Tensor<2>, heads: usize| -> Result<Tensor<2>> {
+            let pairs = t
+                .reshape((tokens, heads, 2, 64, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            Tensor::input(&rot_slot)
+                .matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((tokens, heads * 128))
+        };
+        // As in the model, Q and K's rows feed later kernels, so they sit in scratch.
+        let mut outputs = Outputs::new();
+        let (mut q, mut k, mut key, mut value) = (None, None, None, None);
+        for part in order.chars() {
+            match part {
+                'q' => q = Some(rope(project(0)?, 12)?),
+                'k' => {
+                    let (rows, cache) = rope(project(1)?, 2)?.append_rows(keys, &mut outputs)?;
+                    (k, key) = (Some(rows), Some(cache));
+                }
+                _ => value = Some(project(2)?.append_rows(keys, &mut outputs)?.1),
+            }
+        }
+        let (q, k) = (q.unwrap(), k.unwrap());
+        let (q, k) = (outputs.request(&(&q + &q)?), outputs.request(&(&k + &k)?));
+        let [key, value] = [key, value].map(Option::unwrap);
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare(&mut ws)?;
+        let (mut qc, mut kr, mut kc, mut vc) = (
+            q.reserve(device)?,
+            k.reserve(device)?,
+            key.reserve(device)?,
+            value.reserve(device)?,
+        );
+        let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+        let mut bits = Vec::new();
+        device.bf16_route(true);
+        for (n, xs, rot) in &inputs {
+            let n = *n;
+            xb.fill([n, IN], |i| xs[i])?;
+            rb.fill([n, 1, 64, 2, 2], |i| rot[i])?;
+            plan.run(
+                &mut ws,
+                (slot.bind(&xb), rot_slot.bind(&rb)),
+                [
+                    q.bind(&mut qc),
+                    k.bind(&mut kr),
+                    key.bind(&mut kc),
+                    value.bind(&mut vc),
+                ],
+            )?;
+            bits.push(qc.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            bits.push(kr.read()?.iter().map(|v| v.to_bits()).collect());
+        }
+        let route = device.bf16_route(true).unwrap();
+        // The 32-row run takes split tiles, which keep the joined GEMM and post_qkv.
+        let want = if off {
+            "\"rope_qkv_dispatches\":0,"
+        } else {
+            "\"rope_qkv_dispatches\":1,"
+        };
+        assert!(route.contains(want), "off {off}, order {order}: {route}");
+        assert!(
+            route.contains(if off {
+                "\"post_qkv_dispatches\":6,"
+            } else {
+                "\"post_qkv_dispatches\":3,"
+            }),
+            "off {off}: {route}"
+        );
+        bits.push(kc.read()?.iter().map(|v| v.to_bits()).collect());
+        bits.push(vc.read()?.iter().map(|v| v.to_bits()).collect());
+        runs.push(bits);
+    }
+    tensil_metal_test_rope_qkv_off(false);
+    let names = [
+        "Q at 32",
+        "K rows at 32",
+        "Q at 512",
+        "K rows at 512",
+        "K cache",
+        "V cache",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        for pair in runs.chunks(2) {
+            let at = pair[0][i].iter().zip(&pair[1][i]).position(|(a, b)| a != b);
+            assert_eq!(at, None, "{name} bits");
+        }
+    }
+    Ok(())
+}
+
+// Graphs the RoPE GEMM must still take or decline, each against itself with the GEMM off, bit for bit:
+// rotated Q requested before K and V's caches (taken); the same with raw pre-bias K requested after the
+// other results (declined, since the GEMM never writes the projection); and Q and K rotated by V's
+// appended rows (declined, since V's result is their rotation).
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn rope_qkv_guards_roots_and_side_inputs() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const IN: usize = 1536;
+    if std::env::var_os("TENSIL_FP32_GEMM").is_none()
+        || std::env::var_os("TENSIL_POST_QKV").is_none()
+    {
+        return Ok(());
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut random = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.
+            })
+            .collect()
+    };
+    let widths = [1536, 256, 256];
+    let weights: Vec<_> = widths
+        .iter()
+        .map(|&w| {
+            let bits = random(w * IN)
+                .iter()
+                .map(|v| ((v / 64.).to_bits() >> 16) as u16)
+                .collect::<Vec<_>>();
+            (bits, random(w))
+        })
+        .collect();
+    let (xs, rots) = (random(512 * IN), random(512 * 256));
+    let mut runs = Vec::new();
+    for (case, off) in ["q first", "raw k", "v rotates"]
+        .into_iter()
+        .flat_map(|c| [(c, true), (c, false)])
+    {
+        tensil_metal_test_rope_qkv_off(off);
+        // V's appended rows can rotate Q and K only when they are the chunk's own 512 rows.
+        let (tokens, keys) = match case {
+            "v rotates" => (Dim::from(512), Dim::from(512)),
+            _ => (Dim::dynamic(1..=512)?, Dim::dynamic(1..=1024)?),
+        };
+        let slot = Input::new((tokens, IN))?;
+        let rot_slot = Input::new((tokens, 1, 64, 2, 2))?;
+        // Raw K reads an input x, whose slot no result can take, so only the root check declines it.
+        let x = match case {
+            "raw k" => Tensor::input(&slot),
+            _ => (&Tensor::input(&slot) + &Tensor::input(&slot))?,
+        };
+        let project = |k: usize| -> Result<(Tensor<2>, Tensor<2>)> {
+            let (bits, bias) = &weights[k];
+            let p = x.project(&Linear::dense_bf16([widths[k], IN], bits.clone())?)?;
+            let biased = (&p + &Tensor::constant_owned([widths[k]], bias.clone())?)?;
+            Ok((p, biased))
+        };
+        let rope = |t: Tensor<2>, heads: usize, rot: &Tensor<5>| -> Result<Tensor<2>> {
+            let pairs = t
+                .reshape((tokens, heads, 2, 64, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            rot.matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((tokens, heads * 128))
+        };
+        let mut outputs = Outputs::new();
+        let mut results = Vec::new();
+        let mut rot = Tensor::input(&rot_slot);
+        if case == "v rotates" {
+            let (rows, cache) = project(2)?.1.append_rows(keys, &mut outputs)?;
+            results.push(cache);
+            rot = rows.reshape((tokens, 1, 64, 2, 2))?;
+        }
+        let q = rope(project(0)?.1, 12, &rot)?;
+        if case != "v rotates" {
+            results.push(outputs.request(&q));
+        }
+        let (raw, biased) = project(1)?;
+        let (k, key) = rope(biased, 2, &rot)?.append_rows(keys, &mut outputs)?;
+        results.push(key);
+        if case != "v rotates" {
+            results.push(project(2)?.1.append_rows(keys, &mut outputs)?.1);
+        }
+        results.push(outputs.request(&(&k + &k)?));
+        if case == "v rotates" {
+            results.push(outputs.request(&(&q + &q)?));
+        }
+        if case == "raw k" {
+            results.push(outputs.request(&raw));
+        }
+        let mut ws = device.workspace()?;
+        let plan = outputs.prepare(&mut ws)?;
+        let mut buffers = results
+            .iter()
+            .map(|r| r.reserve(device))
+            .collect::<Result<Vec<_>>>()?;
+        let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+        xb.fill([512, IN], |i| xs[i])?;
+        rb.fill([512, 1, 64, 2, 2], |i| rots[i])?;
+        device.bf16_route(true);
+        let binds: Vec<_> = results
+            .iter()
+            .zip(buffers.iter_mut())
+            .map(|(r, b)| r.bind(b))
+            .collect();
+        let (x, r) = (slot.bind(&xb), rot_slot.bind(&rb));
+        match (case, binds.len()) {
+            ("v rotates", 4) => plan.run(&mut ws, [x], <[_; 4]>::try_from(binds).ok().unwrap())?,
+            (_, 4) => plan.run(&mut ws, (x, r), <[_; 4]>::try_from(binds).ok().unwrap())?,
+            _ => plan.run(&mut ws, (x, r), <[_; 5]>::try_from(binds).ok().unwrap())?,
+        }
+        let route = device.bf16_route(true).unwrap();
+        let want = !off && case == "q first";
+        let want = format!("\"rope_qkv_dispatches\":{},", usize::from(want));
+        assert!(route.contains(&want), "{case}, off {off}: {route}");
+        let bits = buffers
+            .iter_mut()
+            .map(|b| Ok(b.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))
+            .collect::<Result<Vec<_>>>()?;
+        runs.push((case, bits));
+    }
+    tensil_metal_test_rope_qkv_off(false);
+    for pair in runs.chunks(2) {
+        for (i, (a, b)) in pair[0].1.iter().zip(&pair[1].1).enumerate() {
+            let at = a.iter().zip(b).position(|(a, b)| a != b);
+            assert_eq!(at, None, "{}, result {i} bits", pair[0].0);
+        }
+    }
     Ok(())
 }
 

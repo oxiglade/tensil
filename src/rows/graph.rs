@@ -170,8 +170,21 @@ impl Value {
         outputs: &[Self],
         inputs: &[(Input, u32)],
         limit: usize,
+        queue: &super::Queue,
+        bf16: bool,
+    ) -> Result<Schedule> {
+        Self::schedule_fp32(outputs, inputs, limit, queue, bf16, true)
+    }
+
+    // With `_fp32` false, FP32 plans keep the joined, residual and RoPE GEMMs off, so their results
+    // may reuse x's slot as before and a tight budget still fits.
+    fn schedule_fp32(
+        outputs: &[Self],
+        inputs: &[(Input, u32)],
+        limit: usize,
         _queue: &super::Queue,
         _bf16: bool,
+        _fp32: bool,
     ) -> Result<Schedule> {
         let n = inputs.len();
         let mut constants = Vec::new();
@@ -349,6 +362,8 @@ impl Value {
         #[cfg(tensil_metal)]
         let mut p512_swiglu = crate::metal::SwiGlu::default();
         #[cfg(tensil_metal)]
+        let mut fp32_planned = false;
+        #[cfg(tensil_metal)]
         if matches!(_queue, super::Queue::Metal(_)) {
             use crate::{pointwise::Op, Binary, Unary, Weights};
             use Source::Stage as S;
@@ -389,7 +404,8 @@ impl Value {
             }
             let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             let strict = !limbs && crate::metal::tensil_metal_m5_max();
-            if strict || _bf16 {
+            let ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some();
+            if strict || _bf16 || ordered {
                 for (i, pair) in stages.windows(2).enumerate() {
                     let [(
                         Stage::Normalize {
@@ -531,20 +547,34 @@ impl Value {
             }
             // Three dense BF16 projections of one input, such as Q, K and V, run as one GEMM
             // at the first; the other two copy their results from scratch at their own stages.
-            if _bf16 {
+            // TENSIL_FP32_GEMM=mma's FP32-x GEMM has the same multi and residual variants.
+            let fp32_mma =
+                _fp32 && cfg!(tensil_cubecl) && std::env::var_os("TENSIL_FP32_GEMM").is_some();
+            fp32_planned = fp32_mma && !_bf16;
+            if _bf16 || fp32_mma {
                 let gate = gate_up.map(|(first, _)| [first, first + 2]);
                 let key = |i: usize| match &stages[i] {
                     (Stage::Project(w), [Some(x), None, None], Some(g))
                         if matches!(w.0.host, Weights::DenseBf16 { .. })
                             && w.widths().0 % 16 == 0
                             && w.widths().1 % 64 == 0
-                            && matches!(&*g.rows, [_])
+                            && matches!(&*g.rows, [r] if _bf16 || r.max() >= 32)
                             && !gate.is_some_and(|g| g.contains(&i)) =>
                     {
                         Some((x, w.widths().0, g.rows[0], w.widths().1))
                     }
                     _ => None,
                 };
+                // The SwiGLU GEMM reads x while writing the product; if the product took x's slot,
+                // the runner would write a spare and copy it back. Only a chunk of 32 rows or more
+                // reaches that GEMM.
+                if let (false, Some([first, _])) = (_bf16, gate) {
+                    if let (Some(S(x)), Some(g)) = (stages[first].1[0], &stages[first].2) {
+                        if g.rows[0].max() >= 32 {
+                            last[x] = last[x].max(first + 3);
+                        }
+                    }
+                }
                 let mut i = 0;
                 while i < stages.len() {
                     let Some((x, inputs, rows, _)) = key(i) else {
@@ -565,6 +595,17 @@ impl Value {
                     };
                     joined.0.push([i, j, k]);
                     joined.1 = joined.1.max((a + b) * rows.max());
+                    // The FP32 RoPE GEMM reads x while writing the post_qkv results, which end at most
+                    // three stages after the last projection, so none of them may reuse x's slot. It
+                    // runs only when each projection feeds a sole-reader post_qkv chain.
+                    let rope = [i, j, k].iter().all(|&p| {
+                        post_bias
+                            .iter()
+                            .any(|&(a, param)| a == p + 1 && param & 8 != 0)
+                    });
+                    if let (false, true, Some(S(src))) = (_bf16, rope, stages[i].1[0]) {
+                        last[src] = last[src].max((k + 3).min(stages.len() - 1));
+                    }
                     i = k + 1;
                 }
                 for (p, stage) in stages.iter().enumerate().skip(1).map(|(i, s)| (i - 1, s)) {
@@ -588,28 +629,30 @@ impl Value {
                         bf16_residual.push(p);
                     }
                 }
-                let readers = |v: usize| {
-                    let r: Vec<_> = (v + 1..stages.len())
-                        .filter(|&j| stages[j].1.contains(&Some(S(v))))
-                        .collect();
-                    let gemm = |j: &usize| {
-                        joined.0.iter().any(|g| g.contains(j))
-                            || gate.is_some_and(|g| g.contains(j))
-                            || bf16_residual.contains(j)
+                if _bf16 {
+                    let readers = |v: usize| {
+                        let r: Vec<_> = (v + 1..stages.len())
+                            .filter(|&j| stages[j].1.contains(&Some(S(v))))
+                            .collect();
+                        let gemm = |j: &usize| {
+                            joined.0.iter().any(|g| g.contains(j))
+                                || gate.is_some_and(|g| g.contains(j))
+                                || bf16_residual.contains(j)
+                        };
+                        (!r.is_empty() && !roots.contains(&v) && r.iter().all(gemm)).then_some(r)
                     };
-                    (!r.is_empty() && !roots.contains(&v) && r.iter().all(gemm)).then_some(r)
-                };
-                gate_input = gate.and_then(|[first, _]| match stages[first].1[0] {
-                    Some(S(v)) => Some(v),
-                    _ => None,
-                });
-                bf16_values = rms_gain
-                    .iter()
-                    .map(|&i| i + 1)
-                    .chain(gate.map(|[first, _]| first + 3))
-                    .chain(prefill.iter().map(|p| p.1))
-                    .filter_map(|v| readers(v).map(|r| (v, r)))
-                    .collect();
+                    gate_input = gate.and_then(|[first, _]| match stages[first].1[0] {
+                        Some(S(v)) => Some(v),
+                        _ => None,
+                    });
+                    bf16_values = rms_gain
+                        .iter()
+                        .map(|&i| i + 1)
+                        .chain(gate.map(|[first, _]| first + 3))
+                        .chain(prefill.iter().map(|p| p.1))
+                        .filter_map(|v| readers(v).map(|r| (v, r)))
+                        .collect();
+                }
             }
         }
         #[cfg(tensil_cuda)]
@@ -779,7 +822,18 @@ impl Value {
             // post-QKV and RMS fusion.
             #[cfg(tensil_metal)]
             if !prefill.is_empty() {
-                return Self::schedule(outputs, inputs, limit, &super::Queue::Scalar, false);
+                return Self::schedule_fp32(
+                    outputs,
+                    inputs,
+                    limit,
+                    &super::Queue::Scalar,
+                    false,
+                    _fp32,
+                );
+            }
+            #[cfg(tensil_metal)]
+            if fp32_planned {
+                return Self::schedule_fp32(outputs, inputs, limit, _queue, _bf16, false);
             }
             return Err(Error::Capacity {
                 needed: bytes,

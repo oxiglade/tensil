@@ -803,8 +803,32 @@ impl PreparedRows {
                         ))
                     })
                     .collect();
+                let stages = stages?;
+                // The residual projections' split-K planes come out of the same budget; when they do not
+                // fit, those projections stay unsplit.
+                let splitk_bytes = bf16_residual
+                    .iter()
+                    .filter_map(|&p| match &stages[p].0 {
+                        metal::Stage::Projection(plan) => {
+                            Some(plan.splitk_bytes(*geometry[p].rows(&inputs).end()))
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let spare = available - if p512_swiglu.fp16x2 { planes } else { 0 };
+                let splitk_bytes = if splitk_bytes <= spare {
+                    splitk_bytes
+                } else {
+                    for &p in &bf16_residual {
+                        if let metal::Stage::Projection(plan) = &stages[p].0 {
+                            plan.drop_splitk();
+                        }
+                    }
+                    0
+                };
                 Batch::Metal(Box::new(metal::Batch::new(
-                    stages?,
+                    stages,
                     payloads,
                     prefill,
                     gate_up_plan,
@@ -817,6 +841,7 @@ impl PreparedRows {
                     p512_swiglu,
                     bf16,
                     v_tags,
+                    splitk_bytes,
                 )?))
             }
             #[cfg(tensil_cuda)]

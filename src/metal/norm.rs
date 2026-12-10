@@ -125,6 +125,82 @@ fn rms(
     }
 }
 
+// Multi-row `rms_lanes`: each row summed as `rms_single` sums its one row, with each lane's 48 values
+// read once into registers. With `gained` it is `rms_lanes_gain`.
+#[cube(no_debug_symbols)]
+fn lanes(
+    src: &[f32],
+    dst: &mut [f32],
+    dims: &[u32],
+    gain: &[f32],
+    lane: u32,
+    #[comptime] gained: bool,
+) {
+    let base = CUBE_POS_X * WIDTH + lane;
+    let mut v = Array::<f32>::new(comptime![(WIDTH / 32) as usize]);
+    let mut largest = 0u32;
+    #[unroll]
+    for j in 0..WIDTH / 32 {
+        let x = src[(base + 32 * j) as usize];
+        v[j as usize] = x;
+        largest = largest.max(u32::reinterpret(x) & 0x7fffffff);
+    }
+    largest = plane_max(largest);
+    if largest == 0 || largest >= 0x7f800000 {
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = v[j as usize];
+            let special = select(
+                largest > 0x7f800000,
+                f32::reinterpret(0x7fc00000u32),
+                x / f32::reinterpret(0x7f800000u32),
+            );
+            let out = select(largest == 0, x, special);
+            if comptime![gained] {
+                dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+            } else {
+                dst[(base + 32 * j) as usize] = out;
+            }
+        }
+    } else {
+        let bits = dims[3];
+        let eps = f32::reinterpret(bits);
+        let floor = select(
+            bits < 0x00800000,
+            f32::sqrt(scale_small(eps)) * f32::reinterpret(0x39800000u32),
+            f32::sqrt(eps),
+        );
+        let scale_bits = largest.max(u32::reinterpret(floor));
+        let shift = select(
+            scale_bits < 0x00800000,
+            i32::cast_from(scale_bits.leading_zeros()) + 118,
+            127 - i32::cast_from(scale_bits >> 23),
+        );
+        let mut sum = 0.0f32;
+        let mut correction = 0.0f32;
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = norm_scale(v[j as usize], shift);
+            let y = x * x - correction;
+            let next = sum + y;
+            correction = (next - sum) - y;
+            sum = next;
+        }
+        let limit = norm_scale(floor, shift);
+        let den = f32::sqrt(plane_sum(sum) / 1536.0 + limit * limit);
+        #[unroll]
+        for j in 0..WIDTH / 32 {
+            let x = norm_scale(v[j as usize], shift);
+            let out = select(den == 0.0, x, x / den);
+            if comptime![gained] {
+                dst[(base + 32 * j) as usize] = multiply(out, gain[(lane + 32 * j) as usize]);
+            } else {
+                dst[(base + 32 * j) as usize] = out;
+            }
+        }
+    }
+}
+
 // The stock one-row `rms_single`: 32 lanes each keep a compensated sum of their strided squares, then
 // one `simd_sum`.
 #[cube(no_debug_symbols)]
@@ -293,7 +369,9 @@ pub(super) fn staged_source() -> Result<CString> {
 }
 
 // rms_ordered, or with `one_row` rms_single, or with `gained` rms_ordered_gain.
-pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
+// rms_ordered, or with `one_row` rms_single, or with `lanes` rms_lanes, each row summed as rms_single
+// sums it; with `gained` rms_ordered_gain or rms_lanes_gain.
+pub(super) fn source(one_row: bool, gained: bool, lanes: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -302,10 +380,12 @@ pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
         )
         .no_contraction()
         .no_debug_info()
-        .kernel_name(match (one_row, gained) {
-            (true, _) => "rms_single",
-            (false, false) => "rms_ordered",
-            (false, true) => "rms_ordered_gain",
+        .kernel_name(match (one_row, gained, lanes) {
+            (true, ..) => "rms_single",
+            (false, false, false) => "rms_ordered",
+            (false, true, false) => "rms_ordered_gain",
+            (false, false, true) => "rms_lanes",
+            (false, true, true) => "rms_lanes_gain",
         }),
     );
     let scope = &builder.scope;
@@ -336,9 +416,15 @@ pub(super) fn source(one_row: bool, gained: bool) -> Result<CString> {
         single::expand(scope, &src, &mut dst, &dims, lane);
     } else if gained {
         let gain = view!(f32, global(3), u32::MAX);
-        rms::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
-    } else {
+        if lanes {
+            lanes::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
+        } else {
+            rms::expand(scope, &src, &mut dst, &dims, &gain, lane, true);
+        }
+    } else if lanes {
         // The kernel never reads the gain without `gained`.
+        lanes::expand(scope, &src, &mut dst, &dims, &src, lane, false);
+    } else {
         rms::expand(scope, &src, &mut dst, &dims, &src, lane, false);
     }
     let kernel = CppCompiler::<Metal>::default()
@@ -420,6 +506,6 @@ pub(super) fn gain_bf16_source(out16: bool) -> Result<CString> {
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let text = include_str!("../../tests/generated/rms-1536.metal");
-    crate::broadcast_binary::assert_source(&source(false, false)?, text);
+    crate::broadcast_binary::assert_source(&source(false, false, false)?, text);
     Ok(())
 }
