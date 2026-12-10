@@ -746,6 +746,7 @@ impl Plan {
             && matches!(layer.0.host, Weights::DenseBf16 { .. })
             && *rows.end() >= 32
             && inputs % 16 == 0
+            && offset % 16 == 0
             && width % 64 == 0
             && (*rows.end() * inputs.max(width)) as u64 <= u32::MAX as u64
             && (inputs * width) as u64 <= u32::MAX as u64
