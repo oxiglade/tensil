@@ -376,7 +376,7 @@ mod generated {
             } else {
                 dense(outputs)?
             };
-            for ids in [&good, &bad] {
+            for (ids, valid) in [(&good, true), (&bad, false)] {
                 for (slot, input, routes) in [(&shared, &row, false), (&routed, &x, true)] {
                     let mut runs = Vec::new();
                     for stock in [true, false] {
@@ -400,6 +400,19 @@ mod generated {
                         }));
                     }
                     assert_eq!(runs[0], runs[1], "{name} {outputs} routed {routes}");
+                    if valid {
+                        assert!(
+                            runs[0].is_ok(),
+                            "{name} {outputs} routed {routes}: {:?}",
+                            runs[0]
+                        );
+                    } else {
+                        assert_eq!(
+                            runs[0].as_ref().err(),
+                            Some(&crate::rows::CHECKED_INDEX_ERROR),
+                            "{name} {outputs} routed {routes}"
+                        );
+                    }
                 }
             }
         }
