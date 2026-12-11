@@ -3310,6 +3310,77 @@ fn cuda_causal_mask_preserves_dense_value_product() -> Result<(), Error> {
     causal_attention(tensil::Device::Cuda)
 }
 
+// The sink sits on a non-final axis of a dynamic key extent, so it cannot be concatenated
+// in. Each column has its own sink; column 2 is fully masked and must give zeros.
+fn sink_softmax(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let logits = Input::new((Dim::dynamic(1..=6)?, 3))?;
+    let sink = Input::new((1, 3))?;
+    assert!(Tensor::input(&logits)
+        .softmax_sink(0, &Tensor::input(&logits))
+        .is_err());
+    assert!(Tensor::input(&Input::new((Dim::dynamic(1..=6)?, 1))?)
+        .softmax_sink(0, &Tensor::input(&sink))
+        .is_err());
+    let mut outputs = Outputs::new();
+    let p = outputs.request(&Tensor::input(&logits).softmax_sink(0, &Tensor::input(&sink))?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut lb, mut sb, mut out) = (
+        logits.reserve(device)?,
+        sink.reserve(device)?,
+        p.reserve(device)?,
+    );
+    let sinks = [-100f32, 3., -2.];
+    sb.fill([1, 3], |i| sinks[i])?;
+    for keys in [4, 1, 6] {
+        let value = |i: usize| match i % 3 {
+            2 => f32::NEG_INFINITY,
+            c => (i / 3) as f32 * 0.75 - c as f32,
+        };
+        let before = ALLOCS.get();
+        lb.fill([keys, 3], value)?;
+        plan.run(
+            &mut ws,
+            [logits.bind(&lb), sink.bind(&sb)],
+            [p.bind(&mut out)],
+        )?;
+        assert_eq!(ALLOCS.get(), before);
+        assert_eq!(out.shape(), Some([keys, 3]));
+        let got = out.read()?;
+        for c in 0..3 {
+            let xs: Vec<f64> = (0..keys).map(|r| f64::from(value(r * 3 + c))).collect();
+            let s = f64::from(sinks[c]);
+            let m = xs.iter().copied().fold(s, f64::max);
+            let total = xs.iter().map(|x| (x - m).exp()).sum::<f64>() + (s - m).exp();
+            for (r, x) in xs.iter().enumerate() {
+                let want = (x - m).exp() / total;
+                let v = f64::from(got[r * 3 + c]);
+                assert!(
+                    (v - want).abs() <= 1e-6,
+                    "{keys} keys, row {r}, column {c}: {v} vs {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn softmax_sink_on_dynamic_keys() -> Result<(), Error> {
+    sink_softmax(tensil::Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    sink_softmax(tensil::Device::Metal)?;
+    Ok(())
+}
+
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn cuda_softmax_sink_on_dynamic_keys() -> Result<(), Error> {
+    sink_softmax(tensil::Device::Cuda)
+}
+
 fn append_rows(device: tensil::Device) -> Result<(), Error> {
     use tensil::{Dim, Input, Outputs, RowInput, RowProgram, Tensor};
     let prefix = Dim::dynamic(1..=4)?;

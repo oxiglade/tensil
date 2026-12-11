@@ -20,7 +20,7 @@ unsafe impl GlobalAlloc for Count {
 // with public `Tensor` operations and checked against `Inkling2LoopSlidingAttention` in
 // huggingface/transformers at 59f21e46ebd7e33e109714702d8143707a1d8e85
 // (src/transformers/models/inkling2_loop/modeling_inkling2_loop.py). Query and key counts are fixed
-// because `take_along` and `concat` need fixed extents on the key axis.
+// because `take_along` needs a fixed extent on the key axis.
 const KV: usize = 2;
 const REP: usize = 3;
 const D: usize = 4;
@@ -191,9 +191,7 @@ fn window_attention(device: Device) -> Result<(), Error> {
             .add(&bias)?
             .add(&Tensor::input(&pad))?
             .mask_window(WINDOW)?;
-        let p = Tensor::concat(&[&logits, &Tensor::input(&sink)], 3)?
-            .softmax(3)?
-            .narrow(3, 0, keys)?;
+        let p = logits.softmax_sink(3, &Tensor::input(&sink))?;
         let y = p.matmul(&vt)?.mul(&Tensor::input(&gate).sigmoid())?;
 
         let mut outputs = Outputs::new();
