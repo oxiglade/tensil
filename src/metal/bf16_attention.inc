@@ -624,7 +624,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
         const unsigned scan1 = reset ? prefillScanRuns[0].exchange(0) : prefillScanRuns[0].load();
         const unsigned scan4 = reset ? prefillScanRuns[1].exchange(0) : prefillScanRuns[1].load();
         NSString *scan = scan1 && scan4 ? @"scan1+scan4" : scan1 ? @"scan1" : scan4 ? @"scan4" : nil;
-        NSDictionary *route = @{
+        NSMutableDictionary *route = [@{
             @"device": device ? device.name : NSNull.null,
             @"gpu_families": families,
             @"metal4": metal4,
@@ -676,7 +676,12 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"residual_gemv_dispatches": @(reset ? residualGemvRuns.exchange(0) : residualGemvRuns.load()),
             @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),
             @"bf16_scratch_reads": @(reset ? scratchReads.exchange(0) : scratchReads.load()),
-        };
+        } mutableCopy];
+        // Only under the switch, so receipts without it keep their fields.
+        if (tileBands()) {
+            route[@"tile_bands"] = @(tileBands());
+            route[@"tile_bands_dispatches"] = @(reset ? bandedTileRuns.exchange(0) : bandedTileRuns.load());
+        }
         NSData *json = [NSJSONSerialization dataWithJSONObject:route options:NSJSONWritingSortedKeys error:nil];
         std::memcpy(out, json.bytes, std::min<size_t>(cap, json.length));
         return json.length;

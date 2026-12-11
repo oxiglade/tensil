@@ -171,7 +171,13 @@ kernel void project_tile(device const float4 *x [[buffer(0)]],
                              uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint cols = TENSIL_TILE_COLS;
+#ifdef TENSIL_TILE_BANDS
+    uint tiles = (d.x+31)/32, band = group.x/(TENSIL_TILE_BANDS*tiles), at = group.x%(TENSIL_TILE_BANDS*tiles);
+    uint across = min(uint(TENSIL_TILE_BANDS), d.z/cols-band*TENSIL_TILE_BANDS);
+    uint row = at/across*32, col = (band*TENSIL_TILE_BANDS+at%across)*cols;
+#else
     uint row = group.y*32, col = group.x*cols;
+#endif
 #if TENSIL_MX
     uint k4 = d.y*8;
 #else
@@ -403,6 +409,8 @@ struct ResidualPlan {
     // The projection's shape and rows would take TENSIL_M5_PREFILL_GEMM=fp16x2, whether or not the expansion
     // and fp16x2 pipelines it needs built.
     bool fp16x2Site;
+    // `tile` built in TENSIL_TILE_BANDS order, nil when off.
+    id<MTLComputePipelineState> banded;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -432,6 +440,25 @@ static unsigned qkv32Cols() {
     }();
     return cols;
 }
+
+// TENSIL_TILE_BANDS=1..16 runs project_tile over more than 32 rows of BF16 weights band by band: each band of
+// that many 64-column tiles covers every row tile before the next band starts, so its weights stay in cache
+// instead of every row tile streaming the whole matrix from memory. Each output keeps its summation order. Any
+// other value, or a banded pipeline that does not build, fails preparation. The banded kernel is always this
+// MSL, also in builds that install generated project_tile kernels.
+static unsigned tileBands() {
+    static const unsigned bands = [] {
+        const char *mode = std::getenv("TENSIL_TILE_BANDS");
+        if (!mode) return 0u;
+        char *end = nullptr;
+        const long n = strtol(mode, &end, 10);
+        if (*mode && !*end && n >= 1 && n <= 16) return unsigned(n);
+        NSLog(@"invalid TENSIL_TILE_BANDS=%s: expected 1 to 16", mode);
+        return ~0u;
+    }();
+    return bands;
+}
+static std::atomic_uint bandedTileRuns;
 
 static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsigned last) {
     if (inputs != 1536) return false;
@@ -1063,6 +1090,7 @@ static const Fp16x2 *fp16x2();
 
 extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols, bool gemvMiss) {
     @autoreleasepool {
+        if (tileBands() == ~0u) return nullptr;
         auto device = sharedDevice();
         auto w = shared ? (__bridge id<MTLBuffer>)shared : storage->codes;
         auto scales = storage ? storage->scales : nil;
@@ -1147,7 +1175,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         id<MTLComputePipelineState> decode = nil;
         id<MTLComputePipelineState> expand16 = nil;
         id<MTLComputePipelineState> gemv = nil, gemvResidual = nil, gemvWide = nil;
-        id<MTLComputePipelineState> gate32 = nil;
+        id<MTLComputePipelineState> gate32 = nil, banded = nil;
         unsigned narrowCols = 32;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
@@ -1197,6 +1225,28 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     gate32 = pipeline;
                     narrowCols = qkvCols;
                 }
+            }
+            const unsigned bands = tileBands();
+            if (bands != 0 && bands != ~0u && tiledBf16 && maxRows > 32) {
+                static auto pipeline = [&]() -> id<MTLComputePipelineState> {
+                    MTLCompileOptions *opts = [options copy];
+                    NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
+                    macros[@"TENSIL_TILE_BANDS"] = @(bands);
+                    macros[@"project_tile"] = @"project_tile_banded";
+                    opts.preprocessorMacros = macros;
+                    NSError *error = nil;
+                    auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
+                    auto fn = [library newFunctionWithName:@"project_tile_banded"];
+                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
+                        NSLog(@"project_tile_banded unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
+                        return nil;
+                    }
+                    count(1);
+                    return p;
+                }();
+                if (!pipeline) return nullptr;
+                banded = pipeline;
             }
             const bool maxBf16 = tiledBf16 &&
                 isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
@@ -1305,7 +1355,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
                                 tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
-                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site};
+                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded};
     }
 }
 
@@ -1382,6 +1432,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool gemv = plan->gemv && n == 1 && !partial && (!r || (fusedResidual && plan->gemvResidual));
     // mlpP512 is chosen before narrow, so at 32 rows mlp_k64 displaces gate_p32_tile32 when both are prepared.
     bool narrow = tiled && n == 32 && !partial && !joinedWidth && !r && plan->gate32;
+    bool banded = tiled && n > 32 && !partial && !joinedWidth && plan->banded;
     if (mlp)
         ++mlpKernelRuns[expansion ? MlpExpansion : wide ? MlpExpand16 : mlpP512 ? MlpK64 : narrow ? MlpGate32 :
                         tiled ? MlpTile : vector ? MlpVec : MlpProject];
@@ -1389,7 +1440,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         ++qkvTileRuns;
     const bool widened = gemv && plan->gemvWide;
     if (decode && !gemv) ++decodeMmaRuns;
-    [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : tiled ? plan->tile : vector ? plan->vec : plan->project];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -1410,6 +1461,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/32,n/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (mlpP512) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width/(wide ? 64 : 32),n == 32 ? 1 : 8,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    } else if (banded) {
+        ++bandedTileRuns;
+        [enc dispatchThreadgroups:MTLSizeMake(width/plan->tileCols*((size_t(n)+31)/32),1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (tiled) {
         [enc dispatchThreadgroups:MTLSizeMake(width/(narrow ? plan->narrowCols : plan->tileCols),(size_t(n)+31)/32,partial ? 3 : 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (vector) {
@@ -3873,7 +3927,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             count(2);
         }
         if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
-            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() ||
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
             prefillGemmInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
@@ -4426,7 +4480,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -4443,7 +4497,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
