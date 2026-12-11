@@ -15,13 +15,13 @@ fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> 
     let setup = resources();
     let x = layer.input(1..=512);
     let projected = layer.forward(&x);
-    let r = RowInput::like(&projected);
+    let width = expected.len() / 8;
+    let r = RowInput::matrix(1..=512, width)?;
     let mut raw = device.prepare(&projected)?;
     let mut fused = device.prepare(projected.add(&r).relu())?;
     let mut input = device.buffer_for(&x)?;
     let mut residual = device.buffer_for(&r)?;
-    let mut out = device.buffer_for(&RowInput::like(&layer.forward(&layer.input(1..=513))))?;
-    let width = expected.len() / 8;
+    let mut out = device.buffer_for(&RowInput::matrix(1..=513, width)?)?;
     assert!(matches!(
         device.prepare(projected.add(&layer.input(1..=512)).relu()),
         Err(Error::Invalid(_))
@@ -337,7 +337,7 @@ fn cuda_mx_codes() -> Result<(), Error> {
     assert!(out.view(..17)?.as_flat()[16 * width..]
         .iter()
         .all(|&v| v == -12345.));
-    let r = RowInput::like(&layer.forward(&x));
+    let r = RowInput::matrix(1..=17, width)?;
     let mut fused = device.prepare(layer.forward(&x).add(&r).relu())?;
     let mut skip = device.buffer_for(&r)?;
     let skip = skip.fill_rows(..1, |_, row| row.fill(f32::from_bits(1)))?;
@@ -390,7 +390,7 @@ fn checkpoint() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(tensil_cuda)]
     {
         check(Device::Cuda, &layer, &expected)?;
-        super::check_gpu_rounding(&layer)?;
+        super::check_gpu_rounding(&layer, expected.len() / 8)?;
     }
     Ok(())
 }

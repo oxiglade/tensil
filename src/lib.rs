@@ -217,9 +217,6 @@ impl RowInput {
         input.elements()?;
         Ok(input)
     }
-    pub fn like(p: &Projection) -> Self {
-        Self::new(p.1.rows.clone(), p.0.widths().1)
-    }
     pub fn bind<'a>(&'a self, rows: &Rows<'a>) -> Binding<'a> {
         Binding {
             slot: self,
@@ -452,7 +449,7 @@ impl Device {
             return Err(Error::Invalid("incompatible expert dimensions"));
         }
         x.elements()?;
-        RowInput::like(up).elements()?;
+        RowInput::new(x.rows.clone(), up_width).elements()?;
         let output = RowInput::new(x.rows.clone(), width);
         output.elements()?;
         let kernel = match self {
@@ -492,8 +489,8 @@ impl Device {
     /// Prepare a projection without reserving a queue. Supply a workspace at run time.
     pub fn prepare_projection(self, expr: impl Into<Expression>) -> Result<ProjectionPlan> {
         let Expression(p, r) = expr.into();
-        let output = RowInput::like(&p);
         let Projection(layer, x) = p;
+        let output = RowInput::new(x.rows.clone(), layer.widths().1);
         x.elements()?;
         output.elements()?;
         if x.width != layer.widths().0

@@ -403,7 +403,7 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
         let layer = Linear::dense_bf16([outputs, inputs], data)?;
         let max = *rows.last().unwrap();
         let x = layer.input(1..=max);
-        let r = RowInput::like(&layer.forward(&x));
+        let r = RowInput::matrix(1..=max, layer.widths().1)?;
         let mut runs = Vec::new();
         for stock in [true, false] {
             STOCK_DENSE.set(stock);

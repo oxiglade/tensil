@@ -4345,7 +4345,7 @@ fn generated_tile_matches_the_stock_kernel() -> Result<()> {
     for (name, layer) in &layers {
         let x = layer.input(1..=128);
         let projected = layer.forward(&x);
-        let r = RowInput::like(&projected);
+        let r = RowInput::matrix(1..=128, layer.widths().1)?;
         let mut input = device.buffer_for(&x)?;
         let mut residual = device.buffer_for(&r)?;
         for fused in [false, true] {
@@ -4496,7 +4496,7 @@ fn generated_projection_matches_the_stock_kernels() -> Result<()> {
     for (name, layer) in &layers {
         let x = layer.input(1..=64);
         let projected = layer.forward(&x);
-        let r = RowInput::like(&projected);
+        let r = RowInput::matrix(1..=64, layer.widths().1)?;
         let mut input = device.buffer_for(&x)?;
         let mut residual = device.buffer_for(&r)?;
         for fused in [false, true] {
