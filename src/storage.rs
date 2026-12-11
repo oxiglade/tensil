@@ -596,7 +596,7 @@ fn projections_write_only_their_rows() -> Result<()> {
             vec![127; width * inputs / 32],
         )
     };
-    let cases: [(Linear, [usize; 2], usize, &[usize]); 16] = [
+    let mut cases: Vec<(Linear, [usize; 2], usize, &[usize])> = vec![
         (
             Linear::dense([128, 96], vec![0.5; 128 * 96])?,
             [128, 96],
@@ -658,7 +658,29 @@ fn projections_write_only_their_rows() -> Result<()> {
         (Linear::from(mx([67, 160])?), [67, 160], 5, &[1, 3, 4]),
         (Linear::from(mx([2052, 2080])?), [2052, 2080], 5, &[1, 3, 4]),
         (Linear::from(mx([251, 32])?), [251, 32], 17, &[16]),
+        (Linear::from(mx([2880, 2880])?), [2880, 2880], 2, &[1]),
+        (Linear::from(mx([5760, 2880])?), [5760, 2880], 2, &[1]),
+        (
+            Linear::from(NvFp4::from_parts(
+                [127, 48],
+                vec![0x31; 127 * 24],
+                vec![0x3b; 127 * 3],
+                0.0137,
+            )?),
+            [127, 48],
+            3,
+            &[2],
+        ),
     ];
+    for [width, k] in [[67, 33], [64, 32]] {
+        let layer = Linear::dense_bf16([width, k], vec![0x3f80; width * k])?;
+        cases.push((layer, [width, k], 34, &[33]));
+    }
+    for bits in 2..=7u8 {
+        let codes = vec![1; 2 * (9 * usize::from(bits)).div_ceil(8)];
+        let layer = PackedInt::from_parts([2, 9], bits, codes, vec![0.25, 0.1])?;
+        cases.push((Linear::from(layer), [2, 9], 10, &[9]));
+    }
     for (layer, [width, k], cap, counts) in cases {
         let mut p = Projection::new(device, &layer, cap, k)?;
         for &n in counts {
