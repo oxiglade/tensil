@@ -1429,6 +1429,42 @@ impl<const R: usize> Tensor<R> {
         })
     }
 
+    /// Softmax along `axis` with one extra logit per row, `sink`, which joins the
+    /// normalization but not the result: `exp(x - m) / (Σ exp(x - m) + exp(sink - m))`
+    /// with `m = max(max(x), sink)`. `sink` has extent one on `axis`; on the other axes it
+    /// matches `x` or has extent one. With a finite sink, a row of `-∞` logits gives zeros.
+    pub fn softmax_sink(&self, axis: usize, sink: &Self) -> Result<Self> {
+        let axes = Self::axis_last(axis)?;
+        if sink.dims[axis] != Dim::from(1) {
+            return Err(Error::Invalid(
+                "sink must have extent one on the softmax axis",
+            ));
+        }
+        if sink
+            .dims
+            .iter()
+            .zip(&self.dims)
+            .any(|(s, x)| *s != Dim::from(1) && s != x)
+        {
+            return Err(Error::Invalid("sink must not widen the logits"));
+        }
+        let sink = if axis == R - 1 {
+            sink.clone()
+        } else {
+            sink.permute(axes)?
+        };
+        self.along(axis, |x, width| {
+            let m = x
+                .reduce_last(crate::Reduce::Maximum, width)
+                .maximum(&sink)?;
+            let e = x.binary(Binary::Sub, &m)?.exp();
+            let total = e
+                .reduce_last(crate::Reduce::Sum, width)
+                .add(&sink.binary(Binary::Sub, &m)?.exp())?;
+            e.binary(Binary::Div, &total)
+        })
+    }
+
     /// Normalize by the root mean square along `axis`, without affine weights.
     pub fn rms_norm(&self, axis: usize, eps: f32) -> Result<Self> {
         self.normalize(axis, eps, crate::Norm::Rms)
