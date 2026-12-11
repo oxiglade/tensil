@@ -342,6 +342,139 @@ fn put_of(
     }
 }
 
+// Words `at` to `at + 3` of `src` into `dst` from `to`; `at` is a multiple of 4.
+#[cube(no_debug_symbols)]
+fn quad_into(dst: &mut Array<u32>, to: u32, src: &[u32], at: u32) {
+    let q = src.as_vectorized().with_vector_size::<Const<4>>()[(at / 4) as usize];
+    #[unroll]
+    for p in 0..4u32 {
+        dst[(to + p) as usize] = q.extract(p as usize);
+    }
+}
+
+// As quad_into, from projection `which`'s weights, reading only that buffer.
+#[cube(no_debug_symbols)]
+fn quad_of(dst: &mut Array<u32>, to: u32, w: &[u32], wb: &[u32], wc: &[u32], which: u32, at: u32) {
+    if which == 0 {
+        quad_into(dst, to, w, at);
+    } else if which == 1 {
+        quad_into(dst, to, wb, at);
+    } else {
+        quad_into(dst, to, wc, at);
+    }
+}
+
+// The split kernel's global words for one 64-wide K slab from column `k`: per half `h`, eight words of
+// x (four with `xb`), four of the weights and four of the second weights (SwiGLU's up or RoPE's paired
+// rows), as stage_x and stage_w read them. They are held in registers so the next slab loads while
+// this one multiplies. K is a multiple of 64, so every read is four aligned words.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn load_slab(
+    xr: &mut Array<u32>,
+    wr: &mut Array<u32>,
+    w2r: &mut Array<u32>,
+    x: &[u32],
+    w: &[u32],
+    w2: &[u32],
+    wb: &[u32],
+    wc: &[u32],
+    d: &[u32],
+    which: u32,
+    row: u32,
+    col: u32,
+    k: u32,
+    #[comptime] swiglu: bool,
+    #[comptime] xb: bool,
+    #[comptime] rope: bool,
+) {
+    let (m, kk) = (d[0], d[1]);
+    let tid = UNIT_POS;
+    let xq = x.as_vectorized().with_vector_size::<Const<4>>();
+    #[unroll]
+    for h in 0..2u32 {
+        let (rr, v) = (tid / 8 + 16 * h, 8 * (tid % 8));
+        let mut lo = Vector::<u32, Const<4>>::empty();
+        let mut hi = Vector::<u32, Const<4>>::empty();
+        #[unroll]
+        for e in 0..4usize {
+            lo.insert(e, 0u32);
+            hi.insert(e, 0u32);
+        }
+        if row + rr < m {
+            if comptime![xb] {
+                lo = xq[(((row + rr) * kk + k + v) / 8) as usize];
+            } else {
+                let at = ((row + rr) * kk + k + v) / 4;
+                lo = xq[at as usize];
+                hi = xq[(at + 1) as usize];
+            }
+        }
+        quad_of(wr, 4 * h, w, wb, wc, which, ((col + rr) * kk + k + v) / 2);
+        if comptime![swiglu] {
+            quad_into(w2r, 4 * h, w2, ((col + rr) * kk + k + v) / 2);
+        }
+        if comptime![rope] {
+            quad_of(
+                w2r,
+                4 * h,
+                w,
+                wb,
+                wc,
+                which,
+                ((col + 64 + rr) * kk + k + v) / 2,
+            );
+        }
+        #[unroll]
+        for p in 0..4u32 {
+            xr[(8 * h + p) as usize] = lo.extract(p as usize);
+            xr[(8 * h + 4 + p) as usize] = hi.extract(p as usize);
+        }
+    }
+}
+
+// Writes load_slab's words into the tiles where stage_x and stage_w put them.
+#[cube(no_debug_symbols)]
+fn store_slab(
+    mem: &mut Shared<[u32]>,
+    xr: &Array<u32>,
+    wr: &Array<u32>,
+    w2r: &Array<u32>,
+    #[comptime] second: bool,
+    #[comptime] xb: bool,
+    #[comptime] af32: bool,
+) {
+    let tid = UNIT_POS;
+    #[unroll]
+    for h in 0..2u32 {
+        let (rr, v) = (tid / 8 + 16 * h, 8 * (tid % 8));
+        if comptime![af32] {
+            #[unroll]
+            for p in 0..8u32 {
+                mem[(A_WORDS + rr * LDK + v + p) as usize] = xr[(8 * h + p) as usize];
+            }
+        } else {
+            #[unroll]
+            for p in 0..4u32 {
+                let mut word = xr[(8 * h + p) as usize];
+                if !comptime![xb] {
+                    let lo = f32::reinterpret(xr[(8 * h + 2 * p) as usize]);
+                    let hi = f32::reinterpret(xr[(8 * h + 2 * p + 1) as usize]);
+                    word = round_bf16(lo) | (round_bf16(hi) << 16);
+                }
+                mem[((rr * LDK + v) / 2 + p) as usize] = word;
+            }
+        }
+        #[unroll]
+        for p in 0..4u32 {
+            mem[(((32 + rr) * LDK + v) / 2 + p) as usize] = wr[(4 * h + p) as usize];
+            if comptime![second] {
+                mem[(((64 + rr) * LDK + v) / 2 + p) as usize] = w2r[(4 * h + p) as usize];
+            }
+        }
+    }
+}
+
 // The stock `gemm_bf16` simdgroup-matrix path: 128 threads as 2x2 simdgroups over a 64x64 tile (32
 // wide for SwiGLU, whose B tile stacks gate rows over up rows), or with `split` four simdgroups that
 // each sum a quarter of every 64-wide K slab of one 32x32 tile. d holds M, K, N. With `af32`, x stays
@@ -422,64 +555,47 @@ fn gemm(
             k = CUBE_POS_Z * d[3];
             end = u32::min(kk, k + d[3]);
         }
+        let mut xr = Array::<u32>::new(16usize);
+        let mut wr = Array::<u32>::new(8usize);
+        let mut w2r = Array::<u32>::new(8usize);
+        if k < end {
+            load_slab(
+                &mut xr, &mut wr, &mut w2r, x, w, w2, wb, wc, d, which, row, col, k, swiglu, xb,
+                rope,
+            );
+        }
         while k < end {
             sync_cube();
-            #[unroll]
-            for h in 0..2u32 {
-                let (rr, v) = (tid / 8 + 16 * h, 8 * (tid % 8));
-                if comptime![af32] {
-                    stage_x(
-                        &mut mem,
-                        A_WORDS + rr * LDK + v,
-                        x,
-                        row + rr,
-                        d,
-                        k + v,
-                        xb,
-                        af32,
-                    );
-                } else {
-                    stage_x(&mut mem, rr * LDK + v, x, row + rr, d, k + v, xb, af32);
-                }
-                stage_w_of(
-                    &mut mem,
-                    (32 + rr) * LDK + v,
+            store_slab(
+                &mut mem,
+                &xr,
+                &wr,
+                &w2r,
+                comptime![swiglu || rope],
+                xb,
+                af32,
+            );
+            sync_cube();
+            if k + 64 < end {
+                load_slab(
+                    &mut xr,
+                    &mut wr,
+                    &mut w2r,
+                    x,
                     w,
+                    w2,
                     wb,
                     wc,
+                    d,
                     which,
-                    col + rr,
-                    kk,
-                    k + v,
-                    false,
+                    row,
+                    col,
+                    k + 64,
+                    swiglu,
+                    xb,
+                    rope,
                 );
-                if comptime![swiglu] {
-                    stage_w(
-                        &mut mem,
-                        (64 + rr) * LDK + v,
-                        w2,
-                        col + rr,
-                        kk,
-                        k + v,
-                        false,
-                    );
-                }
-                if comptime![rope] {
-                    stage_w_of(
-                        &mut mem,
-                        (64 + rr) * LDK + v,
-                        w,
-                        wb,
-                        wc,
-                        which,
-                        col + 64 + rr,
-                        kk,
-                        k + v,
-                        false,
-                    );
-                }
             }
-            sync_cube();
             if comptime![af32] {
                 tile_mma(
                     &mut c,
