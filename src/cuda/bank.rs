@@ -431,6 +431,7 @@ mod generated {
                         let plan = plan?;
                         assert_eq!(LOWERED.get() - before, u32::from(!stock));
                         let mut y = device.reserve_io::<f32>(6 * outputs)?;
+                        y.poison(if stock { 0xa5 } else { 0x5a })?;
                         let run = plan.run_bound_into(
                             &mut ws,
                             [slot.bind_arg(input), j.bind_arg(ids)],

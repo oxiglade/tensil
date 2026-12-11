@@ -757,6 +757,7 @@ mod generated {
                         let mut got = Vec::new();
                         for n in [8, 1, 5] {
                             xb.fill([n, W], |i| data[i + W * (8 - n)])?;
+                            yb.poison(if stock { 0xa5 } else { 0x5a })?;
                             plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
                             got.extend(yb.read()?.iter().map(|v| v.to_bits()));
                         }
@@ -787,6 +788,7 @@ mod generated {
                         .reduce(op)
                         .prepare(&mut ws, usize::MAX)?;
                     let mut y = device.reserve_io::<f32>(8)?;
+                    y.poison(if stock { 0xa5 } else { 0x5a })?;
                     plan.run_into(&mut ws, &xs, &mut y)?;
                     Ok(y.read()?.iter().map(|v| v.to_bits()).collect())
                 })?);
@@ -806,6 +808,7 @@ mod generated {
                     };
                     let plan = program.prepare(&mut ws, usize::MAX)?;
                     let mut y = device.reserve_io::<u32>(8)?;
+                    y.poison(if stock { 0xa5 } else { 0x5a })?;
                     plan.run_into(&mut ws, &xs, &mut y)?;
                     Ok(y.read()?.to_vec())
                 })?);
@@ -818,6 +821,7 @@ mod generated {
                 let mut ws = device.workspace()?;
                 let plan = row()?.median()?.prepare(&mut ws, usize::MAX)?;
                 let mut y = device.reserve_io::<f32>(8)?;
+                y.poison(if stock { 0xa5 } else { 0x5a })?;
                 plan.run_into(&mut ws, &xs, &mut y)?;
                 Ok(y.read()?.iter().map(|v| v.to_bits()).collect())
             })?);
@@ -837,6 +841,7 @@ mod generated {
                     let mask = RowProgram::<u8>::typed(&slot)?;
                     let plan = if all { mask.all() } else { mask.any() }.prepare(&mut ws, 0)?;
                     let mut y = device.reserve_io::<u8>(8)?;
+                    y.poison(if stock { 0xa5 } else { 0x5a })?;
                     plan.run_into(&mut ws, &masks, &mut y)?;
                     Ok(y.read()?.iter().map(|&v| v.into()).collect())
                 })?);
@@ -855,6 +860,7 @@ mod generated {
                     let mut got = Vec::new();
                     for n in [8, 1, 5] {
                         xb.fill([n, W], |i| data[i + W * (8 - n)])?;
+                        yb.poison(if stock { 0xa5 } else { 0x5a })?;
                         plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
                         got.extend(yb.read()?.iter().copied());
                     }
@@ -880,8 +886,10 @@ mod generated {
                         count.prepare(&mut ws, usize::MAX)?,
                     );
                     let mut y = device.reserve_io::<f32>(8 * capacity)?;
+                    y.poison(if stock { 0xa5 } else { 0x5a })?;
                     values.run_into(&mut ws, &dup, &mut y)?;
                     let mut n = device.reserve_io::<u32>(8)?;
+                    n.poison(if stock { 0xa5 } else { 0x5a })?;
                     count.run_into(&mut ws, &dup, &mut n)?;
                     let mut got: Vec<u32> = y.read()?.iter().map(|v| v.to_bits()).collect();
                     got.extend(n.read()?.iter().copied());
@@ -904,6 +912,7 @@ mod generated {
                                 .normalize(kind, group, eps)?
                                 .prepare(&mut ws, usize::MAX)?;
                             let mut y = device.reserve_io::<f32>(8 * 36)?;
+                            y.poison(if stock { 0xa5 } else { 0x5a })?;
                             plan.run_into(&mut ws, &xg, &mut y)?;
                             Ok(y.read()?.iter().map(|v| v.to_bits()).collect())
                         })?);

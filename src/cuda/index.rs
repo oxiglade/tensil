@@ -224,6 +224,7 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
                 super::scan::STOCK_SCAN.set(false);
                 let plan = plan?;
                 let mut y = device.reserve_io::<$out>(36)?;
+                y.poison(if stock { 0xa5 } else { 0x5a })?;
                 let run = plan.run_bound_into(&mut ws, [$($b),*], &mut y);
                 runs.push(run.and_then(|()| Ok(y.read()?.iter().map($key).collect::<Vec<u32>>())));
             }
@@ -360,6 +361,7 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
             k => values[k],
         })?;
         ab.fill([4, 9], |i| u8::from(i % 4 == 1 || i % 7 == 0 || i >= 27))?;
+        yb.poison(if stock { 0xa5 } else { 0x5a })?;
         plan.run(
             &mut ws,
             (scores.bind(&sb), allowed.bind(&ab)),
