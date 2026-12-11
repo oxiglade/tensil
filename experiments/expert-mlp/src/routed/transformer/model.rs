@@ -1,5 +1,5 @@
 use super::{
-    floats, rms_norm_into, Device, RowInput, Linear, Result, Transformer, ALLOCS, EPS, GUARD, K,
+    floats, rms_norm_into, Device, Linear, Result, RowInput, Transformer, ALLOCS, EPS, GUARD, K,
     MAX_TOKENS,
 };
 use std::fs::File;

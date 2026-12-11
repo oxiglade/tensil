@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, RowInput, IoBuffer, ProjectionPlan, Workspace};
+use tensil::{Block, Buffer, Device, IoBuffer, ProjectionPlan, RowInput, Workspace};
 
 pub(super) mod transformer;
 mod workers;
@@ -158,7 +158,7 @@ impl Layer {
                     phases[2] += t.elapsed();
                 }
                 let start = stamp();
-                for (&p, row) in positions.iter().zip(y.chunks_exact(K)) {
+                for (&p, row) in positions.iter().zip(y.as_chunks::<K>().0) {
                     self.parts[p * K..][..K].copy_from_slice(row);
                 }
                 if let Some(t) = start {
