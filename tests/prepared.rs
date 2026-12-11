@@ -28,7 +28,8 @@ fn working_precision_names() -> Result<(), Error> {
     Ok(())
 }
 
-// The BF16 route receipt counts dispatches process-wide, so tests that read it run one at a time.
+// The BF16 route receipt counts dispatches process-wide, so tests that read it run one at a time, as do
+// tests whose BF16-weight projections TENSIL_FP32_GEMM=mma counts there.
 #[cfg(tensil_metal)]
 static ROUTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -339,6 +340,16 @@ fn check_gate_up_prefill(
 #[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 #[test]
 fn gate_up_prefill_matches_requested_gate() -> Result<(), Error> {
+    // TENSIL_FP32_GEMM=mma takes the projection and sums in another order than the gate this checks.
+    if cfg!(all(tensil_metal, tensil_cubecl)) && std::env::var_os("TENSIL_FP32_GEMM").is_some() {
+        use std::io::Write;
+        std::io::stdout()
+            .write_all(
+                b"test gate_up_prefill_matches_requested_gate: skipped under TENSIL_FP32_GEMM\n",
+            )
+            .unwrap();
+        return Ok(());
+    }
     const H: usize = 1536;
     let sample = |r: usize, c: usize| (((r * H + c) * 13 % 8191) as f32 - 4095.) / 4096.;
     check_gate_up_prefill(
@@ -1311,6 +1322,8 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
 
 #[test]
 fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
+    #[cfg(tensil_metal)]
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     assert!(Linear::dense_bf16([2, 3], vec![0; 5]).is_err());
     for &device in DEVICES {
         for [outputs, inputs] in [[67, 33], [64, 32]] {
@@ -1449,6 +1462,7 @@ fn dense_bf16_expansion_preserves_decode_columns() -> Result<(), Error> {
 
 #[cfg(tensil_metal)]
 fn check_bf16_expansion_columns(counts: &[usize]) -> Result<(), Error> {
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     const INPUTS: usize = 1536;
     const OUTPUTS: usize = 8960;
     let mut weights = vec![0; OUTPUTS * INPUTS];
@@ -1498,6 +1512,7 @@ fn check_bf16_live_rows(
     stride: usize,
     counts: &[usize],
 ) -> Result<(), Error> {
+    let _route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     let mut weights = vec![0; outputs * inputs];
     for (c, row) in weights.chunks_exact_mut(inputs).enumerate() {
         row[c * stride] = 0xbf80;

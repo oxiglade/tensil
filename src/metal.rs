@@ -5147,6 +5147,14 @@ fn generated_mlp_tiles_match_the_stock_kernels() -> Result<()> {
 #[cfg(all(test, tensil_cubecl))]
 #[test]
 fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
+    // attn_f32 takes the 512-row prefill site this test counts.
+    if std::env::var_os("TENSIL_FP32_ATTN").is_some() {
+        use std::io::Write;
+        std::io::stdout()
+            .write_all(b"test metal::generated_prefill_matches_the_stock_kernel: skipped under TENSIL_FP32_ATTN\n")
+            .unwrap();
+        return Ok(());
+    }
     use crate::{Device, Dim, Input, Outputs, Tensor};
     if unsafe { tensil_metal_prefill_pipeline() }.is_null() {
         return Ok(());

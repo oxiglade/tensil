@@ -18,7 +18,8 @@ fn flash_runs() -> usize {
     route[at..at + digits].parse().unwrap()
 }
 
-// TENSIL_PREFILL_ATTN is read once per process, so this binary holds only this test, which sets it,
+// TENSIL_PREFILL_ATTN is read once per process, so this binary holds only this test, which sets it
+// and clears TENSIL_FP32_ATTN, whose attn_f32 would take the flash site,
 // and the m1 route when no route is set, whose Apple7 families keep flash_f32 on GPUs that report none.
 // Fresh and appended prefill, including 40 rows after 5 keys, must match the route that observes the
 // probabilities, which keeps the unfused stages. Then 32 fresh rows and 64 appended after them must give
@@ -27,6 +28,7 @@ fn flash_runs() -> usize {
 #[test]
 fn flash_prefill_matches_reference() -> Result<(), tensil::Error> {
     std::env::set_var("TENSIL_PREFILL_ATTN", "flash");
+    std::env::remove_var("TENSIL_FP32_ATTN");
     if std::env::var_os("TENSIL_METAL_ROUTE").is_none() {
         std::env::set_var("TENSIL_METAL_ROUTE", "m1");
     }

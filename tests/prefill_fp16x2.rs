@@ -57,7 +57,8 @@ fn children(name: &str) -> Option<[Vec<String>; 2]> {
             .args([name, "--exact", "--nocapture", "--test-threads=2"])
             .env(CHILD, "1")
             .env("TENSIL_METAL_ROUTE", "m5max")
-            .env_remove("TENSIL_M5_PREFILL_GEMM");
+            .env_remove("TENSIL_M5_PREFILL_GEMM")
+            .env_remove("TENSIL_FP32_GEMM");
         if fp16x2 {
             child.env("TENSIL_M5_PREFILL_GEMM", "fp16x2");
         }
