@@ -1450,6 +1450,10 @@ fn reserved_guidance_inputs(device: tensil::Device) -> Result<(), Error> {
     let plan = outputs.prepare(&mut ws)?;
     let (mut a, mut b) = (cond.reserve(device)?, uncond.reserve(device)?);
     let mut out = guided.reserve(device)?;
+    let mut unstamped = guided.reserve(device)?;
+    let mut foreign = Input::new(shape)?.reserve(device)?;
+    unstamped.fill(shape, |_| 2.)?;
+    foreign.fill(shape, |_| 4.)?;
     a.fill(shape, |i| 3. * i as f32 - 2.)?;
     b.fill(shape, |i| i as f32 + 1.)?;
     let before = ALLOCS.get();
@@ -1461,10 +1465,18 @@ fn reserved_guidance_inputs(device: tensil::Device) -> Result<(), Error> {
         std::mem::swap(&mut a, &mut b);
     }
     out.fill(shape, |_| -77.)?;
-    assert!(plan
-        .run(&mut ws, (&a, &a), [guided.bind(&mut out)])
-        .is_err());
-    assert_eq!(out.read()?, &[-77.; 240]);
+    for wrong in [&a, &unstamped, &foreign] {
+        assert!(plan
+            .run(&mut ws, (&a, wrong), [guided.bind(&mut out)])
+            .is_err());
+        assert_eq!(out.read()?, &[-77.; 240]);
+    }
+    plan.run(
+        &mut ws,
+        (&a, uncond.bind(&foreign)),
+        [guided.bind(&mut out)],
+    )?;
+    assert_eq!(out.read()?[0], -17.);
     plan.run(
         &mut ws,
         (cond.bind(&b), uncond.bind(&a)),
