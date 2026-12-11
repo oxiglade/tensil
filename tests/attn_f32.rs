@@ -9,7 +9,10 @@ fn sample(i: usize, salt: u32) -> f32 {
 }
 
 fn attn_runs() -> usize {
-    counter(&Device::Metal.bf16_route(true).unwrap_or_default(), "attn_f32_dispatches")
+    counter(
+        &Device::Metal.bf16_route(true).unwrap_or_default(),
+        "attn_f32_dispatches",
+    )
 }
 
 fn counter(route: &str, name: &str) -> usize {
@@ -17,6 +20,36 @@ fn counter(route: &str, name: &str) -> usize {
     let at = route.find(&key).expect(name) + key.len();
     let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
     route[at..at + digits].parse().unwrap()
+}
+
+// Host FP64 causal attention of `row` for query head `h`, whose key head is h / 6: its 128 values, from
+// queries `qs`, keys `ks` and V read through `v` (both 256 wide).
+fn fp64_head(qs: &[f32], ks: &[f32], v: impl Fn(usize) -> f64, row: usize, h: usize) -> Vec<f64> {
+    let kh = h / 6;
+    let qr = &qs[row * 1536 + h * 128..][..128];
+    let scores: Vec<f64> = (0..=row)
+        .map(|t| {
+            let kr = &ks[t * 256 + kh * 128..][..128];
+            0.125
+                * qr.iter()
+                    .zip(kr)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum::<f64>()
+        })
+        .collect();
+    let peak = scores.iter().cloned().fold(f64::MIN, f64::max);
+    let weights: Vec<f64> = scores.iter().map(|s| (s - peak).exp()).collect();
+    let sum: f64 = weights.iter().sum();
+    (0..128)
+        .map(|d| {
+            weights
+                .iter()
+                .enumerate()
+                .map(|(t, w)| w * v(t * 256 + kh * 128 + d))
+                .sum::<f64>()
+                / sum
+        })
+        .collect()
 }
 
 // Causal attention of 32 rows prepared on `ws`; each call appends 32 keys, runs it and returns its
@@ -151,28 +184,8 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
             for r in 0..n {
                 let row = cursor + r;
                 for h in 0..12 {
-                    let kh = h / 6;
-                    let qr = &qs[row * 1536 + h * 128..][..128];
-                    let scores: Vec<f64> = (0..=row)
-                        .map(|t| {
-                            let kr = &ks[t * 256 + kh * 128..][..128];
-                            0.125
-                                * qr.iter()
-                                    .zip(kr)
-                                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                                    .sum::<f64>()
-                        })
-                        .collect();
-                    let peak = scores.iter().cloned().fold(f64::MIN, f64::max);
-                    let weights: Vec<f64> = scores.iter().map(|s| (s - peak).exp()).collect();
-                    let sum: f64 = weights.iter().sum();
-                    for d in 0..128 {
-                        let want = weights
-                            .iter()
-                            .enumerate()
-                            .map(|(t, w)| w * f64::from(vs[t * 256 + kh * 128 + d]))
-                            .sum::<f64>()
-                            / sum;
+                    let want = fp64_head(&qs, &ks, |i| f64::from(vs[i]), row, h);
+                    for (d, &want) in want.iter().enumerate() {
                         let have = f64::from(got[r * 1536 + h * 128 + d]);
                         assert!(
                             (have - want).abs() <= 2f64.powi(-16),
@@ -272,11 +285,15 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
 }
 
 // On the M5 Max route the 512-row V projection's post_qkv writes V tags for prefill8_vtags; attn_f32 reads
-// untagged V, so with TENSIL_FP32_ATTN=simd that site must stay untagged and take attn_f32. CI runs this
-// alone with TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd; under any other route it returns at once.
+// untagged V, so with TENSIL_FP32_ATTN=simd that site must stay untagged, take attn_f32 and stay within 2^-16
+// of a host FP64 projection and causal attention of the same inputs. CI runs this alone with
+// TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd; without both it says so and returns at once.
 #[test]
 fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
-    if std::env::var("TENSIL_METAL_ROUTE").as_deref() != Ok("m5max") {
+    if std::env::var("TENSIL_METAL_ROUTE").as_deref() != Ok("m5max")
+        || std::env::var("TENSIL_FP32_ATTN").as_deref() != Ok("simd")
+    {
+        eprintln!("skipped: needs TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd");
         return Ok(());
     }
     let device = Device::Metal;
@@ -291,10 +308,12 @@ fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
     let weights: Vec<u16> = (0..256 * 1536)
         .map(|i| ((sample(i, 5) / 64.).to_bits() >> 16) as u16)
         .collect();
-    let bias = Tensor::constant_owned([256], (0..256).map(|i| sample(i, 6)).collect())?;
+    let biases: Vec<f32> = (0..256).map(|i| sample(i, 6)).collect();
+    let bias = Tensor::constant_owned([256], biases.clone())?;
     let mut outputs = Outputs::new();
     let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
-    let v = (&Tensor::input(&x).project(&Linear::dense_bf16([256, 1536], weights)?)? + &bias)?;
+    let v =
+        (&Tensor::input(&x).project(&Linear::dense_bf16([256, 1536], weights.clone())?)? + &bias)?;
     let (vc, vo) = v.append_rows(keys, &mut outputs)?;
     let qt = (&Tensor::input(&q) * 1.)
         .reshape((rows, 2, 6, 128))?
@@ -311,16 +330,19 @@ fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
     let (mut xb, mut qb, mut kb) = (x.reserve(device)?, q.reserve(device)?, k.reserve(device)?);
     let (mut kcb, mut vcb, mut out) =
         (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
-    xb.fill([512, 1536], |i| sample(i, 21))?;
-    qb.fill([512, 1536], |i| sample(i, 31))?;
-    kb.fill([512, 256], |i| sample(i, 17))?;
+    let xs: Vec<f32> = (0..512 * 1536).map(|i| sample(i, 21)).collect();
+    let qs: Vec<f32> = (0..512 * 1536).map(|i| sample(i, 31)).collect();
+    let ks: Vec<f32> = (0..512 * 256).map(|i| sample(i, 17)).collect();
+    xb.fill([512, 1536], |i| xs[i])?;
+    qb.fill([512, 1536], |i| qs[i])?;
+    kb.fill([512, 256], |i| ks[i])?;
     device.bf16_route(true);
     plan.run(
         &mut ws,
         [x.bind(&xb), q.bind(&qb), k.bind(&kb)],
         [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut out)],
     )?;
-    out.read()?;
+    let got = out.read()?;
     let route = device.bf16_route(true).unwrap_or_default();
     assert!(counter(&route, "post_qkv_dispatches") > 0, "{route}");
     assert_eq!(counter(&route, "attn_f32_dispatches"), 1, "{route}");
@@ -329,5 +351,29 @@ fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
         0,
         "{route}"
     );
+    let vs: Vec<f64> = (0..512 * 256)
+        .map(|i| {
+            let (t, c) = (i / 256, i % 256);
+            f64::from(biases[c])
+                + (0..1536)
+                    .map(|j| {
+                        f64::from(xs[t * 1536 + j])
+                            * f64::from(f32::from_bits(u32::from(weights[c * 1536 + j]) << 16))
+                    })
+                    .sum::<f64>()
+        })
+        .collect();
+    for row in 0..512 {
+        for h in 0..12 {
+            let want = fp64_head(&qs, &ks, |i| vs[i], row, h);
+            for (d, &want) in want.iter().enumerate() {
+                let have = f64::from(got[row * 1536 + h * 128 + d]);
+                assert!(
+                    (have - want).abs() <= 2f64.powi(-16),
+                    "row {row}, head {h}, dim {d}: {have:e} vs {want:e}"
+                );
+            }
+        }
+    }
     Ok(())
 }
