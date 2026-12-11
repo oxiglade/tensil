@@ -347,8 +347,14 @@ fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
     assert!(counter(&route, "post_qkv_dispatches") > 0, "{route}");
     assert_eq!(counter(&route, "attn_f32_dispatches"), 1, "{route}");
     assert_eq!(
-        counter(&route, "prefill8_vtags") + counter(&route, "prefill8_vtags_generated"),
-        0,
+        [
+            "post_vtags",
+            "post_vtags_generated",
+            "prefill8_vtags",
+            "prefill8_vtags_generated"
+        ]
+        .map(|name| counter(&route, name)),
+        [0; 4],
         "{route}"
     );
     let vs: Vec<f64> = (0..512 * 256)
