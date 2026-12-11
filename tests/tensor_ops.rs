@@ -993,7 +993,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = RowOutputs::new();
     let forward = outputs.request(&sorted);
     let backward = outputs.request(&reverse);
-    let reversed = outputs.prepare_with_limit(&mut ws, 0)?;
+    let reversed = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let mut first = device.reserve_io(3)?;
     let mut second = device.reserve_io(3)?;
     reversed.run_bound_into(
@@ -1008,7 +1008,7 @@ fn row_outputs(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = RowOutputs::new();
     let ids = outputs.request(&sorted);
     let values = outputs.request(&scores.take_along(&external)?);
-    let pair = outputs.prepare_with_limit(&mut ws, 0)?;
+    let pair = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let mut other = device.workspace()?;
     let args = [slot.bind_arg(&x), external.bind_arg(&second)];
     if device != tensil::Device::Scalar {
@@ -1060,7 +1060,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     let plan = outputs.prepare(&mut ws)?;
     let mut outputs = Outputs::new();
     let shifted = outputs.request(&Tensor::input(&bias).add(&Tensor::input(&a))?);
-    let shift = outputs.prepare_with_limit(&mut ws, 0)?;
+    let shift = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let (mut x, mut y, mut z) = (
         a.reserve(device)?,
         b.reserve(device)?,
@@ -1371,11 +1371,15 @@ fn owned_outputs_handoff(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = Outputs::new();
     let (_, cache) = value.append_rows(Dim::dynamic(1..=3)?, &mut outputs)?;
     let last = outputs.request(&value);
-    let mut producer = outputs.prepare_in(device.workspace()?, 4096)?;
+    let mut producer = outputs
+        .with_scratch_limit(4096)
+        .prepare_in(device.workspace()?)?;
     let next = Input::new((Dim::dynamic(1..=3)?, 2))?;
     let mut outputs = Outputs::new();
     let dst = outputs.request(&(&Tensor::input(&next) * -2.));
-    let mut consumer = outputs.prepare_in(device.workspace()?, 4096)?;
+    let mut consumer = outputs
+        .with_scratch_limit(4096)
+        .prepare_in(device.workspace()?)?;
     let (mut xb, mut rb) = (x.reserve(device)?, r.reserve(device)?);
     let (mut prefix, mut latest, mut result) = (
         cache.reserve(device)?,
@@ -1423,7 +1427,7 @@ fn owned_outputs_keep_workspace_precision() -> Result<(), Error> {
         let mut outputs = Outputs::new();
         let out = outputs.request(&y);
         let mut result = out.reserve(device)?;
-        let mut exec = outputs.prepare_in(device.workspace_with(precision)?, usize::MAX)?;
+        let mut exec = outputs.prepare_in(device.workspace_with(precision)?)?;
         let before = ALLOCS.get();
         exec.run(&input, [out.bind(&mut result)])?;
         let values = result.read()?;
@@ -1865,7 +1869,7 @@ fn shaped_embedding(device: tensil::Device) -> Result<(), Error> {
     table.gather_rows_into(&ids, &mut expected)?;
     let mut outputs = Outputs::new();
     let rows = outputs.request(&Tensor::input(&input).embedding(&table)?);
-    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let (mut src, mut out) = (input.reserve(device)?, rows.reserve(device)?);
     let before = ALLOCS.get();
     for n in [3, 1] {
@@ -3064,7 +3068,7 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = Outputs::new();
     let raw = outputs.request(&dots);
     let weighted = outputs.request(&dots.matmul(&vt)?);
-    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let (mut x, mut y, mut z) = (
         query.reserve(device)?,
         key.reserve(device)?,
@@ -3120,7 +3124,7 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     let weights = Tensor::constant([1, 2], &[2., -1.])?;
     let mut outputs = Outputs::new();
     let dst = outputs.request(&weights.matmul(&Tensor::input(&cache).tail(0, 2)?)?);
-    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let (mut backing, mut result) = (cache.reserve(device)?, dst.reserve(device)?);
     for (n, want) in [(2, [-3., -2., -1.]), (5, [6., 7., 8.]), (3, [0., 1., 2.])] {
         backing.fill([n, 3], |i| i as f32)?;
@@ -3163,7 +3167,7 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     let plan = outputs.prepare(&mut ws)?;
     let mut outputs = Outputs::new();
     let scaled = outputs.request(&x.mul(&Tensor::constant([2], &[-2., 3.])?)?);
-    let scale = outputs.prepare_with_limit(&mut ws, 0)?;
+    let scale = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let (mut a, mut b) = (query.reserve(device)?, key.reserve(device)?);
     let (mut dots, mut probs) = (raw.reserve(device)?, prob.reserve(device)?);
     let (mut result, mut product) = (y.reserve(device)?, scaled.reserve(device)?);
@@ -3451,7 +3455,7 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
     plan.reserve_workspace(&mut worker)?;
     let mut direct = Outputs::new();
     let (_, dest) = rows.append_rows(prefix, &mut direct)?;
-    let append = direct.prepare_with_limit(&mut ws, 0)?;
+    let append = direct.with_scratch_limit(0).prepare(&mut ws)?;
     let mut x = chunk.reserve(device)?;
     let mut j = device.reserve_io::<u32>(1)?;
     let mut selected = device.reserve_io::<f32>(2)?;
@@ -3577,7 +3581,7 @@ fn metal_matmul_terminal_product() -> Result<(), Error> {
         let k = Tensor::input(&ki).permute([1, 2, 3, 0])?;
         let mut outputs = Outputs::new();
         let dots = outputs.request(&q.matmul(&k)?);
-        let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+        let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
         let (mut qb, mut kb, mut out) = (
             qi.reserve(device)?,
             ki.reserve(device)?,
@@ -3650,7 +3654,7 @@ fn tensor_constants(device: tensil::Device) -> Result<(), Error> {
     let p = outputs.request(&product);
     let y = outputs.request(&scale.add(&product)?);
     let tag = outputs.request(&Tensor::constant([], &[0xfedcu16])?);
-    let fixed = outputs.prepare_with_limit(&mut ws, 0)?;
+    let fixed = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     shareable(&fixed);
     drop(product);
 
@@ -3715,7 +3719,7 @@ fn independent_row_extents(device: tensil::Device) -> Result<(), Error> {
     let mut requests = RowOutputs::new();
     let q_sum = requests.request(&qs);
     let k_sum = requests.request(&ks);
-    let plan = requests.prepare_with_limit(&mut ws, 60)?;
+    let plan = requests.with_scratch_limit(60).prepare(&mut ws)?;
     let mut query = device.reserve_io(4)?;
     let mut key = device.reserve_io(15)?;
     let mut a = device.reserve_io(2)?;
@@ -3827,7 +3831,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = RowOutputs::new();
     let up = outputs.request(&up);
     let down = outputs.request(&down);
-    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let mut x = device.reserve_io(4)?;
     let mut j = device.reserve_io(3)?;
     let mut a = device.reserve_io(12)?;
@@ -3871,7 +3875,7 @@ fn row_bank(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = RowOutputs::new();
     let routes = outputs.request(&routes);
     let h = outputs.request(&h);
-    let pair = outputs.prepare_with_limit(&mut ws, 0)?;
+    let pair = outputs.with_scratch_limit(0).prepare(&mut ws)?;
     let mut hidden = device.reserve_io(256)?;
     let mut order = device.reserve_io(4)?;
     hidden.fill(256, |i| match i % 64 {

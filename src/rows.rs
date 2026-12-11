@@ -417,9 +417,16 @@ impl<T: Element, I: Element> RowProgram<T, I> {
 
     /// Prepare all stages and reserve their intermediate storage before the first run.
     /// `limit` is the maximum scratch size in bytes for this program, excluding I/O and weights.
+    /// Here `usize::MAX` means unrestricted planning, unlike an explicit
+    /// `Outputs::with_scratch_limit(usize::MAX)` cap.
     pub fn prepare(&self, ws: &mut Workspace, limit: usize) -> Result<RowPlan<T, I>> {
         Ok(RowPlan(
-            PreparedRows::new(std::slice::from_ref(&self.value), Arc::new(()), ws, limit)?,
+            PreparedRows::new(
+                std::slice::from_ref(&self.value),
+                Arc::new(()),
+                ws,
+                (limit != usize::MAX).then_some(limit),
+            )?,
             PhantomData,
         ))
     }
@@ -430,6 +437,7 @@ impl<T: Element, I: Element> RowProgram<T, I> {
 pub struct RowOutputs {
     values: Vec<(Value, usize)>,
     id: Arc<()>,
+    scratch_limit: Option<usize>,
 }
 
 pub trait Requested<T: Element, const R: usize> {
@@ -474,20 +482,25 @@ impl RowOutputs {
         RowOutput(self.id.clone(), index, max, PhantomData)
     }
 
-    /// Reserve scratch for distinct computed results.
-    pub fn prepare(self, ws: &mut Workspace) -> Result<PreparedRows> {
-        self.prepare_with_limit(ws, usize::MAX)
+    /// Limit this plan's intermediate storage in bytes, excluding I/O and weights.
+    /// Preparation may choose a smaller plan or return `Error::Capacity`. Zero allows
+    /// no scratch. Any limit, including `usize::MAX`, excludes CUDA routes whose
+    /// scratch the planner cannot account for. Omit the limit for unrestricted planning.
+    #[must_use]
+    pub fn with_scratch_limit(mut self, bytes: usize) -> Self {
+        self.scratch_limit = Some(bytes);
+        self
     }
 
     /// Prepare all requested results with a dedicated execution workspace.
     /// To queue dependent Metal plans without a wait between them, use
-    /// `prepare_with_limit` and run the plans on the same workspace.
-    pub fn prepare_in(self, mut ws: Workspace, limit: usize) -> Result<RowExecution> {
-        Ok(RowExecution(self.prepare_with_limit(&mut ws, limit)?, ws))
+    /// `prepare` and run the plans on the same workspace.
+    pub fn prepare_in(self, mut ws: Workspace) -> Result<RowExecution> {
+        Ok(RowExecution(self.prepare(&mut ws)?, ws))
     }
 
-    /// Reject a plan whose intermediate storage exceeds `limit` bytes.
-    pub fn prepare_with_limit(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
+    /// Reserve scratch for distinct computed results.
+    pub fn prepare(self, ws: &mut Workspace) -> Result<PreparedRows> {
         let mut outputs = Vec::with_capacity(self.values.len());
         for (i, (value, bytes)) in self.values.iter().enumerate() {
             let mut copy = matches!(
@@ -515,12 +528,17 @@ impl RowOutputs {
                 value.clone()
             });
         }
-        PreparedRows::new(&outputs, self.id, ws, limit)
+        PreparedRows::new(&outputs, self.id, ws, self.scratch_limit)
     }
 }
 
 impl PreparedRows {
-    fn new(outputs: &[Value], id: Arc<()>, ws: &mut Workspace, limit: usize) -> Result<Self> {
+    fn new(
+        outputs: &[Value],
+        id: Arc<()>,
+        ws: &mut Workspace,
+        limit: Option<usize>,
+    ) -> Result<Self> {
         let (first, rest) = outputs
             .split_first()
             .ok_or(Error::Invalid("no row outputs"))?;
@@ -690,8 +708,9 @@ impl PreparedRows {
                         .collect()
                 };
                 let mut p512_swiglu = p512_swiglu;
-                let mut available =
-                    limit.saturating_sub(scratch.iter().sum::<usize>() * size_of::<f32>());
+                let mut available = limit
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(scratch.iter().sum::<usize>() * size_of::<f32>());
                 // A causal or window mask needs keys >= queries, as an append needs prefix >= chunk.
                 let masks = geometry.iter().filter_map(|g| match g {
                     Extent::Shaped(g) => match (g.causal_queries, &*g.width) {
@@ -961,7 +980,7 @@ impl PreparedRows {
                             match s {
                                 Stage::Append(..) => cuda::BatchStep::Append,
                                 Stage::Matmul(rhs) => cuda::BatchStep::Matmul(
-                                    cuda::MatmulPlan::new(limit == usize::MAX)?,
+                                    cuda::MatmulPlan::new(limit.is_none())?,
                                     *rhs,
                                 ),
                                 Stage::Conv2d(spec, rhs) => cuda::BatchStep::conv2d(*spec, *rhs)?,
@@ -985,7 +1004,7 @@ impl PreparedRows {
                                         Extent::Shaped(g) => g.rows.iter().all(|d| d.min() == 1),
                                     };
                                     let mut p = cuda::Plan::new(w, one_row)?;
-                                    p.allow_workspace_gemm = limit == usize::MAX;
+                                    p.allow_workspace_gemm = limit.is_none();
                                     cuda::BatchStep::Projection(p)
                                 }
                                 Stage::Indexed(w, s) => {
@@ -1122,7 +1141,7 @@ fn prepared_broadcast_add_matches_generic() -> Result<()> {
         let b = Input::new([width])?;
         let mut outputs = Outputs::new();
         let y = outputs.request(&Tensor::input(&x).add(&Tensor::input(&b))?);
-        let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+        let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
         let route = match &plan.backend {
             #[cfg(tensil_cuda)]
             Batch::Cuda(batch) => batch.single_point_generated(),
@@ -1217,7 +1236,7 @@ fn prepared_binary_ops_match_the_hand_kernel_bits() -> Result<()> {
                 "maximum" => x_t.maximum(&b_t),
                 _ => x_t.minimum(&b_t),
             }?);
-            let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+            let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
             let route = match &plan.backend {
                 #[cfg(tensil_cuda)]
                 Batch::Cuda(batch) => batch.single_point_generated(),

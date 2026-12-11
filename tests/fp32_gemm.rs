@@ -122,30 +122,26 @@ fn fp32_x_splitk_fits_the_scratch_budget() -> Result<(), tensil::Error> {
     let xs: Vec<f32> = (0..rows * k).map(|i| sample(i, 13)).collect();
     let mut xb = x.reserve(device)?;
     xb.fill([rows, k], |i| xs[i])?;
-    let prepare = |limit: usize| {
+    let prepare = |mut outputs: Outputs| {
         let xt = Tensor::input(&x);
-        let mut outputs = Outputs::new();
         let y = outputs.request(&(&xt.project(&Linear::dense_bf16([k, k], bits.clone())?)? + &xt)?);
         let mut ws = device.workspace()?;
-        outputs
-            .prepare_with_limit(&mut ws, limit)
-            .map(|plan| (y, plan, ws))
+        outputs.prepare(&mut ws).map(|plan| (y, plan, ws))
     };
     let tight = [0, 512 * k * 4]
         .into_iter()
-        .find(|&limit| prepare(limit).is_ok())
+        .find(|&limit| prepare(Outputs::new().with_scratch_limit(limit)).is_ok())
         .expect("a budget that fits the scratch");
-    for (limit, splits) in [(tight, 0), (usize::MAX, 1)] {
-        let (y, plan, mut ws) = prepare(limit)?;
+    for (outputs, splits) in [
+        (Outputs::new().with_scratch_limit(tight), 0),
+        (Outputs::new(), 1),
+    ] {
+        let (y, plan, mut ws) = prepare(outputs)?;
         let mut yb = y.reserve(device)?;
         device.bf16_route(true);
         plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
         let route = device.bf16_route(true).unwrap();
-        assert_eq!(
-            counter(&route, "fp32_splitk_dispatches"),
-            splits,
-            "limit {limit}: {route}"
-        );
+        assert_eq!(counter(&route, "fp32_splitk_dispatches"), splits, "{route}");
         check("O", &yb.read()?.to_vec(), &xs, &w, Some(&xs), k, k);
     }
     Ok(())
@@ -172,24 +168,28 @@ fn fp32_x_plans_fit_their_old_budgets() -> Result<(), tensil::Error> {
     let s = (&at.project(&Linear::dense_bf16([64, 64], bits)?)? + &Tensor::input(&r))?;
     let mut outputs = Outputs::new();
     let _y = outputs.request(&s.silu());
-    outputs.prepare_with_limit(&mut device.workspace()?, 2 * 8 * 64 * 4)?;
+    outputs
+        .with_scratch_limit(2 * 8 * 64 * 4)
+        .prepare(&mut device.workspace()?)?;
     let (k, n) = (1536, 8960);
     let [(gb, _), (ub, _)] = [(n, k, 3), (n, k, 4)].map(|(r, c, s)| bf16_weights(r, c, s));
-    let mlp = |rows: usize, limit: usize| -> Result<_, tensil::Error> {
+    let mlp = |rows: usize, mut outputs: Outputs| -> Result<_, tensil::Error> {
         let a = x(rows, k)?;
         let at = (&Tensor::input(&a) + &Tensor::input(&a))?;
         let gate = at.project(&Linear::dense_bf16([n, k], gb.clone())?)?;
         let up = at.project(&Linear::dense_bf16([n, k], ub.clone())?)?;
-        let mut outputs = Outputs::new();
         let y = outputs.request(&(&gate.silu() * &up)?.silu());
         let mut ws = device.workspace()?;
-        let plan = outputs.prepare_with_limit(&mut ws, limit)?;
+        let plan = outputs.prepare(&mut ws)?;
         Ok((a, y, plan, ws))
     };
-    mlp(8, 3 * 8 * n * 4)?;
+    mlp(8, Outputs::new().with_scratch_limit(3 * 8 * n * 4))?;
     let mut runs = Vec::new();
-    for limit in [usize::MAX, 3 * 512 * n * 4] {
-        let (a, y, plan, mut ws) = mlp(512, limit)?;
+    for outputs in [
+        Outputs::new(),
+        Outputs::new().with_scratch_limit(3 * 512 * n * 4),
+    ] {
+        let (a, y, plan, mut ws) = mlp(512, outputs)?;
         let (mut ab, mut yb) = (a.reserve(device)?, y.reserve(device)?);
         ab.fill([512, k], |i| sample(i, 6))?;
         plan.run(&mut ws, [a.bind(&ab)], [y.bind(&mut yb)])?;

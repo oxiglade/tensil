@@ -198,18 +198,17 @@ fn projected_bias_rotation_appends_all_rows() -> Result<(), tensil::Error> {
 fn softmax_partition() -> Result<(), tensil::Error> {
     for device in [Device::Scalar, Device::Metal] {
         let mut ws = device.workspace()?;
-        for (n, limit, partition) in [
-            (8, usize::MAX, 0),
-            (8, usize::MAX, 1),
-            (8, usize::MAX, 2),
-            (7, 14728, 0),
-            (8, 16896, 0),
-            (512, 6291456, 0),
+        for (n, mut outputs, partition) in [
+            (8, Outputs::new(), 0),
+            (8, Outputs::new(), 1),
+            (8, Outputs::new(), 2),
+            (7, Outputs::new().with_scratch_limit(14728), 0),
+            (8, Outputs::new().with_scratch_limit(16896), 0),
+            (512, Outputs::new().with_scratch_limit(6291456), 0),
         ] {
             let x = Input::new((n, 256))?;
             let key = Input::new((n, 128))?;
             let value = Input::new((n, 128))?;
-            let mut outputs = Outputs::new();
             let (k, ko) = Tensor::input(&key).append_rows(n.into(), &mut outputs)?;
             let (v, vo) = Tensor::input(&value).append_rows(n.into(), &mut outputs)?;
             let q = (&Tensor::input(&x) * 0.75)
@@ -227,7 +226,7 @@ fn softmax_partition() -> Result<(), tensil::Error> {
                 _ => masked.softmax(3)?,
             };
             let yo = outputs.request(&p.matmul(&v)?.permute([2, 0, 1, 3])?.reshape((n, 256))?);
-            let plan = outputs.prepare_with_limit(&mut ws, limit)?;
+            let plan = outputs.prepare(&mut ws)?;
             if n != 8 {
                 continue;
             }

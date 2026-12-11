@@ -10,6 +10,45 @@ use tensil::{
 mod expert_check;
 
 #[test]
+fn scratch_limit_applies_to_one_request() -> Result<(), Error> {
+    let device = Device::Scalar;
+    let mut ws = device.workspace()?;
+    let x = Input::new([5, 3])?;
+    let sum = Tensor::input(&x).abs().sum(1)?;
+    let request = || {
+        let mut outputs = Outputs::new();
+        let _sum = outputs.request(&sum);
+        outputs
+    };
+    request().with_scratch_limit(60).prepare(&mut ws)?;
+    for available in [0, 59] {
+        let expected = Some(Error::Capacity {
+            needed: 60,
+            available,
+        });
+        assert_eq!(
+            request()
+                .with_scratch_limit(available)
+                .prepare(&mut ws)
+                .err(),
+            expected
+        );
+        assert_eq!(
+            request()
+                .with_scratch_limit(available)
+                .prepare_in(device.workspace()?)
+                .err(),
+            expected
+        );
+    }
+    request().prepare(&mut ws)?;
+    request()
+        .with_scratch_limit(60)
+        .prepare_in(device.workspace()?)?;
+    Ok(())
+}
+
+#[test]
 fn working_precision_names() -> Result<(), Error> {
     use tensil::WorkingPrecision;
     let precision = WorkingPrecision::default();
@@ -153,7 +192,8 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
     assert_eq!(
         request()
             .0
-            .prepare_with_limit(&mut ws, MATERIALIZED - 1)
+            .with_scratch_limit(MATERIALIZED - 1)
+            .prepare(&mut ws)
             .err(),
         Some(Error::Capacity {
             needed: MATERIALIZED,
@@ -161,9 +201,11 @@ fn joined_bf16_gate_up_preserves_materialized_contract() -> Result<(), Error> {
         }),
     );
     let (outputs, value) = request();
-    let split = outputs.prepare_with_limit(&mut ws, MATERIALIZED)?;
+    let split = outputs.with_scratch_limit(MATERIALIZED).prepare(&mut ws)?;
     let (outputs, joined_value) = request();
-    let joined = outputs.prepare_with_limit(&mut ws, MATERIALIZED + JOINED)?;
+    let joined = outputs
+        .with_scratch_limit(MATERIALIZED + JOINED)
+        .prepare(&mut ws)?;
     let mut observable = Outputs::new();
     let [p, g, u] = [
         observable.request(&product),
@@ -1316,7 +1358,7 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
     let mut outputs = Outputs::new();
     let fp32 = outputs.request(&Tensor::input(&x).project(&layer)?);
     let bf16 = outputs.request(&Tensor::input(&x).project(&compact)?);
-    let mut exec = outputs.prepare_in(Device::Scalar.workspace()?, usize::MAX)?;
+    let mut exec = outputs.prepare_in(Device::Scalar.workspace()?)?;
     let mut input = x.reserve(Device::Scalar)?;
     input.fill([2, 9], |k| inputs[k / 9][k % 9])?;
     let mut out = fp32.reserve(Device::Scalar)?;
@@ -1569,7 +1611,7 @@ impl Projection {
         let projected = Tensor::input(&x).project(layer)?;
         let cap = projected.dims().map(|d| d.max());
         let y = outputs.request(&projected);
-        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let exec = outputs.prepare_in(device.workspace()?)?;
         let (input, out) = (x.reserve(device)?, y.reserve(device)?);
         Ok(Self {
             k,

@@ -172,12 +172,12 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let mut outputs = Outputs::new();
     let z_out = outputs.request(&Tensor::input(&xi).project(&up)?);
-    let mut up_exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+    let mut up_exec = outputs.prepare_in(device.workspace()?)?;
     let up_prep = t.elapsed();
     let t = Instant::now();
     let mut outputs = Outputs::new();
     let d_out = outputs.request(&Tensor::input(&hi).project(&down)?);
-    let mut down_exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+    let mut down_exec = outputs.prepare_in(device.workspace()?)?;
     println!(
         "device={device:?} prep_up_ms={:.3} prep_down_ms={:.3}",
         up_prep.as_secs_f64() * 1000.,

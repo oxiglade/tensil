@@ -38,7 +38,7 @@ fn scalar(
     let mut outputs = Outputs::new();
     let (y, z) = (outputs.request(&raw), outputs.request(&fused));
     let device = Device::Scalar;
-    let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+    let mut exec = outputs.prepare_in(device.workspace()?)?;
     let (mut input, mut skip) = (x.reserve(device)?, r.reserve(device)?);
     let (mut out, mut sum) = (y.reserve(device)?, z.reserve(device)?);
     input.fill_with([rows, k], |dst| {

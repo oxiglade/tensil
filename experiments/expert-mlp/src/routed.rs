@@ -226,7 +226,9 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
         &Tensor::input(&ids),
         &Tensor::input(&gates),
     )?);
-    let plan = outputs.prepare_with_limit(&mut ws, INDEXED_SCRATCH)?;
+    let plan = outputs
+        .with_scratch_limit(INDEXED_SCRATCH)
+        .prepare(&mut ws)?;
     let (mut j, mut input) = (ids.reserve(device)?, x.reserve(device)?);
     let mut w = gates.reserve(device)?;
     let mut y = result.reserve(device)?;
@@ -262,7 +264,7 @@ fn computed_check(device: Device, dir: &Path) -> Result<()> {
     let result = outputs.request(&expert_sum(dir, tokens, &x, &ids, &gates)?);
     let routes = outputs.request(&ids);
     let scratch = INDEXED_SCRATCH + INDEXED_CAP * EXPERTS * size_of::<f32>();
-    let plan = outputs.prepare_with_limit(&mut ws, scratch)?;
+    let plan = outputs.with_scratch_limit(scratch).prepare(&mut ws)?;
     let mut input = slot.reserve(device)?;
     let (mut y, mut j) = (result.reserve(device)?, routes.reserve(device)?);
     for n in [1, INDEXED_CAP, 1] {

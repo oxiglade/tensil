@@ -10,7 +10,7 @@ fn example(device: Device) -> Result<(), Error> {
         .relu();
     let mut outputs = Outputs::new();
     let out = outputs.request(&y);
-    let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+    let mut exec = outputs.prepare_in(device.workspace()?)?;
 
     let (mut input, mut residual) = (x.reserve(device)?, r.reserve(device)?);
     let mut result = out.reserve(device)?;
