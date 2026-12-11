@@ -385,7 +385,7 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
 pub struct Workspace(
     pub(super) Queue,
     pub(super) Scratch,
-    pub(super) Vec<crate::rows::RunSize>,
+    pub(super) Vec<crate::rows::StageRun>,
     PhantomData<Cell<()>>,
     pub(super) WorkingPrecision,
 );

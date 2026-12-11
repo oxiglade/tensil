@@ -312,8 +312,8 @@ impl Value {
             let w = Dim::from(128);
             let one = Dim::from(1);
             let (
-                Some(Layouts::Matmul((qs, qa), (ks, ka_axes))),
-                Some(Layouts::Matmul((ps, pa), (vs, va_axes))),
+                Some(Layouts::Matmul((qs, qa), (ks, ka_axes), None)),
+                Some(Layouts::Matmul((ps, pa), (vs, va_axes), None)),
                 Some(Layouts::View((ys, ya))),
             ) = (&qk.layouts, &pv.layouts, &y.layouts)
             else {

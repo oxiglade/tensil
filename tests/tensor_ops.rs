@@ -3104,6 +3104,41 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
         .is_err());
     assert!(a.matmul(&Tensor::input(&Input::new([1])?)).is_err());
 
+    let cache = Input::new((Dim::dynamic(2..=5)?, 3))?;
+    let weights = Tensor::constant([1, 2], &[2., -1.])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&weights.matmul(&Tensor::input(&cache).tail(0, 2)?)?);
+    let plan = outputs.prepare_with_limit(&mut ws, 0)?;
+    let (mut backing, mut result) = (cache.reserve(device)?, dst.reserve(device)?);
+    for (n, want) in [(2, [-3., -2., -1.]), (5, [6., 7., 8.]), (3, [0., 1., 2.])] {
+        backing.fill([n, 3], |i| i as f32)?;
+        plan.run(&mut ws, &backing, [dst.bind(&mut result)])?;
+        assert_eq!(result.read()?, want);
+    }
+
+    let cache = Input::new((Dim::dynamic(3..=5)?, 3))?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&weights.matmul(&Tensor::input(&cache).narrow(0, 1, 2)?)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut backing, mut result) = (cache.reserve(device)?, dst.reserve(device)?);
+    for n in [5, 4, 3] {
+        backing.fill([n, 3], |i| i as f32)?;
+        plan.run(&mut ws, &backing, [dst.bind(&mut result)])?;
+        assert_eq!(result.read()?, [0., 1., 2.]);
+    }
+
+    let wide = Input::new((2, Dim::dynamic(3..=5)?))?;
+    let sum = Tensor::constant([1, 2], &[1., 1.])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&sum.matmul(&Tensor::input(&wide).tail(1, 2)?)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut backing, mut result) = (wide.reserve(device)?, dst.reserve(device)?);
+    for (n, want) in [(5, [11., 13.]), (3, [5., 7.]), (4, [8., 10.])] {
+        backing.fill([2, n], |i| i as f32)?;
+        plan.run(&mut ws, &backing, [dst.bind(&mut result)])?;
+        assert_eq!(result.read()?, want);
+    }
+
     let query = Input::new((q, 2))?;
     let key = Input::new((q, 2))?;
     let x = Tensor::input(&query);

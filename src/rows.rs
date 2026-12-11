@@ -1382,6 +1382,14 @@ pub(crate) struct RunSize {
     pub rhs_strides: [u32; 16],
 }
 
+// Kernels take only `size`, so its by-value layout stays 204 bytes; backend.mm reads the whole record.
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct StageRun {
+    pub size: RunSize,
+    pub rhs_offset: u32,
+}
+
 /// Bind one destination per requested result in a stack array at the run call site.
 pub struct PreparedRows {
     backend: Batch,
@@ -1404,7 +1412,7 @@ impl PreparedRows {
     /// The plan keeps the working precision it was prepared with, whatever `ws` uses.
     pub fn reserve_workspace(&self, ws: &mut Workspace) -> Result<()> {
         if ws.2.len() < self.geometry.len() {
-            ws.2.resize(self.geometry.len(), RunSize::default());
+            ws.2.resize(self.geometry.len(), StageRun::default());
         }
         match (&self.backend, &mut ws.0) {
             (Batch::Scalar(..), Queue::Scalar) => ws.1.reserve_scalar(&self.scratch),
@@ -1707,7 +1715,7 @@ impl PreparedRows {
         let sizes =
             ws.2.get_mut(..self.geometry.len())
                 .ok_or(Error::Invalid("workspace has no stage sizes for plan"))?;
-        for (extent, size) in self.geometry.iter().zip(&mut *sizes) {
+        for (extent, StageRun { size, rhs_offset }) in self.geometry.iter().zip(&mut *sizes) {
             size.width = 0;
             match extent {
                 Extent::Shaped(g) => {
@@ -1770,7 +1778,13 @@ impl PreparedRows {
                                 size.width = (offset * count(&a.0[axis + 1..])?) as u32;
                                 a
                             }
-                            Layouts::Matmul(a, (source, axes)) => {
+                            Layouts::Matmul(a, (source, axes), tail) => {
+                                *rhs_offset = match tail {
+                                    Some((dims, len)) => {
+                                        ((resolve(dims[0])? - len) * count(&dims[1..])?) as u32
+                                    }
+                                    None => 0,
+                                };
                                 strides(source, axes, &mut size.rhs_strides)?;
                                 a
                             }
@@ -1782,7 +1796,7 @@ impl PreparedRows {
             }
         }
         for &(stage, slot, a) in &self.appends {
-            let size = &mut sizes[stage];
+            let size = &mut sizes[stage].size;
             size.width = *outputs[slot].active as u32;
             size.rows = (ends[slot] * a.columns) as u32 - size.width;
         }
@@ -1914,7 +1928,7 @@ impl PreparedRows {
             // A checked index failure is reported after the backend drained; only append tails were written.
             if error == CHECKED_INDEX_ERROR {
                 for &(stage, slot, _) in &self.appends {
-                    *outputs[slot].active = sizes[stage].width as usize;
+                    *outputs[slot].active = sizes[stage].size.width as usize;
                     *outputs[slot].invalidated = false;
                 }
             }
@@ -1945,7 +1959,7 @@ fn bytes_mut<T: Element>(values: &mut [T]) -> &mut [u8] {
 
 fn run_scalar(
     stages: &[Step],
-    sizes: &[RunSize],
+    sizes: &[StageRun],
     args: &[&[u8]],
     constants: &[Arc<dyn ConstantData>],
     outputs: &mut [&mut [u8]],
@@ -1953,7 +1967,8 @@ fn run_scalar(
 ) -> Result<()> {
     let output_start = args.len() + constants.len();
     let scratch_start = output_start + outputs.len();
-    for ((stage, src, dst), run) in stages.iter().zip(sizes) {
+    for ((stage, src, dst), stage_run) in stages.iter().zip(sizes) {
+        let run = &stage_run.size;
         let d = *dst as usize;
         let (a, b, lo, hi, dest) = if d < scratch_start {
             let (a, rest) = outputs.split_at_mut(d - output_start);
@@ -2004,7 +2019,7 @@ fn run_scalar(
             0
         };
         let dest = &mut dest[start..][..run.rows as usize * width * size];
-        stage.scalar(run, read(*src), dest, read)?;
+        stage.scalar(stage_run, read(*src), dest, read)?;
     }
     Ok(())
 }
@@ -2072,11 +2087,12 @@ impl Stage {
 
     fn scalar<'a>(
         &self,
-        run: &RunSize,
+        stage_run: &StageRun,
         input: &[u8],
         out: &mut [u8],
         read: impl Fn(u32) -> &'a [u8],
     ) -> Result<()> {
+        let run = &stage_run.size;
         match self {
             Self::Append(..) => out.copy_from_slice(&input[..out.len()]),
             Self::RelativeBias => {
@@ -2129,6 +2145,7 @@ impl Stage {
             }
             Self::Matmul(rhs) => {
                 let (lhs, rhs) = (elements::<f32>(input), elements::<f32>(read(*rhs)));
+                let rhs = &rhs[stage_run.rhs_offset as usize..];
                 let r = run.rank as usize;
                 let (m, n) = (run.shape[r - 2] as usize, run.shape[r - 1] as usize);
                 let (a, b) = (&run.strides, &run.rhs_strides);

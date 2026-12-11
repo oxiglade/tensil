@@ -33,6 +33,7 @@ impl MatmulPlan {
         rhs: &Allocation,
         output: &mut Allocation,
         size: &RunSize,
+        rhs_offset: u32,
     ) -> Result<()> {
         let count = size.rows;
         if count == 0 {
@@ -49,11 +50,11 @@ impl MatmulPlan {
             return Err(capacity);
         }
         if size.width != 0 {
-            for (buffer, strides, contracted) in [
-                (lhs, &size.strides, rank - 1),
-                (rhs, &size.rhs_strides, rank - 2),
+            for (buffer, strides, contracted, offset) in [
+                (lhs, &size.strides, rank - 1, 0),
+                (rhs, &size.rhs_strides, rank - 2, rhs_offset),
             ] {
-                let mut last = 0u64;
+                let mut last = u64::from(offset);
                 for (axis, (&n, &stride)) in shape.iter().zip(strides).enumerate() {
                     let extent = if axis == contracted { size.width } else { n };
                     last = last
@@ -65,14 +66,15 @@ impl MatmulPlan {
                 }
             }
         }
+        let rhs_ptr = rhs.ptr + u64::from(rhs_offset) * size_of::<f32>() as u64;
         if self.allow_blas && rank == 4 && shape[2] == 512 {
             if let Some(b) = ws.blas() {
-                if b.attention(lhs.ptr, rhs.ptr, output.ptr, size)? {
+                if b.attention(lhs.ptr, rhs_ptr, output.ptr, size)? {
                     return Ok(());
                 }
             }
         }
-        let mut buffers = [lhs.ptr, rhs.ptr, output.ptr];
+        let mut buffers = [lhs.ptr, rhs_ptr, output.ptr];
         let [lhs, rhs, output] = buffers.each_mut().map(|p| ptr::from_mut(p).cast());
         let mut params = [lhs, rhs, output, ptr::from_ref(size).cast_mut().cast()];
         check(
