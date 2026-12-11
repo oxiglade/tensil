@@ -790,9 +790,11 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         if !plan.prefill.is_null() && !dense::stock() {
-            // dense_decode_k stays stock: CubeCL shuffles with __activemask(), which after its uneven K loop
-            // need not cover the warp, where stock passes 0xffffffff.
-            let decode = (!plan.parallel_decode).then_some(dense::Kernel::Decode);
+            let decode = Some(if plan.parallel_decode {
+                dense::Kernel::DecodeK
+            } else {
+                dense::Kernel::Decode
+            });
             let Self {
                 prefill,
                 decode: decode_handle,

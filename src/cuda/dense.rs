@@ -201,12 +201,68 @@ fn tile32(w: &[u16], x: &[f32], r: &[f32], y: &mut [f32], k: u32, c: u32, _count
     }
 }
 
+// The stock `dense_decode_k`: one block of 256 per output, K in pairs strided by 256 with explicit FMAs, then
+// stock's two shuffle-down trees. Only lane 0's sum is kept, and every lane it reads is in range, so the same
+// adds through shared memory give its bits without a shuffle, whose mask need not cover the warp after the
+// uneven K loop.
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn decode_k(w: &[u16], x: &[f32], r: &[f32], y: &mut [f32], k: u32, _c: u32, _count: u32, f: u32) {
+    let mut lanes = Shared::<[f32]>::new_slice(256usize);
+    let mut warps = Shared::<[f32]>::new_slice(8usize);
+    let pairs = k / 2;
+    let row = CUBE_POS_X;
+    let tid = UNIT_POS_X;
+    let base = u64::cast_from(row) * u64::cast_from(pairs);
+    let mut sum = 0.0f32;
+    let mut i = tid;
+    while i < pairs {
+        let at = (base + u64::cast_from(i)) * 2;
+        sum = fma(bf16(w[at as usize]), x[(2 * i) as usize], sum);
+        sum = fma(bf16(w[(at + 1) as usize]), x[(2 * i + 1) as usize], sum);
+        i += 256;
+    }
+    lanes[tid as usize] = sum;
+    sync_plane();
+    let lane = tid % 32;
+    #[unroll]
+    for s in 0..5u32 {
+        let d = 16 >> s;
+        if lane < d {
+            lanes[tid as usize] += lanes[(tid + d) as usize];
+        }
+        sync_plane();
+    }
+    if lane == 0 {
+        warps[(tid / 32) as usize] = lanes[tid as usize];
+    }
+    sync_cube();
+    if tid < 32 {
+        #[unroll]
+        for s in 0..3u32 {
+            let d = 4 >> s;
+            if tid < d {
+                warps[tid as usize] += warps[(tid + d) as usize];
+            }
+            sync_plane();
+        }
+        if tid == 0 {
+            let mut v = warps[0];
+            if f & 1 != 0 {
+                v = f32::max(v + r[row as usize], 0.0f32);
+            }
+            y[row as usize] = v;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kernel {
     Prefill,
     Decode,
     Prefill16,
     Prefill32x64,
+    DecodeK,
 }
 
 impl Kernel {
@@ -216,6 +272,7 @@ impl Kernel {
             Kernel::Decode => c"dense_decode",
             Kernel::Prefill16 => c"dense_prefill16",
             Kernel::Prefill32x64 => c"prefill32x64",
+            Kernel::DecodeK => c"dense_decode_k",
         }
     }
 }
@@ -227,7 +284,7 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
     LOWERED.set(LOWERED.get() + 1);
     let b = KernelBuilder::new(
         KernelSettings::new(
-            CubeDim::new_1d(128).into(),
+            CubeDim::new_1d(if kernel == Kernel::DecodeK { 256 } else { 128 }).into(),
             ExecutionMode::Unchecked,
             AddressType::U64,
         )
@@ -268,6 +325,7 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
         Kernel::Decode => project::expand(s, &w, &x, &r, &mut y, k, c, count, f, 1, 128),
         Kernel::Prefill16 => prefill16::expand(s, &w, &x, &r, &mut y, k, c, count, f),
         Kernel::Prefill32x64 => tile32::expand(s, &w, &x, &r, &mut y, k, c, count, f),
+        Kernel::DecodeK => decode_k::expand(s, &w, &x, &r, &mut y, k, c, count, f),
     }
     let lowered = CppCompiler::<Cuda>::default()
         .compile(b.build(), &Default::default())
@@ -294,8 +352,8 @@ pub(super) fn stock() -> bool {
 // The loaded kernel and its dynamic shared memory bytes. The text does not depend on the shape, so every
 // plan shares one module per entry point while any plan holds it.
 pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
-    static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; 4] =
-        [const { Mutex::new((Weak::new(), 0)) }; 4];
+    static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; 5] =
+        [const { Mutex::new((Weak::new(), 0)) }; 5];
     let mut cached = CACHE[kernel as usize].lock().unwrap();
     if let Some(loaded) = cached.0.upgrade() {
         return Ok((loaded, cached.1));
@@ -307,7 +365,8 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
 }
 
 // Generated against stock `bf16.cu` in the same process, bit for bit, through every generated entry point:
-// decode at odd K (even K keeps stock decode_k), the 8x16 prefill on rows no tile divides, the 16-row and
+// decode at odd K and decode_k at even K (96, 1536 and 8960, whose 4480 pairs leave half the threads one
+// pair short), the 8x16 prefill on rows no tile divides, the 16-row and
 // 32x64 tiles, and a residual.
 #[cfg(test)]
 #[test]
@@ -322,10 +381,10 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
     };
     // (inputs, outputs, rows, kernels lowered by the generated plans)
     for (inputs, outputs, rows, kernels) in [
-        (96, 48, &[1, 7, 16, 32, 512][..], 2),
+        (96, 48, &[1, 7, 16, 32, 512][..], 3),
         (97, 37, &[1, 7, 16, 33][..], 2),
-        (1536, 8960, &[1, 64][..], 3),
-        (8960, 1536, &[32, 48][..], 3),
+        (1536, 8960, &[1, 64][..], 4),
+        (8960, 1536, &[1, 32, 48][..], 4),
     ] {
         let data = (0..outputs * inputs)
             .map(|i| (value(i, outputs).to_bits() >> 16) as u16)
@@ -376,12 +435,13 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
 // The launches pass these bytes, so each must cover stock's static shared arrays.
 #[cfg(test)]
 #[test]
-fn dense_lowers_with_the_stock_shared_memory() -> Result<()> {
+fn dense_lowers_with_the_launch_shared_memory() -> Result<()> {
     for (kernel, bytes) in [
         (Kernel::Prefill, 3168),
         (Kernel::Decode, 17028),
         (Kernel::Prefill16, 4224),
         (Kernel::Prefill32x64, 6272),
+        (Kernel::DecodeK, 1056),
     ] {
         assert_eq!(source(kernel)?.1, bytes, "{kernel:?}");
     }
