@@ -272,6 +272,20 @@ An independent Python decoder uses integer sums to check the 2,880 → 5,760 pro
 
 `device.prepare_gpt_oss_expert(&up.forward(&x), &b1, &down, &b2)` returns a `Block` with one input. The up projection produces alternating gate and linear values. After adding `b1`, the block caps the gate at 7 and clamps the linear value to [−7, 7]. The down projection consumes `gate * sigmoid(1.702 * gate) * (linear + 1)` and adds `b2`. Both biases are FP32 slices, one value per output of the corresponding projection. The plan owns its biases and scratch and can outlive both layers.
 
+The same expert is a composition of public `Tensor` operations. With `x` declared as `Input::new((rows, k))`, `up` producing `2 * h` interleaved values and `down` producing `width`:
+
+```rust
+let pairs = (&Tensor::input(&x).project(&up)? + &Tensor::constant([2 * h], &b1)?)?
+    .reshape((rows, h, 2))?;
+let gate = pairs.narrow(2, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
+let linear = pairs.narrow(2, 1, 1)?.clamp(-7., 7.)?;
+let glu = (&gate * &(&gate * 1.702).sigmoid())?;
+let hidden = (&glu * &(&linear + &Tensor::constant([], &[1.])?)?)?.reshape((rows, h))?;
+let y = outputs.request(&(&hidden.project(&down)? + &Tensor::constant([width], &b2)?)?);
+```
+
+Prepare `outputs` and run it like any other graph. A NaN in either bias half reaches the output in both forms. On Metal, `prepare_gpt_oss_expert` runs the expert as one fused submission.
+
 Scalar uses one row of scratch. Metal reserves `12 * max_rows * hidden_width` bytes for private FP32 intermediates. It submits the whole expert once and returns only after the command buffer completes successfully. The Metal result can differ from Scalar in the last bits because projection sums and `exp` round differently. CUDA returns `Error::Unsupported` for this operation; the two-projection caller still works there.
 
 For serial reuse, `prepare_gpt_oss_expert_plan` returns a `ProjectionPlan` without a queue or scratch. Call `plan.reserve_workspace(&mut workspace)` at setup for the plans that will share it, then pass that workspace as the first argument to `plan.run_into`. Reservation grows capacity without shrinking it. Runs reuse that capacity without allocating scratch.

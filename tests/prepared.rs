@@ -1144,6 +1144,18 @@ fn interleaved_expert() -> Result<(), Error> {
     let p = up.forward(&x);
     let b1 = [0.5, -1., -2., 3.];
     let b2 = [0.25, -0.75, 0.5];
+    let check = |i: usize, a: f32, b: f32, row: &[f32]| {
+        let (a, b) = (f64::from(a) - i as f64, f64::from(b) + i as f64);
+        let glu = |gate: f64, linear: f64| {
+            let g = gate.min(7.);
+            g / (1. + (-1.702 * g).exp()) * (1. + linear.clamp(-7., 7.))
+        };
+        let h = glu(a + 0.5, b - 1.);
+        let j = glu(-a - 2., -b + 3.);
+        for (v, want) in row.iter().zip([h + 0.25, j - 0.75, 2. * h - 0.5 * j + 0.5]) {
+            assert!((f64::from(*v) - want).abs() < 2e-5);
+        }
+    };
     for &device in DEVICES {
         assert!(matches!(
             device.prepare_gpt_oss_expert(&p, &b1[..2], &down, &b2),
@@ -1153,27 +1165,23 @@ fn interleaved_expert() -> Result<(), Error> {
         let mut input = device.buffer_for(&x)?;
         let mut output = expert.output_buffer()?;
         for (n, a, b) in [(2, 8.5, -11.), (1, -3.25, 4.5), (2, 1.5, 9.)] {
-            let active =
-                input.fill_rows(..n, |i, r| r.copy_from_slice(&[a - i as f32, b + i as f32]))?;
+            let row = |i: usize| [a - i as f32, b + i as f32];
+            let active = input.fill_rows(..n, |i, r| r.copy_from_slice(&row(i)))?;
             output.fill_rows(..2, |_, row| row.fill(-999.))?;
             let before = ALLOCS.get();
             let y = expert.run_into(x.bind(&active), &mut output)?;
             assert_eq!(ALLOCS.get(), before);
             for (i, row) in y.iter().enumerate() {
-                let (a, b) = (f64::from(a) - i as f64, f64::from(b) + i as f64);
-                let glu = |gate: f64, linear: f64| {
-                    let g = gate.min(7.);
-                    g / (1. + (-1.702 * g).exp()) * (1. + linear.clamp(-7., 7.))
-                };
-                let h = glu(a + 0.5, b - 1.);
-                let j = glu(-a - 2., -b + 3.);
-                for (v, want) in row.iter().zip([h + 0.25, j - 0.75, 2. * h - 0.5 * j + 0.5]) {
-                    assert!((f64::from(*v) - want).abs() < 2e-5);
-                }
+                check(i, a, b, row);
             }
             assert!(output.view(..2)?.as_flat()[n * 3..]
                 .iter()
                 .all(|&v| v == -999.));
+            let rows: Vec<_> = (0..n).map(row).collect();
+            let y = composed_expert(device, (&up, &b1), (&down, &b2), &rows)?;
+            for (i, row) in y.chunks(3).enumerate() {
+                check(i, a, b, row);
+            }
         }
         for half in [0, 1] {
             let mut bias = b1;
@@ -1181,9 +1189,38 @@ fn interleaved_expert() -> Result<(), Error> {
             let mut expert = device.prepare_gpt_oss_expert(&p, &bias, &down, &b2)?;
             let y = expert.run_into(x.bind(&input.view(..1)?), &mut output)?;
             assert!(y.as_flat()[0].is_nan());
+            let y = composed_expert(device, (&up, &bias), (&down, &b2), &[[1.5, 9.]])?;
+            assert!(y[0].is_nan());
         }
     }
     Ok(())
+}
+
+/// gpt-oss's expert written with public `Tensor` operations, as the README shows it.
+fn composed_expert(
+    device: Device,
+    (up, b1): (&Linear, &[f32]),
+    (down, b2): (&Linear, &[f32]),
+    rows: &[[f32; 2]],
+) -> Result<Vec<f32>, Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let (k, h, width) = (2, b1.len() / 2, b2.len());
+    let n = Dim::dynamic(1..=2)?;
+    let x = Input::new((n, k))?;
+    let pairs =
+        (&Tensor::input(&x).project(up)? + &Tensor::constant([2 * h], b1)?)?.reshape((n, h, 2))?;
+    let gate = pairs.narrow(2, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
+    let linear = pairs.narrow(2, 1, 1)?.clamp(-7., 7.)?;
+    let glu = (&gate * &(&gate * 1.702).sigmoid())?;
+    let hidden = (&glu * &(&linear + &Tensor::constant([], &[1.])?)?)?.reshape((n, h))?;
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&(&hidden.project(down)? + &Tensor::constant([width], b2)?)?);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+    xb.fill([rows.len(), k], |i| rows.as_flattened()[i])?;
+    plan.run(&mut ws, &xb, [y.bind(&mut yb)])?;
+    Ok(yb.read()?.to_vec())
 }
 
 #[test]
