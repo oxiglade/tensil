@@ -647,6 +647,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"attn_f32_dispatches": @(reset ? attnF32Runs.exchange(0) : attnF32Runs.load()),
             @"rms_gain_bf16_dispatches": @(reset ? rmsRuns.exchange(0) : rmsRuns.load()),
             @"rms_ordered_dispatches": @(reset ? rmsOrderedRuns.exchange(0) : rmsOrderedRuns.load()),
+            @"generated_rms_dispatches": @(reset ? rmsGeneratedRuns.exchange(0) : rmsGeneratedRuns.load()),
             @"post_qkv_dispatches": @(reset ? postQkvRuns.exchange(0) : postQkvRuns.load()),
             @"fused_qkv_dispatches": @(reset ? fusedQkvRuns.exchange(0) : fusedQkvRuns.load()),
             @"fp16x2_fallbacks": @(fp16x2FallbackRuns(reset)),

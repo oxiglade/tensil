@@ -1,4 +1,5 @@
 use super::fp::multiply;
+#[cfg(tensil_cubecl)]
 use super::gemm::put;
 use crate::{Error, Result};
 use cubecl_core::{
@@ -406,6 +407,7 @@ fn staged(src: &[f32], dst: &mut [f32], dims: &[u32]) {
 }
 
 // rms_single_staged.
+#[cfg(tensil_cubecl)]
 pub(super) fn staged_source() -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
@@ -503,6 +505,7 @@ pub(super) fn source(one_row: bool, gained: bool, lanes: bool) -> Result<CString
 
 // The stock BF16-input `rms_gain`: one simdgroup per row of `dims[0]` floats, x * gain / sqrt(mean(x²) +
 // eps) by float4, eps in dims[3]. `out16` writes BF16.
+#[cfg(tensil_cubecl)]
 #[cube(no_debug_symbols)]
 fn gain_bf16(src: &[f32], dst: &mut [u32], dims: &[u32], gain: &[f32], #[comptime] out16: bool) {
     let n = dims[0] / 4;
@@ -536,6 +539,7 @@ fn gain_bf16(src: &[f32], dst: &mut [u32], dims: &[u32], gain: &[f32], #[comptim
 }
 
 // rms_gain_bf16, or with `out16` rms_gain_bf16_out.
+#[cfg(tensil_cubecl)]
 pub(super) fn gain_bf16_source(out16: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
@@ -570,7 +574,7 @@ pub(super) fn gain_bf16_source(out16: bool) -> Result<CString> {
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal BF16 RMSNorm source"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, tensil_cubecl))]
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let text = include_str!("../../tests/generated/rms-1536.metal");

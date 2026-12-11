@@ -2547,6 +2547,12 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(cons
     return plan->one != nil;
 }
 
+// The base Apple M2. The generated 1536-wide RMSNorm qualified on its 10-core GPU; the 8-core one
+// shares the name and is covered without a measurement.
+extern "C" bool tensil_metal_m2(void) {
+    return isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g");
+}
+
 extern "C" bool tensil_metal_apple8_only(void) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
     if (@available(macOS 14.0, *)) {
@@ -3240,10 +3246,11 @@ struct ScanPlan {
     // A norm plan prepared under an invalid TENSIL_DECODE_RMS or TENSIL_PREFILL_RMS; runs that encode it
     // fail.
     bool invalid = false;
+    bool generatedPipeline = false, generatedSingle = false, generatedOrdered = false;
 };
 
 // 1536-wide RMSNorm dispatches by kernel, for the route record.
-static std::atomic_uint rmsSingleRuns, rmsStagedRuns, rmsOrderedRuns;
+static std::atomic_uint rmsSingleRuns, rmsStagedRuns, rmsOrderedRuns, rmsGeneratedRuns;
 
 
 extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
@@ -3342,15 +3349,17 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
             }
         }
         plan->ordered = pipeline;
+        plan->generatedOrdered = true;
         return true;
     }
 }
 
 // Replaces a 1536-wide RMSNorm plan's one-row rms_single, or its rms_single_staged, with the generated
-// one from `source` or `staged`. A plan without one (no Apple7) keeps what it has.
+// one from `source` or `staged`. A plan without one (no Apple7), or a staged plan given no `staged`,
+// keeps what it has.
 extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source, const char *staged) {
     @autoreleasepool {
-        if (!plan->single) return true;
+        if (!plan->single || (plan->staged && !staged)) return true;
         auto build = [](const char *text, NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
             NSError *err = nil;
@@ -3373,6 +3382,7 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
         }();
         if (!pipeline) return false;
         plan->single = pipeline;
+        plan->generatedSingle = true;
         return true;
     }
 }
@@ -3380,6 +3390,7 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
 // Gives a scan, reduce or argsort plan a generated pipeline in place of its stock row pipeline.
 extern "C" void tensil_metal_scan_use(ScanPlan *plan, void *pipeline) {
     plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+    plan->generatedPipeline = true;
 }
 
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
@@ -3409,6 +3420,9 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
     if (parallel) ++(plan->staged ? rmsStagedRuns : rmsSingleRuns);
     if (ordered) ++rmsOrderedRuns;
+    if (plan->norm && dims[2] == 0 && groups == 1 && dims[1] == 1536 &&
+        (ordered ? plan->generatedOrdered : parallel ? plan->generatedSingle : plan->generatedPipeline))
+        ++rmsGeneratedRuns;
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];

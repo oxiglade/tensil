@@ -60,6 +60,8 @@ jobs:
             grep -Fx "test metal::m5_optins::$t ... ok" "$RUNNER_TEMP/m5-optins.log"
           done
           cargo test --release --locked --offline --features metal --lib metal::generated_one_row_mx_matches_the_stock_kernel -- --exact
+          TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal --lib metal::generated_rms_matches_the_stock_kernel -- --exact | tee "$RUNNER_TEMP/rms-default.log"
+          grep -Fx 'test metal::generated_rms_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/rms-default.log"
           grep -Fx 'test metal::dense::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_one_row_dense_matches_the_stock_kernel -- --exact
           cargo test --release --locked --offline --features metal --test decode_split
