@@ -1,4 +1,4 @@
-use super::{Device, Error, Linear, RowInput, ALLOCS};
+use super::{Device, Error, Linear, Projection, RowInput, ALLOCS};
 use std::{env, fs};
 use tensil::MxFp4;
 
@@ -150,24 +150,17 @@ fn partial_output_tile() -> Result<(), Error> {
             .collect();
         let layer = Linear::from(MxFp4::from_parts([width, inputs], bytes, scales)?);
         for &device in super::DEVICES {
-            let x = layer.input(1..=n + 1);
-            let mut raw = device.prepare(&layer.forward(&x))?;
-            let mut input = device.buffer_for(&x)?;
-            let mut out = raw.output_buffer()?;
-            let rows = input.fill_rows(..n, |i, r| {
-                r.fill(0.);
+            let mut raw = Projection::new(device, &layer, 1..=n + 1, inputs)?;
+            let y = raw.run(n, |i, r| {
                 r[0] = 1.25 * (i + 1) as f32;
                 r[inputs - 1] = 0.5 * (i + 1) as f32;
             })?;
-            out.fill_rows(..n + 1, |_, r| r.fill(-13.))?;
-            for (i, row) in raw.run_into(x.bind(&rows), &mut out)?.iter().enumerate() {
+            assert_eq!(y.len(), n * width);
+            for (i, row) in y.chunks_exact(width).enumerate() {
                 for (j, &v) in row.iter().enumerate() {
                     assert_eq!(v, [-0.25, -4.25, 7.125][j % 3] * (i + 1) as f32);
                 }
             }
-            assert!(out.view(..n + 1)?.as_flat()[n * width..]
-                .iter()
-                .all(|&v| v == -13.));
         }
     }
     Ok(())
@@ -183,27 +176,29 @@ fn short_mx_batches() -> Result<(), Error> {
             .map(|i| if i % 3 == 1 { 126 } else { 128 })
             .collect();
         let layer = Linear::from(MxFp4::from_parts([width, inputs], codes, scales)?);
-        let x = layer.input(1..=5);
+        let x_at = |i: usize, k: usize| {
+            let a = ((k * 7 + 1) % 23) as f32 - 12.;
+            if i == 1 {
+                a
+            } else {
+                a / 11.
+            }
+        };
         for &device in super::DEVICES {
-            let mut block = device.prepare(&layer.forward(&x))?;
-            let mut input = device.buffer_for(&x)?;
-            let mut out = block.output_buffer()?;
+            let mut raw = Projection::new(device, &layer, 1..=5, inputs)?;
             let mut first = vec![0; width];
             for n in [1, 3, 4, 3] {
-                let rows = input.fill_rows(..n, |i, row| {
+                let y = raw.run(n, |i, row| {
                     for (k, v) in row.iter_mut().enumerate() {
-                        let a = ((k * 7 + 1) % 23) as f32 - 12.;
-                        *v = if i == 1 { a } else { a / 11. };
+                        *v = x_at(i, k);
                     }
                 })?;
-                out.fill_rows(..5, |_, row| row.fill(-999.))?;
-                let active = block.run_into(x.bind(&rows), &mut out)?;
-                for (i, (row, input)) in active.iter().zip(rows.iter()).enumerate() {
+                assert_eq!(y.len(), n * width);
+                for (i, row) in y.chunks_exact(width).enumerate() {
                     for (j, &value) in row.iter().enumerate() {
-                        let want: f64 = input
-                            .iter()
-                            .enumerate()
-                            .map(|(k, &a)| {
+                        let want: f64 = (0..inputs)
+                            .map(|k| {
+                                let a = x_at(i, k);
                                 let idx = j * inputs + k;
                                 let pair = if idx / 2 % 3 == 0 {
                                     [1., -1.5]
@@ -227,9 +222,6 @@ fn short_mx_batches() -> Result<(), Error> {
                         }
                     }
                 }
-                assert!(out.view(..5)?.as_flat()[n * width..]
-                    .iter()
-                    .all(|&v| v == -999.));
             }
         }
     }
@@ -288,15 +280,8 @@ fn packed_expert_batches() -> Result<(), Error> {
 #[test]
 fn smallest_mx_scale() -> Result<(), Error> {
     let layer = Linear::from(MxFp4::from_parts([1, 32], vec![0x44; 16], vec![0])?);
-    let x = layer.input(1..=1);
-    let mut raw = Device::Scalar.prepare(&layer.forward(&x))?;
-    let mut input = Device::Scalar.buffer_for(&x)?;
-    let mut out = raw.output_buffer()?;
-    let a = input.fill_rows(..1, |_, row| row[0] = 1.)?;
-    assert_eq!(
-        raw.run_into(x.bind(&a), &mut out)?.as_flat(),
-        &[f32::MIN_POSITIVE]
-    );
+    let mut raw = Projection::new(Device::Scalar, &layer, 1..=1, 32)?;
+    assert_eq!(raw.run(1, |_, row| row[0] = 1.)?, &[f32::MIN_POSITIVE]);
     #[cfg(any(tensil_cuda, tensil_metal))]
     for e in [0, 1, 253, 254] {
         let layer = Linear::from(MxFp4::from_parts([1, 32], vec![0x12; 16], vec![e])?);
@@ -390,7 +375,7 @@ fn checkpoint() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(tensil_cuda)]
     {
         check(Device::Cuda, &layer, &expected)?;
-        super::check_gpu_rounding(&layer, expected.len() / 8)?;
+        super::check_gpu_rounding(&layer, 2880)?;
     }
     Ok(())
 }

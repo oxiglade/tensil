@@ -3,7 +3,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tensil::{Block, Buffer, Device, IoBuffer, ProjectionPlan, RowInput, Workspace};
+use tensil::{Buffer, Device, IoBuffer, ProjectionPlan, RowInput, Workspace};
 
 pub(super) mod transformer;
 mod workers;

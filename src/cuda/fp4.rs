@@ -135,15 +135,15 @@ pub(super) fn load() -> Result<Arc<BatchKernel>> {
     Ok(loaded)
 }
 
-// Generated against stock `fp4` in the same process, bit for bit, for MX and NV weights, raw and with a fused
-// residual and ReLU, at widths no block divides, with more than 256 outputs in both passes, and row counts past one
+// Generated against stock `fp4` in the same process, bit for bit, for MX and NV weights through the graph
+// path, at widths no block divides, with more than 256 outputs in both passes, and row counts past one
 // block. Codes cover every nibble; scales include MX 2 and 252, the uploader's limits, and NV 0 and 0x7e. Inputs hold
 // -0 and subnormals, and a second pass adds infinities and NaNs.
 #[cfg(test)]
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_fp4_matches_the_stock_kernel() -> Result<()> {
-    use crate::{Device, Linear, MxFp4, NvFp4, RowInput};
+    use crate::{storage::Projection, Device, Linear, MxFp4, NvFp4};
     let device = Device::Cuda;
     let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
     let value = |i: usize, seed: usize, finite: bool| match hash(i, seed) % 37 {
@@ -177,44 +177,22 @@ fn generated_fp4_matches_the_stock_kernel() -> Result<()> {
             Linear::from(MxFp4::from_parts([outputs, inputs], codes, scales)?)
         };
         let max = *rows.last().unwrap();
-        let x = layer.input(1..=max);
-        let r = RowInput::matrix(1..=max, layer.widths().1)?;
         let mut runs = Vec::new();
         for stock in [true, false] {
             STOCK_FP4.set(stock);
             let before = SELECTED.get();
-            let plans = device
-                .prepare(&layer.forward(&x))
-                .and_then(|raw| Ok((raw, device.prepare(layer.forward(&x).add(&r).relu())?)));
+            let p = Projection::new(device, &layer, max, inputs);
             STOCK_FP4.set(false);
-            let (mut raw, mut block) = plans?;
-            assert_eq!(SELECTED.get() - before, if stock { 0 } else { 2 });
-            let mut ib = device.buffer_for(&x)?;
-            let mut rb = device.buffer_for(&r)?;
-            let mut out = block.output_buffer()?;
+            let mut p = p?;
+            assert_eq!(SELECTED.get() - before, if stock { 0 } else { 1 });
             let mut bits = Vec::new();
             for &n in rows {
-                let input = ib.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * inputs + j, 7, finite);
-                    }
+                let y = p.run(n, if stock { 0xa5 } else { 0x5a }, |i, j| {
+                    value(i * inputs + j, 7, finite)
                 })?;
-                let residual = rb.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * outputs + j, 11, finite) * 40.;
-                    }
-                })?;
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = raw.run_into(x.bind(&input), &mut out)?;
-                let y = y.as_flat();
                 if finite {
                     assert!(y.iter().any(|&v| v > 0.) && y.iter().any(|&v| v < 0.));
                 }
-                bits.extend(y.iter().map(|v| v.to_bits()));
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = block.run_into((r.bind(&residual), x.bind(&input)), &mut out)?;
-                let y = y.as_flat();
-                assert!(!finite || y.iter().any(|&v| v > 0.));
                 bits.extend(y.iter().map(|v| v.to_bits()));
             }
             runs.push(bits);

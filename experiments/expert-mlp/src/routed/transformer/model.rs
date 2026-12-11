@@ -1,12 +1,11 @@
 use super::{
-    floats, rms_norm_into, Device, Linear, Result, RowInput, Transformer, ALLOCS, EPS, GUARD, K,
-    MAX_TOKENS,
+    floats, rms_norm_into, Device, Linear, Result, Transformer, ALLOCS, EPS, GUARD, K, MAX_TOKENS,
 };
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
-use tensil::{IoBuffer, ProjectionPlan, Workspace};
+use tensil::{IoBuffer, RowPlan, RowProgram, Workspace};
 
 const VOCAB: usize = 201088;
 
@@ -38,9 +37,8 @@ struct Model {
     vocab: usize,
     layers: Vec<Transformer>,
     norm: Vec<f32>,
-    head: ProjectionPlan,
+    head: RowPlan<f32>,
     workspace: Workspace,
-    slot: RowInput,
     last: IoBuffer<1>,
     scores: IoBuffer<1>,
     hidden: Vec<f32>,
@@ -58,8 +56,10 @@ impl Model {
         context: usize,
     ) -> Result<Self> {
         let head = bf16(&dir.join("lm_head.bf16"), [vocab, K])?;
-        let slot = head.input(1..=1);
-        let plan = device.prepare_projection(&head.forward(&slot))?;
+        let mut workspace = device.workspace()?;
+        let plan = RowProgram::new(&head.input(1..=1))?
+            .project(&head)?
+            .prepare(&mut workspace, 0)?;
         drop(head);
         let mut layers = Vec::with_capacity(depth);
         for i in 0..depth {
@@ -76,7 +76,6 @@ impl Model {
                 cap.min(128),
             )?);
         }
-        let mut workspace = device.workspace()?;
         layers[0].experts.blocks[0]
             .1
             .reserve_workspace(&mut workspace)?;
@@ -88,7 +87,6 @@ impl Model {
             layers,
             last: device.reserve_io(K)?,
             scores: device.reserve_io(vocab)?,
-            slot,
             head: plan,
             hidden: vec![0.; cap * K],
             next: vec![0.; cap * K],
@@ -124,11 +122,8 @@ impl Model {
         self.last.fill_with(K, |row| {
             rms_norm_into(&self.hidden[(n - 1) * K..n * K], &self.norm, EPS, row)
         })?;
-        self.head.run_into(
-            &mut self.workspace,
-            self.slot.bind_io(&self.last)?,
-            &mut self.scores,
-        )?;
+        self.head
+            .run_into(&mut self.workspace, &self.last, &mut self.scores)?;
         dst[..vocab].copy_from_slice(self.scores.read()?);
         Ok(argmax(&dst[..vocab]) as u32)
     }

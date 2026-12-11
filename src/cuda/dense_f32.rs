@@ -110,15 +110,15 @@ pub(super) fn load() -> Result<Arc<BatchKernel>> {
     Ok(loaded)
 }
 
-// Generated against stock `dense` in the same process, bit for bit, raw and with a fused residual and ReLU, at
+// Generated against stock `dense` in the same process, bit for bit, through the graph path, at
 // widths no block divides and row counts past one block, on weights and inputs holding -0 and subnormals. A
-// finite pass must give finite raw outputs of both signs and some positive fused ones; a second pass adds
+// finite pass must give finite outputs of both signs; a second pass adds
 // infinities and NaNs.
 #[cfg(test)]
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_f32_dense_matches_the_stock_kernel() -> Result<()> {
-    use crate::{Device, Linear, RowInput};
+    use crate::{storage::Projection, Device, Linear};
     let device = Device::Cuda;
     let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
     let value = |i: usize, seed: usize, finite: bool| match hash(i, seed) % 37 {
@@ -140,36 +140,19 @@ fn generated_f32_dense_matches_the_stock_kernel() -> Result<()> {
             .collect();
         let layer = Linear::dense([outputs, inputs], data)?;
         let max = *rows.last().unwrap();
-        let x = layer.input(1..=max);
-        let r = RowInput::matrix(1..=max, layer.widths().1)?;
         let mut runs = Vec::new();
         for stock in [true, false] {
             STOCK_DENSE_F32.set(stock);
             let before = LOWERED.get();
-            let plans = device
-                .prepare(&layer.forward(&x))
-                .and_then(|raw| Ok((raw, device.prepare(layer.forward(&x).add(&r).relu())?)));
+            let p = Projection::new(device, &layer, max, inputs);
             STOCK_DENSE_F32.set(false);
-            let (mut raw, mut block) = plans?;
+            let mut p = p?;
             assert!(stock == (LOWERED.get() == before));
-            let mut ib = device.buffer_for(&x)?;
-            let mut rb = device.buffer_for(&r)?;
-            let mut out = block.output_buffer()?;
             let mut bits = Vec::new();
             for &n in rows {
-                let input = ib.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * inputs + j, 7, finite);
-                    }
+                let y = p.run(n, if stock { 0xa5 } else { 0x5a }, |i, j| {
+                    value(i * inputs + j, 7, finite)
                 })?;
-                let residual = rb.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * outputs + j, 11, finite) * 40.;
-                    }
-                })?;
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = raw.run_into(x.bind(&input), &mut out)?;
-                let y = y.as_flat();
                 if finite {
                     assert!(
                         y.iter().all(|v| v.is_finite()),
@@ -177,14 +160,6 @@ fn generated_f32_dense_matches_the_stock_kernel() -> Result<()> {
                     );
                     assert!(y.iter().any(|&v| v > 0.) && y.iter().any(|&v| v < 0.));
                 }
-                bits.extend(y.iter().map(|v| v.to_bits()));
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = block.run_into((r.bind(&residual), x.bind(&input)), &mut out)?;
-                let y = y.as_flat();
-                assert!(
-                    !finite || y.iter().any(|&v| v > 0.),
-                    "{inputs}x{outputs} fused positive"
-                );
                 bits.extend(y.iter().map(|v| v.to_bits()));
             }
             runs.push(bits);

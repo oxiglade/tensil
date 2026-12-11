@@ -1,11 +1,9 @@
-use super::{
-    check, floats, Block, Buffer, Device, Layer, Result, RowInput, ALLOCS, EXPERTS, GUARD, K,
-    MAX_TOKENS, TOP,
-};
+use super::{check, floats, Device, Layer, Result, ALLOCS, EXPERTS, GUARD, K, MAX_TOKENS, TOP};
 use std::path::Path;
 use std::time::Instant;
 use tensil::{
-    rms_norm_into, rope_in_place, softmax, topk_into, CausalAttention, Linear, Workspace,
+    rms_norm_into, rope_in_place, softmax, topk_into, CausalAttention, Dim, Input, IoBuffer,
+    Linear, Outputs, RowExecution, RowOutput, Tensor, Workspace,
 };
 
 pub(crate) mod model;
@@ -16,10 +14,11 @@ const KV: usize = 8 * D;
 const EPS: f32 = 1e-5;
 
 struct Dense {
-    slot: RowInput,
-    plan: Block,
-    x: Buffer,
-    y: Buffer,
+    k: usize,
+    out: RowOutput<2>,
+    exec: RowExecution,
+    x: IoBuffer<2>,
+    y: IoBuffer<2>,
     bias: Vec<f32>,
 }
 
@@ -43,23 +42,32 @@ impl Dense {
             bias.extend(floats(dir, &format!("{name}.linear.bias.bin"), outputs)?);
         }
         let weights = Linear::dense([width, inputs], w)?;
-        let slot = weights.input(1..=cap);
-        let plan = device.prepare(&weights.forward(&slot))?;
+        let x = Input::new((Dim::dynamic(1..=cap)?, inputs))?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&Tensor::input(&x).project(&weights)?);
+        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
         Ok(Self {
-            x: device.buffer_for(&slot)?,
-            y: plan.output_buffer()?,
-            slot,
-            plan,
+            k: inputs,
+            x: x.reserve(device)?,
+            y: out.reserve(device)?,
+            out,
+            exec,
             bias,
         })
     }
 
     fn run(&mut self, n: usize, src: &[f32], dst: &mut [f32]) -> Result<()> {
-        let x = self.x.fill_rows(..n, |i, row| {
-            row.copy_from_slice(&src[i * row.len()..][..row.len()])
+        let k = self.k;
+        self.x.fill_with([n, k], |row| {
+            row.copy_from_slice(&src[..n * k]);
+            Ok(())
         })?;
-        let y = self.plan.run_into(self.slot.bind(&x), &mut self.y)?;
-        for (row, out) in y.iter().zip(dst.chunks_exact_mut(self.bias.len())) {
+        self.exec.run(&self.x, [self.out.bind(&mut self.y)])?;
+        let y = self.y.read()?;
+        for (row, out) in y
+            .chunks_exact(self.bias.len())
+            .zip(dst.chunks_exact_mut(self.bias.len()))
+        {
             for ((out, a), b) in out.iter_mut().zip(row).zip(&self.bias) {
                 *out = a + b;
             }

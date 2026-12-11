@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::thread;
 use std::time::Instant;
-use tensil::{Device, Error, RowInput, Linear};
+use tensil::{Device, Dim, Error, Input, Linear, Outputs, Tensor};
 
 mod driver;
 use driver::{Memory, Plan, Source};
@@ -31,28 +31,26 @@ fn scalar(
 ) -> Result<[Vec<f32>; 2], Error> {
     let rows = xs.len() / k;
     let layer = Linear::dense([n, k], weights)?;
-    let x = layer.input(1..=rows);
-    let projected = layer.forward(&x);
-    let r = RowInput::matrix(1..=rows, n)?;
+    let dim = Dim::dynamic(1..=rows)?;
+    let (x, r) = (Input::new((dim, k))?, Input::new((dim, n))?);
+    let raw = Tensor::input(&x).project(&layer)?;
+    let fused = raw.add(&Tensor::input(&r))?.relu();
+    let mut outputs = Outputs::new();
+    let (y, z) = (outputs.request(&raw), outputs.request(&fused));
     let device = Device::Scalar;
-    let mut raw = device.prepare(&projected)?;
-    let mut fused = device.prepare(projected.add(&r).relu())?;
-    let mut ib = device.buffer_for(&x)?;
-    let mut rb = device.buffer_for(&r)?;
-    let mut out = raw.output_buffer()?;
-    let input = ib.fill_rows(..rows, |i, row| {
-        row.copy_from_slice(&xs[i * k..(i + 1) * k])
+    let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+    let (mut input, mut skip) = (x.reserve(device)?, r.reserve(device)?);
+    let (mut out, mut sum) = (y.reserve(device)?, z.reserve(device)?);
+    input.fill_with([rows, k], |dst| {
+        dst.copy_from_slice(xs);
+        Ok(())
     })?;
-    let skip = rb.fill_rows(..rows, |i, row| {
-        row.copy_from_slice(&rs[i * n..(i + 1) * n])
+    skip.fill_with([rows, n], |dst| {
+        dst.copy_from_slice(&rs[..rows * n]);
+        Ok(())
     })?;
-    Ok([
-        raw.run_into(x.bind(&input), &mut out)?.as_flat().to_vec(),
-        fused
-            .run_into((x.bind(&input), r.bind(&skip)), &mut out)?
-            .as_flat()
-            .to_vec(),
-    ])
+    exec.run((&input, &skip), [y.bind(&mut out), z.bind(&mut sum)])?;
+    Ok([out.read()?.to_vec(), sum.read()?.to_vec()])
 }
 
 fn fixture() -> impl FnMut(usize) -> Vec<f32> {

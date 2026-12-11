@@ -1,5 +1,5 @@
 use crate::{Device, Error, Layout, Result, TensorView, WorkingPrecision};
-#[cfg(tensil_cuda)]
+#[cfg(any(tensil_cuda, all(test, tensil_metal)))]
 use std::slice;
 use std::{cell::Cell, marker::PhantomData};
 
@@ -232,15 +232,49 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
 
     // A parity test fills an output's whole capacity with one byte per arm on the host and the device, so a write a
     // kernel skips keeps its arm's pattern and differs from the other arm.
-    #[cfg(all(test, tensil_cuda, tensil_cubecl))]
+    #[cfg(all(test, any(tensil_metal, tensil_cuda)))]
     pub(crate) fn poison(&mut self, byte: u8) -> Result<()> {
+        #[cfg(tensil_metal)]
+        if let Memory::Metal(b) = &self.memory {
+            b.usage.host(false)?;
+            b.usage.reset();
+        }
         let capacity = self.capacity;
         let all = &mut self.host_mut()[..capacity];
         // Element is sealed to primitives for which all bit patterns are valid.
         unsafe { slice::from_raw_parts_mut(all.as_mut_ptr().cast::<u8>(), size_of_val(all)) }
             .fill(byte);
         self.active = 0;
-        self.cuda_input(self.capacity).map(drop)
+        #[cfg(tensil_cuda)]
+        if matches!(self.memory, Memory::Cuda { .. }) {
+            self.cuda_input(self.capacity)?;
+        }
+        Ok(())
+    }
+
+    // A run writes only the rows it was given. `read` stages only the active prefix on CUDA, so a check that the
+    // rows past a run kept their poison reads the whole capacity from the device.
+    #[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+    pub(crate) fn read_capacity(&mut self) -> Result<&[T]> {
+        #[cfg(tensil_metal)]
+        if let Memory::Metal(b) = &self.memory {
+            b.usage.host(true)?;
+        }
+        #[cfg(tensil_cuda)]
+        if let Memory::Cuda {
+            allocation,
+            staging,
+            current,
+        } = &mut self.memory
+        {
+            let dst = &mut staging[..self.capacity];
+            // Element is sealed to primitives for which all bit patterns are valid.
+            let bytes =
+                unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), size_of_val(dst)) };
+            allocation.download(bytes)?;
+            current.set(Current::Both);
+        }
+        Ok(&self.host()[..self.capacity])
     }
 
     fn replace(
@@ -493,6 +527,150 @@ fn scalar_scratch_reserves_both_slots_independently() -> Result<()> {
     b.fill(2.);
     assert_eq!(a, &[1.; 7]);
     assert_eq!(b, &[2.; 5]);
+    Ok(())
+}
+
+// A projection prepared on the graph path for up to `cap` rows of width `k`, for the kernel tests.
+#[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+pub(crate) struct Projection {
+    k: usize,
+    y: crate::RowOutput<2>,
+    exec: crate::RowExecution,
+    input: IoBuffer<2>,
+    pub(crate) out: IoBuffer<2>,
+}
+
+#[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+impl Projection {
+    pub(crate) fn new(device: Device, layer: &crate::Linear, cap: usize, k: usize) -> Result<Self> {
+        use crate::{Dim, Input, Outputs, Tensor};
+        let x = Input::new((Dim::dynamic(1..=cap)?, k))?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).project(layer)?);
+        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let (input, out) = (x.reserve(device)?, y.reserve(device)?);
+        Ok(Self {
+            k,
+            y,
+            exec,
+            input,
+            out,
+        })
+    }
+
+    // Runs `n` rows with x[i][j] = x(i, j) into an output poisoned with `poison`, and returns the live rows.
+    pub(crate) fn run(
+        &mut self,
+        n: usize,
+        poison: u8,
+        x: impl Fn(usize, usize) -> f32,
+    ) -> Result<&[f32]> {
+        let k = self.k;
+        self.input.fill_with([n, k], |dst| {
+            dst.iter_mut()
+                .enumerate()
+                .for_each(|(i, v)| *v = x(i / k, i % k));
+            Ok(())
+        })?;
+        self.out.poison(poison)?;
+        self.exec.run(&self.input, [self.y.bind(&mut self.out)])?;
+        self.out.read()
+    }
+}
+
+// The shapes and live row counts the projection tests run, at the Metal partial tiles, short MX batches, CUDA's MX
+// rows and the rectangular dense case: every element past the rows a run was given keeps its poison.
+#[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+#[test]
+#[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
+fn projections_write_only_their_rows() -> Result<()> {
+    use crate::{Linear, MxFp4, NvFp4, PackedInt};
+    #[cfg(tensil_cuda)]
+    let device = crate::Device::Cuda;
+    #[cfg(tensil_metal)]
+    let device = crate::Device::Metal;
+    let mx = |[width, inputs]: [usize; 2]| {
+        MxFp4::from_parts(
+            [width, inputs],
+            vec![0x31; width * inputs / 2],
+            vec![127; width * inputs / 32],
+        )
+    };
+    let cases: [(Linear, [usize; 2], usize, &[usize]); 16] = [
+        (
+            Linear::dense([128, 96], vec![0.5; 128 * 96])?,
+            [128, 96],
+            66,
+            &[1, 4, 31, 32, 39, 65, 33],
+        ),
+        (
+            Linear::dense_bf16([8960, 1536], vec![0x3f80; 8960 * 1536])?,
+            [8960, 1536],
+            512,
+            &[32, 31, 33, 1],
+        ),
+        (
+            Linear::dense_bf16([1536, 8960], vec![0x3f80; 1536 * 8960])?,
+            [1536, 8960],
+            512,
+            &[32, 33, 1],
+        ),
+        (
+            Linear::dense_bf16([256, 1536], vec![0x3f80; 256 * 1536])?,
+            [256, 1536],
+            512,
+            &[32, 160, 192, 416, 448, 33, 1],
+        ),
+        (
+            Linear::dense_bf16([1536, 1536], vec![0x3f80; 1536 * 1536])?,
+            [1536, 1536],
+            512,
+            &[32, 192, 224, 33, 1],
+        ),
+        (
+            Linear::from(PackedInt::from_parts(
+                [2, 9],
+                8,
+                vec![1; 18],
+                vec![0.25, 0.1],
+            )?),
+            [2, 9],
+            10,
+            &[8],
+        ),
+        (
+            Linear::from(NvFp4::from_parts(
+                [2, 32],
+                vec![0x95; 32],
+                vec![1, 0x3b, 0, 0x7e],
+                0.1,
+            )?),
+            [2, 32],
+            4,
+            &[3],
+        ),
+        (Linear::from(mx([64, 64])?), [64, 64], 34, &[3, 4, 33]),
+        (Linear::from(mx([3, 64])?), [3, 64], 34, &[33]),
+        (Linear::from(mx([896, 832])?), [896, 832], 18, &[17]),
+        (Linear::from(mx([128, 832])?), [128, 832], 34, &[33]),
+        (Linear::from(mx([67, 96])?), [67, 96], 5, &[1, 3, 4]),
+        (Linear::from(mx([67, 128])?), [67, 128], 5, &[1, 3, 4]),
+        (Linear::from(mx([67, 160])?), [67, 160], 5, &[1, 3, 4]),
+        (Linear::from(mx([2052, 2080])?), [2052, 2080], 5, &[1, 3, 4]),
+        (Linear::from(mx([251, 32])?), [251, 32], 17, &[16]),
+    ];
+    for (layer, [width, k], cap, counts) in cases {
+        let mut p = Projection::new(device, &layer, cap, k)?;
+        for &n in counts {
+            p.run(n, 0xc3, |_, _| 0.5)?;
+            let (live, tail) = p.out.read_capacity()?.split_at(n * width);
+            assert!(
+                live.iter().all(|v| v.to_bits() != 0xc3c3_c3c3)
+                    && tail.iter().all(|v| v.to_bits() == 0xc3c3_c3c3),
+                "{width} x {k} at {n} of {cap} rows"
+            );
+        }
+    }
     Ok(())
 }
 
