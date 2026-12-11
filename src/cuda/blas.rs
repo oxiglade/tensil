@@ -689,6 +689,11 @@ fn generated_blas_helpers_match_the_stock_kernels() -> Result<()> {
         workspaces.push(opened?);
         let ws = workspaces.last().unwrap();
         assert_eq!(LOWERED.get() - before, if stock { 0 } else { 4 });
+        // Off sm_61 the workspace never opens cuBLAS, so the helpers never run and there is nothing to compare.
+        if !ws.context.is_sm61()? {
+            eprintln!("skipped: cuBLAS helpers run only on sm_61");
+            return Ok(());
+        }
         let blas = ws.blas().expect("cuBLAS 12 on an sm_61 device");
         let _current = ws.context.push()?;
         let mut bits = Vec::new();
