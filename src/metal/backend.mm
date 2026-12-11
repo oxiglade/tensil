@@ -4001,7 +4001,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto &shape=q.shape;
                 auto pipeline=(__bridge id<MTLComputePipelineState>)postQkv;
                 bool tagged = false;
-                if (ws.vTags && tagWriter && tagAttention && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
+                // attn_f32 reads untagged V, so with TENSIL_FP32_ATTN=simd the V-tag site stays untagged.
+                if (!attnF32 && ws.vTags && tagWriter && tagAttention && prefillPipeline && !rotate && append && n==512 && width==256 && !shape[1] && nextPrefill<prefillLen) {
                     const auto &p=prefill[nextPrefill];
                     tagged = p.first>end && p.heads==2 && p.groups==6 &&
                         sizes[p.first+2].shape[0]==512 && sizes[p.first+2].width==512 && slots[p.v]==dst;
