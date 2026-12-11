@@ -468,8 +468,9 @@ impl Plan {
             }
             let status = api.launch_projection(
                 stream,
-                self.kernel,
+                (self.kernel, 0),
                 grid,
+                THREADS,
                 [
                     self.weights,
                     input_device.unwrap_or(self.input.device),
