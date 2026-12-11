@@ -54,6 +54,10 @@ jobs:
           grep -Fx 'test rows::prepared_broadcast_add_matches_generic ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test rows::prepared_binary_ops_match_the_hand_kernel_bits ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::mx::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
+          TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal,cubecl --lib metal::m5_optins | tee "$RUNNER_TEMP/m5-optins.log"
+          for t in fp16x2_sites_are_unsupported_without_pipelines fp16x2_non_sites_prepare_without_pipelines limbs_are_unsupported_without_pipelines limbs_non_sites_prepare_without_pipelines; do
+            grep -Fx "test metal::m5_optins::$t ... ok" "$RUNNER_TEMP/m5-optins.log"
+          done
           cargo test --release --locked --offline --features metal --lib metal::generated_one_row_mx_matches_the_stock_kernel -- --exact
           grep -Fx 'test metal::dense::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_one_row_dense_matches_the_stock_kernel -- --exact

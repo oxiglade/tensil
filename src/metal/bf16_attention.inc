@@ -632,6 +632,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"self_checks": @{@"gemm_simdgroup": checkNames[gemmChecks[0].load()], @"gemm_mpp": checkNames[gemmChecks[1].load()],
                               @"flash_bf16": checkNames[attentionCheck.load()], @"rms_gain_bf16": checkNames[rmsCheck.load()],
                               @"fp16x2": checkNames[fp16x2Check.load()],
+                              @"strict_swiglu": @[@"not_run", @"available", @"unavailable"][strictSwiGluState.load()],
                               @"fp16x2_subnormal_half": @[@"not_run", @"kept", @"flushed"][fp16x2Subnormal.load()]},
             @"gemms": gemms,
             @"metal_buffers_created": @(created[0]),

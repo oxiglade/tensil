@@ -685,16 +685,43 @@ impl PreparedRows {
                 let mut p512_swiglu = p512_swiglu;
                 let mut available =
                     limit.saturating_sub(scratch.iter().sum::<usize>() * size_of::<f32>());
+                // A causal or window mask needs keys >= queries, as an append needs prefix >= chunk.
+                let masks = geometry.iter().filter_map(|g| match g {
+                    Extent::Shaped(g) => match (g.causal_queries, &*g.width) {
+                        (Some(chunk), &[prefix]) => Some(Append {
+                            chunk,
+                            prefix,
+                            columns: 0,
+                        }),
+                        _ => None,
+                    },
+                    Extent::InputRows(_) => None,
+                });
+                let chunks: Vec<_> = appends.iter().map(|&(_, _, a)| a).chain(masks).collect();
                 if p512_swiglu.uses_limbs() {
                     let limbs = 3 * 512 * 1536 * size_of::<u16>() + size_of::<u32>();
                     if available < limbs {
+                        p512_swiglu.stages.clear();
+                    } else if metal::tensil_metal_mlp_missing() {
+                        // The limbs run only at exactly 512 rows, so a plan that never binds 512 runs
+                        // without them.
+                        if p512_swiglu
+                            .stages
+                            .iter()
+                            .any(|s| geometry[s.first].binds(&inputs, &chunks, 512))
+                        {
+                            return Err(Error::Unsupported(
+                                "TENSIL_M5_P512_SWIGLU=1: a limb pipeline did not build",
+                            ));
+                        }
                         p512_swiglu.stages.clear();
                     } else {
                         available -= limbs;
                     }
                 }
                 let planes = metal::tensil_metal_fp16x2_bytes();
-                p512_swiglu.fp16x2 = !bf16 && planes != 0 && planes <= available;
+                let fp16x2 = !bf16 && planes != 0 && planes <= available;
+                p512_swiglu.fp16x2 = fp16x2 && !metal::tensil_metal_fp16x2_failed();
                 let stages: Result<Vec<_>> = steps
                     .iter()
                     .zip(&geometry)
@@ -806,6 +833,42 @@ impl PreparedRows {
                     })
                     .collect();
                 let stages = stages?;
+                // An fp16x2 site is a projection that can run 32 or 512 rows and whose shape the fp16x2 kernels
+                // take: a matched gate/up pair, or any 8960->1536 projection. It needs their pipelines and the
+                // expansion pipeline its default path runs.
+                let site = |i: usize, k, n| {
+                    let (site, ready) = stages[i].0.fp16x2(k, n);
+                    let rows = &geometry[i];
+                    let binds = |n| rows.binds(&inputs, &chunks, n);
+                    (site && (binds(32) || binds(512))).then_some(ready && p512_swiglu.fp16x2)
+                };
+                let pair = |first: usize| {
+                    site(first, 1536, 8960)
+                        .zip(site(first + 2, 1536, 8960))
+                        .map(|(g, u)| g && u)
+                };
+                if fp16x2
+                    && p512_swiglu
+                        .strict_missing
+                        .iter()
+                        .any(|&f| pair(f).is_some())
+                {
+                    return Err(Error::Unsupported(
+                        "TENSIL_M5_PREFILL_GEMM=fp16x2: strict_swiglu did not build",
+                    ));
+                }
+                let gate_up = !p512_swiglu.uses_limbs()
+                    && p512_swiglu
+                        .stages
+                        .iter()
+                        .any(|s| pair(s.first) == Some(false));
+                if fp16x2
+                    && (gate_up || (0..stages.len()).any(|i| site(i, 8960, 1536) == Some(false)))
+                {
+                    return Err(Error::Unsupported(
+                        "TENSIL_M5_PREFILL_GEMM=fp16x2: its pipelines did not build or failed their check",
+                    ));
+                }
                 // The residual projections' split-K planes come out of the same budget; when they do not
                 // fit, those projections stay unsplit.
                 let splitk_bytes = bf16_residual

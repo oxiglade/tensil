@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
     println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cubecl)");
     let os = env::var("CARGO_CFG_TARGET_OS");
@@ -38,6 +39,11 @@ fn main() {
     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
         clang.arg("-DTENSIL_METAL_COUNTERS");
         println!("cargo:rustc-cfg=tensil_metal_counters");
+    }
+    println!("cargo:rerun-if-env-changed=TENSIL_METAL_TEST_HOOKS");
+    if env::var("TENSIL_METAL_TEST_HOOKS").as_deref() == Ok("1") {
+        clang.arg("-DTENSIL_METAL_TEST_HOOKS");
+        println!("cargo:rustc-cfg=tensil_metal_test_hooks");
     }
     assert!(clang
         .args([

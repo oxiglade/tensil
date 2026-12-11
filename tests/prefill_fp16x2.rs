@@ -96,6 +96,12 @@ fn skip(route: &str) -> bool {
     !passed
 }
 
+// In a child, whether prepare's error is the switch reporting its kernels unavailable where skip() allows it.
+fn unavailable(error: &tensil::Error) -> bool {
+    matches!(error, tensil::Error::Unsupported(m) if m.starts_with("TENSIL_M5_PREFILL_GEMM=fp16x2"))
+        && skip(&Device::Metal.bf16_route(true).unwrap())
+}
+
 fn values(hex: &str) -> Vec<f32> {
     hex.as_bytes()
         .chunks(8)
@@ -175,7 +181,10 @@ fn non_finite() -> Result<(), tensil::Error> {
     let down = (&gate.silu() * &up)?.project(&weights(1536, 8960, 3)?)?;
     let mut outputs = Outputs::new();
     let y = outputs.request(&down);
-    let plan = outputs.prepare(&mut ws)?;
+    let plan = match outputs.prepare(&mut ws) {
+        Err(e) if fp16x2 && unavailable(&e) => return Ok(()),
+        plan => plan?,
+    };
     let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
     for rows in [32, 512] {
         xb.fill([rows, 1536], |i| match i {
@@ -219,10 +228,16 @@ fn finite() -> Result<(), tensil::Error> {
     let up = xt.project(&weights(8960, 1536, 2)?)?;
     let mut outputs = Outputs::new();
     let y = outputs.request(&(&gate.silu() * &up)?.project(&weights(1536, 8960, 3)?)?);
-    let mlp = outputs.prepare(&mut ws)?;
+    let mlp = match outputs.prepare(&mut ws) {
+        Err(e) if fp16x2 && unavailable(&e) => return Ok(()),
+        plan => plan?,
+    };
     let mut outputs = Outputs::new();
     let z = outputs.request(&Tensor::input(&a).project(&weights(1536, 8960, 5)?)?);
-    let down = outputs.prepare(&mut ws)?;
+    let down = match outputs.prepare(&mut ws) {
+        Err(e) if fp16x2 && unavailable(&e) => return Ok(()),
+        plan => plan?,
+    };
     let (mut xb, mut ab) = (x.reserve(device)?, a.reserve(device)?);
     let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
     xb.fill([32, 1536], |i| sample(i, 4) + sample(i, 7) / 4096.)?;

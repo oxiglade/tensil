@@ -400,6 +400,9 @@ struct ResidualPlan {
     unsigned projectVariant;
     // TENSIL_FP32_SPLITK's partial and sum kernels for this projection, set while it prepares; nil when off.
     id<MTLComputePipelineState> splitkPartial, splitkSum;
+    // The projection's shape and rows would take TENSIL_M5_PREFILL_GEMM=fp16x2, whether or not the expansion
+    // and fp16x2 pipelines it needs built.
+    bool fp16x2Site;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -439,7 +442,18 @@ static bool projectionRows(unsigned inputs, unsigned width, unsigned first, unsi
     return width == 1536 && fits(32,192);
 }
 
+// Only in builds with TENSIL_METAL_TEST_HOOKS=1, for tests: bit 0 treats the M5 Max MPP pipelines (strict SwiGLU,
+// fp16x2 and the limbs) and the expansion pipeline as not built, bit 1 treats the shared gate_up_prefill point
+// pipeline as limited to 255 threads.
+#ifdef TENSIL_METAL_TEST_HOOKS
+static std::atomic_uint m5Fail;
+extern "C" void tensil_metal_test_m5_fail(unsigned bits) { m5Fail = bits; }
+#else
+constexpr unsigned m5Fail = 0;
+#endif
+
 static id<MTLComputePipelineState> expansionPipeline(id<MTLDevice> device) {
+    if (m5Fail & 1) return nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         if (!hasFamily(device, MTLGPUFamilyApple10)) return nil;
@@ -743,11 +757,16 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
     op.run(lhs,rhs,dst);
 }
 )msl" options:options error:&error];
+        if (!library) NSLog(@"M5 P512 SwiGLU limbs unavailable: library: %@", error.localizedDescription);
         auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto fn = [library newFunctionWithName:name];
-            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            NSError *pipelineError = nil;
+            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
             if (p) count(1);
-            return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256 ? p : nil;
+            if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256) return p;
+            if (library) NSLog(@"M5 P512 SwiGLU limbs unavailable: %@: %@", name,
+                               pipelineError.localizedDescription ?: @"missing or incompatible pipeline");
+            return nil;
         };
         return {pipeline(@"mlp_guard_reset"), pipeline(@"mlp_decompose"),
                 pipeline(@"mlp_local_three"), pipeline(@"mlp_native_fallback"), rowPipeline(13)};
@@ -756,19 +775,31 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
     return {};
 }
 
-// With `generated`, mlp_guard_reset, mlp_decompose, mlp_local_three, mlp_native_fallback and gate_up_prefill
-// pipelines in that order, the workspace runs those; without, the stock set.
+static const MlpPipelines &mlpPipelines() {
+    static const auto p = makeMlpPipelines(sharedDevice());
+    return p;
+}
+
+static bool mlpComplete(const MlpPipelines &p) {
+    const auto point = m5Fail & 2 ? 255 : p.point.maxTotalThreadsPerThreadgroup;
+    return !(m5Fail & 1) && p.reset && p.decompose && p.multiply && p.fallback && point >= 256;
+}
+
 // The stock P512 limb set, built once per process; null where it does not build.
 static const MlpPipelines *stockMlp() {
-    static const MlpPipelines *stock = [] () -> const MlpPipelines * {
-        static const auto p = makeMlpPipelines(sharedDevice());
-        return p.reset && p.decompose && p.multiply && p.fallback && p.point.maxTotalThreadsPerThreadgroup >= 256 ? &p : nullptr;
-    }();
-    return stock;
+    const auto &p = mlpPipelines();
+    return mlpComplete(p) ? &p : nullptr;
 }
 
 extern "C" bool tensil_metal_mlp_stock() {
     @autoreleasepool { return stockMlp() != nullptr; }
+}
+
+// True when TENSIL_M5_P512_SWIGLU=1's limbs would run here, on an M5 Max, but a stock pipeline they need, the
+// shared gate_up_prefill point kernel included, did not build, or this build's SDK cannot build them. The
+// generated set needs the stock one too.
+extern "C" bool tensil_metal_mlp_missing() {
+    @autoreleasepool { return tensil_metal_m5_max() && !stockMlp(); }
 }
 
 // The limb set a plan runs: the stock set, or with `generated` (mlp_guard_reset, mlp_decompose, mlp_local_three,
@@ -1097,12 +1128,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         id<MTLComputePipelineState> expansion = nil;
         const bool multirowDown = inputs == 8960 && width == 1536 &&
             (uint64_t(std::max(minRows, 32u))+31)/32*32 <= std::min(maxRows, 512u);
-        if (bf16 && !fused && tiled && maxRows>=32 &&
+        const bool expands = bf16 && !fused && tiled && maxRows>=32 &&
             (width/4 >= inputs || multirowDown || projectionRows(inputs,width,minRows,maxRows)) &&
-            uint64_t(width)*inputs <= INT32_MAX) {
+            uint64_t(width)*inputs <= INT32_MAX;
+        const bool fp16x2Site = expands && !bf16Inputs && ((inputs == 1536 && width == 8960) || multirowDown);
+        if (expands) {
             expansion = expansionPipeline(device);
             if (expansion) count(1);
-            if (expansion && !bf16Inputs && ((inputs == 1536 && width == 8960) || multirowDown)) fp16x2();
+            if (expansion && fp16x2Site) fp16x2();
         }
         id<MTLComputePipelineState> singleDown = nil;
         if (bf16 && !fused && tile && minRows <= 1 && inputs >= 4096 && inputs/4 >= width && uint64_t(inputs)*width <= INT32_MAX) {
@@ -1272,7 +1305,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
                                 tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
-                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0};
+                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site};
     }
 }
 
@@ -2519,7 +2552,11 @@ struct StrictSwiGlu {
     id<MTLComputePipelineState> product, copy;
 };
 
+// The M5 Max strict SwiGLU's pipelines, for the route record: 0 not tried, 1 available, 2 unavailable.
+static std::atomic_int strictSwiGluState;
+
 extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
+    if (m5Fail & 1) return nullptr;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         static const StrictSwiGlu pipelines = []() -> StrictSwiGlu {
@@ -2528,19 +2565,24 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
             auto options = rowMathOptions();
             options.languageVersion = MTLLanguageVersion4_0;
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
-            NSError *error = nil;
+            NSError *libError = nil, *productError = nil, *copyError = nil;
             auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:strictSwiGluShader]
-                                            options:options error:&error];
+                                            options:options error:&libError];
             auto productFn = [lib newFunctionWithName:@"strict_swiglu"];
             auto copyFn = [lib newFunctionWithName:@"strict_swiglu_copy"];
-            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&error] : nil;
-            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&error] : nil;
-            if (product.threadExecutionWidth != 32 || product.maxTotalThreadsPerThreadgroup < 128 ||
-                product.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength ||
-                copy.maxTotalThreadsPerThreadgroup < 128) {
-                NSLog(@"M5 P512 strict gate/up epilogue unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&productError] : nil;
+            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&copyError] : nil;
+            const bool productOk = product.threadExecutionWidth == 32 && product.maxTotalThreadsPerThreadgroup >= 128 &&
+                product.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength;
+            if (!productOk || copy.maxTotalThreadsPerThreadgroup < 128) {
+                NSString *name = !lib ? @"library" : !productOk ? @"strict_swiglu" : @"strict_swiglu_copy";
+                NSError *error = !lib ? libError : !productOk ? productError : copyError;
+                NSLog(@"M5 P512 strict gate/up epilogue unavailable: %@: %@", name,
+                      error.localizedDescription ?: @"missing or incompatible pipeline");
+                strictSwiGluState = 2;
                 return {};
             }
+            strictSwiGluState = 1;
             count(1);
             count(1);
             return {product, copy};
@@ -2853,6 +2895,7 @@ static bool checkFp16x2(const Fp16x2 &p) {
 }
 
 static const Fp16x2 *fp16x2() {
+    if (m5Fail & 1) return nullptr;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
         static const Fp16x2 pipelines = []() -> Fp16x2 {
@@ -2865,11 +2908,16 @@ static const Fp16x2 *fp16x2() {
             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:fp16x2Shader] options:options error:&error];
+            NSString *failed = lib ? nil : @"library";
             auto pipeline = [&](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
                 auto fn = [lib newFunctionWithName:name];
-                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                NSError *pipelineError = nil;
+                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
                 if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads ||
-                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nil;
+                    p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                    if (!failed) failed = name, error = pipelineError;
+                    return nil;
+                }
                 count(1);
                 return p;
             };
@@ -2878,7 +2926,9 @@ static const Fp16x2 *fp16x2() {
             fp16x2Fallbacks = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
             if (fp16x2Fallbacks) count(0);
             if (!p.split || !p.swiglu || !p.project || !p.swigluDefault || !p.projectDefault || !fp16x2Fallbacks) {
-                NSLog(@"M5 fp16x2 prefill GEMM unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                if (failed) NSLog(@"M5 fp16x2 prefill GEMM unavailable: %@: %@", failed,
+                                  error.localizedDescription ?: @"missing or incompatible pipeline");
+                else NSLog(@"M5 fp16x2 prefill GEMM unavailable: could not allocate its fallback counter");
                 return {};
             }
             if (!checkFp16x2(p)) {
@@ -3584,9 +3634,30 @@ static bool encodeFp16x2Down(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, 
     return true;
 }
 
-// Bytes of the planes, or 0 when fp16x2 is off or unavailable; a plan counts them against its scratch limit.
+static bool fp16x2Requested() {
+    return std::getenv("TENSIL_M5_PREFILL_GEMM") && !prefillGemmInvalid() && tensil_metal_m5_max();
+}
+
+// True when TENSIL_M5_PREFILL_GEMM=fp16x2 is requested on an M5 Max but its pipelines did not build, failed their
+// exactness check, or this build's SDK cannot build them.
+extern "C" bool tensil_metal_fp16x2_failed() {
+    return fp16x2Requested() && !fp16x2();
+}
+
+// True when the fp16x2 kernels of this shape would take the projection, before asking whether their pipelines,
+// or the expansion pipeline its default path needs, built.
+extern "C" bool tensil_metal_fp16x2_site(const ResidualPlan *plan, unsigned inputs, unsigned width) {
+    return plan->fp16x2Site && !plan->mlpP512 && !plan->bf16Wanted && plan->groups == inputs && plan->width == width &&
+        plan->weightOffset <= plan->weights.length && size_t(inputs)*width*sizeof(uint16_t) <= plan->weights.length-plan->weightOffset;
+}
+
+extern "C" bool tensil_metal_fp16x2_weights(const ResidualPlan *plan, unsigned inputs, unsigned width) {
+    return fp16x2Weights(plan, inputs, width);
+}
+
+// Bytes of the planes, or 0 when fp16x2 is not requested here; a plan counts them against its scratch limit.
 extern "C" size_t tensil_metal_fp16x2_bytes() {
-    return fp16x2() ? fp16x2Bad+512*sizeof(uint32_t) : 0;
+    return fp16x2Requested() ? fp16x2Bad+512*sizeof(uint32_t) : 0;
 }
 
 // The planes for a workspace that may run a plan with an fp16x2 site, made before its first run: a
