@@ -127,6 +127,7 @@ jobs:
           cargo test --release --locked --offline --features metal --test prefill_flash
           cargo test --release --locked --offline --features metal --test tile_bands
           cargo test --release --locked --offline --features metal --test inkling_window_attention
+          cargo test --release --locked --offline --features metal --test inkling_global_attention
           cargo test --release --locked --offline --features metal --test inkling_short_conv
           TENSIL_DECODE_ONE_CB=1 cargo test --release --locked --offline --features metal --lib metal::pending
 
