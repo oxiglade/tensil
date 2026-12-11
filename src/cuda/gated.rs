@@ -3,19 +3,49 @@ use super::*;
 pub(crate) struct Gated {
     gate: Plan,
     up: Plan,
-    pair: Arc<BatchKernel>,
-    act: Arc<BatchKernel>,
+    pair: (Arc<BatchKernel>, u32),
+    act: (Arc<BatchKernel>, u32),
 }
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(pub(super) static STOCK_PAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 impl Gated {
     pub(crate) fn new(g: &Linear, u: &Linear) -> Result<Self> {
         const PTX: &CStr = ptx(concat!(include_str!("gated.ptx"), "\0"));
         static PAIR: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         static ACT: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(all(test, tensil_cubecl))]
+        let stock = STOCK_PAIR.get();
+        #[cfg(all(not(test), tensil_cubecl))]
+        let stock = false;
+        #[cfg(tensil_cubecl)]
+        let (pair, act) = if stock {
+            (
+                (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
+                (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
+            )
+        } else {
+            let (source, shared) = super::pair::source()?;
+            let act = super::pair::act_source()?;
+            (
+                (super::nvrtc::load(&source, c"gated32")?, shared),
+                (
+                    super::nvrtc::load(&act, c"actmul")?,
+                    super::pair::ACT_THREADS,
+                ),
+            )
+        };
+        #[cfg(not(tensil_cubecl))]
+        let (pair, act) = (
+            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
+            (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
+        );
         Ok(Self {
             gate: Plan::new(g, false)?,
             up: Plan::new(u, false)?,
-            pair: BatchKernel::get(&PAIR, PTX, c"gated32")?,
-            act: BatchKernel::get(&ACT, PTX, c"actmul")?,
+            pair,
+            act,
         })
     }
     pub(super) fn reserve(ws: &mut Workspace, max: usize) -> Result<()> {
@@ -53,14 +83,14 @@ impl Gated {
             return check(
                 unsafe {
                     (ws.context.api.launch)(
-                        self.pair.function,
+                        self.pair.0.function,
                         140,
                         1,
                         1,
                         256,
                         1,
                         1,
-                        0,
+                        self.pair.1,
                         ws.stream,
                         params.as_mut_ptr(),
                         null_mut(),
@@ -99,11 +129,11 @@ impl Gated {
         check(
             unsafe {
                 (ws.context.api.launch)(
-                    self.act.function,
-                    count.div_ceil(256),
+                    self.act.0.function,
+                    count.div_ceil(self.act.1),
                     1,
                     1,
-                    256,
+                    self.act.1,
                     1,
                     1,
                     0,
