@@ -1,24 +1,28 @@
-use tensil::{Device, Error, Linear, RowInput};
+use tensil::{Device, Dim, Error, Input, Linear, Outputs, Tensor};
 
 fn example(device: Device) -> Result<(), Error> {
     let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
-    let x = proj.input(1..=512);
-    let projected = proj.forward(&x);
-    let r = RowInput::like(&projected);
-    let y = projected.add(&r).relu();
-    let mut block = device.prepare(&y)?;
+    let rows = Dim::dynamic(1..=512)?;
+    let (x, r) = (Input::new((rows, 3))?, Input::new((rows, 2))?);
+    let y = Tensor::input(&x)
+        .project(&proj)?
+        .add(&Tensor::input(&r))?
+        .relu();
+    let mut outputs = Outputs::new();
+    let out = outputs.request(&y);
+    let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
 
-    let mut input = device.buffer_for(&x)?;
-    let mut residual = device.buffer_for(&r)?;
-    let mut out = block.output_buffer()?;
+    let (mut input, mut residual) = (x.reserve(device)?, r.reserve(device)?);
+    let mut result = out.reserve(device)?;
     for n in [7, 8, 7] {
-        let input = input.fill_rows(..n, |i, row| row.copy_from_slice(&[i as f32, 1., -1.]))?;
-        let residual = residual.fill_rows(..n, |_, row| row.copy_from_slice(&[1., 3.]))?;
-        let active = block.run_into((x.bind(&input), r.bind(&residual)), &mut out)?;
+        input.fill([n, 3], |k| [(k / 3) as f32, 1., -1.][k % 3])?;
+        residual.fill([n, 2], |k| [1., 3.][k % 2])?;
+        exec.run((&residual, &input), [out.bind(&mut result)])?;
+        let values = result.read()?;
         println!(
             "{device:?}: {} rows, last = {:?}",
-            active.len(),
-            active.iter().last().unwrap()
+            values.len() / 2,
+            &values[values.len() - 2..]
         );
     }
     Ok(())

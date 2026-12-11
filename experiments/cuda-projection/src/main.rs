@@ -33,7 +33,7 @@ fn scalar(
     let layer = Linear::dense([n, k], weights)?;
     let x = layer.input(1..=rows);
     let projected = layer.forward(&x);
-    let r = RowInput::like(&projected);
+    let r = RowInput::matrix(1..=rows, n)?;
     let device = Device::Scalar;
     let mut raw = device.prepare(&projected)?;
     let mut fused = device.prepare(projected.add(&r).relu())?;

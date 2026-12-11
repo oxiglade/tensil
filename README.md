@@ -185,11 +185,15 @@ Add `tensil = { path = "../tensil" }` to your crate's dependencies. In a fresh c
 
 ```rust
 let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
-let x = proj.input(1..=512);
-let projected = proj.forward(&x);
-let r = RowInput::like(&projected);
-let mut block = device.prepare(&projected.add(&r).relu())?;
+let rows = Dim::dynamic(1..=512)?;
+let (x, r) = (Input::new((rows, 3))?, Input::new((rows, 2))?);
+let y = Tensor::input(&x).project(&proj)?.add(&Tensor::input(&r))?.relu();
+let mut outputs = Outputs::new();
+let out = outputs.request(&y);
+let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
 ```
+
+`x` and `r` share the dynamic `rows` dimension, so a run that binds 7 rows of one and 8 of the other returns `Error::Extent`. Reserve each buffer from its own input with `x.reserve(device)` and `r.reserve(device)`. A reserved buffer carries its input's slot, so `exec.run((&residual, &input), [out.bind(&mut result)])` matches buffers by slot, and passing them in the other order gives the same result. Bind a second result in the same array. The run allocates no Rust storage. On Metal it queues the work, and a submission failure can surface on the next run, bind or read.
 
 A block can outlive its `Linear`. Scalar blocks share the layer’s immutable weights; GPU blocks keep their own device copies. You can prepare a block and its buffers on one thread and move them to a worker. GPU blocks and buffers implement `Send`, not `Sync`: give each concurrent worker its own resources.
 
