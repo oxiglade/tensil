@@ -40,7 +40,8 @@ fn fused_qkv_writes_requested_projection() -> Result<(), tensil::Error> {
 }
 
 // TENSIL_DECODE_GEMV=wide4 alone opens the decode GEMV on any Apple7 GPU: the forced m1 route, which
-// no name gate admits, must fuse the residual like the capability route and write the same bits.
+// no name gate admits, must fuse the residual like the capability route and write the same bits, each
+// within 2^-20 of its sum of magnitudes from a host FP64 product, which x rounded to BF16 would miss.
 #[test]
 fn wide4_runs_without_capability() -> Result<(), tensil::Error> {
     const NAME: &str = "wide4_runs_without_capability";
@@ -70,6 +71,23 @@ fn wide4_runs_without_capability() -> Result<(), tensil::Error> {
             .to_owned()
     });
     assert_eq!(plain, capability);
+    assert_eq!(plain.len(), 1536 * 8);
+    let w: Vec<f64> = (0..1536 * 1536)
+        .map(|i| f64::from(f32::from_bits(((sample(i, 7) / 16.).to_bits() >> 16) << 16)))
+        .collect();
+    let x: Vec<f64> = (0..1536).map(|i| f64::from(sample(i, 8))).collect();
+    for (c, h) in plain.as_bytes().chunks(8).enumerate() {
+        let got = f32::from_bits(u32::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap());
+        let (mut want, mut size) = (x[c], x[c].abs());
+        for (k, &xk) in x.iter().enumerate() {
+            want += xk * w[c * 1536 + k];
+            size += (xk * w[c * 1536 + k]).abs();
+        }
+        assert!(
+            (f64::from(got) - want).abs() <= size * 2f64.powi(-20),
+            "column {c}: {got:e} vs {want:e}, size {size:e}"
+        );
+    }
     Ok(())
 }
 
