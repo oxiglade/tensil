@@ -842,20 +842,6 @@ impl Plan {
         Ok(plan)
     }
 
-    pub(super) fn run(
-        &mut self,
-        ws: &mut Workspace,
-        x: &Allocation,
-        r: Option<&Allocation>,
-        out: &mut Allocation,
-        rows: usize,
-    ) -> Result<()> {
-        let _current = ws.context.push()?;
-        let result = unsafe { self.enqueue(ws, x, r, out, rows) };
-        ws.drain();
-        result
-    }
-
     // Requires the current workspace context and a fence before releasing device borrows.
     unsafe fn enqueue(
         &self,

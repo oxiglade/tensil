@@ -73,7 +73,7 @@ A completed output can be another plan’s input without a `read()`. On Metal th
 
 On Metal, a materialization checks its workspace and source even if the layout has zero elements. If either reports an earlier submission failure, the copy leaves the destination unchanged. If the copy's own dispatch fails, the destination has no active elements. On a healthy device, `clear()`, a successful refill, or a successful full copy makes an invalidated output usable again. An empty copy also replaces the output, without dispatching a kernel.
 
-Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. `prepare_projection` accepts the same expression as `prepare` and runs on a caller-supplied workspace. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
+Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed slice of the buffer. `run_into` requires the fixed input extent; `run_active_rows_into` accepts fewer whole leading storage rows in an input reserved at the prepared maximum. Inner strides may reverse or broadcast, but the leading axis must still step by one storage row. Bind a materialization's FP32 output with `slot.bind_io(&buffer)?` to feed it straight into the projection.
 
 `RowProgram` runs row copies, projections, numeric casts and elementwise operations with one device completion. `RowProgram::new` starts with FP32; `RowProgram::<T>::typed` starts with another I/O element type. A copy layout describes one row, so the same view applies to every active row. Here the projection consumes reversed rows and the caller requests only the integer result:
 
@@ -195,18 +195,9 @@ let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
 
 `x` and `r` share the dynamic `rows` dimension, so a run that binds 7 rows of one and 8 of the other returns `Error::Extent`. Reserve each buffer from its own input with `x.reserve(device)` and `r.reserve(device)`. A reserved buffer carries its input's slot, so `exec.run((&residual, &input), [out.bind(&mut result)])` matches buffers by slot, and passing them in the other order gives the same result. Bind a second result in the same array. The run allocates no Rust storage. On Metal it queues the work, and a submission failure can surface on the next run, bind or read.
 
-A block can outlive its `Linear`. Scalar blocks share the layer’s immutable weights; GPU blocks keep their own device copies. You can prepare a block and its buffers on one thread and move them to a worker. GPU blocks and buffers implement `Send`, not `Sync`: give each concurrent worker its own resources.
-
-`fill_rows` writes into a reusable input buffer and returns the rows it filled. `run_into` binds those views by input handle and returns the active output after execution completes. You can read that view on the CPU or bind it to another block on the same backend. A prepared run allocates no Rust storage and creates no GPU buffers or pipelines. Metal creates a command buffer and encoder per call; driver allocations aren't measured.
+An execution can outlive its `Linear`. You can prepare an execution and its buffers on one thread and move them to a worker.
 
 Match `tensil::Error::Rows` when a batch falls outside the plan’s inclusive range, and `Error::Capacity` when storage is too short. Capacity counts rows for `Buffer::view`, `Buffer::fill_rows`, and `Block::run_into`, and FP32 elements for `TensorView::matmul_into`. Validation errors leave the destination unchanged. Bad bindings, mismatched shapes and mixed devices return `Error::Invalid`; backend limitations return `Error::Unsupported`. Device operations can return `Error::Device`. `Error` is non-exhaustive, so include a fallback match arm.
-
-For a width-preserving residual, the same input can feed the projection and the skip. Bind it once. `as_tensor()` borrows the finished output for CPU operations without copying it or restating its shape.
-
-```rust
-let mut block = device.prepare(proj.forward(&x).add(&x).relu())?;
-let y = block.run_into(x.bind(&rows), &mut out)?.as_tensor();
-```
 
 Pass `Linear::dense([outputs, inputs], values)` for FP32 weights, or construct a checked packed weight and pass it to `Linear::from`. Activations and outputs stay FP32 for all formats.
 
@@ -244,7 +235,7 @@ For prepared rank-two Metal tensors, one live row can join two 1,536 → 8,960 B
 
 ## CUDA buffers keep a host mirror
 
-The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. `Block::run_into` downloads its active output so `Rows::as_flat()` remains infallible. `ProjectionPlan::run_into` leaves its output on the device until `read()`. Host fills invalidate the device copy.
+The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. Host fills invalidate the device copy.
 
 With the experimental `cubecl` feature added to `metal` or `cuda`, a fixed-width FP32 pointwise add compiles the width and broadcast strides into the kernel during plan preparation. CubeCL's compiler reads its process-wide runtime configuration while lowering the Rust kernel. Tensil still owns the buffers, pipeline or module, and launch; it does not create a CubeCL device client. Runs bind the current buffers and row count. A width that varies between calls uses the generic pointwise kernel.
 
@@ -266,7 +257,7 @@ To check the same fixture on CUDA, set `TENSIL_EXPERT` and `TENSIL_ORACLE` to th
 
 Scalar Rust, Metal and CUDA read one E2M1 nibble per weight and one UE8M0 scale per 32 weights. Activations stay FP32. Each GPU plan owns a packed copy; neither GPU backend expands the weight matrix. Both accept scale bytes 2 through 252 to keep decoded nonzero weights normal and finite. This expert uses 118 through 124. CUDA decodes in software on the GTX 1060; it does not need native FP4 instructions.
 
-An independent Python decoder uses integer sums to check the 2,880 → 5,760 projection. The test compares every FP32 output bit for 7, 8, 7, 1 and 512 active rows, first before ReLU and then with a synthetic residual. A fractional one-hot exposes activation narrowing. The test checks the inactive host rows and counts Rust allocations around `run_into`, including its first call. The `--expert` script sets `TENSIL_METAL_COUNTERS=1` for the checkpoint test to also count Metal buffers, pipelines, command buffers and encoders. Normal builds omit these counters.
+An independent Python decoder uses integer sums to check the 2,880 → 5,760 projection. The test compares every FP32 output bit for 7, 8, 7, 1 and 512 active rows. A fractional one-hot exposes activation narrowing. The test counts Rust allocations around each run, including the first.
 
 ## Full expert benchmark
 

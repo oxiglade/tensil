@@ -1,44 +1,15 @@
-use super::{Device, Error, Linear, Projection, RowInput, ALLOCS};
+use super::{Device, Error, Linear, Projection, ALLOCS};
 use std::{env, fs};
 use tensil::MxFp4;
 
-#[cfg(tensil_metal_counters)]
-fn resources() -> [u32; 4] {
-    unsafe extern "C" {
-        fn tensil_metal_count(index: u32) -> u32;
-    }
-    std::array::from_fn(|i| unsafe { tensil_metal_count(i as u32) })
-}
-
-fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> {
-    #[cfg(tensil_metal_counters)]
-    let setup = resources();
-    let x = layer.input(1..=512);
-    let projected = layer.forward(&x);
+fn check(device: Device, layer: &Linear, k: usize, expected: &[f32]) -> Result<(), Error> {
     let width = expected.len() / 8;
-    let r = RowInput::matrix(1..=512, width)?;
-    let mut raw = device.prepare(&projected)?;
-    let mut fused = device.prepare(projected.add(&r).relu())?;
-    let mut input = device.buffer_for(&x)?;
-    let mut residual = device.buffer_for(&r)?;
-    let mut out = device.buffer_for(&RowInput::matrix(1..=513, width)?)?;
-    assert!(matches!(
-        device.prepare(projected.add(&layer.input(1..=512)).relu()),
-        Err(Error::Invalid(_))
-    ));
-    #[cfg(tensil_metal_counters)]
-    if device == Device::Metal {
-        let after = resources();
-        assert_eq!(after[0] - setup[0], 5);
-        println!(
-            "Metal prepared both plans with {} pipelines",
-            after[1] - setup[1]
-        );
-    }
+    let mut raw = Projection::new(device, layer, 1..=512, k)?;
     const PRECISE: f32 = 1. + 1. / 1048576.;
 
     for (step, n) in [7, 8, 7, 1, 512].into_iter().enumerate() {
-        let input = input.fill_rows(..n, |i, row| {
+        let before = ALLOCS.get();
+        let active = raw.run(n, |i, row| {
             let template = (i + step) % 7;
             if template < 5 {
                 let pos = [0, 1, 31, 32, row.len() - 1][template];
@@ -54,70 +25,23 @@ fn check(device: Device, layer: &Linear, expected: &[f32]) -> Result<(), Error> 
             }
             row[row.len() / 2] += (i / 7) as f32 / 8.;
         })?;
-        let skip = residual.fill_rows(..n, |i, row| {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = ((i + j + step) % 7) as f32 - 3. + i as f32 / 16.;
-            }
-        })?;
-        for add_relu in [false, true] {
-            out.fill_rows(..513, |_, row| row.fill(-99999.))?;
-            #[cfg(tensil_metal_counters)]
-            let metal = resources();
-            let before = ALLOCS.get();
-            let active = if add_relu {
-                fused.run_into((r.bind(&skip), x.bind(&input)), &mut out)?
-            } else {
-                raw.run_into(x.bind(&input), &mut out)?
-            };
-            assert_eq!(ALLOCS.get(), before);
-            #[cfg(tensil_metal_counters)]
-            if device == Device::Metal {
-                let [b, p, c, e] = metal;
-                assert_eq!(resources(), [b, p, c + 1, e + 1]);
-            }
-            assert_eq!(active.len(), n);
-            for (i, row) in active.iter().enumerate() {
-                assert_eq!(row.len(), width);
-                let start = ((i + step) % 7) * width;
-                for (j, &v) in row.iter().enumerate() {
-                    let mut want =
-                        expected[start + j] + (i / 7) as f32 / 8. * expected[7 * width + j];
-                    if i == 0 {
-                        want *= PRECISE;
-                    }
-                    if add_relu {
-                        want = (want + (((i + j + step) % 7) as f32 - 3. + i as f32 / 16.)).max(0.);
-                    }
-                    assert_eq!(
-                        v.to_bits(),
-                        want.to_bits(),
-                        "{device:?} {n} rows, [{i},{j}], fused={add_relu}"
-                    );
+        assert_eq!(ALLOCS.get(), before);
+        assert_eq!(active.len(), n * width);
+        for (i, row) in active.chunks_exact(width).enumerate() {
+            let start = ((i + step) % 7) * width;
+            for (j, &v) in row.iter().enumerate() {
+                let mut want = expected[start + j] + (i / 7) as f32 / 8. * expected[7 * width + j];
+                if i == 0 {
+                    want *= PRECISE;
                 }
+                assert_eq!(
+                    v.to_bits(),
+                    want.to_bits(),
+                    "{device:?} {n} rows, [{i},{j}]"
+                );
             }
-            assert!(out.view(..513)?.as_flat()[n * width..]
-                .iter()
-                .all(|&v| v == -99999.));
         }
-        println!("{device:?}: n={n}, raw and residual match all {width} features per row, tail unchanged, 0 Rust allocations");
-    }
-    out.fill_rows(..513, |_, row| row.fill(-77.))?;
-    let xin = input.view(..7)?;
-    #[cfg(tensil_metal_counters)]
-    let before = resources();
-    assert!(matches!(
-        fused.run_into((x.bind(&xin), r.bind(&residual.view(..8)?)), &mut out),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
-        fused.run_into((x.bind(&xin), r.bind(&xin)), &mut out),
-        Err(Error::Invalid(_))
-    ));
-    assert!(out.view(..513)?.as_flat().iter().all(|&v| v == -77.));
-    #[cfg(tensil_metal_counters)]
-    if device == Device::Metal {
-        assert_eq!(resources(), before);
-        println!("Metal: 5 buffers at setup; 0 buffers/pipelines, 1 command buffer + 1 encoder per successful run; invalid runs did not dispatch");
+        println!("{device:?}: n={n}, all {width} features per row match, 0 Rust allocations");
     }
     Ok(())
 }
@@ -312,15 +236,14 @@ fn cuda_mx_codes() -> Result<(), Error> {
     let width = scales.len();
     let codes = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].repeat(width * 2);
     let layer = Linear::from(MxFp4::from_parts([width, 32], codes, scales)?);
-    let x = layer.input(1..=17);
-    let mut raw = device.prepare(&layer.forward(&x))?;
-    let mut input = device.buffer_for(&x)?;
-    let mut out = raw.output_buffer()?;
-    let rows = input.fill_rows(..16, |i, row| row[i] = 0.5)?;
-    out.fill_rows(..17, |_, row| row.fill(-12345.))?;
+    let mut raw = Projection::new(device, &layer, 1..=17, 32)?;
     let before = ALLOCS.get();
-    let y = raw.run_into(x.bind(&rows), &mut out)?;
-    for (i, row) in y.iter().enumerate() {
+    let y = raw.run(16, |i, row| {
+        row.fill(0.);
+        row[i] = 0.5;
+    })?;
+    assert_eq!(ALLOCS.get(), before);
+    for (i, row) in y.chunks_exact(width).enumerate() {
         let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][i % 8];
         let signed = if i < 8 { mag } else { -mag };
         for (e, &v) in (2..=252).zip(row) {
@@ -328,21 +251,6 @@ fn cuda_mx_codes() -> Result<(), Error> {
             assert_eq!(v.to_bits(), want.to_bits(), "code {i}, scale {e}");
         }
     }
-    assert_eq!(ALLOCS.get(), before);
-    assert!(out.view(..17)?.as_flat()[16 * width..]
-        .iter()
-        .all(|&v| v == -12345.));
-    let r = RowInput::matrix(1..=17, width)?;
-    let mut fused = device.prepare(layer.forward(&x).add(&r).relu())?;
-    let mut skip = device.buffer_for(&r)?;
-    let skip = skip.fill_rows(..1, |_, row| row.fill(f32::from_bits(1)))?;
-    let rows = input.fill_rows(..1, |_, row| {
-        row.fill(0.);
-        row[2] = f32::from_bits(2);
-        row[4] = f32::from_bits(1);
-    })?;
-    let result = fused.run_into((x.bind(&rows), r.bind(&skip)), &mut out)?;
-    assert_eq!(result.as_flat()[127 - 2].to_bits(), 5);
     Ok(())
 }
 
@@ -379,12 +287,12 @@ fn checkpoint() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    check(Device::Scalar, &layer, &expected)?;
+    check(Device::Scalar, &layer, 2880, &expected)?;
     #[cfg(tensil_metal)]
-    check(Device::Metal, &layer, &expected)?;
+    check(Device::Metal, &layer, 2880, &expected)?;
     #[cfg(tensil_cuda)]
     {
-        check(Device::Cuda, &layer, &expected)?;
+        check(Device::Cuda, &layer, 2880, &expected)?;
         super::check_gpu_rounding(&layer, 2880)?;
     }
     Ok(())

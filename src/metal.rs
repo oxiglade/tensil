@@ -129,6 +129,7 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_dense_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
+    #[cfg(test)]
     fn tensil_metal_run(
         plan: *mut c_void,
         workspace: *mut c_void,
@@ -817,6 +818,7 @@ impl Plan {
             )?,
         ]))
     }
+    #[cfg(test)]
     pub(super) fn run(
         &mut self,
         ws: &mut Workspace,

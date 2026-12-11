@@ -758,8 +758,7 @@ impl Device {
     }
 
     /// A workspace whose graph plans use `precision`. Only Metal supports
-    /// `WorkingPrecision::Bf16Inputs`. Layer plans from `Device::prepare` and
-    /// `Device::prepare_projection`, and gpt-oss expert plans, ignore it and stay FP32.
+    /// `WorkingPrecision::Bf16Inputs`. gpt-oss expert plans ignore it and stay FP32.
     pub fn workspace_with(self, precision: WorkingPrecision) -> Result<Workspace> {
         #[cfg(tensil_metal)]
         let metal = matches!(self, Device::Metal);
