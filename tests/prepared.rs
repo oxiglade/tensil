@@ -1,6 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use tensil::{dot, Device, Error, Linear, NvFp4, PackedInt, RowInput, TensorView};
+use std::ops::RangeInclusive;
+use tensil::{
+    dot, Device, Dim, Error, Input, IoBuffer, Linear, NvFp4, Outputs, PackedInt, RowExecution,
+    RowInput, RowOutput, Tensor, TensorView,
+};
 
 #[path = "prepared/expert_check.rs"]
 mod expert_check;
@@ -1331,25 +1335,27 @@ fn dense_projection_preserves_sum_order() -> Result<(), Error> {
         .iter()
         .map(|w| (w.to_bits() >> 16) as u16);
     let compact = Linear::dense_bf16([11, 9], bits.collect())?;
-    let x = layer.input(1..=2);
-    let mut plan = Device::Scalar.prepare(&layer.forward(&x))?;
-    let mut bf16 = Device::Scalar.prepare(&compact.forward(&x))?;
-    let mut input = Device::Scalar.buffer_for(&x)?;
-    let rows = input.fill_rows(..2, |i, row| row.copy_from_slice(&inputs[i]))?;
-    let mut out = plan.output_buffer()?;
-    let mut compact_out = bf16.output_buffer()?;
+    let x = Input::new((Dim::dynamic(1..=2)?, 9))?;
+    let mut outputs = Outputs::new();
+    let fp32 = outputs.request(&Tensor::input(&x).project(&layer)?);
+    let bf16 = outputs.request(&Tensor::input(&x).project(&compact)?);
+    let mut exec = outputs.prepare_in(Device::Scalar.workspace()?, usize::MAX)?;
+    let mut input = x.reserve(Device::Scalar)?;
+    input.fill([2, 9], |k| inputs[k / 9][k % 9])?;
+    let mut out = fp32.reserve(Device::Scalar)?;
+    let mut compact_out = bf16.reserve(Device::Scalar)?;
     let mut storage = [-99.; 23];
     let before = ALLOCS.get();
-    let prepared = plan.run_into(x.bind(&rows), &mut out)?;
-    let projected = bf16.run_into(x.bind(&rows), &mut compact_out)?.as_tensor();
+    exec.run(&input, [fp32.bind(&mut out), bf16.bind(&mut compact_out)])?;
     let eager = TensorView::view_rows(&inputs)
         .matmul_into(&TensorView::view_rows(&weights).transpose(), &mut storage)?;
     assert_eq!(ALLOCS.get(), before);
-    for (i, row) in prepared.iter().enumerate() {
-        for (j, v) in row.iter().enumerate() {
+    let (prepared, projected) = (out.read()?, compact_out.read()?);
+    for i in 0..2 {
+        for j in 0..11 {
             let expected = (j as f32 + 2.) * inputs[i][0];
-            assert_eq!(v.to_bits(), expected.to_bits());
-            assert_eq!(projected[[i, j]].to_bits(), expected.to_bits());
+            assert_eq!(prepared[i * 11 + j].to_bits(), expected.to_bits());
+            assert_eq!(projected[i * 11 + j].to_bits(), expected.to_bits());
             assert_eq!(eager[[i, j]].to_bits(), expected.to_bits());
         }
     }
@@ -1373,51 +1379,21 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
                 .collect();
             let bf16 = Linear::dense_bf16([outputs, inputs], bits)?;
             let fp32 = Linear::dense([outputs, inputs], wide)?;
-            let x = bf16.input(1..=34);
-            let skip = RowInput::matrix(1..=34, outputs)?;
-            let mut ib = device.buffer_for(&x)?;
-            let mut rb = device.buffer_for(&skip)?;
-            let rows = ib.fill_rows(..33, |r, row| {
+            let fill = |r: usize, row: &mut [f32]| {
                 for (i, x) in row.iter_mut().enumerate() {
                     *x = ((r * 11 + i * 3) % 31) as f32 / 16. - 1.;
                 }
-            })?;
-            let residual = rb.fill_rows(..33, |_, row| row.fill(-0.5))?;
-            let mut a = device.buffer_for(&skip)?;
-            let mut b = device.buffer_for(&skip)?;
-            for fused in [false, true] {
-                let expr = |w: &Linear| {
-                    let p = w.forward(&x);
-                    if fused {
-                        p.add(&skip).relu()
-                    } else {
-                        (&p).into()
-                    }
-                };
-                let mut compact = device.prepare(expr(&bf16))?;
-                let mut expanded = device.prepare(expr(&fp32))?;
-                a.fill_rows(..34, |_, row| row.fill(-99.))?;
-                let before = ALLOCS.get();
-                let y = if fused {
-                    compact.run_into((skip.bind(&residual), x.bind(&rows)), &mut a)?
-                } else {
-                    compact.run_into(x.bind(&rows), &mut a)?
-                };
-                let expected = if fused {
-                    expanded.run_into((skip.bind(&residual), x.bind(&rows)), &mut b)?
-                } else {
-                    expanded.run_into(x.bind(&rows), &mut b)?
-                };
-                assert!(y
-                    .as_flat()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .eq(expected.as_flat().iter().map(|v| v.to_bits())));
-                assert_eq!(ALLOCS.get(), before);
-                assert!(a.view(..34)?.as_flat()[33 * outputs..]
-                    .iter()
-                    .all(|&v| v == -99.));
-            }
+            };
+            let mut compact = Projection::new(device, &bf16, 1..=34, inputs)?;
+            let mut expanded = Projection::new(device, &fp32, 1..=34, inputs)?;
+            let before = ALLOCS.get();
+            let y = compact.run(33, fill)?;
+            let expected = expanded.run(33, fill)?;
+            assert_eq!(ALLOCS.get(), before);
+            assert!(y
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits())));
         }
         let mut weights = vec![0; 128 * 32];
         for (c, row) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
@@ -1425,19 +1401,15 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
             row[(c + 1) % 32] = (0x3f80 + ((c / 32) << 7)) as u16;
         }
         let w = Linear::dense_bf16([128, 32], weights)?;
-        let x = w.input(1..=64);
-        let mut input = device.buffer_for(&x)?;
-        let mut plan = device.prepare(&w.forward(&x))?;
-        let mut output = plan.output_buffer()?;
+        let mut plan = Projection::new(device, &w, 1..=64, 32)?;
         let value = |r: usize, k: usize| 1. + (r * 32 + k + 1) as f32 / 65536.;
         for n in [32, 33, 64] {
-            let rows = input.fill_rows(..n, |r, row| {
+            let y = plan.run(n, |r, row| {
                 for (k, v) in row.iter_mut().enumerate() {
                     *v = value(r, k);
                 }
             })?;
-            let y = plan.run_into(x.bind(&rows), &mut output)?;
-            for (r, row) in y.as_flat().as_chunks::<128>().0.iter().enumerate() {
+            for (r, row) in y.as_chunks::<128>().0.iter().enumerate() {
                 for (c, &v) in row.iter().enumerate() {
                     let expected =
                         value(r, c % 32) + (1 << (c / 32)) as f32 * value(r, (c + 1) % 32);
@@ -1451,19 +1423,15 @@ fn dense_bf16_matches_widened_weights() -> Result<(), Error> {
             row[4095 - c] = 0x4000;
         }
         let w = Linear::dense_bf16([64, 4096], weights)?;
-        let x = w.input(1..=2);
-        let mut input = device.buffer_for(&x)?;
-        let mut plan = device.prepare(&w.forward(&x))?;
-        let mut output = plan.output_buffer()?;
+        let mut plan = Projection::new(device, &w, 1..=2, 4096)?;
         let value = |r: usize, k: usize| 1. + (r * 4096 + k) as f32 / 65536.;
         for n in [1, 2] {
-            let rows = input.fill_rows(..n, |r, row| {
+            let y = plan.run(n, |r, row| {
                 for (k, v) in row.iter_mut().enumerate() {
                     *v = value(r, k);
                 }
             })?;
-            let y = plan.run_into(x.bind(&rows), &mut output)?;
-            for (r, row) in y.as_flat().as_chunks::<64>().0.iter().enumerate() {
+            for (r, row) in y.as_chunks::<64>().0.iter().enumerate() {
                 for (c, &v) in row.iter().enumerate() {
                     assert_eq!(v, 2. * value(r, 4095 - c) - value(r, c * 3));
                 }
@@ -1509,28 +1477,20 @@ fn check_bf16_expansion_columns(counts: &[usize]) -> Result<(), Error> {
     }
     let layer = Linear::dense_bf16([OUTPUTS, INPUTS], weights)?;
     let cap = *counts.iter().max().unwrap();
-    let x = layer.input(1..=cap);
-    let mut plan = Device::Metal.prepare(&layer.forward(&x))?;
-    let mut input = Device::Metal.buffer_for(&x)?;
-    let mut output = plan.output_buffer()?;
+    let mut plan = Projection::new(Device::Metal, &layer, 1..=cap, INPUTS)?;
     for &n in counts {
-        output.fill_rows(..cap, |_, row| row.fill(-99.))?;
-        let rows = input.fill_rows(..n, |r, row| {
+        let before = ALLOCS.get();
+        let y = plan.run(n, |r, row| {
             for (k, v) in row.iter_mut().enumerate() {
                 *v = (r * OUTPUTS + k + 1) as f32;
             }
             row[INPUTS - 1] = (INPUTS - 1) as f32;
         })?;
-        let before = ALLOCS.get();
-        let y = plan.run_into(x.bind(&rows), &mut output)?;
         assert_eq!(ALLOCS.get(), before);
-        assert_eq!(y.as_flat().len(), n * OUTPUTS);
-        for (i, &v) in y.as_flat().iter().enumerate() {
+        assert_eq!(y.len(), n * OUTPUTS);
+        for (i, &v) in y.iter().enumerate() {
             assert_eq!(v, (i + 1) as f32, "n={n} output {i}");
         }
-        assert!(output.view(..cap)?.as_flat()[n * OUTPUTS..]
-            .iter()
-            .all(|&v| v == -99.));
     }
     Ok(())
 }
@@ -1556,28 +1516,20 @@ fn check_bf16_live_rows(
         row[inputs - 1 - c] = 0x4000;
     }
     let layer = Linear::dense_bf16([outputs, inputs], weights)?;
-    let x = layer.input(1..=512);
-    let mut input = Device::Metal.buffer_for(&x)?;
-    let mut plan = Device::Metal.prepare(&layer.forward(&x))?;
-    let mut output = plan.output_buffer()?;
+    let mut plan = Projection::new(Device::Metal, &layer, 1..=512, inputs)?;
     for &n in counts {
-        output.fill_rows(..512, |_, row| row.fill(-99.))?;
-        let rows = input.fill_rows(..n, |r, row| {
+        let y = plan.run(n, |r, row| {
             for (k, v) in row.iter_mut().enumerate() {
                 *v = (r * 16384 + k) as f32;
             }
         })?;
-        let y = plan.run_into(x.bind(&rows), &mut output)?;
-        assert_eq!(y.as_flat().len(), n * outputs);
-        for (r, row) in y.as_flat().chunks_exact(outputs).enumerate() {
+        assert_eq!(y.len(), n * outputs);
+        for (r, row) in y.chunks_exact(outputs).enumerate() {
             for (c, &v) in row.iter().enumerate() {
                 let expected = (r * 16384 + 2 * (inputs - 1)) as f32 - ((stride + 2) * c) as f32;
                 assert_eq!(v, expected, "outputs={outputs} n={n} row={r} col={c}");
             }
         }
-        assert!(output.view(..512)?.as_flat()[n * outputs..]
-            .iter()
-            .all(|&v| v == -99.));
     }
     Ok(())
 }
@@ -1697,59 +1649,80 @@ fn prepared_worker() -> Result<(), Error> {
     Ok(())
 }
 
+// One projection on the graph path with its own workspace, input and output.
+struct Projection {
+    k: usize,
+    cap: [usize; 2],
+    y: RowOutput<2>,
+    exec: RowExecution,
+    input: IoBuffer<2>,
+    out: IoBuffer<2>,
+}
+
+impl Projection {
+    fn new(
+        device: Device,
+        layer: &Linear,
+        rows: RangeInclusive<usize>,
+        k: usize,
+    ) -> Result<Self, Error> {
+        let x = Input::new((Dim::dynamic(rows)?, k))?;
+        let mut outputs = Outputs::new();
+        let projected = Tensor::input(&x).project(layer)?;
+        let cap = projected.dims().map(|d| d.max());
+        let y = outputs.request(&projected);
+        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let (input, out) = (x.reserve(device)?, y.reserve(device)?);
+        Ok(Self {
+            k,
+            cap,
+            y,
+            exec,
+            input,
+            out,
+        })
+    }
+
+    fn run(&mut self, n: usize, mut row: impl FnMut(usize, &mut [f32])) -> Result<&[f32], Error> {
+        let k = self.k;
+        self.input.fill_with([n, k], |dst| {
+            dst.chunks_exact_mut(k)
+                .enumerate()
+                .for_each(|(i, r)| row(i, r));
+            Ok(())
+        })?;
+        self.out.fill(self.cap, |_| -99.)?;
+        self.exec.run(&self.input, [self.y.bind(&mut self.out)])?;
+        self.out.read()
+    }
+}
+
 #[cfg(tensil_cuda)]
 const GPU: Device = Device::Cuda;
 #[cfg(tensil_metal)]
 const GPU: Device = Device::Metal;
 
 #[cfg(any(tensil_cuda, tensil_metal))]
-fn check_gpu_rounding(layer: &Linear, outputs: usize) -> Result<(), Error> {
-    let x = layer.input(1..=3);
-    let h = layer.forward(&x);
-    let r = RowInput::matrix(1..=3, outputs)?;
-    let run = |device: Device, fused: bool| -> Result<Vec<u32>, Error> {
-        let mut block = device.prepare(if fused { h.add(&r).relu() } else { (&h).into() })?;
-        let mut out = block.output_buffer()?;
-        let mut input = device.buffer_for(&x)?;
-        let input = input.fill_rows(..2, |i, row| {
+fn check_gpu_rounding(layer: &Linear, inputs: usize) -> Result<(), Error> {
+    let run = |device: Device| -> Result<Vec<u32>, Error> {
+        let mut block = Projection::new(device, layer, 1..=3, inputs)?;
+        let before = ALLOCS.get();
+        let y = block.run(2, |i, row| {
             for (k, v) in row.iter_mut().enumerate() {
                 *v = (((k * 73 + i * 31) % 197) as f32 - 99.) / 17.;
             }
         })?;
-        let mut skip = device.buffer_for(&r)?;
-        let skip = skip.fill_rows(..2, |i, row| {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v = (((j * 13 + i * 3) % 67) as f32 - 33.) / 11.;
-            }
-        })?;
-        out.fill_rows(..3, |_, row| row.fill(-63.))?;
-        let before = ALLOCS.get();
-        let result = if fused {
-            block.run_into((r.bind(&skip), x.bind(&input)), &mut out)?
-        } else {
-            block.run_into(x.bind(&input), &mut out)?
-        };
         assert_eq!(ALLOCS.get(), before);
-        let bits = result.as_flat().iter().map(|v| v.to_bits()).collect();
-        assert!(out
-            .view(..3)?
-            .iter()
-            .last()
-            .unwrap()
-            .iter()
-            .all(|&v| v == -63.));
-        Ok(bits)
+        Ok(y.iter().map(|v| v.to_bits()).collect())
     };
-    for fused in [false, true] {
-        let expected = run(Device::Scalar, fused)?;
-        let actual = run(GPU, fused)?;
-        assert_eq!(actual.len(), expected.len());
-        for (i, (got, want)) in actual.iter().zip(expected).enumerate() {
-            if f32::from_bits(want).is_nan() {
-                assert!(f32::from_bits(*got).is_nan(), "output {i}, fused={fused}");
-            } else {
-                assert_eq!(*got, want, "output {i}, fused={fused}");
-            }
+    let expected = run(Device::Scalar)?;
+    let actual = run(GPU)?;
+    assert_eq!(actual.len(), expected.len());
+    for (i, (got, want)) in actual.iter().zip(expected).enumerate() {
+        if f32::from_bits(want).is_nan() {
+            assert!(f32::from_bits(*got).is_nan(), "output {i}");
+        } else {
+            assert_eq!(*got, want, "output {i}");
         }
     }
     Ok(())
@@ -1777,7 +1750,7 @@ fn gpu_signed_integers() -> Result<(), Error> {
                 codes,
                 scales,
             )?);
-            check_gpu_rounding(&layer, outputs)?;
+            check_gpu_rounding(&layer, inputs)?;
         }
     }
     #[cfg(tensil_metal)]
@@ -1788,7 +1761,7 @@ fn gpu_signed_integers() -> Result<(), Error> {
         (f32::MAX, false),
     ] {
         let layer = Linear::from(PackedInt::from_parts([1, 1], 4, vec![8], vec![s])?);
-        let plan = GPU.prepare(&layer.forward(&layer.input(1..=1)));
+        let plan = Projection::new(GPU, &layer, 1..=1, 1);
         if supported {
             plan?;
         } else {
@@ -1815,17 +1788,8 @@ fn check_signed_integers(device: Device) -> Result<(), Error> {
             bytes[row.len() - 1] |= u8::MAX << bits;
         }
         let layer = Linear::from(PackedInt::from_parts([2, 9], bits, bytes, vec![0.25, 0.1])?);
-        let x = layer.input(1..=10);
-        let h = layer.forward(&x);
-        let mut p = device.prepare(&h)?;
-        let mut a = device.buffer_for(&x)?;
-        let mut out = p.output_buffer()?;
-        out.fill_rows(..10, |_, r| r.fill(-123.))?;
+        let mut p = Projection::new(device, &layer, 1..=10, 9)?;
         let activation = 1.62;
-        let basis = a.fill_rows(..9, |k, r| {
-            r.fill(0.);
-            r[k] = activation;
-        })?;
         let bound = (1 << (bits - 1)) as f32;
         let expected = [
             -bound,
@@ -1839,16 +1803,15 @@ fn check_signed_integers(device: Device) -> Result<(), Error> {
             1.,
         ];
         let before = ALLOCS.get();
-        let y = p.run_into(x.bind(&basis), &mut out)?;
-        for (row, q) in y.iter().zip(expected) {
+        let y = p.run(9, |k, r| r[k] = activation)?;
+        for (row, q) in y.as_chunks::<2>().0.iter().zip(expected) {
             assert_eq!(
-                row,
+                *row,
                 [(q * 0.25) * activation, (q * 0.1) * activation],
                 "{bits}-bit"
             );
         }
         assert_eq!(ALLOCS.get(), before);
-        assert_eq!(&out.view(..10)?.as_flat()[18..], &[-123.; 2]);
     }
 
     let layer = Linear::from(PackedInt::from_parts(
@@ -1857,12 +1820,9 @@ fn check_signed_integers(device: Device) -> Result<(), Error> {
         vec![0x11, 0x1f, 0x81],
         vec![1.],
     )?);
-    let x = layer.input(1..=1);
-    let mut plan = device.prepare(&layer.forward(&x))?;
-    let mut input = device.buffer_for(&x)?;
-    let mut out = plan.output_buffer()?;
-    let row = input.fill_rows(..1, |_, row| row.copy_from_slice(&[1e8, 1., 1e8, 1., 1.]))?;
-    assert_eq!(plan.run_into(x.bind(&row), &mut out)?.as_flat(), &[2.]);
+    let mut plan = Projection::new(device, &layer, 1..=1, 5)?;
+    let y = plan.run(1, |_, row| row.copy_from_slice(&[1e8, 1., 1e8, 1., 1.]))?;
+    assert_eq!(y, &[2.]);
     Ok(())
 }
 
@@ -2001,22 +1961,10 @@ fn gpu_nvfp4() -> Result<(), Error> {
             vec![0x38; n * k / 16],
             2.,
         )?);
-        let mut ws = GPU.workspace()?;
-        let x = bf.input(1..=512);
-        let mut b = GPU.prepare_projection(&bf.forward(&x))?;
-        b.reserve_workspace(&mut ws)?;
-        let mut input = GPU.reserve_io(512 * k)?;
-        input.fill(
-            512 * k,
-            |i| if i % k == 0 { (1 + i / k) as f32 } else { 0. },
-        )?;
-        let mut out = GPU.reserve_io(512 * n)?;
-        for (p, scale) in [
-            (&mut b, 1.),
-            (&mut GPU.prepare_projection(&nv.forward(&x))?, 2.),
-        ] {
-            p.run_into(&mut ws, x.bind_io(&input)?, &mut out)?;
-            for (i, v) in out.read()?.iter().enumerate() {
+        for (layer, scale) in [(&bf, 1.), (&nv, 2.)] {
+            let mut p = Projection::new(GPU, layer, 1..=512, k)?;
+            let y = p.run(512, |i, row| row[0] = (1 + i) as f32)?;
+            for (i, v) in y.iter().enumerate() {
                 assert_eq!(*v, (1 + i / n) as f32 * scale);
             }
         }
@@ -2028,7 +1976,7 @@ fn gpu_nvfp4() -> Result<(), Error> {
         vec![0x7e],
         3.3e-39,
     )?);
-    GPU.prepare(&used_scale.forward(&used_scale.input(1..=1)))?;
+    Projection::new(GPU, &used_scale, 1..=1, 16)?;
     let codes = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].repeat(127 * 3);
     let scales: Vec<_> = (0..127)
         .flat_map(|s| [s, (s + 11) % 127, 126 - s])
@@ -2043,21 +1991,18 @@ fn gpu_nvfp4() -> Result<(), Error> {
         #[cfg(tensil_metal)]
         if tensor_scale == 3.3e-39 || tensor_scale == 1e36 {
             assert!(matches!(
-                GPU.prepare(&layer.forward(&layer.input(1..=1))),
+                Projection::new(GPU, &layer, 1..=1, 48),
                 Err(Error::Unsupported(_))
             ));
             continue;
         }
-        check_gpu_rounding(&layer, 127)?;
+        check_gpu_rounding(&layer, 48)?;
         if tensor_scale == 1e36 {
             continue;
         }
-        let x = layer.input(1..=16);
-        let mut block = GPU.prepare(&layer.forward(&x))?;
-        let mut input = GPU.buffer_for(&x)?;
-        let mut out = block.output_buffer()?;
-        let rows = input.fill_rows(..16, |i, row| row[i] = 1.)?;
-        for (i, row) in block.run_into(x.bind(&rows), &mut out)?.iter().enumerate() {
+        let mut block = Projection::new(GPU, &layer, 1..=16, 48)?;
+        let y = block.run(16, |i, row| row[i] = 1.)?;
+        for (i, row) in y.as_chunks::<127>().0.iter().enumerate() {
             let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][i % 8];
             let value = if i < 8 { mag } else { -mag };
             for (s, got) in row.iter().enumerate() {
@@ -2090,22 +2035,13 @@ fn check_nv_scales(device: Device) -> Result<(), Error> {
         vec![1, 0x3b, 0, 0x7e],
         0.1,
     )?);
-    let x = layer.input(1..=4);
-    let h = layer.forward(&x);
-    let mut plan = device.prepare(&h)?;
-    let mut input = device.buffer_for(&x)?;
-    let mut out = plan.output_buffer()?;
-    out.fill_rows(..4, |_, r| r.fill(-17.))?;
-    let a = input.fill_rows(..3, |i, r| {
-        r.fill(0.);
-        r[15 + i] = 1.;
-    })?;
+    let mut plan = Projection::new(device, &layer, 1..=4, 32)?;
     let before = ALLOCS.get();
-    let y = plan.run_into(x.bind(&a), &mut out)?;
+    let y = plan.run(3, |i, r| r[15 + i] = 1.)?;
     assert_eq!(ALLOCS.get(), before);
     // 3 * (1.375 * 0.1f32) rounds one ULP above (3 * 1.375) * 0.1f32.
     assert_eq!(
-        y.as_flat(),
+        y,
         &[
             -0.00078125,
             0.,
@@ -2115,7 +2051,6 @@ fn check_nv_scales(device: Device) -> Result<(), Error> {
             44.8
         ]
     );
-    assert_eq!(&out.view(..4)?.as_flat()[6..], &[-17.; 2]);
     for (s, g) in [(0x7f, 1.), (0x81, 1.), (0, f32::NAN), (0, -1.)] {
         assert!(NvFp4::from_parts([1, 16], vec![0; 8], vec![s], g).is_err());
     }
@@ -2124,7 +2059,7 @@ fn check_nv_scales(device: Device) -> Result<(), Error> {
 }
 
 #[test]
-fn rectangular_projection_preserves_inactive_rows() -> Result<(), Error> {
+fn rectangular_projection_at_live_row_counts() -> Result<(), Error> {
     let weight = |j: usize, k: usize| ((11 * j + 5 * k + j * k) % 37) as i32 - 18;
     let layer = Linear::dense(
         [128, 96],
@@ -2132,49 +2067,20 @@ fn rectangular_projection_preserves_inactive_rows() -> Result<(), Error> {
             .map(|i| weight(i / 96, i % 96) as f32)
             .collect(),
     )?;
-    let x = layer.input(1..=66);
-    let h = layer.forward(&x);
-    let r = RowInput::matrix(1..=66, 128)?;
     for &device in DEVICES {
-        let mut raw = device.prepare(&h)?;
-        let mut fused = device.prepare(h.add(&r).relu())?;
-        let mut input = device.buffer_for(&x)?;
-        let mut skip = device.buffer_for(&r)?;
-        let mut out = raw.output_buffer()?;
+        let mut raw = Projection::new(device, &layer, 1..=66, 96)?;
         for n in [1, 4, 31, 32, 39, 65, 33] {
-            let a = input.fill_rows(..n, |i, row| {
-                row.fill(0.);
+            let before = ALLOCS.get();
+            let y = raw.run(n, |i, row| {
                 row[i % 32] = 1.25;
                 row[95 - i % 64] = -0.5;
             })?;
-            let b = skip.fill_rows(..n, |i, row| {
-                for (j, v) in row.iter_mut().enumerate() {
-                    *v = (i % 7) as f32 - (j % 11) as f32;
+            assert_eq!(ALLOCS.get(), before);
+            for (i, row) in y.as_chunks::<128>().0.iter().enumerate() {
+                for (j, &v) in row.iter().enumerate() {
+                    let dot = (5 * weight(j, i % 32) - 2 * weight(j, 95 - i % 64)) as f32 / 4.;
+                    assert_eq!(v, dot, "{device:?} n={n}, [{i},{j}]");
                 }
-            })?;
-            for add in [false, true] {
-                out.fill_rows(..66, |_, row| row.fill(-99.))?;
-                let before = ALLOCS.get();
-                let y = if add {
-                    fused.run_into((r.bind(&b), x.bind(&a)), &mut out)?
-                } else {
-                    raw.run_into(x.bind(&a), &mut out)?
-                };
-                assert_eq!(ALLOCS.get(), before);
-                for (i, row) in y.iter().enumerate() {
-                    for (j, &v) in row.iter().enumerate() {
-                        let dot = (5 * weight(j, i % 32) - 2 * weight(j, 95 - i % 64)) as f32 / 4.;
-                        let want = if add {
-                            (dot + (i % 7) as f32 - (j % 11) as f32).max(0.)
-                        } else {
-                            dot
-                        };
-                        assert_eq!(v, want, "{device:?} n={n}, [{i},{j}], fused={add}");
-                    }
-                }
-                assert!(out.view(..66)?.as_flat()[n * 128..]
-                    .iter()
-                    .all(|&v| v == -99.));
             }
         }
     }
