@@ -1367,7 +1367,11 @@ impl RowExecution {
     }
 }
 
+#[cfg(all(tensil_cuda, tensil_cubecl))]
+use cubecl_core::{self as cubecl, CubeType};
+
 #[derive(Default, Clone, Copy)]
+#[cfg_attr(all(tensil_cuda, tensil_cubecl), derive(CubeType))]
 #[repr(C)]
 pub(crate) struct RunSize {
     pub rows: u32,

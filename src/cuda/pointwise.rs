@@ -682,6 +682,7 @@ fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
                 assert!(!(stock && lowered), "{}", $what);
                 let plan = plan?;
                 let mut out = device.reserve_io::<$out>(64)?;
+                out.poison(if stock { 0xa5 } else { 0x5a })?;
                 plan.run_bound_into(&mut ws, [$($b),*], &mut out)?;
                 runs.push(out.read()?.iter().map($key).collect::<Vec<u32>>());
             }
@@ -974,6 +975,7 @@ fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
                     rb.fill(shape, |i| {
                         [-0., 0., f32::NAN, 1e-40, 2.25, -3.75, 0.5, 1e30][i % 8]
                     })?;
+                    ob.poison(if stock { 0xa5 } else { 0x5a })?;
                     plan.run(&mut ws, [lhs.bind(&lb), rhs.bind(&rb)], [out.bind(&mut ob)])?;
                     got.push(ob.read()?.iter().map(f).collect::<Vec<_>>());
                 }
@@ -1002,6 +1004,7 @@ fn generated_pointwise_matches_the_stock_kernel() -> Result<()> {
             let mut got = Vec::new();
             for n in [4, 1, 3] {
                 sb.fill([n, 16], |i| values[(i * 7 + n) % values.len()])?;
+                ob.poison(if stock { 0xa5 } else { 0x5a })?;
                 plan.run(&mut ws, [scores.bind(&sb)], [out.bind(&mut ob)])?;
                 got.push(ob.read()?.iter().map(f).collect::<Vec<_>>());
             }

@@ -15,6 +15,10 @@ mod bank;
 mod blas;
 mod gated;
 pub(crate) use gated::Gated;
+#[cfg(tensil_cubecl)]
+mod dense;
+#[cfg(tensil_cubecl)]
+mod embedding;
 mod index;
 mod matmul;
 #[cfg(tensil_cubecl)]
@@ -27,7 +31,11 @@ mod pointwise;
 #[cfg(tensil_cubecl)]
 mod rms;
 mod scan;
+#[cfg(tensil_cubecl)]
+mod softmax;
 mod storage;
+#[cfg(tensil_cubecl)]
+mod strided;
 mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
@@ -205,6 +213,10 @@ pub(super) struct Plan {
     pub(crate) allow_workspace_gemm: bool,
     wide: Handle,
     gateup: Handle,
+    // Dynamic shared memory bytes of prefill, decode, gateup and wide: zero for the stock kernels.
+    shared: [u32; 4],
+    #[cfg(tensil_cubecl)]
+    dense: Vec<Arc<BatchKernel>>,
     weights: Arc<DeviceWeights>,
     inputs: usize,
     outputs: usize,
@@ -219,7 +231,7 @@ unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
     Gated(Gated),
-    Softmax(Arc<BatchKernel>, f32),
+    Softmax(Arc<BatchKernel>, f32, u32),
     Skip,
     Copy(CopyPlan, u32),
     Append,
@@ -248,6 +260,14 @@ impl BatchStep {
                 .map_err(|_| Error::Unsupported("CUDA vocabulary exceeds 32 bits"))?,
             w.encoded_parts().0,
         ];
+        #[cfg(tensil_cubecl)]
+        if !embedding::stock() {
+            return Ok(Self::Embedding(
+                embedding::load()?,
+                w.device_weights()?,
+                dims,
+            ));
+        }
         Ok(Self::Embedding(
             BatchKernel::get(
                 &K,
@@ -274,6 +294,11 @@ impl BatchStep {
 
     pub(super) fn softmax(scale: f32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(tensil_cubecl)]
+        if !softmax::stock() {
+            let (kernel, shared) = softmax::load()?;
+            return Ok(Self::Softmax(kernel, scale, shared));
+        }
         Ok(Self::Softmax(
             BatchKernel::get(
                 &K,
@@ -281,6 +306,7 @@ impl BatchStep {
                 c"causal_softmax",
             )?,
             scale,
+            0,
         ))
     }
 }
@@ -418,7 +444,7 @@ pub(super) fn run_batch(
                 match step {
                     BatchStep::Skip => unreachable!(),
                     BatchStep::Gated(plan) => plan.enqueue(ws, src, dst, rows)?,
-                    BatchStep::Softmax(kernel, scale) => {
+                    BatchStep::Softmax(kernel, scale, shared) => {
                         let width = size.width;
                         let queries = size.shape[0];
                         if rows == 0 || width == 0 {
@@ -447,7 +473,7 @@ pub(super) fn run_batch(
                                 256,
                                 1,
                                 1,
-                                0,
+                                *shared,
                                 ws.stream,
                                 params.as_mut_ptr(),
                                 null_mut(),
@@ -698,6 +724,9 @@ impl Plan {
             allow_workspace_gemm: true,
             wide: null_mut(),
             gateup: null_mut(),
+            shared: [0; 4],
+            #[cfg(tensil_cubecl)]
+            dense: Vec::new(),
             inputs,
             outputs,
             flags,
@@ -750,6 +779,37 @@ impl Plan {
                         (api.get_function)(&mut plan.wide, module, c"dense_prefill16".as_ptr()),
                         "cuModuleGetFunction dense_prefill16",
                     )?;
+                }
+            }
+        }
+        #[cfg(tensil_cubecl)]
+        if !plan.prefill.is_null() && !dense::stock() {
+            // dense_decode_k stays stock: CubeCL shuffles with __activemask(), which after its uneven K loop
+            // need not cover the warp, where stock passes 0xffffffff.
+            let decode = (!plan.parallel_decode).then_some(dense::Kernel::Decode);
+            let Self {
+                prefill,
+                decode: decode_handle,
+                gateup,
+                wide,
+                shared,
+                dense,
+                ..
+            } = &mut plan;
+            for (i, (handle, kernel)) in [
+                (prefill, Some(dense::Kernel::Prefill)),
+                (decode_handle, decode),
+                (gateup, Some(dense::Kernel::Prefill32x64)),
+                (wide, Some(dense::Kernel::Prefill16)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let (false, Some(kernel)) = (handle.is_null(), kernel) {
+                    let (loaded, bytes) = dense::load(kernel)?;
+                    *handle = loaded.function;
+                    shared[i] = bytes;
+                    dense.push(loaded);
                 }
             }
         }
@@ -844,19 +904,20 @@ impl Plan {
         let api = ws.context.api;
         check(
             unsafe {
+                let kernel = if self.prefill.is_null() {
+                    (self.kernel, 0)
+                } else if rows == 1 {
+                    (self.decode, self.shared[1])
+                } else if !self.gateup.is_null() && rows.is_multiple_of(32) {
+                    (self.gateup, self.shared[2])
+                } else if !self.wide.is_null() && rows.is_multiple_of(16) {
+                    (self.wide, self.shared[3])
+                } else {
+                    (self.prefill, self.shared[0])
+                };
                 api.launch_projection(
                     ws.stream,
-                    if self.prefill.is_null() {
-                        self.kernel
-                    } else if rows == 1 {
-                        self.decode
-                    } else if !self.gateup.is_null() && rows.is_multiple_of(32) {
-                        self.gateup
-                    } else if !self.wide.is_null() && rows.is_multiple_of(16) {
-                        self.wide
-                    } else {
-                        self.prefill
-                    },
+                    kernel,
                     if self.parallel_decode && rows == 1 {
                         active
                     } else if self.prefill.is_null() || rows == 1 {

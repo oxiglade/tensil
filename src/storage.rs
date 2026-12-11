@@ -230,6 +230,19 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         })
     }
 
+    // A parity test fills an output's whole capacity with one byte per arm on the host and the device, so a write a
+    // kernel skips keeps its arm's pattern and differs from the other arm.
+    #[cfg(all(test, tensil_cuda, tensil_cubecl))]
+    pub(crate) fn poison(&mut self, byte: u8) -> Result<()> {
+        let capacity = self.capacity;
+        let all = &mut self.host_mut()[..capacity];
+        // Element is sealed to primitives for which all bit patterns are valid.
+        unsafe { slice::from_raw_parts_mut(all.as_mut_ptr().cast::<u8>(), size_of_val(all)) }
+            .fill(byte);
+        self.active = 0;
+        self.cuda_input(self.capacity).map(drop)
+    }
+
     fn replace(
         &mut self,
         axes: [usize; R],
