@@ -61,10 +61,11 @@ fn attention(
 }
 
 // TENSIL_FP32_ATTN applies to the plans prepared while it is set, so this binary holds only this test,
-// which sets it, and the generic route when no route is set, an Apple9 GPU that no name gate admits. A
-// plan prepared before it must keep prefill8 after an opted-in plan on its workspace runs, and the first
-// two opted-in plans, prepared at once, must both take attn_f32. 32 and 512 fresh rows, and 96 rows appended
-// after 32 keys, must take attn_f32 and stay within 2^-16 of a host FP64 causal attention of the same inputs.
+// which clears it for its stock plan and then sets it, and the generic route when no route is set, an
+// Apple9 GPU that no name gate admits. A plan prepared before it must keep prefill8 after an opted-in plan
+// on its workspace runs, and the first two opted-in plans, prepared at once, must both take attn_f32. 32
+// and 512 fresh rows, and 96 rows appended after 32 keys, must take attn_f32 and stay within 2^-16 of a
+// host FP64 causal attention of the same inputs.
 // Then, as tests/prefill_flash.rs checks for flash_f32, non-finite V at keys a row cannot see must still
 // reach it as NaN.
 #[test]
@@ -72,6 +73,7 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
     if std::env::var_os("TENSIL_METAL_ROUTE").is_none() {
         std::env::set_var("TENSIL_METAL_ROUTE", "generic");
     }
+    std::env::remove_var("TENSIL_FP32_ATTN");
     let device = Device::Metal;
     let mut ws = device.workspace()?;
     let mut stock = attention(&mut ws)?;
