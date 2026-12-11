@@ -32,7 +32,6 @@ mod mlp;
 #[cfg(tensil_cubecl)]
 mod mpp;
 mod mx;
-#[cfg(tensil_cubecl)]
 mod norm;
 mod normalize;
 mod pending;
@@ -124,6 +123,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_apple8_only() -> bool;
+    fn tensil_metal_m2() -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_runs_single_down(plan: *const c_void) -> bool;
     #[cfg(tensil_cubecl)]
@@ -263,7 +263,6 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> bool;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_single(
         plan: *mut c_void,
         source: *const std::ffi::c_char,
@@ -1640,6 +1639,22 @@ impl ScanPlan {
                 return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
             }
         }
+        // Without `cubecl`, the generated kernels serve 1536-wide RMSNorm only where they qualified, and a
+        // failed install keeps the stock kernel. A staged one-row plan keeps rms_single_staged.
+        #[cfg(not(tensil_cubecl))]
+        if kind == 0 && width == 1536 && group_width == width && rms_by_default() {
+            let source = normalize::source(kind)?;
+            let pipeline = unsafe {
+                tensil_metal_generated_pipeline(source.as_ptr(), c"normalize_rows".as_ptr())
+            };
+            if !pipeline.is_null() {
+                unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline) }
+            }
+            let source = norm::source(true, false, false)?;
+            unsafe {
+                tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), std::ptr::null())
+            };
+        }
         Ok(plan)
     }
 
@@ -2344,21 +2359,26 @@ impl Drop for Attention {
 }
 
 // Held by tests that read the process-wide dispatch counters, which `bf16_route(true)` resets.
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 static COUNTERS: Mutex<()> = Mutex::new(());
 
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+// Overrides `rms_by_default` in tests.
+#[cfg(test)]
+thread_local!(static RMS_DEFAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
 // Multi-row 1536-wide RMSNorm against the stock kernel the route picks: normalize_rows, or rms_ordered
 // under TENSIL_PREFILL_RMS=ordered or a route that has it by default. Run it on a route with Apple7
 // families, such as TENSIL_METAL_ROUTE=m1, so the stock ordered kernel is available; on m5max the 512-row
-// gained cases run rms_ordered_gain.
-#[cfg(all(test, tensil_cubecl))]
+// gained cases run rms_ordered_gain. Without `cubecl`, the generated arm forces the default on whatever
+// GPU runs it; a route or switch that picks rms_ordered or rms_single_staged keeps that stock kernel.
+#[cfg(test)]
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
     // TENSIL_PREFILL_RMS=lanes replaces rms_ordered; rms_lanes_matches_rms_single covers it.
+    #[cfg(tensil_cubecl)]
     if lanes_rms() {
         return Ok(());
     }
@@ -2369,9 +2389,9 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         || route
             .split('+')
             .any(|p| ["m5max", "m1max", "capability"].contains(&p));
-    let counter = |route: &str| {
-        let name = "\"rms_ordered_dispatches\":";
-        let at = route.find(name).expect(name) + name.len();
+    let counter = |route: &str, name: &str| {
+        let name = format!("\"{name}\":");
+        let at = route.find(&name).expect(&name) + name.len();
         let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
         route[at..at + digits].parse::<usize>().unwrap()
     };
@@ -2423,6 +2443,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         let mut bits = Vec::new();
         for stock in [true, false] {
             STOCK_RMS.set(stock);
+            RMS_DEFAULT.set(Some(!stock));
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let normed = Tensor::input(&x).rms_norm(1, eps)?;
@@ -2433,12 +2454,25 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             });
             let plan = outputs.prepare(&mut ws);
             STOCK_RMS.set(false);
+            RMS_DEFAULT.set(None);
             let plan = plan?;
             let mut out = y.reserve(device)?;
             device.bf16_route(true);
             plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
             let route = device.bf16_route(true).unwrap();
-            let runs = counter(&route);
+            let runs = counter(&route, "rms_ordered_dispatches");
+            // The gained 512-row plans fuse their norm into rms_gain, which no default replaces.
+            #[cfg(not(tensil_cubecl))]
+            if !gained {
+                let runs = counter(&route, "generated_rms_dispatches");
+                let staged = std::env::var_os("TENSIL_DECODE_RMS").is_some();
+                let kept = if n > 1 { stock_ordered } else { staged };
+                assert_eq!(
+                    runs,
+                    usize::from(!stock && !kept),
+                    "{n} rows, eps {eps}, stock {stock}: {route}"
+                );
+            }
             let want = usize::from(n > 1 && stock_ordered);
             // Without Apple7 no one-row kernel is prepared.
             if n == 1 && !route.contains("\"decode_rms_fn\":null") {
@@ -2468,11 +2502,13 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     let mut plans = Vec::new();
     for stock in [true, false] {
         STOCK_RMS.set(stock);
+        RMS_DEFAULT.set(Some(!stock));
         let mut ws = device.workspace()?;
         let mut outputs = Outputs::new();
         let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
         let plan = outputs.prepare(&mut ws);
         STOCK_RMS.set(false);
+        RMS_DEFAULT.set(None);
         plans.push((plan?, ws, y));
     }
     let mut seed = 0x9e3779b97f4a7c15u64;
@@ -5992,6 +6028,17 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
 
 fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
+}
+
+// The generated 1536-wide RMSNorm has qualified only on the 10-core base M2 (CUBECL-M2-Q5 r11, m2-10c-24g).
+// The 8-core base M2 has the same name and GPU family, so it is covered by name and not measured.
+#[cfg_attr(tensil_cubecl, allow(dead_code))]
+fn rms_by_default() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RMS_DEFAULT.get() {
+        return on;
+    }
+    unsafe { tensil_metal_m2() }
 }
 
 // The stock kernel needs Apple7, so on a GPU without it this compares the generic route with
