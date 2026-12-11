@@ -1,5 +1,5 @@
 use super::{
-    check, floats, Block, Buffer, Device, RowInput, Layer, Result, ALLOCS, EXPERTS, GUARD, K,
+    check, floats, Block, Buffer, Device, Layer, Result, RowInput, ALLOCS, EXPERTS, GUARD, K,
     MAX_TOKENS, TOP,
 };
 use std::path::Path;

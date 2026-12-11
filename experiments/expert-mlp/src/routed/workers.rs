@@ -96,7 +96,7 @@ pub(super) fn bench(device: Device, dir: &Path, order: &str) -> Result<()> {
                                 block.run_into(&mut ws, input.bind(&x), &mut ys)?;
                                 let y = ys.read()?;
                                 let mut parts = parts.lock().unwrap();
-                                for (&slot, row) in slots.iter().zip(y.chunks_exact(K)) {
+                                for (&slot, row) in slots.iter().zip(y.as_chunks::<K>().0) {
                                     parts[slot * K..][..K].copy_from_slice(row);
                                 }
                             }
