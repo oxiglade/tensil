@@ -157,7 +157,7 @@ pub(super) enum Layouts {
     View(ViewAxes),
     Narrow(ViewAxes, usize, Option<usize>),
     Concat(usize, [u32; 3]),
-    Matmul(ViewAxes, ViewAxes),
+    Matmul(ViewAxes, ViewAxes, Option<(Arc<[Dim]>, usize)>),
     RelativeBias,
 }
 
@@ -1109,9 +1109,18 @@ impl<const R: usize> Tensor<R> {
         let mut rhs_dims = dims;
         rhs_dims[R - 2] = inner;
         let (rhs_node, b) = rhs.matrix_operand(&rhs_dims);
+        let (rhs_node, tail) = match &*rhs_node {
+            graph::Node::Apply(Stage::View(_), [Some(src), _, _], Some(g)) => match &g.layouts {
+                Some(Layouts::Narrow((shape, _), 0, None)) => {
+                    (src.clone(), Some((shape.clone(), g.out[0].max())))
+                }
+                _ => (rhs_node, None),
+            },
+            _ => (rhs_node, None),
+        };
         let mut geometry = Geometry::flat(&dims);
         geometry.width = Box::new([inner]);
-        geometry.layouts = Some(Layouts::Matmul(a, b));
+        geometry.layouts = Some(Layouts::Matmul(a, b, tail));
         let mut inputs = self.value.inputs.clone();
         rhs.value.merge_inputs(&mut inputs)?;
         Ok(Self::from_value(

@@ -372,7 +372,7 @@ pub(super) fn run_batch(
     batch: &Batch,
     scratch: &mut [Allocation],
     outputs: &mut [&mut Allocation],
-    sizes: &[crate::rows::RunSize],
+    sizes: &[crate::rows::StageRun],
     args: &[&Allocation],
     status: Option<&storage::IndexStatus>,
 ) -> Result<()> {
@@ -392,7 +392,8 @@ pub(super) fn run_batch(
                 "cuMemsetD32Async index status",
             )?;
         }
-        for ((step, src, dst), size) in batch.steps.iter().zip(sizes) {
+        for ((step, src, dst), run) in batch.steps.iter().zip(sizes) {
+            let size = &run.size;
             if matches!(step, BatchStep::Skip) {
                 continue;
             }
@@ -628,7 +629,7 @@ pub(super) fn run_batch(
                     }
                     BatchStep::Matmul(plan, rhs) => {
                         let rhs = resolve(*rhs).ok_or(Error::Invalid("missing CUDA matmul rhs"))?;
-                        plan.enqueue(ws, src, rhs, dst, size)?;
+                        plan.enqueue(ws, src, rhs, dst, size, run.rhs_offset)?;
                     }
                     BatchStep::Conv2d(kernel, spec, rhs) => {
                         let rhs =

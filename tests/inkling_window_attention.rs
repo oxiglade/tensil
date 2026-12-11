@@ -271,3 +271,143 @@ fn prepared_window_attention() -> Result<(), Error> {
 fn cuda_window_attention() -> Result<(), Error> {
     window_attention(Device::Cuda)
 }
+
+fn moving_cache(device: Device) -> Result<(), Error> {
+    use tensil::{Dim, TensorView};
+    const ROW: usize = KV * D;
+    let shape = [WINDOW, ROW];
+    let heads_shape = [WINDOW, KV, 1, D];
+    let heads = KV * REP;
+    let mut data = Data {
+        q: samples(heads * D, 1),
+        r: samples(heads * D_REL, 2),
+        k: vec![0.; WINDOW * ROW],
+        v: vec![0.; WINDOW * ROW],
+        sink: samples(heads, 5),
+        gate: samples(heads * D, 6),
+        pad: vec![0.; WINDOW],
+        q_scale: samples(heads * D, 7).iter().map(|v| 1. + v / 4.).collect(),
+        r_scale: samples(heads * D_REL, 8)
+            .iter()
+            .map(|v| 1. + v / 4.)
+            .collect(),
+        table: samples(D_REL * WINDOW, 9),
+    };
+    let q = Input::new([KV, REP, 1, D])?;
+    let mut outputs = Outputs::new();
+    let chunk = [1, KV, 1, D];
+    let (ki, vi) = (Input::new(chunk)?, Input::new(chunk)?);
+    let cap = Dim::dynamic(WINDOW..=2 * WINDOW)?;
+    let (keys, kh) = clip(&Tensor::input(&ki), QK_CLIP)?
+        .reshape([1, ROW])?
+        .append_rows(cap, &mut outputs)?;
+    let (values, vh) = Tensor::input(&vi)
+        .rms_norm(3, EPS)?
+        .reshape([1, ROW])?
+        .append_rows(cap, &mut outputs)?;
+    let window = |x: &Tensor<2>, stale| {
+        if std::env::var_os(stale).is_some() {
+            x.narrow(0, 0, WINDOW)
+        } else {
+            x.tail(0, WINDOW)
+        }
+    };
+    let pad = Input::new([1, WINDOW])?;
+    let qt = clip(
+        &Tensor::input(&q).mul(&Tensor::constant([KV, REP, 1, D], &data.q_scale)?)?,
+        QK_CLIP,
+    )?;
+    let r = Tensor::constant([KV, REP, 1, D_REL], &data.r)?
+        .mul(&Tensor::constant([KV, REP, 1, D_REL], &data.r_scale)?)?;
+    let bias = clip(&r, REL_CLIP)?
+        .matmul(&Tensor::constant([D_REL, WINDOW], &data.table)?)?
+        .gather_relative_bias(WINDOW)?;
+    let scores = &qt.matmul(
+        &window(&keys, "PROBE_STALE_K")?
+            .reshape(heads_shape)?
+            .permute([1, 2, 3, 0])?,
+    )? * (D as f32).powf(-0.5);
+    let logits = scores
+        .add(&bias)?
+        .add(&Tensor::input(&pad))?
+        .mask_window(WINDOW)?;
+    let sink = Tensor::constant([KV, REP, 1, 1], &data.sink)?;
+    let peak = logits.max(3)?.maximum(&sink)?;
+    let exp = logits.sub(&peak)?.exp();
+    let p = exp.div(&exp.sum(3)?.add(&sink.sub(&peak)?.exp())?)?;
+    let y = p
+        .matmul(
+            &window(&values, "PROBE_STALE_V")?
+                .reshape(heads_shape)?
+                .permute([1, 2, 0, 3])?,
+        )?
+        .mul(&Tensor::constant([KV, REP, 1, D], &data.gate)?.sigmoid())?;
+    let dst = outputs.request(&y);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut kb, mut vb) = (kh.reserve(device)?, vh.reserve(device)?);
+    let (mut kr, mut vr) = (ki.reserve(device)?, vi.reserve(device)?);
+    let mut qb = q.reserve(device)?;
+    let mut mb = pad.reserve(device)?;
+    let mut out = dst.reserve(device)?;
+    let (mut n, mut compactions, mut worst) = (WINDOW - 1, 0, 0.0_f64);
+    for b in [&mut kb, &mut vb] {
+        b.fill([n, ROW], |_| 0.)?;
+    }
+    let mut old = [0.; WINDOW * ROW];
+    for t in 0..18usize {
+        for j in 0..WINDOW {
+            let token = (t + j + 1).checked_sub(WINDOW);
+            data.pad[j] = if token.is_none() || t == 6 {
+                f32::NEG_INFINITY
+            } else {
+                0.
+            };
+            for h in 0..KV {
+                for d in 0..D {
+                    let i = (h * WINDOW + j) * D + d;
+                    data.k[i] = token.map_or(0., |s| sample(s * ROW + h * D + d, 3));
+                    data.v[i] = token.map_or(0., |s| sample(s * ROW + h * D + d, 4));
+                }
+            }
+        }
+        let (_, want) = reference(&data, 1, WINDOW);
+        let before = ALLOCS.get();
+        if n == 2 * WINDOW {
+            for b in [&mut kb, &mut vb] {
+                old.copy_from_slice(&b.read()?[WINDOW * ROW..]);
+                b.clear();
+                b.write_rows(0, &TensorView::from_slice(&old, shape)?)?;
+            }
+            n = WINDOW;
+            compactions += 1;
+        }
+        kr.fill(chunk, |i| sample(t * ROW + i, 3))?;
+        vr.fill(chunk, |i| sample(t * ROW + i, 4))?;
+        n += 1;
+        qb.fill([KV, REP, 1, D], |i| data.q[i])?;
+        mb.fill([1, WINDOW], |i| data.pad[i])?;
+        plan.run(
+            &mut ws,
+            (&vr, &mb, &qb, &kr),
+            [dst.bind(&mut out), vh.bind(&mut vb), kh.bind(&mut kb)],
+        )?;
+        for (i, (&a, b)) in out.read()?.iter().zip(&want).enumerate() {
+            let err = (a as f64 - b).abs();
+            assert!(err < 1e-6, "{device:?} step {t}, word {i}: {a} vs {b}");
+            worst = worst.max(err);
+        }
+        assert_eq!(before, ALLOCS.get());
+    }
+    eprintln!("{device:?}: 18 windows, {compactions} compactions, max abs error {worst:.3e}");
+    Ok(())
+}
+
+#[test]
+fn moving_cache_consumer() -> Result<(), Error> {
+    #[cfg(not(tensil_metal))]
+    moving_cache(Device::Scalar)?;
+    #[cfg(tensil_metal)]
+    moving_cache(Device::Metal)?;
+    Ok(())
+}

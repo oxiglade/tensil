@@ -145,7 +145,7 @@ unsafe extern "C" {
         outputs: *const NonNull<c_void>,
         outputs_len: usize,
         scratch: *const NonNull<c_void>,
-        sizes: *const crate::rows::RunSize,
+        sizes: *const crate::rows::StageRun,
         args: *const NonNull<c_void>,
         args_len: usize,
         constants: *const NonNull<c_void>,
@@ -2026,8 +2026,8 @@ impl Batch {
     // Embeddings and indexed projections require an error word unless their IDs are proven in range.
     // Copy counts must fit u32. A view's rank is at most 16; its shape and strides must
     // map its live output elements to in-bounds source elements.
-    // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists
-    // must address valid FP32 inputs for every output coordinate and contraction index.
+    // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists, the right
+    // one from `rhs_offset`, must address valid FP32 inputs for every output coordinate and contraction index.
     pub(super) unsafe fn run<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
@@ -2036,7 +2036,7 @@ impl Batch {
         outputs: &[Binding<'_>; O],
         appends: [bool; O],
         scratch: &[NonNull<c_void>],
-        sizes: &[crate::rows::RunSize],
+        sizes: &[crate::rows::StageRun],
         args: &[Binding<'_>; N],
     ) -> Result<()> {
         let shared = ws.2.clone();
@@ -2059,7 +2059,7 @@ impl Batch {
                     }
                     // A direct embedding input has one u32 per live row and no pending writer.
                     let ids = unsafe {
-                        slice::from_raw_parts(data.cast::<u32>(), sizes[stage].rows as usize)
+                        slice::from_raw_parts(data.cast::<u32>(), sizes[stage].size.rows as usize)
                     };
                     ids.iter().all(|&id| (id as usize) < vocab)
                 })

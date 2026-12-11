@@ -1486,7 +1486,7 @@ struct PointSpec {
     float p, q, r, t;
 };
 
-struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16]; };
+struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16], rhsOffset; };
 
 static NSString *const pointShader = @R"msl(
 #include <metal_stdlib>
@@ -3985,7 +3985,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 const auto &m=sizes[i+1], &v=sizes[i+2];
                 uint32_t dims[]={n,width/128,64,2,1}, left[]={256,0,4,2,1}, right[]={width,128,1,64,1};
                 uint32_t out[]={n,width/128,2,64,1}, strides[]={width,128,1,2,1};
-                matches=m.rank==5 && m.width==2 && m.rows==n*width && v.rank==5 && !v.width && v.rows==m.rows &&
+                matches=m.rank==5 && !m.rhsOffset && m.width==2 && m.rows==n*width && v.rank==5 && !v.width && v.rows==m.rows &&
                     !memcmp(m.shape,dims,sizeof(dims)) && !memcmp(m.strides,left,sizeof(left)) &&
                     !memcmp(m.rhs_strides,right,sizeof(right)) && !memcmp(v.shape,out,sizeof(out)) && !memcmp(v.strides,strides,sizeof(strides));
             }
@@ -4394,7 +4394,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setBuffer:dst offset:0 atIndex:1];
                 [enc setBytes:&size length:sizeof(size) atIndex:2];
                 if (stage.kind == 6) [enc setBytes:&stage.param length:sizeof(stage.param) atIndex:3];
-                else if (stage.kind == 7) [enc setBuffer:slots[stage.param] offset:0 atIndex:3];
+                else if (stage.kind == 7) [enc setBuffer:slots[stage.param] offset:size_t(size.rhsOffset)*sizeof(float) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
             } else {
                 auto plan = static_cast<const IndexPlan *>(stage.plan);
