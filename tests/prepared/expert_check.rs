@@ -282,13 +282,23 @@ fn smallest_mx_scale() -> Result<(), Error> {
     let layer = Linear::from(MxFp4::from_parts([1, 32], vec![0x44; 16], vec![0])?);
     let mut raw = Projection::new(Device::Scalar, &layer, 1..=1, 32)?;
     assert_eq!(raw.run(1, |_, row| row[0] = 1.)?, &[f32::MIN_POSITIVE]);
-    #[cfg(any(tensil_cuda, tensil_metal))]
+    Ok(())
+}
+
+#[cfg(any(tensil_cuda, tensil_metal))]
+#[test]
+#[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
+fn gpu_mx_scale_range() -> Result<(), Error> {
     for e in [0, 1, 253, 254] {
         let layer = Linear::from(MxFp4::from_parts([1, 32], vec![0x12; 16], vec![e])?);
         assert!(matches!(
-            super::GPU.prepare(&layer.forward(&layer.input(1..=1))),
+            Projection::new(super::GPU, &layer, 1..=1, 32),
             Err(Error::Unsupported(s)) if s.ends_with("requires MXFP4 scales in 2..=252")
         ));
+    }
+    for e in [2, 252] {
+        let layer = Linear::from(MxFp4::from_parts([1, 32], vec![0x12; 16], vec![e])?);
+        Projection::new(super::GPU, &layer, 1..=1, 32)?;
     }
     Ok(())
 }
