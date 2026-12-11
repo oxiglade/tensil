@@ -39,8 +39,8 @@ pub use row_ops::{
 pub use rows::shape::{Dim, Input, ScanMode, Tensor, NO_INDEX};
 pub use rows::RowOutputs as Outputs;
 pub use rows::{
-    PreparedRows, RowBinding, RowDestination, RowOperand, RowOutput, RowOutputs, RowPlan,
-    RowProgram, RunInputs, Scatter,
+    PreparedRows, RowBinding, RowDestination, RowExecution, RowOperand, RowOutput, RowOutputs,
+    RowPlan, RowProgram, RunInputs, Scatter,
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
