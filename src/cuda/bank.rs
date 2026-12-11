@@ -75,8 +75,8 @@ impl BankPlan {
         let stock = false;
         let kernel = match () {
             #[cfg(tensil_cubecl)]
-            () if !stock && generated::threads(spec.outputs).is_some() => {
-                let threads = generated::threads(spec.outputs).unwrap();
+            () if !stock => {
+                let threads = generated::threads(spec.outputs);
                 let source = generated::source(spec, packed, threads)?;
                 (super::nvrtc::load(&source, c"indexed_projection")?, threads)
             }
@@ -181,8 +181,9 @@ mod generated {
 
     // The stock `indexed_projection` for one bank: output `channel` of route `route` through the bank entry its
     // ID selects, from FP32 weights or from MXFP4 codes followed by their scales; a checked ID past the bank
-    // writes zero and raises the run's index status. The spec is baked in, and the launch covers exactly
-    // rows * routes * outputs threads, so no thread needs a bound.
+    // writes zero and raises the run's index status. The spec is baked in. When the block size divides
+    // `outputs`, the launch covers exactly rows * routes * outputs threads and no thread needs a bound;
+    // otherwise threads past the launch's `count` return, as in stock.
     #[cube(no_debug_symbols)]
     fn project<W: Numeric>(
         weights: &[W],
@@ -190,12 +191,16 @@ mod generated {
         output: &mut [f32],
         ids: &[u32],
         status: &[Atomic<u32>],
+        count: u32,
         #[comptime] s: [u32; 8],
         #[comptime] packed: bool,
         #[comptime] threads: u32,
     ) {
         let [inputs, outputs, experts, routes, route_stride, _, id_stride, checked] = s;
         let i = CUBE_POS_X * threads + UNIT_POS_X;
+        if comptime![!outputs.is_multiple_of(threads)] && i >= count {
+            terminate!();
+        }
         let route = i / outputs;
         let channel = i % outputs;
         let token = route / routes;
@@ -248,11 +253,12 @@ mod generated {
     }
 
     // The block size that divides `outputs`, so a launch of rows * routes * outputs / threads blocks is exact;
-    // none for an output count that 32 does not divide, which keeps the stock kernel.
-    pub(super) fn threads(outputs: u32) -> Option<u32> {
+    // stock's 128 with a bound for an output count that 32 does not divide.
+    pub(super) fn threads(outputs: u32) -> u32 {
         [128, 64, 32]
             .into_iter()
             .find(|&t| outputs.is_multiple_of(t))
+            .unwrap_or(128)
     }
 
     pub(super) fn source(s: BankSpec, packed: bool, threads: u32) -> Result<CString> {
@@ -286,6 +292,15 @@ mod generated {
                 let input = buffer!(f32, 1);
                 let mut output = buffer!(f32, 2);
                 let (ids, status) = (buffer!(u32, 3), buffer!(Atomic<u32>, 4));
+                // The launch passes `count` sixth, after the five pointers; only a bounded kernel declares it.
+                let count = if s.outputs.is_multiple_of(threads) {
+                    0u32.into_expand(scope)
+                } else {
+                    use cubecl::ir::FuncOpExt;
+                    let ty = u32::__expand_as_type(scope);
+                    let id = scope.state().entry_func.push_argument(scope.ctx(), ty);
+                    scope.kernel_arg(id).into()
+                };
                 project::expand::<$ty>(
                     scope,
                     &weights,
@@ -293,6 +308,7 @@ mod generated {
                     &mut output,
                     &ids,
                     &status,
+                    count,
                     [
                         s.inputs,
                         s.outputs,
@@ -328,10 +344,10 @@ mod generated {
         for packed in [false, true] {
             for route_stride in [0, 64] {
                 for checked in [0, 1] {
-                    for threads in [128, 64, 32] {
+                    for (outputs, threads) in [(128, 128), (64, 64), (32, 32), (40, 128)] {
                         let spec = BankSpec {
                             inputs: 64,
-                            outputs: 128,
+                            outputs,
                             experts: 4,
                             routes: 2,
                             route_stride,
@@ -395,9 +411,7 @@ mod generated {
         good.fill(6, |i| [2u32, 0, 1, 1, 0, 2][i])?;
         let mut bad = device.reserve_io(6)?;
         bad.fill(6, |i| [2u32, 0, 1, 3, 0, 2][i])?;
-        for (name, outputs, generated) in
-            [("dense", 96, true), ("mx", 64, true), ("dense", 5, false)]
-        {
+        for (name, outputs) in [("dense", 96), ("mx", 64), ("dense", 5), ("mx", 40)] {
             let bank = if name == "mx" {
                 mx(outputs)?
             } else {
@@ -415,8 +429,9 @@ mod generated {
                         });
                         super::STOCK_BANK.set(false);
                         let plan = plan?;
-                        assert_eq!(LOWERED.get() - before, u32::from(!stock && generated));
+                        assert_eq!(LOWERED.get() - before, u32::from(!stock));
                         let mut y = device.reserve_io::<f32>(6 * outputs)?;
+                        y.poison(if stock { 0xa5 } else { 0x5a })?;
                         let run = plan.run_bound_into(
                             &mut ws,
                             [slot.bind_arg(input), j.bind_arg(ids)],

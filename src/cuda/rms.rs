@@ -145,6 +145,8 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         let (mut want, mut got) = (stock_y.reserve(device)?, y.reserve(device)?);
         for rows in [1, 9, 512] {
             input.fill([rows, WIDTH as usize], value)?;
+            want.poison(0xa5)?;
+            got.poison(0x5a)?;
             stock.run(&mut ws, [x.bind(&input)], [stock_y.bind(&mut want)])?;
             generated.run(&mut ws, [x.bind(&input)], [y.bind(&mut got)])?;
             let (want, got) = (want.read()?, got.read()?);

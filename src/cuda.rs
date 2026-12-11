@@ -18,13 +18,19 @@ pub(crate) use gated::Gated;
 #[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
+mod dense_f32;
+#[cfg(tensil_cubecl)]
 mod embedding;
+#[cfg(tensil_cubecl)]
+mod fp4;
 mod index;
 mod matmul;
 #[cfg(tensil_cubecl)]
 mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
+#[cfg(tensil_cubecl)]
+mod packed_int;
 #[cfg(tensil_cubecl)]
 mod pair;
 mod pointwise;
@@ -784,9 +790,11 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         if !plan.prefill.is_null() && !dense::stock() {
-            // dense_decode_k stays stock: CubeCL shuffles with __activemask(), which after its uneven K loop
-            // need not cover the warp, where stock passes 0xffffffff.
-            let decode = (!plan.parallel_decode).then_some(dense::Kernel::Decode);
+            let decode = Some(if plan.parallel_decode {
+                dense::Kernel::DecodeK
+            } else {
+                dense::Kernel::Decode
+            });
             let Self {
                 prefill,
                 decode: decode_handle,
@@ -812,6 +820,22 @@ impl Plan {
                     dense.push(loaded);
                 }
             }
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Dense { .. }) && !dense_f32::stock() {
+            let loaded = dense_f32::load()?;
+            plan.kernel = loaded.function;
+            plan.dense.push(loaded);
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Mx(_) | Weights::Nv(_)) && !fp4::stock() {
+            let loaded = fp4::load()?;
+            plan.kernel = loaded.function;
+            plan.dense.push(loaded);
+        }
+        #[cfg(tensil_cubecl)]
+        if matches!(layer.0.host, Weights::Int(_)) && !packed_int::stock() {
+            packed_int::select(&mut plan)?;
         }
         Ok(plan)
     }

@@ -199,6 +199,7 @@ pub(crate) struct CopyPlan {
     metadata: Allocation,
     module: Handle,
     kernel: Handle,
+    _generated: Option<Arc<BatchKernel>>,
     rank: u32,
     offset: u64,
     input_width: u32,
@@ -261,6 +262,7 @@ impl CopyPlan {
             metadata,
             module: null_mut(),
             kernel: null_mut(),
+            _generated: None,
             rank,
             offset,
             input_width,
@@ -281,6 +283,13 @@ impl CopyPlan {
                 0
             },
         };
+        #[cfg(tensil_cubecl)]
+        if !super::strided::stock() {
+            let generated = super::strided::copy_kernel()?;
+            plan.kernel = generated.function;
+            plan._generated = Some(generated);
+            return Ok(plan);
+        }
         let _current = plan.metadata.context.push()?;
         let api = plan.metadata.context.api;
         unsafe {

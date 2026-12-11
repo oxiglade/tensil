@@ -225,6 +225,8 @@ fn generated_gated32_matches_the_stock_kernel() -> Result<()> {
         (64, 1e-20),
     ] {
         input.fill([rows, 1536], |i| sample(i * 7 + 1) * scale)?;
+        want.poison(0xa5)?;
+        got.poison(0x5a)?;
         stock.run(&mut ws, [x.bind(&input)], [stock_y.bind(&mut want)])?;
         generated.run(&mut ws, [x.bind(&input)], [y.bind(&mut got)])?;
         let (want, got) = (want.read()?, got.read()?);

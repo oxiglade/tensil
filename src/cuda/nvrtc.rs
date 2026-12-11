@@ -12,7 +12,7 @@ pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
     }) as Handle;
     if lib.is_null() {
         return Err(Error::Unsupported(
-            "CUDA kernel compilation needs a Pascal-capable libnvrtc.so.12 or libnvrtc.so",
+            "CUDA kernel compilation needs a Pascal-capable libnvrtc.so.12 or libnvrtc.so, or a build without the cubecl feature",
         ));
     }
     macro_rules! symbol {
