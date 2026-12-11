@@ -411,6 +411,9 @@ struct ResidualPlan {
     bool fp16x2Site;
     // `tile` built in TENSIL_TILE_BANDS order, nil when off.
     id<MTLComputePipelineState> banded;
+    // TENSIL_P32_SPLITK's split project_tile and its reduce, and the parts it cuts K into; nil and 0 when off.
+    id<MTLComputePipelineState> p32Split, p32Sum;
+    unsigned p32Parts;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -421,6 +424,7 @@ static const char *const mlpKernelNames[MlpKernels] = {"expansion", "expand16", 
                                                        "strict_swiglu", "p512_swiglu_limbs", "fp16x2_swiglu", "fp16x2_down"};
 static std::atomic_uint mlpKernelRuns[MlpKernels], generatedLimbRuns;
 static std::atomic_uint qkvTileRuns;
+static std::atomic_uint p32SplitRuns, p32SplitAdds;
 
 static id<MTLComputePipelineState> rowPipeline(unsigned kind);
 static MTLCompileOptions *rowMathOptions();
@@ -1355,8 +1359,31 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
                                 tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
-                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded};
+                                project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded,
+                                nil, nil, 0};
     }
+}
+
+// TENSIL_P32_SPLITK=N cuts K into N parts at exactly 32 rows for the plain BF16 project_tile of a Qwen2.5-1.5B
+// Q, K, V, O or down projection (1536 to 1536 or 256, 8960 to 1536), so a 32-row call fills more cores. `tile`,
+// generated, sums each part's slice of K into its own plane, and `sum` adds the planes in order. Other plans are
+// left unsplit. False when the pipelines do not fit.
+extern "C" bool tensil_metal_use_p32_split(ResidualPlan *plan, unsigned parts, void *tile, void *sum) {
+    const unsigned k = plan->groups, n = plan->width;
+    if (plan->tileVariant != (64u | 1u << 11) || !((k == 1536 && (n == 1536 || n == 256)) || (k == 8960 && n == 1536)))
+        return true;
+    auto t = (__bridge id<MTLComputePipelineState>)tile, s = (__bridge id<MTLComputePipelineState>)sum;
+    if (t.threadExecutionWidth != 32 || t.maxTotalThreadsPerThreadgroup < 128 || s.maxTotalThreadsPerThreadgroup < 256)
+        return false;
+    plan->p32Split = t;
+    plan->p32Sum = s;
+    plan->p32Parts = parts;
+    return true;
+}
+
+// The split-K planes a TENSIL_P32_SPLITK plan's 32-row calls write; 0 unsplit.
+extern "C" size_t tensil_metal_p32_bytes(const ResidualPlan *plan) {
+    return plan->p32Split ? size_t(plan->p32Parts)*32*plan->width*sizeof(float) : 0;
 }
 
 extern "C" void tensil_metal_drop_plan(ResidualPlan *plan) {
@@ -4308,6 +4335,66 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 i += 3;
                 h.after(i != len-1);
                 continue;
+            }
+            // TENSIL_P32_SPLITK, only where the stock route would run project_tile at 32 rows. A following add of
+            // this projection and a row or bias of its width runs in the reduce, which still writes the projection.
+            if (stages[i].kind == 1 && sizes[i].rows == 32) {
+                const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
+                const unsigned n = 32, width = plan->width, parts = plan->p32Parts;
+                if (plan->p32Split && !plan->bf16Gemm && !plan->expansion && !plan->mlpP512 && !plan->gate32 &&
+                    ws.splitk.length >= size_t(parts)*n*width*sizeof(float)) {
+                    auto x = slots[stages[i].src], y = slots[stages[i].dst];
+                    id<MTLBuffer> other = nil, out = nil;
+                    unsigned stride = 0;
+                    PostQkv post;
+                    if (i+1 < len && stages[i+1].kind == 2 && !postQkvAt(i+1, post)) {
+                        const auto &add = stages[i+1];
+                        const auto &s = static_cast<const PointPlan *>(add.plan)->spec;
+                        const unsigned w = sizes[i+1].width ? sizes[i+1].width : s.width;
+                        const uint32_t self = stages[i].dst;
+                        // Rows of the projection's width, or the same-shape add flattened to one column.
+                        const bool rows = sizes[i+1].rows == n && w == width && s.bc == 1;
+                        const bool flat = sizes[i+1].rows == n*width && w == 1 && s.br == 1 && s.bc == 0;
+                        if (s.op == 64 && s.b != UINT32_MAX && (rows || flat)) {
+                            if (add.src == self && s.b != self && (flat || s.br == width || s.br == 0)) {
+                                other = slots[s.b];
+                                stride = flat ? width : s.br;
+                            } else if (s.b == self && add.src != self && (flat || s.br == width)) {
+                                other = slots[add.src];
+                                stride = width;
+                            }
+                            if (other) out = slots[add.dst];
+                        }
+                    }
+                    h.use({x}, {ws.splitk});
+                    [enc setComputePipelineState:plan->p32Split];
+                    [enc setBuffer:x offset:0 atIndex:0];
+                    [enc setBuffer:x offset:0 atIndex:1];
+                    [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
+                    [enc setBuffer:ws.splitk offset:0 atIndex:3];
+                    const unsigned dims[] = {n, plan->groups, width, 0};
+                    [enc setBytes:dims length:sizeof(dims) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(width/64,1,parts) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    if (!tracked) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (out) h.use({ws.splitk, other}, {y, out});
+                    else h.use({ws.splitk}, {y});
+                    const unsigned sum[] = {n*width, parts, width, stride}, add = out != nil;
+                    [enc setComputePipelineState:plan->p32Sum];
+                    [enc setBuffer:ws.splitk offset:0 atIndex:0];
+                    [enc setBuffer:other ?: ws.splitk offset:0 atIndex:1];
+                    [enc setBuffer:y offset:0 atIndex:3];
+                    [enc setBytes:sum length:sizeof(sum) atIndex:4];
+                    [enc setBytes:&add length:sizeof(add) atIndex:5];
+                    [enc setBuffer:out ?: y offset:0 atIndex:6];
+                    [enc dispatchThreads:MTLSizeMake(n*width,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                    ++p32SplitRuns;
+                    if (out) {
+                        ++p32SplitAdds;
+                        ++i;
+                    }
+                    h.after(i != len-1);
+                    continue;
+                }
             }
             const auto &stage = stages[i];
             const auto &size = sizes[i];

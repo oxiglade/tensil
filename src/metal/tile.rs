@@ -102,7 +102,8 @@ pub(super) fn tile_mma(
 // The stock `project_tile`: 128 threads as 2x2 simdgroups over 32 rows by `cols` outputs, staging eight
 // float4 of K per step from FP32, BF16 or MXFP4 weights. With `fused` it writes max(0, y + side); at 32
 // columns a three-deep grid splits K and the second and third slices write partial sums to `side`. d
-// holds M, K (MXFP4 blocks for `mx`) and N.
+// holds M, K (MXFP4 blocks for `mx`) and N. With `split`, TENSIL_P32_SPLITK's form, each z slice sums its
+// share of K into plane z of y.
 #[cube(no_debug_symbols)]
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -121,6 +122,7 @@ fn run(
     #[comptime] group: bool,
     #[comptime] fused: bool,
     #[comptime] bf16: bool,
+    #[comptime] split: bool,
 ) {
     let (m, n) = (d[0], d[2]);
     let mut k4 = d[1] / 4;
@@ -154,6 +156,14 @@ fn run(
         begin = 8 * (z * groups + select(z < tail, z, tail));
         end = begin + 8 * (groups + select(z < tail, 1u32, 0u32));
         slice = z;
+    }
+    if comptime![split] {
+        let z = CUBE_POS_Z;
+        let steps = k4 / 8;
+        let part = steps / CUBE_COUNT_Z;
+        let tail = steps % CUBE_COUNT_Z;
+        begin = 8 * (z * part + select(z < tail, z, tail));
+        end = begin + 8 * (part + select(z < tail, 1u32, 0u32));
     }
     let mut k = begin;
     while k < end {
@@ -238,6 +248,10 @@ fn run(
                     let part = (slice - 1) * m * n + at;
                     side[part as usize] = v0;
                     side[(part + 1) as usize] = v1;
+                } else if comptime![split] {
+                    let part = CUBE_POS_Z * m * n + at;
+                    y[part as usize] = v0;
+                    y[(part + 1) as usize] = v1;
                 } else {
                     y[at as usize] = v0;
                     y[(at + 1) as usize] = v1;
@@ -265,27 +279,34 @@ fn tile(
     #[comptime] group: bool,
     #[comptime] fused: bool,
     #[comptime] bf16: bool,
+    #[comptime] split: bool,
 ) {
     if comptime![mx] {
         let mut table = e2m1(UNIT_POS);
         run(
             x, side, w, wb, codes, codes4, scales, y, d, &mut table, cols, mx, group, fused, bf16,
+            split,
         );
     } else {
         run(
-            x, side, w, wb, codes, codes4, scales, y, d, spare, cols, mx, group, fused, bf16,
+            x, side, w, wb, codes, codes4, scales, y, d, spare, cols, mx, group, fused, bf16, split,
         );
     }
 }
 
+// TENSIL_P32_SPLITK's bit above the `tileVariant` bits.
+pub(super) const SPLIT: u32 = 0x1000;
+
 // Variant bits as `ResidualPlan::tileVariant`: the tile width in the low byte, then MXFP4, grouped MXFP4
-// loads, the fused residual and BF16 weights.
+// loads, the fused residual and BF16 weights; then SPLIT, for 64-column BF16 tiles only.
 pub(super) fn source(variant: u32) -> Result<CString> {
     let cols = variant & 0xff;
     let (mx, group) = (variant & 0x100 != 0, variant & 0x200 != 0);
     let (fused, bf16) = (variant & 0x400 != 0, variant & 0x800 != 0);
+    let split = variant & SPLIT != 0;
     if ![16, 32, 64].contains(&cols)
-        || variant >> 12 != 0
+        || variant >> 13 != 0
+        || (split && (cols != 64 || !bf16 || fused))
         || (group && (!mx || cols != 64))
         || (bf16 && mx)
         || (fused && cols == 32)
@@ -347,10 +368,66 @@ pub(super) fn source(variant: u32) -> Result<CString> {
     let (mut side, mut y, mut spare) = (view!(f32, gside), view!(f32, gy), view!(f32, gy));
     tile::expand(
         scope, &x, &mut side, &w, &wb, &codes, &codes4, &scales, &mut y, &d, &mut spare, cols, mx,
-        group, fused, bf16,
+        group, fused, bf16, split,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal tiled projection"))?;
     CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal tiled projection source"))
+}
+
+// Sums the d[1] planes of d[0] values in p into y in plane order; with add[0] set, also writes to out that
+// sum plus row e/d[2] of r, whose row stride is d[3].
+#[cube(no_debug_symbols)]
+fn p32_split_sum(p: &[f32], r: &[f32], y: &mut [f32], d: &[u32], add: &[u32], out: &mut [f32]) {
+    let len = d[0];
+    let e = CUBE_POS_X * 256 + UNIT_POS;
+    if e < len {
+        let mut v = p[e as usize];
+        for z in 1..d[1] {
+            v += p[(z * len + e) as usize];
+        }
+        y[e as usize] = v;
+        if add[0] != 0 {
+            out[e as usize] = r[(e / d[2] * d[3] + e % d[2]) as usize] + v;
+        }
+    }
+}
+
+pub(super) fn split_sum_source() -> Result<CString> {
+    let builder = KernelBuilder::new(
+        KernelSettings::new(
+            CubeDim::new_1d(256).into(),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        )
+        .no_contraction()
+        .no_debug_info()
+        .kernel_name("p32_split_sum"),
+    );
+    let scope = &builder.scope;
+    macro_rules! view {
+        ($ty:ty, $slot:literal) => {
+            slice::from_raw_parts::<$ty>(
+                scope,
+                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                0usize.into_expand(scope),
+                usize::MAX.into_expand(scope),
+            )
+        };
+    }
+    let (mut y, mut out) = (view!(f32, 3), view!(f32, 6));
+    p32_split_sum::expand(
+        scope,
+        &view!(f32, 0),
+        &view!(f32, 1),
+        &mut y,
+        &view!(u32, 4),
+        &view!(u32, 5),
+        &mut out,
+    );
+    let kernel = CppCompiler::<Metal>::default()
+        .compile(builder.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower Metal split-K sum"))?;
+    CString::new(kernel.source).map_err(|_| Error::Invalid("invalid Metal split-K sum source"))
 }

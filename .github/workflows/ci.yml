@@ -50,6 +50,7 @@ jobs:
           MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --release --locked --offline --features metal --test tensor_ops metal_matmul_terminal_product -- --exact
           cargo test --release --locked --offline --features metal --test prefill
           cargo test --release --locked --offline --features metal,cubecl --test fp32_gemm
+          cargo test --release --locked --offline --features metal,cubecl --test p32_splitk
           cargo test --release --locked --offline --features metal,cubecl --test attn_f32
           TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd cargo test --release --locked --offline --features metal,cubecl --test attn_f32 attn_f32_takes_the_m5max_v_tag_site -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/vtags.log"
           grep -Fx 'test attn_f32_takes_the_m5max_v_tag_site ... ok' "$RUNNER_TEMP/vtags.log"

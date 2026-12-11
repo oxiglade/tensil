@@ -250,6 +250,14 @@ unsafe extern "C" {
     fn tensil_metal_drop_splitk(plan: *mut c_void);
     fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
     fn tensil_metal_reserve_splitk(workspace: *mut c_void, bytes: usize);
+    #[cfg(tensil_cubecl)]
+    fn tensil_metal_use_p32_split(
+        plan: *mut c_void,
+        parts: u32,
+        tile: *mut c_void,
+        sum: *mut c_void,
+    ) -> bool;
+    fn tensil_metal_p32_bytes(plan: *const c_void) -> usize;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
     #[cfg(tensil_cubecl)]
     fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
@@ -775,7 +783,29 @@ impl Plan {
                 }
             }
         }
+        #[cfg(tensil_cubecl)]
+        if let Some(parts) = p32_splitk()?.filter(|_| rows.contains(&32)) {
+            let tile = generated_row(c"project_tile", || tile::source(0x840 | tile::SPLIT))?;
+            let sum = generated_row(c"p32_split_sum", tile::split_sum_source)?;
+            // Tests that pin stock kernels get no generated ones, so no split.
+            if let Some((tile, sum)) = tile.zip(sum) {
+                if !unsafe {
+                    tensil_metal_use_p32_split(handle.as_ptr(), parts, tile.as_ptr(), sum.as_ptr())
+                } {
+                    return Err(Error::Device(
+                        "could not prepare the TENSIL_P32_SPLITK tile",
+                    ));
+                }
+            }
+        }
+        #[cfg(not(tensil_cubecl))]
+        p32_splitk()?;
         Ok(plan)
+    }
+
+    // The scratch this projection's TENSIL_P32_SPLITK planes need; 0 unsplit.
+    pub(super) fn p32_bytes(&self) -> usize {
+        unsafe { tensil_metal_p32_bytes(self.handle.as_ptr()) }
     }
 
     // The scratch this projection's split-K planes need for calls of at most `rows` rows; 0 unsplit.
@@ -1229,6 +1259,25 @@ fn f32_gemm() -> Result<Option<*const c_void>> {
         return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
     }
     Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
+}
+
+// TENSIL_P32_SPLITK=N, 2 to 16, splits K into N parts in the 32-row Q, K, V, O and down projections that
+// would run project_tile, and adds the parts in a fixed order in a second pass that also runs the following
+// bias or residual add. It sums in another order than project_tile. Its kernels are generated, so without
+// `cubecl` any value fails every projection's prepare, as does a value outside 2 to 16 with it.
+fn p32_splitk() -> Result<Option<u32>> {
+    let Some(v) = std::env::var_os("TENSIL_P32_SPLITK") else {
+        return Ok(None);
+    };
+    match v.to_str().and_then(|s| s.parse::<u32>().ok()) {
+        Some(n @ 2..=16) if cfg!(tensil_cubecl) => Ok(Some(n)),
+        Some(2..=16) => Err(Error::Unsupported(
+            "TENSIL_P32_SPLITK needs the cubecl feature",
+        )),
+        _ => Err(Error::Invalid(
+            "invalid TENSIL_P32_SPLITK: expected 2 to 16",
+        )),
+    }
 }
 
 #[cfg(tensil_cubecl)]

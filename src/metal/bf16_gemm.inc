@@ -521,6 +521,7 @@ extern "C" bool tensil_metal_use_splitk(ResidualPlan *plan, void *partial, void 
 
 extern "C" void tensil_metal_drop_splitk(ResidualPlan *plan) {
     plan->splitkPartial = plan->splitkSum = nil;
+    plan->p32Split = plan->p32Sum = nil;
 }
 
 // K cut into parts of at least four 64-wide slabs, at most 16; 0 parts when an n-row call would not split.
