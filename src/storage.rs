@@ -547,7 +547,7 @@ impl Projection {
         let x = Input::new((Dim::dynamic(1..=cap)?, k))?;
         let mut outputs = Outputs::new();
         let y = outputs.request(&Tensor::input(&x).project(layer)?);
-        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let exec = outputs.prepare_in(device.workspace()?)?;
         let (input, out) = (x.reserve(device)?, y.reserve(device)?);
         Ok(Self {
             k,

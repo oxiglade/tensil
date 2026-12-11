@@ -23,7 +23,9 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
 
-`IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read. `prepare_with_limit` sets a byte limit on intermediate storage.
+`IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read.
+
+`outputs.with_scratch_limit(bytes)` caps intermediate storage for one plan, whether it borrows a workspace with `prepare` or owns one with `prepare_in`. The planner can choose a smaller route to fit. Zero allows no scratch. Any explicit cap, including `usize::MAX`, rules out CUDA routes whose scratch the planner cannot account for. Omit the cap for unrestricted planning.
 
 A prepared plan is immutable and shareable. `PreparedRows::run` validates the bindings and submits work. Success does not guarantee that the device has finished. Tensil orders dependent work and waits before it exposes or overwrites host data. Calls that return host views or model logits return completed values. A shape describes the submitted extent, not proof that its contents are valid. On a discrete device the first `read` or `view` can block on a download, and `write_rows` can synchronize an upload.
 
@@ -120,7 +122,7 @@ let weights = selected.binary(Binary::Div, &selected.reduce(Reduce::Sum))?;
 let mut outputs = RowOutputs::new();
 let ids = outputs.request(&ids);
 let weights = outputs.request(&weights);
-let plan = outputs.prepare_with_limit(&mut workspace, scratch_limit)?;
+let plan = outputs.with_scratch_limit(scratch_limit).prepare(&mut workspace)?;
 plan.run_bound_into(&mut workspace, [slot.bind_arg(&x), bias.bind_arg(&b)],
                     [ids.bind(&mut routes), weights.bind(&mut gates)])?;
 ```
@@ -190,7 +192,7 @@ let (x, r) = (Input::new((rows, 3))?, Input::new((rows, 2))?);
 let y = Tensor::input(&x).project(&proj)?.add(&Tensor::input(&r))?.relu();
 let mut outputs = Outputs::new();
 let out = outputs.request(&y);
-let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+let mut exec = outputs.prepare_in(device.workspace()?)?;
 ```
 
 `x` and `r` share the dynamic `rows` dimension, so a run that binds 7 rows of one and 8 of the other returns `Error::Extent`. Reserve each buffer from its own input with `x.reserve(device)` and `r.reserve(device)`. A reserved buffer carries its input's slot, so `exec.run((&residual, &input), [out.bind(&mut result)])` matches buffers by slot, and passing them in the other order gives the same result. Bind a second result in the same array. The run allocates no Rust storage. On Metal it queues the work, and a submission failure can surface on the next run, bind or read.

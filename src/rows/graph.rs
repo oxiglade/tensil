@@ -183,7 +183,7 @@ impl Value {
     pub fn schedule(
         outputs: &[Self],
         inputs: &[(Input, u32)],
-        limit: usize,
+        limit: Option<usize>,
         queue: &super::Queue,
         bf16: bool,
     ) -> Result<Schedule> {
@@ -195,7 +195,7 @@ impl Value {
     fn schedule_fp32(
         outputs: &[Self],
         inputs: &[(Input, u32)],
-        limit: usize,
+        limit: Option<usize>,
         _queue: &super::Queue,
         _bf16: bool,
         _fp32: bool,
@@ -675,7 +675,7 @@ impl Value {
         #[cfg(tensil_cuda)]
         let mut gated = Vec::new();
         #[cfg(tensil_cuda)]
-        if limit == usize::MAX && matches!(_queue, super::Queue::Cuda(_)) {
+        if limit.is_none() && matches!(_queue, super::Queue::Cuda(_)) {
             use super::Reduction;
             use crate::{pointwise::Op, Binary, Reduce, Unary};
             use Source::Stage as S;
@@ -832,7 +832,8 @@ impl Value {
             .try_fold(0usize, |sum, &n| sum.checked_add(n))
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::Invalid("row scratch too large"))?;
-        if bytes > limit {
+        let budget = limit.unwrap_or(usize::MAX);
+        if bytes > budget {
             // Under Bf16Inputs this keeps the BF16 GEMMs and drops flash attention,
             // post-QKV and RMS fusion.
             #[cfg(tensil_metal)]
@@ -852,17 +853,17 @@ impl Value {
             }
             return Err(Error::Capacity {
                 needed: bytes,
-                available: limit,
+                available: budget,
             });
         }
         #[cfg(tensil_metal)]
         let gate_before = gate_up.map(|(first, _)| first);
         #[cfg(tensil_metal)]
-        let gate_up = gate_up.filter(|&(_, words)| words <= (limit - bytes) / size_of::<f32>());
+        let remaining = (budget - bytes) / size_of::<f32>();
         #[cfg(tensil_metal)]
-        let joined = if joined.1 + gate_up.map_or(0, |(_, words)| words)
-            <= (limit - bytes) / size_of::<f32>()
-        {
+        let gate_up = gate_up.filter(|&(_, words)| words <= remaining);
+        #[cfg(tensil_metal)]
+        let joined = if joined.1 + gate_up.map_or(0, |(_, words)| words) <= remaining {
             joined
         } else {
             (Vec::new(), 0)

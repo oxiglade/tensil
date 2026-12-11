@@ -45,7 +45,7 @@ impl Dense {
         let x = Input::new((Dim::dynamic(1..=cap)?, inputs))?;
         let mut outputs = Outputs::new();
         let out = outputs.request(&Tensor::input(&x).project(&weights)?);
-        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let exec = outputs.prepare_in(device.workspace()?)?;
         Ok(Self {
             k: inputs,
             x: x.reserve(device)?,

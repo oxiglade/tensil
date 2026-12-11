@@ -418,10 +418,10 @@ fn failed_owned_handoff_keeps_consumer_destination() -> Result<()> {
     let b = Input::<1>::new([2])?;
     let mut outputs = Outputs::new();
     let mid = outputs.request(&(&Tensor::input(&a) * 2.));
-    let mut producer = outputs.prepare_in(d.workspace()?, 64)?;
+    let mut producer = outputs.with_scratch_limit(64).prepare_in(d.workspace()?)?;
     let mut outputs = Outputs::new();
     let dst = outputs.request(&(&Tensor::input(&b) * -3.));
-    let mut consumer = outputs.prepare_in(d.workspace()?, 64)?;
+    let mut consumer = outputs.with_scratch_limit(64).prepare_in(d.workspace()?)?;
     let (mut x, mut y, mut z) = (a.reserve(d)?, mid.reserve(d)?, dst.reserve(d)?);
     x.fill(2, |i| i as f32 + 3.)?;
     z.fill(2, |_| 99.)?;
