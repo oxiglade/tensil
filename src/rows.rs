@@ -876,8 +876,8 @@ impl PreparedRows {
                         "TENSIL_M5_PREFILL_GEMM=fp16x2: its pipelines did not build or failed their check",
                     ));
                 }
-                // The residual projections' split-K planes come out of the same budget; when they do not
-                // fit, those projections stay unsplit.
+                // The residual projections' split-K planes, and TENSIL_P32_SPLITK's, come out of the same
+                // budget; when they do not fit, every projection stays unsplit.
                 let splitk_bytes = bf16_residual
                     .iter()
                     .filter_map(|&p| match &stages[p].0 {
@@ -886,14 +886,18 @@ impl PreparedRows {
                         }
                         _ => None,
                     })
+                    .chain(stages.iter().filter_map(|(s, ..)| match s {
+                        metal::Stage::Projection(plan) => Some(plan.p32_bytes()),
+                        _ => None,
+                    }))
                     .max()
                     .unwrap_or(0);
                 let spare = available - if p512_swiglu.fp16x2 { planes } else { 0 };
                 let splitk_bytes = if splitk_bytes <= spare {
                     splitk_bytes
                 } else {
-                    for &p in &bf16_residual {
-                        if let metal::Stage::Projection(plan) = &stages[p].0 {
+                    for (s, ..) in &stages {
+                        if let metal::Stage::Projection(plan) = s {
                             plan.drop_splitk();
                         }
                     }

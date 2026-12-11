@@ -683,6 +683,12 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             route[@"tile_bands"] = @(tileBands());
             route[@"tile_bands_dispatches"] = @(reset ? bandedTileRuns.exchange(0) : bandedTileRuns.load());
         }
+        // Only under TENSIL_P32_SPLITK, so a timed arm without them is not the split.
+        if (const char *parts = std::getenv("TENSIL_P32_SPLITK")) {
+            route[@"p32_splitk_parts"] = @(atoi(parts));
+            route[@"p32_splitk_dispatches"] = @(reset ? p32SplitRuns.exchange(0) : p32SplitRuns.load());
+            route[@"p32_splitk_fused_adds"] = @(reset ? p32SplitAdds.exchange(0) : p32SplitAdds.load());
+        }
         NSData *json = [NSJSONSerialization dataWithJSONObject:route options:NSJSONWritingSortedKeys error:nil];
         std::memcpy(out, json.bytes, std::min<size_t>(cap, json.length));
         return json.length;
