@@ -790,11 +790,13 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         if !plan.prefill.is_null() && !dense::stock() {
-            let decode = Some(if plan.parallel_decode {
-                dense::Kernel::DecodeK
+            // The generated decode_k matches stock's bits but was slower on the gtx1060 (C3-T), so plans keep
+            // stock's until it qualifies; tests still lower it for parity.
+            let decode = if plan.parallel_decode {
+                cfg!(test).then_some(dense::Kernel::DecodeK)
             } else {
-                dense::Kernel::Decode
-            });
+                Some(dense::Kernel::Decode)
+            };
             let Self {
                 prefill,
                 decode: decode_handle,
