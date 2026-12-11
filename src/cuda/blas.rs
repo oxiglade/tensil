@@ -437,16 +437,14 @@ mod generated {
     use std::ffi::{CStr, CString};
     use std::sync::Arc;
 
-    // Stock `widen`: each BF16 of four per step becomes its f32 bits, grid-stride over `count` steps.
+    // Stock `widen`: each BF16 of four per step becomes its f32 bits, grid-stride over `count` steps, loading
+    // and storing the four as one vector like stock's `ushort4` and `uint4`.
     #[cube(no_debug_symbols)]
-    fn widen(src: &[u16], dst: &mut [u32], count: u32) {
+    fn widen(src: &[Vector<u16, Const<4>>], dst: &mut [Vector<u32, Const<4>>], count: u32) {
         let mut i = CUBE_POS_X * 256 + UNIT_POS_X;
         while i < count {
-            #[unroll]
-            for j in 0..4u32 {
-                let at = (i * 4 + j) as usize;
-                dst[at] = u32::cast_from(src[at]) << 16;
-            }
+            dst[i as usize] =
+                Vector::<u32, Const<4>>::cast_from(src[i as usize]) << Vector::new(16u32);
             i += CUBE_COUNT_X * 256;
         }
     }
@@ -569,7 +567,10 @@ mod generated {
         let s = &b.scope;
         match helper {
             Helper::Widen => {
-                let (src, mut dst) = (slice!(s, u16, 0), slice!(s, u32, 1));
+                let (src, mut dst) = (
+                    slice!(s, Vector<u16, Const<4>>, 0),
+                    slice!(s, Vector<u32, Const<4>>, 1),
+                );
                 widen::expand(s, &src, &mut dst, u32_arg(s));
             }
             Helper::Widet => {
