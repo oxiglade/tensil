@@ -195,11 +195,13 @@ fn cuda_materializations() -> Result<(), Error> {
 }
 
 fn projection_chain(device: tensil::Device) -> Result<(), Error> {
-    use tensil::{Layout, Linear};
+    use tensil::{Layout, Linear, RowProgram};
     let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
     let slot = weights.input(1..=5);
     let mut ws = device.workspace()?;
-    let mut project = device.prepare_projection(&weights.forward(&slot))?;
+    let project = RowProgram::new(&slot)?
+        .project(&weights)?
+        .prepare(&mut ws, 0)?;
     let reverse = device.prepare_copy(Layout::contiguous([5, 3])?.slice(1, 2, 3, -1)?)?;
     let cast = device.prepare_cast(Layout::contiguous([5, 2])?)?;
     let transposed = device.prepare_copy(Layout::contiguous([5, 3])?.transpose())?;
@@ -217,7 +219,7 @@ fn projection_chain(device: tensil::Device) -> Result<(), Error> {
             Ok(())
         })?;
         reverse.run_active_rows_into(&mut ws, &host, &mut input)?;
-        project.run_into(&mut ws, slot.bind_io(&input)?, &mut result)?;
+        project.run_into(&mut ws, &input, &mut result)?;
         cast.run_active_rows_into(&mut ws, &result, &mut output)?;
         let values = output.read()?;
         assert_eq!(values.len(), n * 2);

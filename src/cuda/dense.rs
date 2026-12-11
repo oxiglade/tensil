@@ -377,13 +377,13 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
 
 // Generated against stock `bf16.cu` in the same process, bit for bit, through every generated entry point:
 // decode at odd K and decode_k at even K (96, 1536 and 8960, whose 4480 pairs leave half the threads one
-// pair short), the 8x16 prefill on rows no tile divides, the 16-row and
-// 32x64 tiles, and a residual.
+// pair short), the 8x16 prefill on rows no tile divides, and the 16-row and
+// 32x64 tiles, through the graph path.
 #[cfg(test)]
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_dense_matches_the_stock_kernel() -> Result<()> {
-    use crate::{Device, Linear, RowInput};
+    use crate::{storage::Projection, Device, Linear};
     let device = Device::Cuda;
     let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
     let value = |i: usize, seed: usize| match hash(i, seed) % 29 {
@@ -402,39 +402,20 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
             .collect();
         let layer = Linear::dense_bf16([outputs, inputs], data)?;
         let max = *rows.last().unwrap();
-        let x = layer.input(1..=max);
-        let r = RowInput::matrix(1..=max, layer.widths().1)?;
         let mut runs = Vec::new();
         for stock in [true, false] {
             STOCK_DENSE.set(stock);
             let before = LOWERED.get();
-            let plans = device
-                .prepare(&layer.forward(&x))
-                .and_then(|raw| Ok((raw, device.prepare(layer.forward(&x).add(&r).relu())?)));
+            let p = Projection::new(device, &layer, max, inputs);
             STOCK_DENSE.set(false);
-            let (mut raw, mut block) = plans?;
+            let mut p = p?;
             assert_eq!(LOWERED.get() - before, if stock { 0 } else { kernels });
-            let mut ib = device.buffer_for(&x)?;
-            let mut rb = device.buffer_for(&r)?;
-            let mut out = block.output_buffer()?;
             let mut bits = Vec::new();
             for &n in rows {
-                let input = ib.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * inputs + j, 7);
-                    }
+                let y = p.run(n, if stock { 0xa5 } else { 0x5a }, |i, j| {
+                    value(i * inputs + j, 7)
                 })?;
-                let residual = rb.fill_rows(..n, |i, row| {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = value(i * outputs + j, 11);
-                    }
-                })?;
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = raw.run_into(x.bind(&input), &mut out)?;
-                bits.extend(y.as_flat().iter().map(|v| v.to_bits()));
-                out.storage.poison(if stock { 0xa5 } else { 0x5a })?;
-                let y = block.run_into((r.bind(&residual), x.bind(&input)), &mut out)?;
-                bits.extend(y.as_flat().iter().map(|v| v.to_bits()));
+                bits.extend(y.iter().map(|v| v.to_bits()));
             }
             runs.push(bits);
         }

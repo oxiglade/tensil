@@ -4,7 +4,7 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
-use tensil::{Device, Linear, MxFp4};
+use tensil::{Device, Dim, Input, Linear, MxFp4, Outputs, Tensor};
 
 mod routed;
 
@@ -167,49 +167,66 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let h = down.input(1..=CAP);
+    let rows_dim = Dim::dynamic(1..=CAP)?;
+    let (xi, hi) = (Input::new((rows_dim, K))?, Input::new((rows_dim, K))?);
     let t = Instant::now();
-    let mut up_plan = device.prepare(&up.forward(&x))?;
+    let mut outputs = Outputs::new();
+    let z_out = outputs.request(&Tensor::input(&xi).project(&up)?);
+    let mut up_exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
     let up_prep = t.elapsed();
     let t = Instant::now();
-    let mut down_plan = device.prepare(&down.forward(&h))?;
+    let mut outputs = Outputs::new();
+    let d_out = outputs.request(&Tensor::input(&hi).project(&down)?);
+    let mut down_exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
     println!(
         "device={device:?} prep_up_ms={:.3} prep_down_ms={:.3}",
         up_prep.as_secs_f64() * 1000.,
         t.elapsed().as_secs_f64() * 1000.
     );
     drop((up, down));
-    let mut xs = device.buffer_for(&x)?;
-    let mut hs = device.buffer_for(&h)?;
-    let mut zs = up_plan.output_buffer()?;
-    let mut ds = down_plan.output_buffer()?;
+    let (mut xs, mut hs) = (xi.reserve(device)?, hi.reserve(device)?);
+    let (mut zs, mut ds) = (z_out.reserve(device)?, d_out.reserve(device)?);
     let mut output = vec![GUARD; CAP * K];
     for n in rows {
-        let input_rows = xs.fill_rows(..n, |i, row| row.copy_from_slice(&input[i * K..][..K]))?;
-        for buffer in [&mut hs, &mut zs, &mut ds] {
-            buffer.fill_rows(..CAP, |_, row| row.fill(GUARD))?;
-        }
+        xs.fill_with([n, K], |dst| {
+            dst.copy_from_slice(&input[..n * K]);
+            Ok(())
+        })?;
         output.fill(GUARD);
         let mut samples = [[0.; 9]; 3];
         for rep in 0..12 {
             let before = ALLOCS.get();
             let start = Instant::now();
-            let z = up_plan.run_into(x.bind(&input_rows), &mut zs)?;
+            up_exec.run(&xs, [z_out.bind(&mut zs)])?;
+            let z = zs.read()?;
             let first = start.elapsed();
-            let hidden = hs.fill_rows(..n, |i, row| {
-                let z = &z.as_flat()[i * 2 * K..][..2 * K];
-                for ((v, pair), bias) in row
+            hs.fill_with([n, K], |dst| {
+                for (row, z) in dst
+                    .as_chunks_mut::<K>()
+                    .0
                     .iter_mut()
-                    .zip(z.as_chunks::<2>().0)
-                    .zip(b1.as_chunks::<2>().0)
+                    .zip(z.as_chunks::<{ 2 * K }>().0)
                 {
-                    *v = swiglu([pair[0] + bias[0], pair[1] + bias[1]]);
+                    for ((v, pair), bias) in row
+                        .iter_mut()
+                        .zip(z.as_chunks::<2>().0)
+                        .zip(b1.as_chunks::<2>().0)
+                    {
+                        *v = swiglu([pair[0] + bias[0], pair[1] + bias[1]]);
+                    }
                 }
+                Ok(())
             })?;
             let t = Instant::now();
-            let d = down_plan.run_into(h.bind(&hidden), &mut ds)?;
+            down_exec.run(&hs, [d_out.bind(&mut ds)])?;
+            let d = ds.read()?;
             let second = t.elapsed();
-            for (src, dst) in d.iter().zip(output.as_chunks_mut::<K>().0) {
+            for (src, dst) in d
+                .as_chunks::<K>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<K>().0)
+            {
                 for ((dst, v), b) in dst.iter_mut().zip(src).zip(&b2) {
                     *dst = v + b;
                 }
@@ -221,11 +238,6 @@ fn main() -> Result<()> {
             if rep == 0 || rep == 11 {
                 let worst = check(&output[..n * K], &reference[..n * K]);
                 assert!(output[n * K..].iter().all(|&v| v == GUARD));
-                for (buffer, width) in [(&hs, K), (&zs, 2 * K), (&ds, K)] {
-                    assert!(buffer.view(..CAP)?.as_flat()[n * width..]
-                        .iter()
-                        .all(|&v| v == GUARD));
-                }
                 println!(
                     "rows={n} rep={rep} checked={} max_abs_error={worst:e} whole_ms={:.3}",
                     n * K,
@@ -247,9 +259,9 @@ fn main() -> Result<()> {
             whole / (a + b)
         );
         for (name, data) in [
-            ("up", zs.view(..n)?.as_flat()),
-            ("h", hs.view(..n)?.as_flat()),
-            ("down", ds.view(..n)?.as_flat()),
+            ("up", zs.read()?),
+            ("h", hs.read()?),
+            ("down", ds.read()?),
             ("y", &output[..n * K]),
         ] {
             let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();

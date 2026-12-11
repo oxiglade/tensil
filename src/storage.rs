@@ -530,13 +530,61 @@ fn scalar_scratch_reserves_both_slots_independently() -> Result<()> {
     Ok(())
 }
 
+// A projection prepared on the graph path for up to `cap` rows of width `k`, for the kernel tests.
+#[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+pub(crate) struct Projection {
+    k: usize,
+    y: crate::RowOutput<2>,
+    exec: crate::RowExecution,
+    input: IoBuffer<2>,
+    pub(crate) out: IoBuffer<2>,
+}
+
+#[cfg(all(test, any(tensil_metal, tensil_cuda)))]
+impl Projection {
+    pub(crate) fn new(device: Device, layer: &crate::Linear, cap: usize, k: usize) -> Result<Self> {
+        use crate::{Dim, Input, Outputs, Tensor};
+        let x = Input::new((Dim::dynamic(1..=cap)?, k))?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).project(layer)?);
+        let exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
+        let (input, out) = (x.reserve(device)?, y.reserve(device)?);
+        Ok(Self {
+            k,
+            y,
+            exec,
+            input,
+            out,
+        })
+    }
+
+    // Runs `n` rows with x[i][j] = x(i, j) into an output poisoned with `poison`, and returns the live rows.
+    pub(crate) fn run(
+        &mut self,
+        n: usize,
+        poison: u8,
+        x: impl Fn(usize, usize) -> f32,
+    ) -> Result<&[f32]> {
+        let k = self.k;
+        self.input.fill_with([n, k], |dst| {
+            dst.iter_mut()
+                .enumerate()
+                .for_each(|(i, v)| *v = x(i / k, i % k));
+            Ok(())
+        })?;
+        self.out.poison(poison)?;
+        self.exec.run(&self.input, [self.y.bind(&mut self.out)])?;
+        self.out.read()
+    }
+}
+
 // The shapes and live row counts the projection tests run, at the Metal partial tiles, short MX batches, CUDA's MX
 // rows and the rectangular dense case: every element past the rows a run was given keeps its poison.
 #[cfg(all(test, any(tensil_metal, tensil_cuda)))]
 #[test]
 #[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 fn projections_write_only_their_rows() -> Result<()> {
-    use crate::{Dim, Input, Linear, MxFp4, NvFp4, Outputs, PackedInt, Tensor};
+    use crate::{Linear, MxFp4, NvFp4, PackedInt};
     #[cfg(tensil_cuda)]
     let device = crate::Device::Cuda;
     #[cfg(tensil_metal)]
@@ -612,19 +660,10 @@ fn projections_write_only_their_rows() -> Result<()> {
         (Linear::from(mx([251, 32])?), [251, 32], 17, &[16]),
     ];
     for (layer, [width, k], cap, counts) in cases {
-        let x = Input::new((Dim::dynamic(1..=cap)?, k))?;
-        let mut outputs = Outputs::new();
-        let y = outputs.request(&Tensor::input(&x).project(&layer)?);
-        let mut exec = outputs.prepare_in(device.workspace()?, usize::MAX)?;
-        let (mut input, mut out) = (x.reserve(device)?, y.reserve(device)?);
+        let mut p = Projection::new(device, &layer, cap, k)?;
         for &n in counts {
-            input.fill_with([n, k], |dst| {
-                dst.fill(0.5);
-                Ok(())
-            })?;
-            out.poison(0xc3)?;
-            exec.run(&input, [y.bind(&mut out)])?;
-            let (live, tail) = out.read_capacity()?.split_at(n * width);
+            p.run(n, 0xc3, |_, _| 0.5)?;
+            let (live, tail) = p.out.read_capacity()?.split_at(n * width);
             assert!(
                 live.iter().all(|v| v.to_bits() != 0xc3c3_c3c3)
                     && tail.iter().all(|v| v.to_bits() == 0xc3c3_c3c3),
