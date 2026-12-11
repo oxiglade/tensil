@@ -198,7 +198,7 @@ fn window_attention(device: Device) -> Result<(), Error> {
         let (p, y) = (outputs.request(&p), outputs.request(&y));
         let mut ws = device.workspace()?;
         let plan = outputs.prepare(&mut ws)?;
-        let mut buffers = (
+        let (mut q, mut r, mut k, mut v, mut sink, mut gate, mut pad) = (
             q.reserve(device)?,
             r.reserve(device)?,
             k.reserve(device)?,
@@ -210,24 +210,16 @@ fn window_attention(device: Device) -> Result<(), Error> {
         let (mut pb, mut yb) = (p.reserve(device)?, y.reserve(device)?);
         let before = ALLOCS.get();
         for _ in 0..2 {
-            buffers.0.fill([KV, REP, queries, D], |i| data.q[i])?;
-            buffers.1.fill([KV, REP, queries, D_REL], |i| data.r[i])?;
-            buffers.2.fill([KV, 1, keys, D], |i| data.k[i])?;
-            buffers.3.fill([KV, 1, keys, D], |i| data.v[i])?;
-            buffers.4.fill([KV, REP, queries, 1], |i| data.sink[i])?;
-            buffers.5.fill([KV, REP, queries, D], |i| data.gate[i])?;
-            buffers.6.fill([queries, keys], |i| data.pad[i])?;
+            q.fill([KV, REP, queries, D], |i| data.q[i])?;
+            r.fill([KV, REP, queries, D_REL], |i| data.r[i])?;
+            k.fill([KV, 1, keys, D], |i| data.k[i])?;
+            v.fill([KV, 1, keys, D], |i| data.v[i])?;
+            sink.fill([KV, REP, queries, 1], |i| data.sink[i])?;
+            gate.fill([KV, REP, queries, D], |i| data.gate[i])?;
+            pad.fill([queries, keys], |i| data.pad[i])?;
             plan.run(
                 &mut ws,
-                [
-                    q.bind(&buffers.0),
-                    r.bind(&buffers.1),
-                    k.bind(&buffers.2),
-                    v.bind(&buffers.3),
-                    sink.bind(&buffers.4),
-                    gate.bind(&buffers.5),
-                    pad.bind(&buffers.6),
-                ],
+                (&gate, &r, &v, &k, &sink, &q, &pad),
                 [p.bind(&mut pb), y.bind(&mut yb)],
             )?;
             assert_eq!(pb.shape(), Some([KV, REP, queries, keys]));

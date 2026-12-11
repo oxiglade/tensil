@@ -135,7 +135,16 @@ fn short_convolutions(device: Device) -> Result<(), Error> {
         let next = context.narrow(2, n, K - 1)?;
         let mut outputs = Outputs::new();
         let (y, next) = (outputs.request(&y), outputs.request(&next));
-        let fixed = (outputs.prepare(&mut ws)?, x, kept, state, y, next);
+        let fixed = (
+            outputs.prepare(&mut ws)?,
+            x.reserve(device)?,
+            kept.reserve(device)?,
+            state.reserve(device)?,
+            y.reserve(device)?,
+            next.reserve(device)?,
+            y,
+            next,
+        );
 
         // Channel c of the key or value projection is (c / HEAD, c % HEAD); a port owns that view.
         // Tap `lag` reads the token `lag` steps back, so tap 0 is the current token.
@@ -167,40 +176,36 @@ fn short_convolutions(device: Device) -> Result<(), Error> {
         let next = context.narrow(0, n, K - 1)?;
         let mut outputs = Outputs::new();
         let (y, next) = (outputs.request(&y), outputs.request(&next));
-        let dynamic = (outputs.prepare(&mut ws)?, x, kept, source, state, y, next);
-
-        let buffers = (
-            fixed.1.reserve(device)?,
-            fixed.2.reserve(device)?,
-            fixed.3.reserve(device)?,
-            fixed.4.reserve(device)?,
-            fixed.5.reserve(device)?,
-            dynamic.1.reserve(device)?,
-            dynamic.2.reserve(device)?,
-            dynamic.3.reserve(device)?,
-            dynamic.4.reserve(device)?,
-            dynamic.5.reserve(device)?,
-            dynamic.6.reserve(device)?,
+        let dynamic = (
+            outputs.prepare(&mut ws)?,
+            x.reserve(device)?,
+            kept.reserve(device)?,
+            source.reserve(device)?,
+            state.reserve(device)?,
+            y.reserve(device)?,
+            next.reserve(device)?,
+            y,
+            next,
         );
-        plans.push((n, fixed, dynamic, buffers));
+        plans.push((n, fixed, dynamic));
     }
 
     let mut carried = [vec![0f32; C * (K - 1)], vec![0f32; (K - 1) * C]];
     let before = ALLOCS.get();
     let mut first = 0;
     for n in CHUNKS {
-        let (_, fixed, dynamic, b) = plans.iter_mut().find(|plan| plan.0 == n).unwrap();
-        b.0.fill([1, n, C], |i| data.x[first * C + i])?;
-        b.1.fill([1, n, 1], |i| keep(first + i))?;
-        b.2.fill([1, C, K - 1], |i| carried[0][i])?;
-        let (plan, x, kept, state, y, next) = fixed;
+        let (_, fixed, dynamic) = plans.iter_mut().find(|plan| plan.0 == n).unwrap();
+        let (plan, x, kept, state, out, history, y, next) = fixed;
+        x.fill([1, n, C], |i| data.x[first * C + i])?;
+        kept.fill([1, n, 1], |i| keep(first + i))?;
+        state.fill([1, C, K - 1], |i| carried[0][i])?;
         plan.run(
             &mut ws,
-            [x.bind(&b.0), kept.bind(&b.1), state.bind(&b.2)],
-            [y.bind(&mut b.3), next.bind(&mut b.4)],
+            (&*state, &*x, &*kept),
+            [y.bind(out), next.bind(history)],
         )?;
-        assert_eq!(b.3.shape(), Some([1, n, C]));
-        for (i, (&got, want)) in b.3.read()?.iter().zip(&want_fixed[first * C..]).enumerate() {
+        assert_eq!(out.shape(), Some([1, n, C]));
+        for (i, (&got, want)) in out.read()?.iter().zip(&want_fixed[first * C..]).enumerate() {
             assert!(
                 (f64::from(got) - want).abs() < 1e-6,
                 "static token {} channel {}: {got} vs {want}",
@@ -208,29 +213,24 @@ fn short_convolutions(device: Device) -> Result<(), Error> {
                 i % C
             );
         }
-        carried[0].copy_from_slice(b.4.read()?);
+        carried[0].copy_from_slice(history.read()?);
 
-        b.5.fill([n, HEADS, HEAD], |i| data.x[first * C + i])?;
-        b.6.fill([n, 1, 1], |i| keep(first + i))?;
-        b.7.fill([n, SOURCE], |i| data.source[first * SOURCE + i])?;
-        b.8.fill([K - 1, HEADS, HEAD], |i| carried[1][i])?;
-        let (plan, x, kept, source, state, y, next) = dynamic;
+        let (plan, x, kept, source, state, out, history, y, next) = dynamic;
+        x.fill([n, HEADS, HEAD], |i| data.x[first * C + i])?;
+        kept.fill([n, 1, 1], |i| keep(first + i))?;
+        source.fill([n, SOURCE], |i| data.source[first * SOURCE + i])?;
+        state.fill([K - 1, HEADS, HEAD], |i| carried[1][i])?;
         plan.run(
             &mut ws,
-            [
-                x.bind(&b.5),
-                kept.bind(&b.6),
-                source.bind(&b.7),
-                state.bind(&b.8),
-            ],
-            [y.bind(&mut b.9), next.bind(&mut b.10)],
+            (&*state, &*source, &*x, &*kept),
+            [y.bind(out), next.bind(history)],
         )?;
-        assert_eq!(b.9.shape(), Some([n, HEADS, HEAD]));
-        for (i, (&got, want)) in
-            b.9.read()?
-                .iter()
-                .zip(&want_dynamic[first * C..])
-                .enumerate()
+        assert_eq!(out.shape(), Some([n, HEADS, HEAD]));
+        for (i, (&got, want)) in out
+            .read()?
+            .iter()
+            .zip(&want_dynamic[first * C..])
+            .enumerate()
         {
             assert!(
                 (f64::from(got) - want).abs() < 1e-6,
@@ -239,7 +239,7 @@ fn short_convolutions(device: Device) -> Result<(), Error> {
                 i % C
             );
         }
-        carried[1].copy_from_slice(b.10.read()?);
+        carried[1].copy_from_slice(history.read()?);
         first += n;
     }
     assert_eq!(first, TOKENS);

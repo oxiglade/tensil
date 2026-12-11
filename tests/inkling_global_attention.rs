@@ -234,7 +234,7 @@ fn global_attention(device: Device) -> Result<(), Error> {
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
 
-    let mut b = (
+    let (mut q, mut r, mut t, mut k, mut v, mut sink, mut gate) = (
         q.reserve(device)?,
         r.reserve(device)?,
         t.reserve(device)?,
@@ -248,24 +248,16 @@ fn global_attention(device: Device) -> Result<(), Error> {
     let before = ALLOCS.get();
     for (s, (want_p, want_y, ..)) in steps.iter().zip(&wants) {
         let (queries, keys) = (s.queries, s.start + s.queries);
-        b.0.fill([KV, REP, queries, D], |i| s.q[i])?;
-        b.1.fill([KV, REP, queries, D_REL], |i| s.r[i])?;
-        b.2.fill([queries, 1], |i| s.tau[i])?;
-        b.3.fill([queries, KV * D], |i| w.k[s.start * KV * D + i])?;
-        b.4.fill([queries, KV * D], |i| w.v[s.start * KV * D + i])?;
-        b.5.fill([KV, REP, queries, 1], |i| s.sink[i])?;
-        b.6.fill([KV, REP, queries, D], |i| s.gate[i])?;
+        q.fill([KV, REP, queries, D], |i| s.q[i])?;
+        r.fill([KV, REP, queries, D_REL], |i| s.r[i])?;
+        t.fill([queries, 1], |i| s.tau[i])?;
+        k.fill([queries, KV * D], |i| w.k[s.start * KV * D + i])?;
+        v.fill([queries, KV * D], |i| w.v[s.start * KV * D + i])?;
+        sink.fill([KV, REP, queries, 1], |i| s.sink[i])?;
+        gate.fill([KV, REP, queries, D], |i| s.gate[i])?;
         plan.run(
             &mut ws,
-            [
-                q.bind(&b.0),
-                r.bind(&b.1),
-                t.bind(&b.2),
-                k_new.bind(&b.3),
-                v_new.bind(&b.4),
-                sink.bind(&b.5),
-                gate.bind(&b.6),
-            ],
+            (&gate, &r, &t, &v, &k, &sink, &q),
             [
                 p.bind(&mut pb),
                 y.bind(&mut yb),
