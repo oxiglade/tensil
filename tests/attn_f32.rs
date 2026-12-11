@@ -1,6 +1,6 @@
 #![cfg(all(feature = "metal", feature = "cubecl", target_os = "macos"))]
 
-use tensil::{Device, Dim, Input, Outputs, Tensor, Workspace};
+use tensil::{Device, Dim, Input, Linear, Outputs, Tensor, Workspace};
 
 fn sample(i: usize, salt: u32) -> f32 {
     let x = (i as u32 ^ salt).wrapping_mul(0x9e3779b1);
@@ -9,9 +9,12 @@ fn sample(i: usize, salt: u32) -> f32 {
 }
 
 fn attn_runs() -> usize {
-    let route = Device::Metal.bf16_route(true).unwrap_or_default();
-    let name = "\"attn_f32_dispatches\":";
-    let at = route.find(name).expect(name) + name.len();
+    counter(&Device::Metal.bf16_route(true).unwrap_or_default(), "attn_f32_dispatches")
+}
+
+fn counter(route: &str, name: &str) -> usize {
+    let key = format!("\"{name}\":");
+    let at = route.find(&key).expect(name) + key.len();
     let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
     route[at..at + digits].parse().unwrap()
 }
@@ -62,10 +65,10 @@ fn attention(
 
 // TENSIL_FP32_ATTN applies to the plans prepared while it is set, so this binary holds only this test,
 // which clears it for its stock plan and then sets it, and the generic route when no route is set, an
-// Apple9 GPU that no name gate admits. A plan prepared before it must keep prefill8 after an opted-in plan
-// on its workspace runs, and the first two opted-in plans, prepared at once, must both take attn_f32. 32
-// and 512 fresh rows, and 96 rows appended after 32 keys, must take attn_f32 and stay within 2^-16 of a
-// host FP64 causal attention of the same inputs.
+// Apple9 GPU that no name gate admits, beside one that returns at once unless TENSIL_METAL_ROUTE is m5max. A
+// plan prepared before it must keep prefill8 after an opted-in plan on its workspace runs, and the first
+// two opted-in plans, prepared at once, must both take attn_f32. 32 and 512 fresh rows, and 96 rows appended
+// after 32 keys, must take attn_f32 and stay within 2^-16 of a host FP64 causal attention of the same inputs.
 // Then, as tests/prefill_flash.rs checks for flash_f32, non-finite V at keys a row cannot see must still
 // reach it as NaN.
 #[test]
@@ -265,5 +268,66 @@ fn attn_f32_matches_fp64() -> Result<(), tensil::Error> {
             }
         }
     }
+    Ok(())
+}
+
+// On the M5 Max route the 512-row V projection's post_qkv writes V tags for prefill8_vtags; attn_f32 reads
+// untagged V, so with TENSIL_FP32_ATTN=simd that site must stay untagged and take attn_f32. CI runs this
+// alone with TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd; under any other route it returns at once.
+#[test]
+fn attn_f32_takes_the_m5max_v_tag_site() -> Result<(), tensil::Error> {
+    if std::env::var("TENSIL_METAL_ROUTE").as_deref() != Ok("m5max") {
+        return Ok(());
+    }
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let rows = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=512)?;
+    let (x, q, k) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+    );
+    let weights: Vec<u16> = (0..256 * 1536)
+        .map(|i| ((sample(i, 5) / 64.).to_bits() >> 16) as u16)
+        .collect();
+    let bias = Tensor::constant_owned([256], (0..256).map(|i| sample(i, 6)).collect())?;
+    let mut outputs = Outputs::new();
+    let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+    let v = (&Tensor::input(&x).project(&Linear::dense_bf16([256, 1536], weights)?)? + &bias)?;
+    let (vc, vo) = v.append_rows(keys, &mut outputs)?;
+    let qt = (&Tensor::input(&q) * 1.)
+        .reshape((rows, 2, 6, 128))?
+        .permute([1, 2, 0, 3])?;
+    let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+    let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+    let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+    let y = outputs.request(
+        &p.matmul(&vt)?
+            .permute([2, 0, 1, 3])?
+            .reshape((rows, 1536))?,
+    );
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut xb, mut qb, mut kb) = (x.reserve(device)?, q.reserve(device)?, k.reserve(device)?);
+    let (mut kcb, mut vcb, mut out) =
+        (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+    xb.fill([512, 1536], |i| sample(i, 21))?;
+    qb.fill([512, 1536], |i| sample(i, 31))?;
+    kb.fill([512, 256], |i| sample(i, 17))?;
+    device.bf16_route(true);
+    plan.run(
+        &mut ws,
+        [x.bind(&xb), q.bind(&qb), k.bind(&kb)],
+        [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut out)],
+    )?;
+    out.read()?;
+    let route = device.bf16_route(true).unwrap_or_default();
+    assert!(counter(&route, "post_qkv_dispatches") > 0, "{route}");
+    assert_eq!(counter(&route, "attn_f32_dispatches"), 1, "{route}");
+    assert_eq!(
+        counter(&route, "prefill8_vtags") + counter(&route, "prefill8_vtags_generated"),
+        0,
+        "{route}"
+    );
     Ok(())
 }

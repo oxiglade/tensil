@@ -1244,10 +1244,10 @@ fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
 }
 
 // TENSIL_FP32_ATTN=simd runs FP32 causal prefill attention of 32-row multiples through the generated
-// attn_f32 kernel, which sums in another order than prefill8. Every FP32 plan with fused prefill attention
-// reads it when it prepares, even one whose queries never reach 32, and any other value fails that prepare;
-// without `cubecl` it is ignored. A kernel that fails its check fails every later prepare without building
-// again.
+// attn_f32 kernel, which sums in another order than prefill8, including the 512-row site the M5 Max route
+// would otherwise run through V tags. Every FP32 plan with fused prefill attention reads it when it prepares,
+// even one whose queries never reach 32, and any other value fails that prepare; without `cubecl` it is
+// ignored. A kernel that fails its check fails every later prepare without building again.
 #[cfg(tensil_cubecl)]
 fn attn_f32() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_ATTN") {
