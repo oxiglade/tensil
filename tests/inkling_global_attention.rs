@@ -228,11 +228,7 @@ fn global_attention(device: Device) -> Result<(), Error> {
         .gather_relative_bias(kn)?;
     let scores = &qt.matmul(&kt)? * (D as f32).powf(-0.5);
     let logits = scores.add(&bias)?.mask_causal()?;
-    // The sink joins the softmax's normalization but gets no column of its own.
-    let extra = Tensor::input(&sink);
-    let m = logits.max(3)?.maximum(&extra)?;
-    let e = logits.sub(&m)?.exp();
-    let p = e.div(&e.sum(3)?.add(&extra.sub(&m)?.exp())?)?;
+    let p = logits.softmax_sink(3, &Tensor::input(&sink))?;
     let y = p.matmul(&vt)?.mul(&Tensor::input(&gate).sigmoid())?;
     let (p, y) = (outputs.request(&p), outputs.request(&y));
     let mut ws = device.workspace()?;
