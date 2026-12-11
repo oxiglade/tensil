@@ -508,93 +508,6 @@ unsafe impl GlobalAlloc for Count {
     }
 }
 
-fn check(device: Device) -> Result<(), Error> {
-    let proj = Linear::dense([2, 3], vec![-2., 1., 3., 3., -1., 1.])?;
-    let x = proj.input(1..=512);
-    let mut raw = device.prepare(&proj.forward(&x))?;
-    let r = RowInput::matrix(1..=512, 2)?;
-    let y = proj.forward(&x).add(&r).relu();
-    let mut block = device.prepare(&y)?;
-    let mut ib = device.buffer_for(&x)?;
-    let mut rb = device.buffer_for(&r)?;
-    let mut out = block.output_buffer()?;
-    out.fill_rows(..512, |_, row| row.fill(-99.))?;
-
-    for (n, s) in [(7, 9.), (8, 2.), (7, 12.), (1, 3.), (512, 6.)] {
-        let tail = out.view(..512)?.as_flat()[2 * n..].to_vec();
-        let input = ib.fill_rows(..n, |i, row| row.copy_from_slice(&[i as f32, 1., -2.]))?;
-        let residual = rb.fill_rows(..n, |_, row| row.copy_from_slice(&[s, 10. + s]))?;
-        let before = ALLOCS.get();
-        let projected = raw.run_into(x.bind(&input), &mut out)?;
-        for (i, row) in projected.iter().enumerate() {
-            assert_eq!(row, [-5. - 2. * i as f32, 3. * i as f32 - 3.]);
-        }
-        let active = block.run_into((r.bind(&residual), x.bind(&input)), &mut out)?;
-        assert_eq!(ALLOCS.get(), before);
-        assert_eq!(active.len(), n);
-        for (i, row) in active.iter().enumerate() {
-            let i = i as f32;
-            assert_eq!(*row, [(s - 5. - 2. * i).max(0.), 3. * i + 7. + s]);
-        }
-        assert_eq!(out.view(..512)?.as_flat()[2 * n..], tail);
-    }
-
-    let before = out.view(..512)?.as_flat().to_vec();
-    let input = ib.view(..7)?;
-    let residual = rb.view(..8)?;
-    let foreign = proj.input(1..=512);
-    let short_spec = RowInput::matrix(1..=1, 2)?;
-    let mut short = device.buffer_for(&short_spec)?;
-    short.fill_rows(..1, |_, r| r.fill(-99.))?;
-    let mut wrong_width = device.buffer_for(&proj.input(1..=1))?;
-    wrong_width.fill_rows(..1, |_, r| r.fill(-99.))?;
-    let start = ALLOCS.get();
-    let capacity = |needed| {
-        Some(Error::Capacity {
-            needed,
-            available: 1,
-        })
-    };
-    assert_eq!(short.view(..2).err(), capacity(2));
-    assert_eq!(
-        short.fill_rows(..2, |_, _| panic!("unexpected fill")).err(),
-        capacity(2)
-    );
-    assert_eq!(raw.run_into(x.bind(&input), &mut short).err(), capacity(7));
-    assert_eq!(
-        raw.run_into(x.bind(&ib.view(..0)?), &mut short).err(),
-        Some(Error::Rows {
-            rows: 0,
-            min: 1,
-            max: 512
-        })
-    );
-    assert!(matches!(
-        raw.run_into(x.bind(&input), &mut wrong_width),
-        Err(Error::Invalid(_))
-    ));
-    assert_eq!(wrong_width.view(..1)?.as_flat(), &[-99.; 3]);
-    assert!(matches!(
-        block.run_into(x.bind(&input), &mut short),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
-        block.run_into((x.bind(&input), r.bind(&residual)), &mut short),
-        Err(Error::Invalid(_))
-    ));
-    assert_eq!(short.view(..1)?.as_flat(), &[-99.; 2]);
-    for slot in [&foreign, &x] {
-        assert!(matches!(
-            block.run_into((x.bind(&input), slot.bind(&input)), &mut out),
-            Err(Error::Invalid(_))
-        ));
-    }
-    assert_eq!(ALLOCS.get(), start);
-    assert_eq!(out.view(..512)?.as_flat(), before);
-    println!("{device:?}: 7/8/7/1/512 values and tails match; 0 Rust allocations; invalid runs leave output unchanged");
-    Ok(())
-}
-
 #[test]
 fn causal_attention_prefill_and_decode() -> Result<(), Error> {
     for &device in DEVICES {
@@ -1228,6 +1141,70 @@ fn composed_expert(
 }
 
 #[test]
+fn expert_rejects_invalid_runs() -> Result<(), Error> {
+    let up = Linear::from_rows(vec![[1., 0.], [0., 1.], [-1., 0.], [0., -1.]])?;
+    let down = Linear::from_rows(vec![[1., 0.], [0., 1.], [2., -0.5]])?;
+    let x = up.input(1..=2);
+    let foreign = up.input(1..=2);
+    for &device in DEVICES {
+        let mut expert =
+            device.prepare_gpt_oss_expert(&up.forward(&x), &[0.; 4], &down, &[0.; 3])?;
+        let mut input = device.buffer_for(&x)?;
+        let empty = device.buffer_for(&x)?;
+        let mut tall = device.buffer_for(&up.input(1..=3))?;
+        let mut wide = device.buffer_for(&RowInput::matrix(1..=2, 3)?)?;
+        let mut out = expert.output_buffer()?;
+        let mut short = device.buffer_for(&RowInput::matrix(1..=1, 3)?)?;
+        let mut narrow = device.buffer_for(&RowInput::matrix(1..=2, 2)?)?;
+        let rows = input.fill_rows(..2, |i, r| r.fill(i as f32))?;
+        let tall = tall.fill_rows(..3, |_, r| r.fill(1.))?;
+        let wide = wide.fill_rows(..2, |_, r| r.fill(1.))?;
+        out.fill_rows(..2, |_, r| r.fill(-99.))?;
+        short.fill_rows(..1, |_, r| r.fill(-99.))?;
+        narrow.fill_rows(..2, |_, r| r.fill(-99.))?;
+        let start = ALLOCS.get();
+        assert!(matches!(
+            expert.run_into((x.bind(&rows), x.bind(&rows)), &mut out),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            expert.run_into(foreign.bind(&rows), &mut out),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            expert.run_into(x.bind(&wide), &mut out),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            expert.run_into(x.bind(&rows), &mut narrow),
+            Err(Error::Invalid(_))
+        ));
+        let range = |rows| {
+            Some(Error::Rows {
+                rows,
+                min: 1,
+                max: 2,
+            })
+        };
+        let none = empty.view(..0)?;
+        assert_eq!(expert.run_into(x.bind(&none), &mut out).err(), range(0));
+        assert_eq!(expert.run_into(x.bind(&tall), &mut out).err(), range(3));
+        assert_eq!(
+            expert.run_into(x.bind(&rows), &mut short).err(),
+            Some(Error::Capacity {
+                needed: 2,
+                available: 1
+            })
+        );
+        assert_eq!(ALLOCS.get(), start);
+        assert_eq!(out.view(..2)?.as_flat(), &[-99.; 6]);
+        assert_eq!(short.view(..1)?.as_flat(), &[-99.; 3]);
+        assert_eq!(narrow.view(..2)?.as_flat(), &[-99.; 4]);
+    }
+    Ok(())
+}
+
+#[test]
 fn expert_plans_reuse_workspace_across_batches_and_workers() -> Result<(), Error> {
     for &device in DEVICES {
         let run = |bias: f32| -> Result<(), Error> {
@@ -1534,25 +1511,11 @@ fn check_bf16_live_rows(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
-fn prepared_residual() -> Result<(), Error> {
+fn prepared_worker() -> Result<(), Error> {
     for &device in DEVICES {
-        check(device)?;
-        let (x, mut block) = {
-            let square = Linear::from_rows(vec![[0., 2.], [-1., 0.]])?;
-            let x = square.input(1..=4);
-            let block = device.prepare(square.forward(&x).add(&x).relu())?;
-            (x, block)
-        };
-        let mut input = device.buffer_for(&x)?;
-        let mut out = block.output_buffer()?;
-        let a = input.fill_rows(..1, |_, r| r.copy_from_slice(&[-3., 2.]))?;
-        let before = ALLOCS.get();
-        let y = block.run_into(x.bind(&a), &mut out)?.as_tensor();
-        assert_eq!(ALLOCS.get(), before);
-        assert_eq!(y.shape(), [1, 2]);
-        assert_eq!([y[[0, 0]], y[[0, 1]]], [1., 5.]);
-        assert!(block.run_into((x.bind(&a), x.bind(&a)), &mut out).is_err());
+        check_worker(device)?;
     }
     Ok(())
 }
@@ -1560,93 +1523,28 @@ fn prepared_residual() -> Result<(), Error> {
 #[cfg(tensil_cuda)]
 #[test]
 #[ignore = "requires a physical CUDA device"]
-fn cuda_projection() -> Result<(), Error> {
-    let device = Device::Cuda;
-    check(device)?;
-    let down = Linear::dense_bf16([2, 3], vec![0x4000, 0xbf80, 0x4040, 0xbf80, 0x4080, 0x3f80])?;
-    let up = Linear::from_rows(vec![[3., -2.]])?;
-    let x = down.input(1..=4);
-    let h = RowInput::matrix(1..=4, 2)?;
-    let mut a = device.prepare(&down.forward(&x))?;
-    let mut b = device.prepare(&up.forward(&h))?;
-    let mut input = device.buffer_for(&x)?;
-    let mut mid = a.output_buffer()?;
-    let mut out = b.output_buffer()?;
-    let foreign = Device::Scalar.buffer_for(&x)?;
+fn cuda_prepared_worker() -> Result<(), Error> {
+    check_worker(Device::Cuda)
+}
+
+// An execution and its buffers prepared on one thread run on another.
+#[cfg(not(target_family = "wasm"))]
+fn check_worker(device: Device) -> Result<(), Error> {
+    let mut projection = {
+        let layer = Linear::from_rows(vec![[2., -1., 3.], [-1., 4., 1.]])?;
+        Projection::new(device, &layer, 1..=4, 3)?
+    };
     std::thread::spawn(move || -> Result<(), Error> {
-        mid.fill_rows(..4, |i, r| {
-            r.copy_from_slice(&[10. + i as f32, 20. + i as f32])
-        })?;
-        let xs = input.fill_rows(..2, |i, r| {
-            r.copy_from_slice(&[[1., 2., -1.], [-2., 0., 3.]][i])
-        })?;
         let before = ALLOCS.get();
-        let ys = a.run_into(x.bind(&xs), &mut mid)?;
-        assert_eq!(ys.as_tensor()[[1, 0]], 5.);
-        assert_eq!(b.run_into(h.bind(&ys), &mut out)?.as_flat(), &[-21., 5.]);
-        assert_eq!(
-            b.run_into(h.bind(&mid.view(..4)?), &mut out)?.as_flat(),
-            &[-21., 5., -8., -7.]
-        );
+        let result = projection.run(2, |i, row| {
+            row.copy_from_slice(&[[1., 2., -1.], [-2., 0., 3.]][i])
+        })?;
         assert_eq!(ALLOCS.get(), before);
-        // Leave a valid device prefix, then unwind after changing the first host row.
-        a.run_into(x.bind(&xs), &mut mid)?;
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = mid.fill_rows(..2, |_, r| {
-                r.copy_from_slice(&[7., 1.]);
-                panic!("interrupted fill")
-            });
-        }))
-        .is_err());
-        assert_eq!(
-            b.run_into(h.bind(&mid.view(..2)?), &mut out)?.as_flat(),
-            &[19., 5.]
-        );
-        assert!(matches!(
-            a.run_into(x.bind(&foreign.view(..2)?), &mut mid),
-            Err(Error::Invalid(_))
-        ));
-        assert_eq!(
-            mid.view(..4)?.as_flat(),
-            &[7., 1., 5., 5., 12., 22., 13., 23.]
-        );
+        assert_eq!(result, &[-3., 6., 5., 5.]);
         Ok(())
     })
     .join()
-    .unwrap()?;
-    Ok(())
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[test]
-fn prepared_worker() -> Result<(), Error> {
-    for &device in DEVICES {
-        let (x, projection) = {
-            let layer = Linear::from_rows(vec![[2., -1., 3.], [-1., 4., 1.]])?;
-            let x = layer.input(1..=4);
-            let projection = layer.forward(&x);
-            (x, projection)
-        };
-        let mut block = device.prepare(&projection)?;
-        drop(projection);
-        let mut input = device.buffer_for(&x)?;
-        let mut out = block.output_buffer()?;
-
-        std::thread::spawn(move || -> Result<(), Error> {
-            let rows = input.fill_rows(..2, |i, row| {
-                row.copy_from_slice(&[[1., 2., -1.], [-2., 0., 3.]][i])
-            })?;
-            let before = ALLOCS.get();
-            let result = block.run_into(x.bind(&rows), &mut out)?;
-            assert_eq!(ALLOCS.get(), before);
-            assert_eq!(result.as_tensor().shape(), [2, 2]);
-            assert_eq!(result.as_flat(), &[-3., 6., 5., 5.]);
-            Ok(())
-        })
-        .join()
-        .expect("worker panicked")?;
-    }
-    Ok(())
+    .expect("worker panicked")
 }
 
 // One projection on the graph path with its own workspace, input and output.

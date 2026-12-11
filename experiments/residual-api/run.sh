@@ -16,5 +16,5 @@ cd ../..
 cargo run --offline --features metal --release --example residual
 cargo test --offline --features metal --release --test prepared -- --nocapture
 if [ -n "${TENSIL_EXPERT-}" ]; then
-    TENSIL_METAL_COUNTERS=1 cargo test --offline --features metal --release --test prepared -- --ignored --test-threads=1 --nocapture
+    cargo test --offline --features metal --release --test prepared -- --ignored --test-threads=1 --nocapture
 fi

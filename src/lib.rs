@@ -383,29 +383,6 @@ impl Linear {
 }
 #[derive(Clone)]
 pub struct Projection(Linear, RowInput);
-pub struct Sum(Projection, RowInput);
-#[derive(Clone)]
-pub struct Expression(Projection, Option<RowInput>);
-impl Projection {
-    pub fn add(&self, r: &RowInput) -> Sum {
-        Sum(self.clone(), r.clone())
-    }
-}
-impl Sum {
-    pub fn relu(self) -> Expression {
-        Expression(self.0, Some(self.1))
-    }
-}
-impl From<&Projection> for Expression {
-    fn from(p: &Projection) -> Self {
-        Self(p.clone(), None)
-    }
-}
-impl From<&Expression> for Expression {
-    fn from(e: &Expression) -> Self {
-        e.clone()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
@@ -473,49 +450,11 @@ impl Device {
         Ok(ProjectionPlan {
             device: self,
             x: x.clone(),
-            residual: None,
             output,
             kernel,
         })
     }
 
-    pub fn prepare(self, expr: impl Into<Expression>) -> Result<Block> {
-        let plan = self.prepare_projection(expr)?;
-        let mut workspace = self.workspace()?;
-        plan.reserve_workspace(&mut workspace)?;
-        Ok(Block { plan, workspace })
-    }
-
-    /// Prepare a projection without reserving a queue. Supply a workspace at run time.
-    pub fn prepare_projection(self, expr: impl Into<Expression>) -> Result<ProjectionPlan> {
-        let Expression(p, r) = expr.into();
-        let Projection(layer, x) = p;
-        let output = RowInput::new(x.rows.clone(), layer.widths().1);
-        x.elements()?;
-        output.elements()?;
-        if x.width != layer.widths().0
-            || r.as_ref()
-                .is_some_and(|r| r.width != output.width || r.rows != output.rows)
-        {
-            return Err(Error::Invalid("incompatible input specs"));
-        }
-        let kernel = match self {
-            Self::Scalar => Kernel::Scalar(layer),
-            #[cfg(tensil_metal)]
-            Self::Metal => Kernel::Metal(metal::Plan::new(&layer, &x.rows, r.is_some(), false)?),
-            #[cfg(tensil_cuda)]
-            Self::Cuda => {
-                Kernel::Cuda(cuda::Plan::new(&layer, x.rows.contains(&1) && r.is_none())?)
-            }
-        };
-        Ok(ProjectionPlan {
-            device: self,
-            x,
-            residual: r,
-            output,
-            kernel,
-        })
-    }
     pub fn buffer_for(self, spec: &RowInput) -> Result<Buffer> {
         Ok(Buffer {
             storage: self.reserve_io(spec.elements()?)?,
@@ -603,14 +542,9 @@ impl<'a> From<Binding<'a>> for [Binding<'a>; 1] {
     }
 }
 enum Kernel {
-    Scalar(Linear),
     ScalarExpert(Box<ScalarExpert>),
     #[cfg(tensil_metal)]
-    Metal(metal::Plan),
-    #[cfg(tensil_metal)]
     MetalExpert(metal::Expert, usize),
-    #[cfg(tensil_cuda)]
-    Cuda(cuda::Plan),
 }
 struct ScalarExpert {
     up: Linear,
@@ -640,7 +574,6 @@ pub struct Block {
 
 pub struct ProjectionPlan {
     x: RowInput,
-    residual: Option<RowInput>,
     output: RowInput,
     device: Device,
     kernel: Kernel,
@@ -682,11 +615,6 @@ impl ProjectionPlan {
                 let z = self.x.rows.end() * width;
                 scratch.reserve_metal(&[z, z / 2])?;
             }
-            (Kernel::Scalar(_), Queue::Scalar, _) => (),
-            #[cfg(tensil_metal)]
-            (Kernel::Metal(_), Queue::Metal(_), _) => (),
-            #[cfg(tensil_cuda)]
-            (Kernel::Cuda(p), Queue::Cuda(q), _) => p.reserve(q, *self.x.rows.end())?,
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => return Err(Error::Invalid("device mismatch")),
         }
@@ -702,17 +630,12 @@ impl ProjectionPlan {
         out: &mut IoBuffer<1>,
     ) -> Result<()> {
         let mut x = None;
-        let mut r = None;
         for rows in bindings.into() {
             let slot = rows.slot;
-            let target = if slot.id == self.x.id {
-                &mut x
-            } else if self.residual.as_ref().is_some_and(|s| slot.id == s.id) {
-                &mut r
-            } else {
+            if slot.id != self.x.id {
                 return Err(Error::Invalid("unexpected input"));
-            };
-            if target.replace(rows).is_some() {
+            }
+            if x.replace(rows).is_some() {
                 return Err(Error::Invalid("duplicate input"));
             }
             if slot.width != rows.width {
@@ -720,20 +643,7 @@ impl ProjectionPlan {
             }
         }
         let x = x.ok_or(Error::Invalid("missing input"))?;
-        if self
-            .residual
-            .as_ref()
-            .is_some_and(|slot| slot.id == self.x.id)
-        {
-            r = Some(x);
-        }
         let n = x.n;
-        if self.residual.is_some() && r.is_none() {
-            return Err(Error::Invalid("missing residual"));
-        }
-        if r.is_some_and(|r| r.n != n) {
-            return Err(Error::Invalid("input and residual row counts differ"));
-        }
         if !self.x.rows.contains(&n) {
             return Err(Error::Rows {
                 rows: n,
@@ -755,42 +665,12 @@ impl ProjectionPlan {
             &mut self.kernel,
             &mut ws.0,
             &x.buffer.memory,
-            r.map(|r| &r.buffer.memory),
             &mut out.memory,
         ) {
-            (
-                Kernel::Scalar(layer),
-                Queue::Scalar,
-                Memory::Scalar(xs),
-                residual,
-                Memory::Scalar(dst),
-            ) => {
-                let rs = match residual {
-                    Some(Memory::Scalar(rs)) => Some(rs),
-                    None => None,
-                    #[cfg(any(tensil_metal, tensil_cuda))]
-                    _ => return Err(Error::Invalid("device mismatch")),
-                };
-                capacity?;
-                for (i, (input, y)) in xs
-                    .chunks_exact(x.width)
-                    .zip(dst.chunks_exact_mut(width))
-                    .take(n)
-                    .enumerate()
-                {
-                    layer.project(input, y);
-                    if let Some(rs) = rs {
-                        for (v, skip) in y.iter_mut().zip(&rs[i * width..]) {
-                            *v = (*v + skip).max(0.);
-                        }
-                    }
-                }
-            }
             (
                 Kernel::ScalarExpert(plan),
                 Queue::Scalar,
                 Memory::Scalar(xs),
-                _,
                 Memory::Scalar(dst),
             ) => {
                 capacity?;
@@ -809,7 +689,6 @@ impl ProjectionPlan {
                 Kernel::MetalExpert(plan, hidden2),
                 Queue::Metal(queue),
                 Memory::Metal(x),
-                None,
                 Memory::Metal(dst),
             ) => {
                 capacity?;
@@ -821,46 +700,6 @@ impl ProjectionPlan {
                     }
                     return Err(e);
                 }
-            }
-            #[cfg(tensil_metal)]
-            (
-                Kernel::Metal(plan),
-                Queue::Metal(ws),
-                Memory::Metal(x),
-                residual,
-                Memory::Metal(dst),
-            ) => {
-                let r = match residual {
-                    None => None,
-                    Some(Memory::Metal(r)) => Some(r),
-                    _ => return Err(Error::Invalid("device mismatch")),
-                };
-                capacity?;
-                if let Err(e) = plan.run(ws, x, r, dst, n as u32) {
-                    if !matches!(e, Error::Submission(_)) {
-                        out.active = 0;
-                    }
-                    return Err(e);
-                }
-            }
-            #[cfg(tensil_cuda)]
-            (
-                Kernel::Cuda(plan),
-                Queue::Cuda(ws),
-                Memory::Cuda { .. },
-                None | Some(Memory::Cuda { .. }),
-                Memory::Cuda {
-                    allocation,
-                    current,
-                    ..
-                },
-            ) => {
-                capacity?;
-                let x = x.buffer.cuda_input(n * x.width)?;
-                let r = r.map(|r| r.buffer.cuda_input(n * r.width)).transpose()?;
-                out.active = 0;
-                plan.run(ws, x, r, allocation, n)?;
-                current.set(storage::Current::Device);
             }
             #[cfg(any(tensil_metal, tensil_cuda))]
             _ => return Err(Error::Invalid("device mismatch")),
