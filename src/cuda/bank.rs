@@ -71,8 +71,10 @@ impl BankPlan {
         }
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_BANK.get();
+        // The generated bank matches stock's bits but was slower on the gtx1060 (C3-T), so plans keep stock's
+        // until it qualifies; tests still lower it for parity.
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = false;
+        let stock = true;
         let kernel = match () {
             #[cfg(tensil_cubecl)]
             () if !stock => {
