@@ -484,6 +484,8 @@ static void noteGemm(const Bf16Gemm &g, bool fused, unsigned n, unsigned k, unsi
     gemmOverflow = true;
 }
 
+// The split variants read x and the weights as 16-byte vectors: gate, up, Bf16Part::wOffset and
+// ResidualPlan::weightOffset must be multiples of 16, and x binds at offset 0.
 static void encodeBf16Gemm(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, bool fused, id<MTLBuffer> x,
                            id<MTLBuffer> w, size_t gate, size_t up, id<MTLBuffer> y, unsigned n, unsigned k, unsigned width,
                            id<MTLBuffer> residual = nil, bool xb = false) {
