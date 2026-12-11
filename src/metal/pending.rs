@@ -411,6 +411,36 @@ fn empty_materializations_report_failed_submissions_before_resizing() -> Result<
 }
 
 #[test]
+fn failed_owned_handoff_keeps_consumer_destination() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let d = Device::Metal;
+    let a = Input::<1>::new([2])?;
+    let b = Input::<1>::new([2])?;
+    let mut outputs = Outputs::new();
+    let mid = outputs.request(&(&Tensor::input(&a) * 2.));
+    let mut producer = outputs.prepare_in(d.workspace()?, 64)?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&b) * -3.));
+    let mut consumer = outputs.prepare_in(d.workspace()?, 64)?;
+    let (mut x, mut y, mut z) = (a.reserve(d)?, mid.reserve(d)?, dst.reserve(d)?);
+    x.fill(2, |i| i as f32 + 3.)?;
+    z.fill(2, |_| 99.)?;
+    producer.run(&x, [mid.bind(&mut y)])?;
+    let error = {
+        let crate::Memory::Metal(buffer) = &y.memory else {
+            unreachable!()
+        };
+        let last = buffer.usage.last.borrow();
+        let mut queue = last.as_ref().unwrap().0.lock().unwrap();
+        queue.fail_at = Some(0);
+        Error::Submission(queue.origins[0])
+    };
+    assert_eq!(consumer.run([b.bind(&y)], [dst.bind(&mut z)]), Err(error));
+    assert_eq!(z.read()?, &[99., 99.]);
+    Ok(())
+}
+
+#[test]
 fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
     use crate::{Device, Input, Outputs, Tensor};
     let d = Device::Metal;

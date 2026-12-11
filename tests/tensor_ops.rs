@@ -1194,6 +1194,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_scan(device, 0)?;
     shaped_scan(device, 1)?;
     reserved_guidance_inputs(device)?;
+    owned_outputs_handoff(device)?;
     shaped_windows(device)
 }
 
@@ -1356,6 +1357,81 @@ fn shaped_scan(device: tensil::Device, axis: usize) -> Result<(), Error> {
             }
             assert_eq!(ALLOCS.get(), before);
         }
+    }
+    Ok(())
+}
+
+fn owned_outputs_handoff(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let rows = Dim::dynamic(1..=2)?;
+    let (x, r) = (Input::new((rows, 2))?, Input::new((rows, 2))?);
+    let value = (&Tensor::input(&x) * 2.).add(&Tensor::input(&r))?;
+    let mut outputs = Outputs::new();
+    let (_, cache) = value.append_rows(Dim::dynamic(1..=3)?, &mut outputs)?;
+    let last = outputs.request(&value);
+    let mut producer = outputs.prepare_in(device.workspace()?, 4096)?;
+    let next = Input::new((Dim::dynamic(1..=3)?, 2))?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&next) * -2.));
+    let mut consumer = outputs.prepare_in(device.workspace()?, 4096)?;
+    let (mut xb, mut rb) = (x.reserve(device)?, r.reserve(device)?);
+    let (mut prefix, mut latest, mut result) = (
+        cache.reserve(device)?,
+        last.reserve(device)?,
+        dst.reserve(device)?,
+    );
+    let before = ALLOCS.get();
+    for (n, xv, rv) in [(2, 1., 10.), (1, 10., 1.)] {
+        xb.fill([n, 2], |_| xv)?;
+        rb.fill([n, 2], |_| rv)?;
+        producer.run(
+            (&rb, &xb),
+            [last.bind(&mut latest), cache.bind(&mut prefix)],
+        )?;
+        consumer.run([next.bind(&prefix)], [dst.bind(&mut result)])?;
+        assert_eq!(latest.read()?, &[2. * xv + rv; 4][..2 * n]);
+        let want: &[f32] = if n == 2 {
+            &[-24.; 4]
+        } else {
+            &[-24., -24., -24., -24., -42., -42.]
+        };
+        assert_eq!(result.read()?, want);
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[cfg(tensil_metal)]
+#[test]
+fn owned_outputs_keep_workspace_precision() -> Result<(), Error> {
+    use tensil::{Device, Input, Linear, Outputs, Tensor, WorkingPrecision};
+    let device = Device::Metal;
+    let slot = Input::new([32, 16])?;
+    let mut weights = vec![0; 64 * 16];
+    for row in weights.chunks_mut(16) {
+        row[0] = 0x3f80;
+    }
+    let y = Tensor::input(&slot).project(&Linear::dense_bf16([64, 16], weights)?)?;
+    let mut input = slot.reserve(device)?;
+    input.fill([32, 16], |i| if i % 16 == 0 { 1.00390625 } else { 0. })?;
+    for (precision, want) in [
+        (WorkingPrecision::F32, 1.00390625),
+        (WorkingPrecision::Bf16Inputs, 1.),
+    ] {
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&y);
+        let mut result = out.reserve(device)?;
+        let mut exec = outputs.prepare_in(device.workspace_with(precision)?, usize::MAX)?;
+        let before = ALLOCS.get();
+        exec.run(&input, [out.bind(&mut result)])?;
+        let values = result.read()?;
+        assert_eq!(values.len(), 32 * 64);
+        assert!(
+            values.iter().all(|&x| x == want),
+            "{precision}: {}",
+            values[0]
+        );
+        assert_eq!(ALLOCS.get(), before);
     }
     Ok(())
 }

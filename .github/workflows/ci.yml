@@ -43,6 +43,7 @@ jobs:
           grep -Fx 'test metal_tensor_constants ... ok' "$RUNNER_TEMP/metal.log"
           cargo test --release --locked --offline --features metal --test tensor_ops prepared_row_norms -- --exact
           cargo test --release --locked --offline --features metal --test tensor_ops prepared_shaped_values -- --exact
+          cargo test --release --locked --offline --features metal --test tensor_ops owned_outputs_keep_workspace_precision -- --exact
           lookup=metal::pending::lookup_defers_for_proven_or_idle_in_range_ids
           cargo test --release --locked --offline --features metal --lib "$lookup" -- --exact | tee "$RUNNER_TEMP/lookup.log"
           grep -Fx "test $lookup ... ok" "$RUNNER_TEMP/lookup.log"

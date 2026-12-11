@@ -479,6 +479,13 @@ impl RowOutputs {
         self.prepare_with_limit(ws, usize::MAX)
     }
 
+    /// Prepare all requested results with a dedicated execution workspace.
+    /// To queue dependent Metal plans without a wait between them, use
+    /// `prepare_with_limit` and run the plans on the same workspace.
+    pub fn prepare_in(self, mut ws: Workspace, limit: usize) -> Result<RowExecution> {
+        Ok(RowExecution(self.prepare_with_limit(&mut ws, limit)?, ws))
+    }
+
     /// Reject a plan whose intermediate storage exceeds `limit` bytes.
     pub fn prepare_with_limit(self, ws: &mut Workspace, limit: usize) -> Result<PreparedRows> {
         let mut outputs = Vec::with_capacity(self.values.len());
@@ -1344,6 +1351,21 @@ impl<T: Element, const R: usize> RowOutput<R, T> {
 }
 
 pub struct RowDestination<'a>(&'a Arc<()>, usize, Output<'a>);
+
+/// A prepared plan paired with its workspace for exclusive use. Use
+/// `PreparedRows` to share a plan between workspaces.
+pub struct RowExecution(PreparedRows, Workspace);
+
+impl RowExecution {
+    /// Queue the run. Metal may report a submission error on a later run, bind or read.
+    pub fn run<'a, const N: usize, const O: usize>(
+        &mut self,
+        args: impl RunInputs<'a, N>,
+        outputs: [RowDestination<'_>; O],
+    ) -> Result<()> {
+        self.0.run(&mut self.1, args, outputs)
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
