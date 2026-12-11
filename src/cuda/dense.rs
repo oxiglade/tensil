@@ -204,10 +204,19 @@ fn tile32(w: &[u16], x: &[f32], r: &[f32], y: &mut [f32], k: u32, c: u32, _count
 // The stock `dense_decode_k`: one block of 256 per output, K in pairs strided by 256 with explicit FMAs, then
 // stock's two shuffle-down trees. Only lane 0's sum is kept, and every lane it reads is in range, so the same
 // adds through shared memory give its bits without a shuffle, whose mask need not cover the warp after the
-// uneven K loop.
+// uneven K loop. Weights and inputs load as pairs, as stock's `ushort2` and `float2`.
 #[cube(no_debug_symbols)]
 #[allow(clippy::too_many_arguments)]
-fn decode_k(w: &[u16], x: &[f32], r: &[f32], y: &mut [f32], k: u32, _c: u32, _count: u32, f: u32) {
+fn decode_k(
+    w: &[Vector<u16, Const<2>>],
+    x: &[Vector<f32, Const<2>>],
+    r: &[f32],
+    y: &mut [f32],
+    k: u32,
+    _c: u32,
+    _count: u32,
+    f: u32,
+) {
     let mut lanes = Shared::<[f32]>::new_slice(256usize);
     let mut warps = Shared::<[f32]>::new_slice(8usize);
     let pairs = k / 2;
@@ -217,9 +226,10 @@ fn decode_k(w: &[u16], x: &[f32], r: &[f32], y: &mut [f32], k: u32, _c: u32, _co
     let mut sum = 0.0f32;
     let mut i = tid;
     while i < pairs {
-        let at = (base + u64::cast_from(i)) * 2;
-        sum = fma(bf16(w[at as usize]), x[(2 * i) as usize], sum);
-        sum = fma(bf16(w[(at + 1) as usize]), x[(2 * i + 1) as usize], sum);
+        let wp = w[(base + u64::cast_from(i)) as usize];
+        let xp = x[i as usize];
+        sum = fma(bf16(wp.extract(0usize)), xp.extract(0usize), sum);
+        sum = fma(bf16(wp.extract(1usize)), xp.extract(1usize), sum);
         i += 256;
     }
     lanes[tid as usize] = sum;
@@ -303,7 +313,6 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
             )
         };
     }
-    let (w, x, r, mut y) = (view!(u16, 0), view!(f32, 1), view!(f32, 2), view!(f32, 3));
     use cubecl::ir::FuncOpExt;
     macro_rules! arg {
         () => {{
@@ -314,18 +323,20 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
             s.kernel_arg(id).into()
         }};
     }
-    let (k, c, count, f): (
-        NativeExpand<u32>,
-        NativeExpand<u32>,
-        NativeExpand<u32>,
-        NativeExpand<u32>,
-    ) = (arg!(), arg!(), arg!(), arg!());
+    // The four buffers in slot order, then stock's four scalars, then the kernel.
+    macro_rules! kernel {
+        ($w:ty, $x:ty, $f:ident $(, $comptime:expr)*) => {{
+            let (w, x, r, mut y) = (view!($w, 0), view!($x, 1), view!(f32, 2), view!(f32, 3));
+            let (k, c, count, f) = (arg!(), arg!(), arg!(), arg!());
+            $f::expand(s, &w, &x, &r, &mut y, k, c, count, f $(, $comptime)*)
+        }};
+    }
     match kernel {
-        Kernel::Prefill => project::expand(s, &w, &x, &r, &mut y, k, c, count, f, 8, 16),
-        Kernel::Decode => project::expand(s, &w, &x, &r, &mut y, k, c, count, f, 1, 128),
-        Kernel::Prefill16 => prefill16::expand(s, &w, &x, &r, &mut y, k, c, count, f),
-        Kernel::Prefill32x64 => tile32::expand(s, &w, &x, &r, &mut y, k, c, count, f),
-        Kernel::DecodeK => decode_k::expand(s, &w, &x, &r, &mut y, k, c, count, f),
+        Kernel::Prefill => kernel!(u16, f32, project, 8, 16),
+        Kernel::Decode => kernel!(u16, f32, project, 1, 128),
+        Kernel::Prefill16 => kernel!(u16, f32, prefill16),
+        Kernel::Prefill32x64 => kernel!(u16, f32, tile32),
+        Kernel::DecodeK => kernel!(Vector<u16, Const<2>>, Vector<f32, Const<2>>, decode_k),
     }
     let lowered = CppCompiler::<Cuda>::default()
         .compile(b.build(), &Default::default())
