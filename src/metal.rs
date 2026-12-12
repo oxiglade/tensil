@@ -283,17 +283,14 @@ unsafe extern "C" {
         eps: f32,
         generated: *mut c_void,
     ) -> *mut c_void;
+    fn tensil_metal_rms_kernels(plan: *const c_void) -> RmsKernels;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_ordered(
         plan: *mut c_void,
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> bool;
-    fn tensil_metal_install_rms_single(
-        plan: *mut c_void,
-        source: *const std::ffi::c_char,
-        staged: *const std::ffi::c_char,
-    ) -> bool;
+    fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_generated_pipeline(
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
@@ -1681,6 +1678,13 @@ impl Drop for PointPlan {
     }
 }
 
+#[repr(C)]
+struct RmsKernels {
+    single: bool,
+    staged: bool,
+    ordered: bool,
+}
+
 pub(super) struct ScanPlan(NonNull<c_void>);
 
 impl ScanPlan {
@@ -1763,32 +1767,37 @@ impl ScanPlan {
                 tensil_metal_norm_prepare(width, group_width, kind, eps, pipeline)
             },
         )?;
+        if !rms || stock || (!cfg!(tensil_cubecl) && !m2_defaults()) {
+            return Ok(plan);
+        }
+        let handle = plan.0.as_ptr();
+        let kernels = unsafe { tensil_metal_rms_kernels(handle) };
         #[cfg(tensil_cubecl)]
-        if rms && !stock {
+        if kernels.ordered {
             let (source, name) = match lanes_rms() {
                 true => (norm::source(false, false, true)?, c"rms_lanes"),
                 false => (norm::source(false, false, false)?, c"rms_ordered"),
             };
-            if !unsafe {
-                tensil_metal_install_rms_ordered(plan.0.as_ptr(), source.as_ptr(), name.as_ptr())
-            } {
+            if !unsafe { tensil_metal_install_rms_ordered(handle, source.as_ptr(), name.as_ptr()) }
+            {
                 return Err(Error::Device("could not prepare Metal RMSNorm"));
             }
-            let (source, staged) = (norm::source(true, false, false)?, norm::staged_source()?);
-            if !unsafe {
-                tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), staged.as_ptr())
-            } {
+        }
+        if kernels.single {
+            let source = if kernels.staged {
+                #[cfg(not(tensil_cubecl))]
+                return Ok(plan);
+                #[cfg(tensil_cubecl)]
+                norm::staged_source()?
+            } else {
+                norm::source(true, false, false)?
+            };
+            // A failed base M2 default keeps the stock pipeline.
+            if !unsafe { tensil_metal_install_rms_single(handle, source.as_ptr()) }
+                && cfg!(tensil_cubecl)
+            {
                 return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
             }
-        }
-        // Without `cubecl`, the generated kernels serve 1536-wide RMSNorm only where they qualified, and a
-        // failed install keeps the stock kernel. A staged one-row plan keeps rms_single_staged.
-        #[cfg(not(tensil_cubecl))]
-        if rms && !stock && m2_defaults() {
-            let source = norm::source(true, false, false)?;
-            unsafe {
-                tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), std::ptr::null())
-            };
         }
         Ok(plan)
     }

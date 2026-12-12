@@ -3379,12 +3379,14 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
     }
 }
 
-// Replaces a multi-row 1536-wide RMSNorm plan's rms_ordered with the generated kernel `name`; each name
-// compiles once and every plan with it shares the pipeline. A plan whose route did not pick
-// rms_ordered keeps normalize_rows.
+struct RmsKernels { bool single, staged, ordered; };
+
+extern "C" RmsKernels tensil_metal_rms_kernels(const ScanPlan *plan) {
+    return {plan->single != nil, plan->staged, plan->ordered != nil};
+}
+
 extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source, const char *name) {
     @autoreleasepool {
-        if (!plan->ordered) return true;
         static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *built = [NSMutableDictionary new];
         id<MTLComputePipelineState> pipeline;
         @synchronized (built) {
@@ -3409,16 +3411,12 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
     }
 }
 
-// Replaces a 1536-wide RMSNorm plan's one-row rms_single, or its rms_single_staged, with the generated
-// one from `source` or `staged`. A plan without one (no Apple7), or a staged plan given no `staged`,
-// keeps what it has.
-extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source, const char *staged) {
+extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source) {
     @autoreleasepool {
-        if (!plan->single || (plan->staged && !staged)) return true;
-        auto build = [](const char *text, NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
+        auto build = [source](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
             auto device = sharedDevice();
             NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:rowMathOptions() error:&err];
+            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
             auto fn = [lib newFunctionWithName:name];
             id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
             if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) {
@@ -3429,10 +3427,10 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
             return p;
         };
         auto pipeline = plan->staged ? [&] {
-            static id<MTLComputePipelineState> p = build(staged, @"rms_single_staged", 512);
+            static id<MTLComputePipelineState> p = build(@"rms_single_staged", 512);
             return p;
         }() : [&] {
-            static id<MTLComputePipelineState> p = build(source, @"rms_single", 32);
+            static id<MTLComputePipelineState> p = build(@"rms_single", 32);
             return p;
         }();
         if (!pipeline) return false;
