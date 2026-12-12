@@ -47,3 +47,16 @@ uv pip install --python target/clip-env/bin/python torch==2.8.0+cpu numpy==2.2.6
 HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip.py
 cargo test --locked --release clip_hidden_states -- --ignored
 ```
+
+## VAE decoder
+
+After the six calls, decode both trajectories’ final latents from Tensil and Diffusers. The two decoders receive the same four inputs so the comparison isolates the decoder. On Scalar the maximum absolute error was `1.02e-6` or less. The test allows `5e-6` on each float RGB value and requires the unscaled reference to exceed that limit. The count of matching 8-bit values is informational.
+
+```sh
+mkdir -p target/checkpoint/vae
+for f in config.json diffusion_pytorch_model.bin; do
+    curl -fLsS "$base/resolve/$rev/vae/$f" -o "target/checkpoint/vae/$f"
+done
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_vae.py
+cargo test --locked --release vae_decoded_latents -- --ignored
+```

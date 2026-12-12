@@ -6,6 +6,8 @@ pub(crate) type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
 
 #[cfg(test)]
 mod clip;
+#[cfg(test)]
+mod vae;
 
 struct Model(Weights);
 
