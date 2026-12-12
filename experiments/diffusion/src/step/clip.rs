@@ -3,7 +3,7 @@ use std::path::Path;
 use tensil::{Device, Input, Outputs};
 
 #[test]
-#[ignore = "requires generate_clip.py fixtures"]
+#[ignore = "run generate_clip.py in the optional Transformers 4.57.3 environment first"]
 fn clip_hidden_states() -> crate::Result<()> {
     let mut model = Model(crate::weights(Path::new("target/clip.safetensors"))?);
     let ids = Input::<2, u32>::new([2, 7])?;
@@ -45,24 +45,46 @@ fn clip_hidden_states() -> crate::Result<()> {
     let plan = outputs.prepare(&mut ws)?;
     let mut tokens = ids.reserve(device)?;
     let mut dst = out.reserve(device)?;
-    let mut run = |last| -> crate::Result<Vec<f32>> {
-        tokens.fill([2, 7], |i| {
-            [0, 2, 1, 1, 1, 1, 1, 0, 41, 83, 41, 6, 117, last][i]
-        })?;
+    let batch: [[u32; 7]; 2] = serde_json::from_slice(&std::fs::read("target/clip-ids.json")?)?;
+    let mut run = |batch: [[u32; 7]; 2]| -> crate::Result<Vec<f32>> {
+        tokens.fill([2, 7], |i| batch[i / 7][i % 7])?;
+        let before = crate::ALLOCS.get();
         plan.run(&mut ws, [ids.bind(&tokens)], [out.bind(&mut dst)])?;
-        let actual = dst.read()?.to_vec();
-        let expected = model.take(&format!("hidden.{last}"), [2, 7, 32]);
-        assert_eq!(actual.len(), expected.len());
-        for (i, (&a, b)) in actual.iter().zip(expected).enumerate() {
-            assert!((a - b).abs() <= 2e-5, "last={last} [{i}]: {a} vs {b}");
-        }
-        Ok(actual)
+        let values = dst.read()?;
+        assert_eq!(crate::ALLOCS.get(), before);
+        Ok(values.to_vec())
     };
-    let original = run(2)?;
-    let changed = run(999)?;
-    let last = 13 * 32;
-    assert_eq!(original[..last], changed[..last]);
-    assert_ne!(original[last..], changed[last..]);
+    let mut check = |name, actual: &[f32], matches| {
+        let expected = model.take(name, [2, 7, 32]);
+        assert_eq!(actual.len(), expected.len());
+        let mut error = 0f32;
+        for (&a, b) in actual.iter().zip(expected) {
+            let diff = (a - b).abs();
+            assert!(diff.is_finite(), "{name}");
+            error = error.max(diff);
+        }
+        println!("{name}: max_abs={error:e}");
+        assert_eq!(error <= 5e-6, matches, "{name}: {error}");
+    };
+    let original = run(batch)?;
+    check("original", &original, true);
+    check("unmasked", &original, false);
+    check("gelu", &original, false);
+    let same_bits = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|x| x.to_bits())
+            .eq(b.iter().map(|x| x.to_bits()))
+    };
+    for (name, pos) in [("last", 6), ("first", 0)] {
+        let mut changed = batch;
+        changed[1][pos] = 999;
+        let result = run(changed)?;
+        check(name, &result, true);
+        for (i, (a, b)) in original.chunks(32).zip(result.chunks(32)).enumerate() {
+            assert_eq!(same_bits(a, b), i < 7 + pos, "{name} position {i}");
+        }
+        assert!(same_bits(&original, &run(batch)?));
+    }
     assert!(model.0.is_empty());
     Ok(())
 }

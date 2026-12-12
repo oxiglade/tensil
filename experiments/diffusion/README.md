@@ -32,7 +32,9 @@ The caller prepares one graph and reserves its buffers once. It runs the traject
 
 ## CLIP hidden states
 
-This separate Scalar test compares the five-layer encoder’s final hidden states with Transformers within `2e-5`. Changing the last token of the second sequence must change its hidden state and leave the other 13 positions unchanged. Use `base` and `rev` from above and a separate environment because Transformers and the Diffusers lock require different versions of `huggingface-hub`.
+This separate Scalar test compares the five-layer encoder’s final hidden states with Transformers. Changing the first or last token of the second sequence must affect that position and every later one in that sequence only. Replaying the original input must reproduce every bit. The `5e-6` limit allows five times the observed maximum error (`9.54e-7`). Removing the causal mask or replacing QuickGELU with GELU must exceed it.
+
+Use `base` and `rev` from above and a separate environment because Transformers and the Diffusers lock require different versions of `huggingface-hub`.
 
 ```sh
 mkdir -p target/checkpoint/text_encoder
