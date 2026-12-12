@@ -481,7 +481,7 @@ fn store_slab(
 // FP32 in its own A tile instead of rounding to BF16. With `rope`, a multi tile holds columns 64 apart, a 32-wide half of a 128-wide head and its partners,
 // and its epilogue is `post_qkv`'s, with biases bq, bk and bv and rotations rot.
 #[cube(no_debug_symbols)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn gemm(
     x: &[u32],
     w: &[u32],
@@ -816,7 +816,7 @@ fn gemm(
                         )
                     };
                     let at = ((tm + 16 * i) * LDS + 8 * h) as usize;
-                    cmma::load(&mut a, &a_tile.slice(at, at + (7 * LDS + 8) as usize), LDS);
+                    cmma::load(&mut a, a_tile.slice(at, at + (7 * LDS + 8) as usize), LDS);
                     #[unroll]
                     for j in 0..4u32 {
                         let mut b = unsafe {
@@ -829,7 +829,7 @@ fn gemm(
                             )
                         };
                         let bt = ((tn + 16 * j) * LDS + 8 * h) as usize;
-                        cmma::load(&mut b, &b_tile.slice(bt, bt + (7 * LDS + 8) as usize), LDS);
+                        cmma::load(&mut b, b_tile.slice(bt, bt + (7 * LDS + 8) as usize), LDS);
                         let c = acc.index(comptime![(i * 4 + j) as usize]);
                         cmma::execute(&a, &b, c, c);
                     }
@@ -847,14 +847,14 @@ fn gemm(
             for j in 0..comptime![if swiglu { 2u32 } else { 4u32 }] {
                 sync_plane();
                 cmma::store(
-                    &mut out.slice_mut(slot as usize, (slot + 64) as usize),
+                    out.slice_mut(slot as usize, (slot + 64) as usize),
                     acc.index(comptime![(i * 4 + j) as usize]),
                     8u32,
                     MatrixLayout::RowMajor,
                 );
                 if comptime![swiglu] {
                     cmma::store(
-                        &mut out.slice_mut((slot + 64) as usize, (slot + 128) as usize),
+                        out.slice_mut((slot + 64) as usize, (slot + 128) as usize),
                         acc.index(comptime![(i * 4 + j + 2) as usize]),
                         8u32,
                         MatrixLayout::RowMajor,

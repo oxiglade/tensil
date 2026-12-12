@@ -2107,6 +2107,7 @@ impl Batch {
     // map its live output elements to in-bounds source elements.
     // Matmul has rank 2..=16 and rows = product(shape[..rank]); its two stride lists, the right
     // one from `rhs_offset`, must address valid FP32 inputs for every output coordinate and contraction index.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn run<const N: usize, const O: usize>(
         &self,
         ws: &mut Workspace,
@@ -2793,7 +2794,7 @@ fn rms_lanes_matches_rms_single() -> Result<()> {
         6 if i == 3 => f32::NEG_INFINITY,
         7 if i == 1535 => f32::NAN,
         // Normal values that scaling puts below the normal range beside the row's largest.
-        8 => sample(i) * if i % 7 == 0 { 1e-20 } else { 1e20 },
+        8 => sample(i) * if i.is_multiple_of(7) { 1e-20 } else { 1e20 },
         // Values from 2^127 up, which scale by 2^-127, a subnormal.
         9 => sample(i) * 8e37,
         _ => sample(i + r) * (1. + (r % 13) as f32),

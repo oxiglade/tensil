@@ -202,6 +202,7 @@ fn lanes_slow(
 // Multi-row `rms_lanes`: each row summed as `rms_single` sums its one row, with each lane's 48 values
 // read into registers, and read again only by lanes_slow. With `gained` it is `rms_lanes_gain`.
 #[cube(no_debug_symbols)]
+#[allow(clippy::manual_range_contains)]
 fn lanes(
     src: &[f32],
     dst: &mut [f32],
