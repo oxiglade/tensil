@@ -1181,6 +1181,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_masks(device)?;
     shaped_relative_bias(device)?;
     shaped_layer_norm(device)?;
+    shaped_group_norm(device)?;
     shaped_conv2d(device)?;
     shaped_pad(device)?;
     shaped_conv2d_sides(device)?;
@@ -2344,6 +2345,55 @@ fn shaped_layer_norm(device: tensil::Device) -> Result<(), Error> {
     }
     assert!(plan.run(&mut ws, &y, [out.bind(&mut x)]).is_err());
     assert_eq!(x.read()?, values[..2].as_flattened());
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_group_norm(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let slot = Input::new((batch, 64, 2, 3))?;
+    let gain: [f32; 64] = std::array::from_fn(|c| 0.75 + c as f32 / 128.);
+    let bias: [f32; 64] = std::array::from_fn(|c| (c as f32 - 32.) / 64.);
+    let channel = |v: &[f32]| Tensor::constant([64], v)?.reshape([64, 1, 1]);
+    let norm = Tensor::input(&slot)
+        .reshape((batch, 32, 12))?
+        .layer_norm(2, 0.0625)?
+        .reshape((batch, 64, 2, 3))?;
+    let mut outs = Outputs::new();
+    let raw = outs.request(&norm);
+    let affine = outs.request(&norm.mul(&channel(&gain)?)?.add(&channel(&bias)?)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let mut x = slot.reserve(device)?;
+    let (mut y, mut z) = (raw.reserve(device)?, affine.reserve(device)?);
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        let value = |i: usize| match i / 12 {
+            0 => 0.,
+            1 => 3.,
+            _ => ((i * 17 + n) % 79) as f64 / 16. - 2.,
+        };
+        let shape = [n, 64, 2, 3];
+        x.fill(shape, |i| value(i) as f32)?;
+        plan.run(&mut ws, &x, [raw.bind(&mut y), affine.bind(&mut z)])?;
+        assert_eq!(y.shape(), Some(shape));
+        assert_eq!(z.shape(), Some(shape));
+        let (plain, scaled) = (y.read()?, z.read()?);
+        for g in 0..n * 32 {
+            let group = (g * 12..g * 12 + 12).map(value);
+            let mean = group.clone().sum::<f64>() / 12.;
+            let var = group.clone().map(|v| (v - mean).powi(2)).sum::<f64>() / 12.;
+            for (j, v) in group.enumerate() {
+                let i = g * 12 + j;
+                let c = i / 6 % 64;
+                let expected = (v - mean) / (var + 0.0625).sqrt();
+                assert!((f64::from(plain[i]) - expected).abs() < 2e-6);
+                let expected = expected * f64::from(gain[c]) + f64::from(bias[c]);
+                assert!((f64::from(scaled[i]) - expected).abs() < 2e-6);
+            }
+        }
+    }
     assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
