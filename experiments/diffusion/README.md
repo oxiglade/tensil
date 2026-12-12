@@ -146,6 +146,7 @@ HF_HUB_OFFLINE=1 target/venv/bin/python generate_attention.py
 HF_HUB_OFFLINE=1 target/venv/bin/python generate_group_norm.py
 HF_HUB_OFFLINE=1 target/venv/bin/python generate_downsample.py
 HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip_layer.py
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_stages.py
 cargo test --locked --release -- --ignored step::blocks:: --nocapture --test-threads=1
 ```
 
@@ -165,3 +166,11 @@ The attention limits are four times the largest difference between Diffusers in 
 For group norm, convolution and CLIP, the generators also accumulate in sequential FP32 order and take four times the larger of the two errors against FP64. Group norm sets a separate limit for each of the 32 groups in each batch item. A single global limit would miss the error from dividing by 40,959 instead of 40,960. The odd-sized convolution checks the bottom and right padding that stride two skips on even inputs.
 
 The CLIP layer uses 12 causal attention heads of width 64 and a 3,072-wide QuickGELU projection. It uses the same encoder layer as the tiny CLIP tests. The two layer norms have distinct gains and biases so the test catches dropped or swapped parameters. The generator compares Transformers with an explicit FP64 calculation and checks that changing the mask, activation or residual connections breaks the comparison.
+
+## Four-stage U-Net
+
+`generate_stages.py` builds a synthetic U-Net with widths 64, 128, 256 and 256. The first three down blocks use eight attention heads of width 8, 16 and 32 respectively. The middle block uses eight heads of width 32. The up blocks mirror the down blocks. Reversing the attention flags must fail on a missing weight in the last down block.
+
+Each group norm and layer norm has distinct gains and biases so the test catches dropped or swapped parameters. The generator checks this by swapping the first transformer's two attention norms.
+
+The Scalar test runs one prediction at timestep 801 with an 8 × 16 latent and two 11-token contexts of width 48. It checks the unconditional, conditional and guided predictions separately. Each limit is four times the largest absolute difference between Diffusers FP32 and FP64 for that output. The replay and scratch checks above apply only to the individual blocks.

@@ -78,13 +78,7 @@ fn clip_layer() -> Result<()> {
     )
 }
 
-fn check<const R: usize, const N: usize>(
-    path: &str,
-    digest: &[u8; 64],
-    inputs: [(&str, [usize; R]); N],
-    scratch: usize,
-    build: impl FnOnce(&mut Model, [Tensor<R>; N]) -> super::Result<Tensor<R>>,
-) -> Result<()> {
+fn fixture(path: &str, digest: &[u8; 64]) -> Result<Model> {
     let path = Path::new(path);
     let hash = Command::new("shasum")
         .args(["-a", "256"])
@@ -92,7 +86,75 @@ fn check<const R: usize, const N: usize>(
         .output()?;
     assert!(hash.status.success());
     assert_eq!(&hash.stdout[..64], digest);
-    let mut model = Model(weights(path)?);
+    Ok(Model(weights(path)?))
+}
+
+fn four_stages(flags: [bool; 4]) -> Result<()> {
+    let mut model = fixture(
+        "target/stages.safetensors",
+        b"78650262c6af0ff3c6fa429ae817bc20f22130643c9164fc589033c4d611c0bf",
+    )?;
+    let expected = model.take("output", [3, 4, 8, 16]);
+    let limits = model.take("limit", [3]);
+    assert!(limits.iter().all(|v| v.is_finite() && *v > 0.0));
+    let latent = model.weight("latent", [1, 4, 8, 16])?;
+    let text = model.weight("text", [2, 11, 48])?;
+    let timestep = Input::new([1])?;
+    let widths = [64, 128, 256, 256];
+    let stages = std::array::from_fn::<_, 4, _>(|i| (widths[i], flags[i]));
+    let mut outputs = Outputs::new();
+    let [u, c, g] =
+        super::predictions(model.0, &stages, &latent, &text, &Tensor::input(&timestep))?
+            .map(|x| outputs.request(&x));
+    let device = Device::Scalar;
+    let mut plan = outputs.prepare_in(device.workspace()?)?;
+    let mut t = timestep.reserve(device)?;
+    t.fill([1], |_| 801.)?;
+    let mut a = u.reserve(device)?;
+    let mut b = c.reserve(device)?;
+    let mut y = g.reserve(device)?;
+    let before = ALLOCS.get();
+    plan.run(
+        [timestep.bind(&t)],
+        [u.bind(&mut a), c.bind(&mut b), g.bind(&mut y)],
+    )?;
+    assert_eq!(ALLOCS.get(), before);
+    for (i, mut buf) in [a, b, y].into_iter().enumerate() {
+        let actual = buf.read()?;
+        assert_eq!(actual.len(), 512);
+        let mut worst = 0.0f32;
+        for (j, &v) in actual.iter().enumerate() {
+            let error = (v - expected[i * 512 + j]).abs();
+            assert!(error.is_finite());
+            worst = worst.max(error);
+        }
+        println!("output {i} max_abs={worst:e} limit={:e}", limits[i]);
+        assert!(worst <= limits[i]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires generate_stages.py"]
+fn four_stage_unet() -> Result<()> {
+    four_stages([true, true, true, false])
+}
+
+#[test]
+#[ignore = "requires generate_stages.py"]
+#[should_panic(expected = "missing down_blocks.3.attentions.0.norm.weight")]
+fn reversed_attention_flags() {
+    four_stages([false, true, true, true]).unwrap();
+}
+
+fn check<const R: usize, const N: usize>(
+    path: &str,
+    digest: &[u8; 64],
+    inputs: [(&str, [usize; R]); N],
+    scratch: usize,
+    build: impl FnOnce(&mut Model, [Tensor<R>; N]) -> super::Result<Tensor<R>>,
+) -> Result<()> {
+    let mut model = fixture(path, digest)?;
     let (_, limits) = model.0.remove("limit").unwrap();
     assert!(limits.iter().all(|v| v.is_finite() && *v > 0.0));
     let device = Device::Scalar;
