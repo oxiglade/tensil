@@ -4536,9 +4536,8 @@ struct ExpertSteps {
     uint64_t generation;
 };
 
-// With `generated`, activate and add_bias build from that text instead of the stock.
 extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *b2, ResidualPlan *up, ResidualPlan *down, unsigned rows,
-                                                  const char *const *generated) {
+                                                  void *const *generated) {
     @autoreleasepool {
         unsigned pairs = up->width/2;
         unsigned width = down->width;
@@ -4547,13 +4546,13 @@ extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *
             up->minTileRows = down->minTileRows = 8;
         }
         auto device = sharedDevice();
-        auto options = [MTLCompileOptions new];
-        if (@available(macOS 15.0, *)) {
-            options.mathMode = MTLMathModeSafe;
-            options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-        } else options.fastMathEnabled = NO;
-        NSError *err = nil;
-        auto lib = generated ? nil : [device newLibraryWithSource:@R"(
+        id<MTLComputePipelineState> activate, bias;
+        if (generated) {
+            activate = (__bridge id<MTLComputePipelineState>)generated[0];
+            bias = (__bridge id<MTLComputePipelineState>)generated[1];
+        } else {
+            NSError *err = nil;
+            auto lib = [device newLibraryWithSource:@R"(
 #include <metal_stdlib>
 using namespace metal;
 kernel void activate(device const float2 *z [[buffer(0)]], device const float2 *bias [[buffer(1)]], device float *h [[buffer(2)]], constant uint &width [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
@@ -4571,19 +4570,17 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
     if (d.y) v = (v+partial[i])+partial[d.y+i];
     y[i] = v+bias[p.x];
 }
-)" options:options error:&err];
-        if (!generated && !lib) { NSLog(@"%@", err); return nullptr; }
-        auto steps = [&](unsigned i) {
-            return generated ? [device newLibraryWithSource:[NSString stringWithUTF8String:generated[i]] options:options error:&err] : lib;
-        };
-        auto activate = [device newComputePipelineStateWithFunction:[steps(0) newFunctionWithName:@"activate"] error:&err];
-        auto bias = [device newComputePipelineStateWithFunction:[steps(1) newFunctionWithName:@"add_bias"] error:&err];
-        if (!activate || !bias) { NSLog(@"%@", err); return nullptr; }
+)" options:rowMathOptions() error:&err];
+            if (!lib) { NSLog(@"%@", err); return nullptr; }
+            activate = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"activate"] error:&err];
+            bias = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add_bias"] error:&err];
+            if (!activate || !bias) { NSLog(@"%@", err); return nullptr; }
+            count(1); count(1);
+        }
         auto mode = MTLResourceStorageModeShared;
         auto a = [device newBufferWithBytes:b1 length:size_t(pairs)*8 options:mode];
         auto b = [device newBufferWithBytes:b2 length:size_t(width)*4 options:mode];
         if (!a || !b) return nullptr;
-        count(1); count(1);
         count(0); count(0);
         id<MTLSharedEvent> ready = nil;
         if (@available(macOS 26.0, *)) {

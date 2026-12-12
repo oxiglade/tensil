@@ -333,7 +333,7 @@ unsafe extern "C" {
         up: *mut c_void,
         down: *mut c_void,
         rows: u32,
-        generated: *const *const std::ffi::c_char,
+        generated: *const *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_drop_steps(steps: *mut c_void);
     fn tensil_metal_scratch(elements: usize) -> *mut c_void;
@@ -2382,8 +2382,7 @@ impl Expert {
     ) -> Result<Self> {
         let up = Plan::new(up, rows, false, false)?;
         let down = Plan::new(down, rows, false, false)?;
-        let sources = expert_step_sources()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let generated = expert_pipelines()?;
         let steps = NonNull::new(unsafe {
             tensil_metal_expert_steps(
                 b1.as_ptr(),
@@ -2391,11 +2390,7 @@ impl Expert {
                 up.handle.as_ptr(),
                 down.handle.as_ptr(),
                 *rows.end() as u32,
-                if pointers.is_empty() {
-                    std::ptr::null()
-                } else {
-                    pointers.as_ptr()
-                },
+                generated.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             )
         })
         .ok_or(Error::Device("could not prepare Metal expert"))?;
@@ -2471,17 +2466,32 @@ unsafe extern "C" {
     fn tensil_metal_attention_drop(plan: *mut c_void);
 }
 
-// The expert's activate and add_bias text under `cubecl`; empty keeps stock.
-fn expert_step_sources() -> Result<Vec<std::ffi::CString>> {
+fn expert_pipelines() -> Result<Option<[*mut c_void; 2]>> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        return (0..2).map(mlp::steps_source).collect();
+        static BUILT: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+        if let Some(pipelines) = BUILT.get() {
+            return Ok(Some(pipelines.map(|p| p as *mut c_void)));
+        }
+        let mut pipelines = [0; 2];
+        for (i, name) in [c"activate", c"add_bias"].into_iter().enumerate() {
+            let source = mlp::steps_source(i as u32)?;
+            let pipeline =
+                unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
+            if pipeline.is_null() {
+                return Err(Error::Device("could not prepare Metal expert"));
+            }
+            pipelines[i] = pipeline as usize;
+        }
+        return Ok(Some(
+            BUILT.get_or_init(|| pipelines).map(|p| p as *mut c_void),
+        ));
     }
-    Ok(Vec::new())
+    Ok(None)
 }
 
 const SHARED_WINDOW: u32 = 128;
