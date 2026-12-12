@@ -47,3 +47,16 @@ uv pip install --python target/clip-env/bin/python torch==2.8.0+cpu numpy==2.2.6
 HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip.py
 cargo test --locked --release clip_hidden_states -- --ignored
 ```
+
+## VAE decoder
+
+After the six calls, decode both final latents with Diffusers and Tensil on Scalar. The test compares all 720 values of each `[1, 3, 12, 20]` output within `2e-5`. Both decoders use the same saved latents so the comparison isolates the decoder.
+
+```sh
+mkdir -p target/checkpoint/vae
+for f in config.json diffusion_pytorch_model.bin; do
+    curl -fLsS "$base/resolve/$rev/vae/$f" -o "target/checkpoint/vae/$f"
+done
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_vae.py
+cargo test --locked --release vae_decoded_latents -- --ignored
+```
