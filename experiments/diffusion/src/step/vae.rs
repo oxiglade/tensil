@@ -19,16 +19,11 @@ fn block(model: &mut Model, x: &Tensor<4>, name: &str, c: usize) -> Result<Tenso
     }
 }
 
-#[test]
-#[ignore = "requires generate_vae.py fixtures"]
-fn vae_decoded_latents() -> crate::Result<()> {
-    let mut model = Model(crate::weights(Path::new("target/vae.safetensors"))?);
-    let shape = [1, 4, 6, 10];
-    let latent = Input::new(shape)?;
-    let x = Tensor::input(&latent).div(&Tensor::constant([1], &[0.18215])?)?;
+pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> {
+    let x = Tensor::input(latent).div(&Tensor::constant([1], &[0.18215])?)?;
     let x = model.conv(&x, "post_quant_conv", 4, 1, 1)?;
     let x = model.conv(&x, "decoder.conv_in", 64, 3, 1)?;
-    let x = block(&mut model, &x, "decoder.mid_block.resnets.0", 64)?;
+    let x = block(model, &x, "decoder.mid_block.resnets.0", 64)?;
     let name = "decoder.mid_block.attentions.0";
     let y = model
         .group_norm(&x, &format!("{name}.group_norm"), 1e-6)?
@@ -43,15 +38,10 @@ fn vae_decoded_latents() -> crate::Result<()> {
             .permute([0, 2, 1])?
             .reshape([1, 64, 6, 10])?,
     )?;
-    let mut x = block(&mut model, &x, "decoder.mid_block.resnets.1", 64)?;
+    let mut x = block(model, &x, "decoder.mid_block.resnets.1", 64)?;
     for (i, c) in [64, 32].into_iter().enumerate() {
         for j in 0..2 {
-            x = block(
-                &mut model,
-                &x,
-                &format!("decoder.up_blocks.{i}.resnets.{j}"),
-                c,
-            )?;
+            x = block(model, &x, &format!("decoder.up_blocks.{i}.resnets.{j}"), c)?;
         }
         if i == 0 {
             x = x
@@ -62,9 +52,17 @@ fn vae_decoded_latents() -> crate::Result<()> {
         }
     }
     let x = model.group_norm(&x, "decoder.conv_norm_out", 1e-6)?.silu();
-    let x = model.conv(&x, "decoder.conv_out", 3, 3, 1)?;
+    model.conv(&x, "decoder.conv_out", 3, 3, 1)
+}
+
+#[test]
+#[ignore = "requires generate_vae.py fixtures"]
+fn vae_decoded_latents() -> crate::Result<()> {
+    let mut model = Model(crate::weights(Path::new("target/vae.safetensors"))?);
+    let shape = [1, 4, 6, 10];
+    let latent = Input::new(shape)?;
     let mut outputs = Outputs::new();
-    let out = outputs.request(&x);
+    let out = outputs.request(&decode(&mut model, &latent)?);
     let device = Device::Scalar;
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;

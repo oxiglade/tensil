@@ -9,8 +9,7 @@ from safetensors.torch import save_file
 from generate import digest
 
 
-@torch.inference_mode()
-def generate():
+def load_vae():
     root = Path('target/checkpoint/vae')
     config = root / 'config.json'
     weights = root / 'diffusion_pytorch_model.bin'
@@ -21,6 +20,12 @@ def generate():
     model, info = AutoencoderKL.from_pretrained(root, use_safetensors=False, low_cpu_mem_usage=False, output_loading_info=True)
     assert not any(info.values()), info
     model.set_attn_processor(AttnProcessor())
+    return model
+
+
+@torch.inference_mode()
+def generate():
+    model = load_vae()
     state = {k: v.contiguous() for k, v in model.state_dict().items() if k.startswith(('decoder.', 'post_quant_conv.'))}
     for source, folder in [('tensil', 'results'), ('diffusers', 'fixture/tensors')]:
         for prefix in ('', 'decoy.'):

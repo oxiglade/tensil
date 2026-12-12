@@ -60,3 +60,16 @@ done
 HF_HUB_OFFLINE=1 target/venv/bin/python generate_vae.py
 cargo test --locked --release vae_decoded_latents -- --ignored
 ```
+
+## From token IDs to RGB
+
+After the steps above, run the combined Scalar test. `generate_clip.py` writes a SHA-256 alongside `clip.safetensors`. The Diffusers environment verifies that file before using the same `original` hidden states the CLIP test checks. Tensil starts from the fixed token IDs and passes CLIP’s output straight to the six U-Net calls, then passes the final latent to the VAE.
+
+```sh
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_chain.py
+cargo test --locked --release tokens_to_rgb -- --ignored --nocapture
+```
+
+The final latent and RGB limits are `7e-5` and `1e-5`, about five and four times the largest errors observed on x86-64 Scalar (`1.383e-5` and `2.444e-6`). These limits include upstream errors. The synthetic runner still checks each call at `2e-5`.
+
+Duplicating the unconditional row must eliminate the prediction difference. Both duplication and swapping the rows must change the image. Decoding without latent scaling must miss the RGB limit. Replaying the original input and copying both intermediate buffers through the host must each reproduce the final latent and RGB bits. All eight runs require zero Rust allocations on the calling thread from input fill through output reads. The 8-bit match count is informational.

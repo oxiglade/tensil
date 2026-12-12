@@ -1,0 +1,131 @@
+use super::{clip, vae, Model};
+use crate::{prepare, weights, Result, ALLOCS};
+use std::path::Path;
+use tensil::{Device, Input, Outputs};
+
+fn max_error(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            assert!(x.is_finite() && y.is_finite());
+            (x - y).abs()
+        })
+        .fold(0., f32::max)
+}
+
+#[test]
+#[ignore = "requires CLIP, VAE and generate_chain.py fixtures"]
+fn tokens_to_rgb() -> Result<()> {
+    let device = Device::Scalar;
+    let shape = [1, 4, 6, 10];
+    let mut reference = Model(weights(Path::new("target/chain.safetensors"))?);
+    let initial = reference.take("initial", shape);
+    let [u, c]: [[u32; 7]; 2] = serde_json::from_slice(&std::fs::read("target/clip-ids.json")?)?;
+
+    let mut encoder = Model(weights(Path::new("target/clip.safetensors"))?);
+    let ids = Input::new([2, 7])?;
+    let mut outputs = Outputs::new();
+    let hidden = outputs.request(&clip::encode(&mut encoder, &ids)?);
+    let mut encode = outputs.prepare_in(device.workspace()?)?;
+    let mut tokens = ids.reserve(device)?;
+    let mut text = hidden.reserve(device)?;
+
+    let mut net = prepare(device, Path::new("target/unet.safetensors"))?;
+    let mut x = net.latent.reserve(device)?;
+    let mut states = net.reserve(device)?;
+    let mut copied_text = net.text.reserve(device)?;
+
+    let mut decoder = Model(weights(Path::new("target/vae.safetensors"))?);
+    let latent = Input::new(shape)?;
+    let mut outputs = Outputs::new();
+    let rgb = outputs.request(&vae::decode(&mut decoder, &latent)?);
+    let mut decode = outputs.prepare_in(device.workspace()?)?;
+    let mut copied_latent = latent.reserve(device)?;
+    let mut image = rgb.reserve(device)?;
+
+    let mut run = |batch: [[u32; 7]; 2], copy: bool| -> Result<_> {
+        let before = ALLOCS.get();
+        tokens.fill([2, 7], |i| batch[i / 7][i % 7])?;
+        x.fill(shape, |i| initial[i])?;
+        text.fill([2, 7, 32], |_| f32::NAN)?;
+        for buf in states.iter_mut().flatten() {
+            buf.fill(shape, |_| f32::NAN)?;
+        }
+        image.fill([1, 3, 12, 20], |_| f32::NAN)?;
+        encode.run([ids.bind(&tokens)], [hidden.bind(&mut text)])?;
+        let ctx = if copy {
+            let values = text.read()?;
+            copied_text.fill([2, 7, 32], |i| values[i])?;
+            text.fill([2, 7, 32], |_| f32::NAN)?;
+            &copied_text
+        } else {
+            &text
+        };
+        net.trajectory(&x, ctx, &mut states)?;
+        let last = &mut states[5][3];
+        let input = if copy {
+            let values = last.read()?;
+            copied_latent.fill(shape, |i| values[i])?;
+            last.fill(shape, |_| f32::NAN)?;
+            &copied_latent
+        } else {
+            &*last
+        };
+        decode.run([latent.bind(input)], [rgb.bind(&mut image)])?;
+        let pixels = image.read()?;
+        let mut gap = 0f32;
+        for [u, c, _, _] in &mut states {
+            gap = gap.max(max_error(u.read()?, c.read()?));
+        }
+        let values = if copy {
+            copied_latent.read()?
+        } else {
+            states[5][3].read()?
+        };
+        assert!(values.iter().chain(pixels.iter()).all(|v| v.is_finite()));
+        assert_eq!(ALLOCS.get(), before);
+        Ok((values.to_vec(), pixels.to_vec(), gap))
+    };
+    let bits = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|x| x.to_bits())
+            .eq(b.iter().map(|x| x.to_bits()))
+    };
+    let mut pair = |batch| -> Result<_> {
+        let (values, pixels, gap) = run(batch, false)?;
+        let (copied, image, _) = run(batch, true)?;
+        assert!(bits(&values, &copied) && bits(&pixels, &image));
+        Ok((values, pixels, gap))
+    };
+    let mut check = |name: &str, batch| -> Result<_> {
+        let (values, pixels, gap) = pair(batch)?;
+        let expected = reference.take(&format!("{name}.latent"), shape);
+        let decoded = reference.take(&format!("{name}.rgb"), [1, 3, 12, 20]);
+        let unscaled = reference.take(&format!("{name}.unscaled"), [1, 3, 12, 20]);
+        let dx = max_error(&values, &expected);
+        let dy = max_error(&pixels, &decoded);
+        let wrong = max_error(&pixels, &unscaled);
+        let pixel = |x: f32| ((x * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8;
+        let matched = pixels
+            .iter()
+            .zip(decoded)
+            .filter(|(a, b)| pixel(**a) == pixel(*b))
+            .count();
+        println!(
+            "{name}: latent={dx:e} rgb={dy:e} unscaled={wrong:e} max|c-u|={gap:e} u8={matched}/720"
+        );
+        assert!(dx <= 7e-5 && dy <= 1e-5 && wrong > 1e-5);
+        assert_eq!(gap == 0., name == "duplicated");
+        Ok((values, pixels))
+    };
+    let (values, pixels) = check("original", [u, c])?;
+    for (name, batch) in [("duplicated", [u, u]), ("swapped", [c, u])] {
+        let (_, changed) = check(name, batch)?;
+        assert!(max_error(&pixels, &changed) > 1e-5);
+    }
+    let (replay, image, _) = pair([u, c])?;
+    assert!(bits(&values, &replay) && bits(&pixels, &image));
+    assert!(reference.0.is_empty());
+    Ok(())
+}
