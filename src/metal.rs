@@ -991,11 +991,11 @@ pub(super) struct Bf16Stages {
 
 // The generated row kernel `name` under `cubecl`, else `stock`.
 fn row_pipeline(
-    stock: *mut c_void,
+    stock: impl FnOnce() -> *mut c_void,
     name: &std::ffi::CStr,
     source: impl FnOnce() -> Result<std::ffi::CString>,
 ) -> Result<*mut c_void> {
-    Ok(generated_row(name, source)?.map_or(stock, NonNull::as_ptr))
+    Ok(generated_row(name, source)?.map_or_else(stock, NonNull::as_ptr))
 }
 
 // The generated row kernel `name` under `cubecl`, compiled once for the process; None without `cubecl`.
@@ -1482,9 +1482,8 @@ impl Stage {
 
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
-        let stock = NonNull::new(unsafe { tensil_metal_gate_up_pipeline() })?;
-        let pipeline =
-            row_pipeline(stock.as_ptr(), c"gate_up_direct", || gate::source(false)).ok()?;
+        let stock = || unsafe { tensil_metal_gate_up_pipeline() };
+        let pipeline = row_pipeline(stock, c"gate_up_direct", || gate::source(false)).ok()?;
         NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
@@ -1566,16 +1565,16 @@ impl Stage {
     }
 
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
-        let stock = unsafe { tensil_metal_conv2d_pipeline() };
+        let stock = || unsafe { tensil_metal_conv2d_pipeline() };
         let pipeline = NonNull::new(row_pipeline(stock, c"conv2d", conv::source)?)
             .ok_or(Error::Device("could not prepare Metal conv2d"))?;
         #[cfg(all(test, tensil_cubecl))]
-        GENERATED_CONV.set(pipeline.as_ptr() != stock);
+        CONV_PIPELINE.set(Some(pipeline));
         Ok(Self::Conv2d(ConvPlan { pipeline, spec }, rhs))
     }
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
-        let stock = unsafe { tensil_metal_concat_pipeline() };
+        let stock = || unsafe { tensil_metal_concat_pipeline() };
         let pipeline = NonNull::new(row_pipeline(stock, c"concat_part", || copy::source(bytes))?)
             .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
@@ -1593,7 +1592,7 @@ impl ViewPlan {
             return Err(Error::Invalid("invalid Metal view element size"));
         }
         // The native row pipeline cache retains this pipeline for the process lifetime.
-        let stock = unsafe { tensil_metal_view_pipeline() };
+        let stock = || unsafe { tensil_metal_view_pipeline() };
         let pipeline = NonNull::new(row_pipeline(stock, c"copy_view", || {
             view::source(element_bytes)
         })?)
@@ -1609,7 +1608,7 @@ pub(super) struct MatmulPlan(NonNull<c_void>);
 
 impl MatmulPlan {
     pub(super) fn new() -> Result<Self> {
-        let stock = unsafe { tensil_metal_matmul_pipeline() };
+        let stock = || unsafe { tensil_metal_matmul_pipeline() };
         NonNull::new(row_pipeline(stock, c"matmul_dense", || view::source(0))?)
             .map(Self)
             .ok_or(Error::Device("could not prepare Metal matmul"))
@@ -2013,7 +2012,7 @@ impl Batch {
                     }
                     Stage::Append => (
                         NonNull::new(row_pipeline(
-                            unsafe { tensil_metal_append_pipeline() },
+                            || unsafe { tensil_metal_append_pipeline() },
                             c"append_f32",
                             || copy::source(0),
                         )?)
@@ -3463,7 +3462,7 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
 }
 
 #[cfg(all(test, tensil_cubecl))]
-thread_local!(static GENERATED_CONV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(static CONV_PIPELINE: std::cell::Cell<Option<NonNull<c_void>>> = const { std::cell::Cell::new(None) });
 
 #[cfg(all(test, tensil_cubecl))]
 #[test]
@@ -3503,11 +3502,15 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
             let mut outputs = Outputs::new();
             let out = outputs.request(&y);
             STOCK_COPY.set(stock);
-            GENERATED_CONV.set(stock);
+            CONV_PIPELINE.set(None);
             let plan = outputs.prepare(&mut ws);
             STOCK_COPY.set(false);
             let plan = plan?;
-            assert_eq!(GENERATED_CONV.get(), !stock);
+            let selected = CONV_PIPELINE.get().unwrap();
+            assert_eq!(
+                selected.as_ptr() == unsafe { tensil_metal_conv2d_pipeline() },
+                stock
+            );
             let mut dst = out.reserve(device)?;
             plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
             Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
