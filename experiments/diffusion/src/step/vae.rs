@@ -70,16 +70,43 @@ fn vae_decoded_latents() -> crate::Result<()> {
     let plan = outputs.prepare(&mut ws)?;
     let mut buf = latent.reserve(device)?;
     let mut dst = out.reserve(device)?;
-    for prefix in ["", "decoy."] {
-        let input = model.take(&format!("{prefix}latent"), shape);
+    let mut run = |input: &[f32]| -> crate::Result<Vec<f32>> {
         buf.fill(shape, |i| input[i])?;
+        let before = crate::ALLOCS.get();
         plan.run(&mut ws, [latent.bind(&buf)], [out.bind(&mut dst)])?;
         let actual = dst.read()?;
-        let expected = model.take(&format!("{prefix}decoded"), [1, 3, 12, 20]);
-        assert_eq!(actual.len(), expected.len());
-        for (i, (&a, b)) in actual.iter().zip(expected).enumerate() {
-            assert!((a - b).abs() <= 2e-5, "{prefix}decoded[{i}]: {a} vs {b}");
-        }
+        assert_eq!(crate::ALLOCS.get(), before);
+        Ok(actual.to_vec())
+    };
+    let pixel = |x: f32| ((x * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8;
+    for source in ["tensil", "diffusers"] {
+        let mut decode = |prefix| -> crate::Result<_> {
+            let name = format!("{source}.{prefix}");
+            let input = model.take(&format!("{name}latent"), shape);
+            let actual = run(&input)?;
+            let expected = model.take(&format!("{name}decoded"), [1, 3, 12, 20]);
+            let unscaled = model.take(&format!("{name}unscaled"), [1, 3, 12, 20]);
+            assert_eq!(actual.len(), expected.len());
+            let mut error = 0f32;
+            let mut wrong = 0f32;
+            let mut matched = 0;
+            for ((&a, b), c) in actual.iter().zip(expected).zip(unscaled) {
+                assert!(a.is_finite() && b.is_finite() && c.is_finite());
+                error = error.max((a - b).abs());
+                wrong = wrong.max((a - c).abs());
+                matched += usize::from(pixel(a) == pixel(b));
+            }
+            println!("{name}decoded: max_abs={error:e} unscaled={wrong:e} u8={matched}/720");
+            assert!(error <= 5e-6 && wrong > 5e-6);
+            Ok((input, actual))
+        };
+        let (input, a) = decode("")?;
+        let (_, b) = decode("decoy.")?;
+        assert_ne!(a, b);
+        assert!(a
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(run(&input)?.iter().map(|x| x.to_bits())));
     }
     assert!(model.0.is_empty());
     Ok(())

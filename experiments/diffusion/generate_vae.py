@@ -18,15 +18,18 @@ def generate():
     assert digest(weights.read_bytes()) == '56861600bf1a29357ccb828f66ed2a1747b9026c894ab47aaacb082b20673f41'
     torch.set_num_threads(1)
     torch.backends.mkldnn.enabled = False
-    model, info = AutoencoderKL.from_pretrained(root, use_safetensors=False, output_loading_info=True)
+    model, info = AutoencoderKL.from_pretrained(root, use_safetensors=False, low_cpu_mem_usage=False, output_loading_info=True)
     assert not any(info.values()), info
     model.set_attn_processor(AttnProcessor())
     state = {k: v.contiguous() for k, v in model.state_dict().items() if k.startswith(('decoder.', 'post_quant_conv.'))}
-    for prefix in ('', 'decoy.'):
-        path = f'target/results/{prefix}call6.scheduler.next_latent.f32'
-        latent = torch.from_numpy(np.fromfile(path, dtype='<f4')).reshape(1, 4, 6, 10)
-        state[prefix + 'latent'] = latent
-        state[prefix + 'decoded'] = model.decode(latent / model.config.scaling_factor).sample.contiguous()
+    for source, folder in [('tensil', 'results'), ('diffusers', 'fixture/tensors')]:
+        for prefix in ('', 'decoy.'):
+            path = f'target/{folder}/{prefix}call6.scheduler.next_latent.f32'
+            latent = torch.from_numpy(np.fromfile(path, dtype='<f4')).reshape(1, 4, 6, 10)
+            name = f'{source}.{prefix}'
+            state[name + 'latent'] = latent
+            state[name + 'decoded'] = model.decode(latent / model.config.scaling_factor).sample.contiguous()
+            state[name + 'unscaled'] = model.decode(latent).sample.contiguous()
     save_file(state, 'target/vae.safetensors')
 
 

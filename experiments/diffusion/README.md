@@ -50,7 +50,7 @@ cargo test --locked --release clip_hidden_states -- --ignored
 
 ## VAE decoder
 
-After the six calls, decode both final latents with Diffusers and Tensil on Scalar. The test compares all 720 values of each `[1, 3, 12, 20]` output within `2e-5`. Both decoders use the same saved latents so the comparison isolates the decoder.
+After the six calls, decode both trajectories’ final latents from Tensil and Diffusers. The two decoders receive the same four inputs so the comparison isolates the decoder. On Scalar the maximum absolute error was `1.02e-6` or less. The test allows `5e-6` on each float RGB value and requires the unscaled reference to exceed that limit. The count of matching 8-bit values is informational.
 
 ```sh
 mkdir -p target/checkpoint/vae
