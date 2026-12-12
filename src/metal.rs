@@ -9,6 +9,7 @@ mod argsort;
 #[cfg(tensil_cubecl)]
 mod attn_f32;
 mod bank;
+mod conv;
 mod copy;
 #[cfg(tensil_cubecl)]
 mod decode;
@@ -1565,8 +1566,11 @@ impl Stage {
     }
 
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
-        let pipeline = NonNull::new(unsafe { tensil_metal_conv2d_pipeline() })
+        let stock = unsafe { tensil_metal_conv2d_pipeline() };
+        let pipeline = NonNull::new(row_pipeline(stock, c"conv2d", conv::source)?)
             .ok_or(Error::Device("could not prepare Metal conv2d"))?;
+        #[cfg(all(test, tensil_cubecl))]
+        GENERATED_CONV.set(pipeline.as_ptr() != stock);
         Ok(Self::Conv2d(ConvPlan { pipeline, spec }, rhs))
     }
 
@@ -3456,6 +3460,61 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
     run(f32::from_bits, |v| v.to_bits())?;
     run(|b| b as u16, |&v| v.into())?;
     run(|b| b as u8, |&v| v.into())
+}
+
+#[cfg(all(test, tensil_cubecl))]
+thread_local!(static GENERATED_CONV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
+    use crate::{Conv2d, Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let x = Input::new([2, 6, 7, 9])?;
+    let w = Input::new([4, 3, 3, 2])?;
+    let mut xb = x.reserve(device)?;
+    let mut wb = w.reserve(device)?;
+    xb.fill([2, 6, 7, 9], |i| (i % 37) as f32 / 7. - 2.)?;
+    wb.fill([4, 3, 3, 2], |i| (i % 17) as f32 / 3. - 3.)?;
+    let mut ws = device.workspace()?;
+    let wide = 1usize << 32;
+    let base = Conv2d {
+        stride: [1, 2],
+        padding: [[2, 2], [1, 0]],
+        dilation: [2, 1],
+        groups: 2,
+    };
+    for params in [
+        base,
+        Conv2d {
+            padding: [[wide + 2; 2], [1, 0]],
+            dilation: [wide + 2, 1],
+            ..base
+        },
+        // Output column 2 reaches input column 0 only if the high padding word has the right weight.
+        Conv2d {
+            stride: [wide + 1, wide / 2],
+            padding: [[wide + 1; 2], [wide; 2]],
+            ..base
+        },
+    ] {
+        let y = Tensor::input(&x).conv2d(&Tensor::input(&w), params)?;
+        let mut run = |stock| -> Result<Vec<u32>> {
+            let mut outputs = Outputs::new();
+            let out = outputs.request(&y);
+            STOCK_COPY.set(stock);
+            GENERATED_CONV.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            assert_eq!(GENERATED_CONV.get(), !stock);
+            let mut dst = out.reserve(device)?;
+            plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
+            Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
+        };
+        assert_eq!(run(true)?, run(false)?);
+    }
+    Ok(())
 }
 
 // Strided views (permutes) of 4-, 2- and 1-byte elements and dense matmuls of odd and even widths against
