@@ -1189,6 +1189,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_resample(device)?;
     shaped_upsample_conv(device)?;
     shaped_window_mask(device)?;
+    shaped_cross_attention(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_scatter(device)?;
@@ -3355,6 +3356,114 @@ fn shaped_window_mask(device: tensil::Device) -> Result<(), Error> {
             }
         }
     }
+    Ok(())
+}
+
+fn shaped_cross_attention(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Linear, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let image = Input::new((batch, 3, 32))?;
+    let context = Input::new((batch, 5, 6))?;
+    let weights = |width: usize, step: usize, scale: f32| {
+        (0..32 * width)
+            .map(|i| ((i * step % 37) as f32 - 18.) / scale)
+            .collect::<Vec<_>>()
+    };
+    let (wq, wk) = (weights(32, 7, 32.), weights(6, 11, 16.));
+    let (wv, wo) = (weights(6, 13, 64.), weights(32, 17, 128.));
+    let bias: [f32; 32] = std::array::from_fn(|i| (i as f32 - 16.) / 64.);
+    let q = Tensor::input(&image)
+        .project(&Linear::dense([32, 32], wq.clone())?)?
+        .reshape((batch, 3, 8, 4))?
+        .permute([0, 2, 1, 3])?;
+    let ctx = Tensor::input(&context);
+    let k = ctx
+        .project(&Linear::dense([32, 6], wk.clone())?)?
+        .reshape((batch, 5, 8, 4))?
+        .permute([0, 2, 3, 1])?;
+    let v = ctx
+        .project(&Linear::dense([32, 6], wv.clone())?)?
+        .reshape((batch, 5, 8, 4))?
+        .permute([0, 2, 1, 3])?;
+    let p = (&q.matmul(&k)? * 0.5).softmax(3)?;
+    let y = p
+        .matmul(&v)?
+        .permute([0, 2, 1, 3])?
+        .reshape((batch, 3, 32))?;
+    let result = y
+        .project(&Linear::dense([32, 32], wo.clone())?)?
+        .add(&Tensor::constant([32], &bias)?)?;
+    let mut outs = Outputs::new();
+    let prob = outs.request(&p);
+    let heads = outs.request(&y);
+    let out = outs.request(&result);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut x, mut text) = (image.reserve(device)?, context.reserve(device)?);
+    let (mut a, mut b, mut c) = (
+        prob.reserve(device)?,
+        heads.reserve(device)?,
+        out.reserve(device)?,
+    );
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        let data = |i: usize| (((i * 48 + n * 13) % 67) as f32 - 33.) / 32.;
+        x.fill([n, 3, 32], data)?;
+        text.fill([n, 5, 6], data)?;
+        plan.run(
+            &mut ws,
+            [image.bind(&x), context.bind(&text)],
+            [prob.bind(&mut a), heads.bind(&mut b), out.bind(&mut c)],
+        )?;
+        assert_eq!(a.shape(), Some([n, 8, 3, 5]));
+        assert_eq!(b.shape(), Some([n, 3, 32]));
+        assert_eq!(c.shape(), Some([n, 3, 32]));
+        let (p, y, z) = (a.read()?, b.read()?, c.read()?);
+        assert_eq!(p.len(), n * 8 * 3 * 5);
+        assert_eq!(y.len(), n * 3 * 32);
+        assert_eq!(z.len(), n * 3 * 32);
+        let project = |w: &[f32], row: usize, ch: usize| {
+            let width = w.len() / 32;
+            (0..width)
+                .map(|i| f64::from(data(row * width + i)) * f64::from(w[ch * width + i]))
+                .sum::<f64>()
+        };
+        for row in 0..n * 3 {
+            let first = row / 3 * 5;
+            let mut expected_heads = [[0.; 4]; 8];
+            for (h, head) in expected_heads.iter_mut().enumerate() {
+                let scores: [f64; 5] = std::array::from_fn(|j| {
+                    (4 * h..4 * h + 4)
+                        .map(|d| project(&wq, row, d) * project(&wk, first + j, d))
+                        .sum::<f64>()
+                        / 2.
+                });
+                let max = scores.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let exp = scores.map(|s| (s - max).exp());
+                let sum = exp.iter().sum::<f64>();
+                for (j, e) in exp.into_iter().enumerate() {
+                    let weight = e / sum;
+                    let i = ((row / 3 * 8 + h) * 3 + row % 3) * 5 + j;
+                    assert!((f64::from(p[i]) - weight).abs() < 2e-6);
+                    for (d, value) in head.iter_mut().enumerate() {
+                        *value += weight * project(&wv, first + j, 4 * h + d);
+                    }
+                }
+            }
+            let merged = expected_heads.as_flattened();
+            for (d, &value) in merged.iter().enumerate() {
+                assert!((f64::from(y[row * 32 + d]) - value).abs() < 2e-6);
+                let expected = merged
+                    .iter()
+                    .zip(&wo[d * 32..])
+                    .map(|(x, w)| x * f64::from(*w))
+                    .sum::<f64>()
+                    + f64::from(bias[d]);
+                assert!((f64::from(z[row * 32 + d]) - expected).abs() < 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 
