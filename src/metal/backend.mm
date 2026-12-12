@@ -4555,7 +4555,7 @@ extern "C" ExpertSteps *tensil_metal_expert_steps(const float *b1, const float *
             options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
         } else options.fastMathEnabled = NO;
         NSError *err = nil;
-        auto lib = [device newLibraryWithSource:@R"(
+        auto lib = generated ? nil : [device newLibraryWithSource:@R"(
 #include <metal_stdlib>
 using namespace metal;
 kernel void activate(device const float2 *z [[buffer(0)]], device const float2 *bias [[buffer(1)]], device float *h [[buffer(2)]], constant uint &width [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
@@ -4574,7 +4574,7 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
     y[i] = v+bias[p.x];
 }
 )" options:options error:&err];
-        if (!lib) { NSLog(@"%@", err); return nullptr; }
+        if (!generated && !lib) { NSLog(@"%@", err); return nullptr; }
         auto steps = [&](unsigned i) {
             return generated ? [device newLibraryWithSource:[NSString stringWithUTF8String:generated[i]] options:options error:&err] : lib;
         };
