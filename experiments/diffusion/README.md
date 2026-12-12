@@ -107,7 +107,7 @@ for backend in scalar "$gpu"; do
         "$DIFFUSION_SNAPSHOTS/$backend-runner" "$backend"
     if [ "$backend" = scalar ]; then
         for stage in clip vae chain; do
-            cargo test --locked --release --features "$gpu" -- --ignored --nocapture --test-threads=1 "step::$stage::"
+            cargo test --locked --release --features "$gpu" -- --ignored --nocapture --test-threads=1 --skip large_latent_to_rgb "step::$stage::"
         done
     else
         cargo test --locked --release --features "$gpu" -- --ignored --nocapture --test-threads=1 --exact "step::device::$gpu"
@@ -116,3 +116,14 @@ done
 ```
 
 `DIFFUSION_SNAPSHOTS` is optional. When set, the tests write little-endian FP32 files after the allocation checks. Names identify the backend, context length, stage and input. Hidden states have shape `[2, positions, 32]`, each denoiser output `[1, 4, 6, 10]` and RGB `[1, 3, 12, 20]`. Comparing snapshots measures backend differences. To confirm GPU execution, trace the plan submissions separately.
+
+## A 64×64 latent on Scalar
+
+After generating the 77-position prompt, run the same controls at a larger spatial size. The tiny VAE doubles each dimension, so this produces 128×128 RGB. Its attention covers 4,096 tokens, as in Stable Diffusion 1.5 at 512×512. The tiny U-Net attends only after downsampling, at 1,024 tokens. Testing the 4,096-token U-Net level and the 8× decoder requires the full model. Keep the 6×10 case to catch height and width swaps.
+
+```sh
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_chain.py --large
+cargo test --locked --release large_latent_to_rgb -- --ignored --nocapture
+```
+
+The large case uses `1.8e-4` for the final latent and `2.2e-5` for RGB, about five times the largest absolute errors observed on x86-64 Scalar (`3.529e-5` and `4.322e-6`). Its snapshot names include `.large.` so they can share a directory with the smaller cases.
