@@ -1165,6 +1165,10 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if let Some(&stages) = BUILT.get() {
+            return Ok(NonNull::new(stages as *mut Bf16Stages));
+        }
         let sources = [
             flash::source(1)?,
             norm::gain_bf16_source(false)?,
@@ -1173,11 +1177,11 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
         ];
         let pointers = sources.each_ref().map(|s| s.as_ptr());
         let stages = unsafe { tensil_metal_bf16_stages_generated(pointers.as_ptr()) };
-        return NonNull::new(stages.cast_mut())
-            .map(Some)
-            .ok_or(Error::Device(
-                "could not prepare the generated Metal BF16 attention",
-            ));
+        let stages = NonNull::new(stages.cast_mut()).ok_or(Error::Device(
+            "could not prepare the generated Metal BF16 attention",
+        ))?;
+        BUILT.get_or_init(|| stages.as_ptr() as usize);
+        return Ok(Some(stages));
     }
     Ok(stock)
 }
