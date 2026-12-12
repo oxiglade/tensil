@@ -71,10 +71,22 @@ impl BankPlan {
         }
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_BANK.get();
-        // The generated bank matches stock's bits but was slower on the gtx1060 (C3-T), so plans keep stock's
-        // until it qualifies; tests still lower it for parity.
+        // BANK r3 timed these two checked MXFP4 layouts at 1 and 32 rows. The plan covers all row counts.
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = true;
+        let stock = !(packed
+            && matches!(
+                spec,
+                BankSpec {
+                    inputs: 2880,
+                    experts: 32,
+                    routes: 4,
+                    id_stride: 4,
+                    checked: 1,
+                    ..
+                }
+            )
+            && matches!((spec.outputs, spec.route_stride), (5760, 0) | (2880, 2880))
+            && Context::retain()?.is_sm61()?);
         let kernel = match () {
             #[cfg(tensil_cubecl)]
             () if !stock => {
@@ -174,12 +186,19 @@ impl BankPlan {
 
 #[cfg(tensil_cubecl)]
 mod generated {
-    use super::super::mx::weight;
     use crate::rows::BankSpec;
     use crate::{Error, Result};
     use cubecl_core::{self as cubecl, prelude::*, Compiler};
     use cubecl_cpp::{shared::CppCompiler, target::Cuda};
     use std::ffi::CString;
+
+    // mx::weight, but NVVM turns `code >= 8` on a high nibble into an s8 sign test that delays a code load.
+    #[cube(no_debug_symbols)]
+    fn weight(code: u32, scale: f32) -> f32 {
+        let halves = (0xc8643210u32 >> ((code & 7) * 4)) & 15;
+        let magnitude = f32::cast_from(halves) * 0.5;
+        select((code & 8) != 0, -magnitude, magnitude) * scale
+    }
 
     // The stock `indexed_projection` for one bank: output `channel` of route `route` through the bank entry its
     // ID selects, from FP32 weights or from MXFP4 codes followed by their scales; a checked ID past the bank
@@ -277,11 +296,26 @@ mod generated {
             .kernel_name("indexed_projection"),
         );
         let scope = &b.scope;
+        // Every buffer but the status word binds as a peer buffer, which the CUDA backend emits without
+        // __restrict__, so the loads are plain ld.global as in stock; restricted, NVRTC reads them through the
+        // non-coherent cache.
         macro_rules! buffer {
             ($ty:ty, $slot:literal) => {
+                buffer!(
+                    $ty,
+                    scope.global($slot, None, <$ty>::__expand_as_type(scope))
+                )
+            };
+            ($ty:ty, peer $slot:literal) => {
+                buffer!(
+                    $ty,
+                    scope.peer_global($slot, <$ty>::__expand_as_type(scope))
+                )
+            };
+            ($ty:ty, $ptr:expr) => {
                 slice::from_raw_parts::<$ty>(
                     scope,
-                    scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                    $ptr,
                     0usize.into_expand(scope),
                     usize::MAX.into_expand(scope),
                 )
@@ -290,10 +324,10 @@ mod generated {
         // The kernel's parameters follow the order the buffers are declared in, which is the launch's.
         macro_rules! project {
             ($ty:ty) => {{
-                let weights = buffer!($ty, 0);
-                let input = buffer!(f32, 1);
-                let mut output = buffer!(f32, 2);
-                let (ids, status) = (buffer!(u32, 3), buffer!(Atomic<u32>, 4));
+                let weights = buffer!($ty, peer 0);
+                let input = buffer!(f32, peer 1);
+                let mut output = buffer!(f32, peer 2);
+                let (ids, status) = (buffer!(u32, peer 3), buffer!(Atomic<u32>, 4));
                 // The launch passes `count` sixth, after the five pointers; only a bounded kernel declares it.
                 let count = if s.outputs.is_multiple_of(threads) {
                     0u32.into_expand(scope)
@@ -338,8 +372,8 @@ mod generated {
             .map_err(|_| Error::Invalid("invalid CUDA indexed projection source"))
     }
 
-    // Every bank kind, input layout, check and block size lowers, so CI sees a lowering failure before a
-    // device does.
+    // Every bank kind, input layout, check and block size lowers, with only the status word restrict, so CI
+    // sees a lowering failure before a device does.
     #[cfg(test)]
     #[test]
     fn every_bank_variant_lowers() -> Result<()> {
@@ -357,7 +391,14 @@ mod generated {
                             id_stride: 2,
                             checked,
                         };
-                        source(spec, packed, threads)?;
+                        let source = source(spec, packed, threads)?;
+                        let source = source.to_str().unwrap();
+                        let params = source.split("indexed_projection(").nth(1).unwrap();
+                        let restricted: Vec<_> = params[..params.find(')').unwrap()]
+                            .split(',')
+                            .map(|p| p.contains("__restrict__"))
+                            .collect();
+                        assert_eq!(restricted[..5], [false, false, false, false, true]);
                     }
                 }
             }
