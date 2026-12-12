@@ -124,6 +124,7 @@ pub(super) fn load() -> Result<Arc<BatchKernel>> {
     BatchKernel::get_or_load(&CACHE, || super::nvrtc::load(&source()?, c"conv2d"))
 }
 
+#[cfg(test)]
 #[test]
 fn generated_conv2d_takes_stock_parameters() -> Result<()> {
     use crate::conv::ConvSpec;
@@ -163,17 +164,12 @@ fn generated_conv2d_takes_stock_parameters() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
     use crate::{Conv2d, Device, Input, Outputs, Tensor};
     let device = Device::Cuda;
-    let x = Input::new([2, 6, 7, 9])?;
-    let w = Input::new([4, 3, 3, 2])?;
-    let mut xb = x.reserve(device)?;
-    let mut wb = w.reserve(device)?;
-    xb.fill([2, 6, 7, 9], |i| (i % 37) as f32 / 7. - 2.)?;
-    wb.fill([4, 3, 3, 2], |i| (i % 17) as f32 / 3. - 3.)?;
     let mut ws = device.workspace()?;
     let wide = 1usize << 32;
     let base = Conv2d {
@@ -182,42 +178,70 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
         dilation: [2, 1],
         groups: 2,
     };
-    for params in [
-        base,
-        Conv2d {
-            padding: [[wide + 2; 2], [1, 0]],
-            dilation: [wide + 2, 1],
-            ..base
-        },
-        Conv2d {
-            stride: [wide + 1, wide / 2],
-            padding: [[wide + 1; 2], [wide; 2]],
-            ..base
-        },
-        Conv2d {
-            stride: [1, 1],
-            padding: [[2; 2], [wide + 3, 0]],
-            dilation: [2, wide + 3],
-            ..base
-        },
-    ] {
-        let y = Tensor::input(&x).conv2d(&Tensor::input(&w), params)?;
-        let mut run = |stock| -> Result<Vec<u32>> {
-            let mut outputs = Outputs::new();
-            let out = outputs.request(&y);
-            STOCK.set(stock);
-            SELECTED.set(false);
-            let plan = outputs.prepare(&mut ws);
-            STOCK.set(false);
-            let plan = plan?;
-            assert_eq!(SELECTED.get(), !stock);
-            let mut dst = out.reserve(device)?;
-            let before = LOWERED.get();
-            plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
-            assert_eq!(LOWERED.get(), before);
-            Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
-        };
-        assert_eq!(run(true)?, run(false)?);
-    }
-    Ok(())
+    let mut check = |input: [usize; 4], filter: [usize; 4], cases: &[Conv2d]| -> Result<()> {
+        let x = Input::new(input)?;
+        let w = Input::new(filter)?;
+        let mut xb = x.reserve(device)?;
+        let mut wb = w.reserve(device)?;
+        xb.fill(input, |i| (i % 37) as f32 / 7. - 2.)?;
+        wb.fill(filter, |i| (i % 17) as f32 / 3. - 3.)?;
+        for &params in cases {
+            let y = Tensor::input(&x).conv2d(&Tensor::input(&w), params)?;
+            let mut run = |stock| -> Result<Vec<u32>> {
+                let mut outputs = Outputs::new();
+                let out = outputs.request(&y);
+                STOCK.set(stock);
+                SELECTED.set(false);
+                let plan = outputs.prepare(&mut ws);
+                STOCK.set(false);
+                let plan = plan?;
+                assert_eq!(SELECTED.get(), !stock);
+                let mut dst = out.reserve(device)?;
+                let before = LOWERED.get();
+                plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
+                assert_eq!(LOWERED.get(), before);
+                Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
+            };
+            assert_eq!(run(true)?, run(false)?);
+        }
+        Ok(())
+    };
+    check(
+        [2, 6, 7, 9],
+        [4, 3, 3, 2],
+        &[
+            base,
+            Conv2d {
+                padding: [[wide + 2; 2], [1, 0]],
+                dilation: [wide + 2, 1],
+                ..base
+            },
+            Conv2d {
+                stride: [wide + 1, wide / 2],
+                padding: [[wide + 1; 2], [wide; 2]],
+                ..base
+            },
+            Conv2d {
+                stride: [1, 1],
+                padding: [[2; 2], [wide + 3, 0]],
+                dilation: [2, wide + 3],
+                ..base
+            },
+            Conv2d {
+                stride: [1, wide + 2],
+                padding: [[2; 2], [wide + 1, wide]],
+                ..base
+            },
+        ],
+    )?;
+    check(
+        [1, 8, 10, 11],
+        [6, 4, 3, 5],
+        &[Conv2d {
+            stride: [2, 1],
+            padding: [[0, 1], [3, 2]],
+            dilation: [1, 2],
+            groups: 2,
+        }],
+    )
 }
