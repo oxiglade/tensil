@@ -3803,6 +3803,10 @@ fn causal_attention(device: tensil::Device) -> Result<(), Error> {
         let mut outputs = Outputs::new();
         let y = outputs.request(&y);
         let prob = request_p.then(|| outputs.request(&p));
+        if device == tensil::Device::Scalar {
+            // Two score tensors and one row reduction are live at the softmax subtraction.
+            outputs = outputs.with_scratch_limit((2 * 18 + 6) * 4);
+        }
         let plan = outputs.prepare(&mut ws)?;
         let mut result = y.reserve(device)?;
         let mut probs = prob.as_ref().map(|p| p.reserve(device)).transpose()?;
