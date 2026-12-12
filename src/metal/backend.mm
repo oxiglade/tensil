@@ -3306,25 +3306,27 @@ struct ScanPlan {
 static std::atomic_uint rmsSingleRuns, rmsStagedRuns, rmsOrderedRuns, rmsGeneratedRuns;
 
 
-extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive) {
+static ScanPlan *scanPlan(unsigned kind, void *generated, uint32_t width, uint32_t op, uint32_t a, uint32_t b) {
     @autoreleasepool {
-        auto pipeline = rowPipeline(1);
-        return pipeline ? new ScanPlan{pipeline, {width,op,reverse,inclusive}} : nullptr;
+        auto pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(kind);
+        return pipeline ? new ScanPlan{pipeline, {width,op,a,b}} : nullptr;
     }
 }
 
-extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op) {
-    @autoreleasepool {
-        auto pipeline = rowPipeline(2);
-        return pipeline ? new ScanPlan{pipeline, {width,op,0,0}} : nullptr;
-    }
+extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint32_t reverse, uint32_t inclusive, void *generated) {
+    return scanPlan(1, generated, width, op, reverse, inclusive);
 }
 
-extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t descending) {
-    @autoreleasepool {
-        auto pipeline = rowPipeline(3);
-        return pipeline ? new ScanPlan{pipeline, {width,descending,0,0}} : nullptr;
-    }
+extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op, void *generated) {
+    return scanPlan(2, generated, width, op, 0, 0);
+}
+
+extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t descending, void *generated) {
+    return scanPlan(3, generated, width, descending, 0, 0);
+}
+
+extern "C" __attribute__((visibility("hidden"))) void *tensil_metal_scan_pipeline(const ScanPlan *plan) {
+    return (__bridge void *)plan->pipeline;
 }
 
 extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWidth, uint32_t kind, float eps) {
@@ -3440,7 +3442,6 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
     }
 }
 
-// Gives a scan, reduce or argsort plan a generated pipeline in place of its stock row pipeline.
 extern "C" void tensil_metal_scan_use(ScanPlan *plan, void *pipeline) {
     plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
     plan->generatedPipeline = true;
@@ -3450,13 +3451,10 @@ extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
     @autoreleasepool { delete plan; }
 }
 
-extern "C" ScanPlan *tensil_metal_unique_prepare(uint32_t width, uint32_t capacity, float fill, uint32_t count) {
-    @autoreleasepool {
-        uint32_t bits;
-        std::memcpy(&bits,&fill,sizeof(bits));
-        auto pipeline = rowPipeline(6);
-        return pipeline ? new ScanPlan{pipeline, {width,capacity,bits,count}} : nullptr;
-    }
+extern "C" ScanPlan *tensil_metal_unique_prepare(uint32_t width, uint32_t capacity, float fill, uint32_t count, void *generated) {
+    uint32_t bits;
+    std::memcpy(&bits,&fill,sizeof(bits));
+    return scanPlan(6, generated, width, capacity, bits, count);
 }
 
 static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, id<MTLBuffer> src,

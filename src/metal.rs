@@ -263,9 +263,19 @@ unsafe extern "C" {
     #[cfg(tensil_cubecl)]
     fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
     fn tensil_metal_point_drop(plan: *mut c_void);
-    fn tensil_metal_scan_prepare(width: u32, op: u32, reverse: u32, inclusive: u32) -> *mut c_void;
-    fn tensil_metal_reduce_prepare(width: u32, op: u32) -> *mut c_void;
-    fn tensil_metal_argsort_prepare(width: u32, descending: u32) -> *mut c_void;
+    fn tensil_metal_scan_prepare(
+        width: u32,
+        op: u32,
+        reverse: u32,
+        inclusive: u32,
+        generated: *mut c_void,
+    ) -> *mut c_void;
+    fn tensil_metal_reduce_prepare(width: u32, op: u32, generated: *mut c_void) -> *mut c_void;
+    fn tensil_metal_argsort_prepare(
+        width: u32,
+        descending: u32,
+        generated: *mut c_void,
+    ) -> *mut c_void;
     fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_ordered(
@@ -289,8 +299,13 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> *mut c_void;
-    fn tensil_metal_unique_prepare(width: u32, capacity: u32, fill: f32, count: u32)
-        -> *mut c_void;
+    fn tensil_metal_unique_prepare(
+        width: u32,
+        capacity: u32,
+        fill: f32,
+        count: u32,
+        generated: *mut c_void,
+    ) -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_scan_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
@@ -1662,38 +1677,59 @@ impl Drop for PointPlan {
 pub(super) struct ScanPlan(NonNull<c_void>);
 
 impl ScanPlan {
-    pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
-        let plan = NonNull::new(unsafe {
-            tensil_metal_scan_prepare(width, op.opcode(), reverse.into(), inclusive.into())
-        })
+    fn prepare(
+        generated: Option<NonNull<c_void>>,
+        error: &'static str,
+        make: impl FnOnce(*mut c_void) -> *mut c_void,
+    ) -> Result<Self> {
+        let plan = NonNull::new(make(
+            generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+        ))
         .map(Self)
-        .ok_or(Error::Device("could not prepare Metal row scan"))?;
-        if let Some(pipeline) = generated_row(c"scan_rows", || scan::source(op.opcode()))? {
-            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-        }
-        Ok(plan)
-    }
-
-    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool) -> Result<Self> {
-        let plan = NonNull::new(unsafe { tensil_metal_reduce_prepare(width, op) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row reduction"))?;
-        if let Some(pipeline) = qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)? {
-            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-            #[cfg(all(test, not(tensil_cubecl)))]
+        .ok_or(Error::Device(error))?;
+        #[cfg(test)]
+        if let Some(pipeline) = generated {
+            unsafe extern "C" {
+                fn tensil_metal_scan_pipeline(plan: *const c_void) -> *mut c_void;
+            }
+            assert_eq!(
+                unsafe { tensil_metal_scan_pipeline(plan.0.as_ptr()) },
+                pipeline.as_ptr()
+            );
+            #[cfg(not(tensil_cubecl))]
             M2_ROW_INSTALLED.set(true);
         }
         Ok(plan)
     }
 
+    pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
+        let op = op.opcode();
+        let generated = generated_row(c"scan_rows", || scan::source(op))?;
+        Self::prepare(
+            generated,
+            "could not prepare Metal row scan",
+            |pipeline| unsafe {
+                tensil_metal_scan_prepare(width, op, reverse.into(), inclusive.into(), pipeline)
+            },
+        )
+    }
+
+    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool) -> Result<Self> {
+        let generated = qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)?;
+        Self::prepare(
+            generated,
+            "could not prepare Metal row reduction",
+            |pipeline| unsafe { tensil_metal_reduce_prepare(width, op, pipeline) },
+        )
+    }
+
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        let plan = NonNull::new(unsafe { tensil_metal_argsort_prepare(width, descending.into()) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row ordering"))?;
-        if let Some(pipeline) = generated_row(c"argsort_rows", argsort::source)? {
-            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-        }
-        Ok(plan)
+        let generated = generated_row(c"argsort_rows", argsort::source)?;
+        Self::prepare(
+            generated,
+            "could not prepare Metal row ordering",
+            |pipeline| unsafe { tensil_metal_argsort_prepare(width, descending.into(), pipeline) },
+        )
     }
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
@@ -1752,15 +1788,14 @@ impl ScanPlan {
     }
 
     pub(super) fn unique(width: u32, capacity: u32, fill: f32, count: bool) -> Result<Self> {
-        let plan = NonNull::new(unsafe {
-            tensil_metal_unique_prepare(width, capacity, fill, count.into())
-        })
-        .map(Self)
-        .ok_or(Error::Device("could not prepare Metal row unique"))?;
-        if let Some(pipeline) = generated_row(c"unique_rows", || unique::source(count))? {
-            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-        }
-        Ok(plan)
+        let generated = generated_row(c"unique_rows", || unique::source(count))?;
+        Self::prepare(
+            generated,
+            "could not prepare Metal row unique",
+            |pipeline| unsafe {
+                tensil_metal_unique_prepare(width, capacity, fill, count.into(), pipeline)
+            },
+        )
     }
 }
 
