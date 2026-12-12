@@ -1190,6 +1190,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_time_injection(device)?;
     shaped_upsample_conv(device)?;
     shaped_window_mask(device)?;
+    shaped_image_tokens(device)?;
     shaped_cross_attention(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
@@ -3394,6 +3395,58 @@ fn shaped_window_mask(device: tensil::Device) -> Result<(), Error> {
             }
         }
     }
+    Ok(())
+}
+
+fn shaped_image_tokens(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv2d, Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let image = Input::new((batch, 3, 4, 5))?;
+    let x = Tensor::input(&image);
+    let up = Tensor::constant([3, 3, 1, 1], &[1., 2., 0., 0., -1., 3., 2., 0., -1.])?;
+    let down = Tensor::constant([3, 3, 1, 1], &[0., 1., -2., 3., 0., 1., -1., 2., 1.])?;
+    let offsets: [f32; 60] = std::array::from_fn(|i| i as f32 - 30.);
+    let tokens = x
+        .conv2d(&up, Conv2d::default())?
+        .permute([0, 2, 3, 1])?
+        .reshape((batch, 20, 3))?;
+    let result = tokens
+        .add(&Tensor::constant([20, 3], &offsets)?)?
+        .reshape((batch, 4, 5, 3))?
+        .permute([0, 3, 1, 2])?
+        .conv2d(&down, Conv2d::default())?
+        .add(&x)?;
+    let mut outs = Outputs::new();
+    let seq = outs.request(&tokens);
+    let out = outs.request(&result);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let mut src = image.reserve(device)?;
+    let (mut a, mut b) = (seq.reserve(device)?, out.reserve(device)?);
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        let value = |i: usize| ((i * 13 + n * 7) % 47) as f32 - 23.;
+        src.fill([n, 3, 4, 5], value)?;
+        plan.run(&mut ws, &src, [seq.bind(&mut a), out.bind(&mut b)])?;
+        assert_eq!(a.shape(), Some([n, 20, 3]));
+        assert_eq!(b.shape(), Some([n, 3, 4, 5]));
+        let (seq, out) = (a.read()?, b.read()?);
+        assert_eq!((seq.len(), out.len()), (n * 60, n * 60));
+        for batch in 0..n {
+            for p in 0..20 {
+                let i = batch * 60 + p;
+                let [r, g, b] = [value(i), value(i + 20), value(i + 40)];
+                let token = [r + 2. * g, 3. * b - g, 2. * r - b];
+                let j = batch * 60 + 3 * p;
+                assert_eq!(seq[j..j + 3], token);
+                let [u, v, w] = std::array::from_fn(|c| token[c] + offsets[3 * p + c]);
+                assert_eq!(out[i], r + v - 2. * w);
+                assert_eq!(out[i + 20], g + 3. * u + w);
+                assert_eq!(out[i + 40], b - u + 2. * v + w);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 
