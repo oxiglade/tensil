@@ -2332,6 +2332,55 @@ fn shaped_guidance(device: tensil::Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+
+    let reserve = || -> Result<_, Error> {
+        Ok([
+            u.reserve(device)?,
+            c.reserve(device)?,
+            g.reserve(device)?,
+            y.reserve(device)?,
+        ])
+    };
+    let mut steps = [reserve()?, reserve()?, reserve()?, reserve()?];
+    let mut zero = history[0].reserve(device)?;
+    zero.fill(shape, |_| 0.)?;
+    let before = ALLOCS.get();
+    for i in 0..steps.len() {
+        let (done, rest) = steps.split_at_mut(i);
+        let prev = done.last().map_or(&x, |last| &last[3]);
+        let old = |n| done.iter().rev().nth(n).map_or(&zero, |step| &step[2]);
+        let [ub, cb, gb, dst] = &mut rest[0];
+        plan.run(
+            &mut ws,
+            (
+                latent.bind(prev),
+                sample.bind(if i == 1 { &x } else { prev }),
+                history[0].bind(old(0)),
+                history[1].bind(old(1)),
+                history[2].bind(old(2)),
+                &m,
+                &s,
+            ),
+            [u.bind(ub), c.bind(cb), g.bind(gb), y.bind(dst)],
+        )?;
+    }
+    let mut values: [_; 24] = std::array::from_fn(|i| i as f32 - 7.);
+    let mut prior = [[0.; 3]; 24];
+    for (step, [ub, cb, gb, dst]) in steps.iter_mut().enumerate() {
+        let (u, c, g, y) = (ub.read()?, cb.read()?, gb.read()?, dst.read()?);
+        for (i, p) in values.iter_mut().enumerate() {
+            let j = i as f32;
+            let guided = *p + 3.5 * j + 14.5;
+            let [a, b, d] = prior[i];
+            let noise = 2. * guided - 1.5 * a + 0.75 * b - 0.25 * d;
+            let sample = if step == 1 { j - 7. } else { *p };
+            assert_eq!((u[i], c[i], g[i]), (*p - 3., *p + j + 2., guided));
+            *p = 1.25 * sample - 0.5 * noise;
+            assert_eq!(y[i], *p);
+            prior[i] = [guided, a, b];
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
     Ok(())
 }
 
