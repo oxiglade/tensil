@@ -9,6 +9,8 @@ mod chain;
 #[cfg(test)]
 mod clip;
 #[cfg(test)]
+mod device;
+#[cfg(test)]
 mod vae;
 
 struct Model(Weights);

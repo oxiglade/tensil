@@ -93,3 +93,26 @@ cargo test --locked --release prompt_ -- --ignored --nocapture
 The prompt ends at position 14, counting from zero. Changing padding at position 40 must leave earlier hidden states bit-identical, change every position from 40 onward and change the decoded image. On x86-64 Scalar the largest RGB change was `0.00345`. Giving the U-Net only the first seven positions changed RGB by `0.197`. This tiny random checkpoint produces noise. These checks cover tensor shapes and how the stages use the text, not image quality.
 
 The 77-position limits for hidden states, final latent and RGB are `7.3e-6`, `7e-5` and `1.1e-5`, about five times the observed maxima of `1.446e-6`, `1.383e-5` and `2.146e-6`. The seven-position limits stay unchanged.
+
+## Check the same fixtures on a GPU
+
+After generating both sets of fixtures, run Scalar first on the same host. Set `gpu=metal` on macOS or `gpu=cuda` on x86-64 Linux. The device test runs both CLIP lengths and the VAE before the two complete chains. Each check uses the same references and limits as Scalar.
+
+```sh
+set -e
+gpu=metal
+export DIFFUSION_SNAPSHOTS=$(mktemp -d)
+for backend in scalar "$gpu"; do
+    cargo run --locked --release --features "$gpu" -- target/unet.safetensors target/fixture \
+        "$DIFFUSION_SNAPSHOTS/$backend-runner" "$backend"
+    if [ "$backend" = scalar ]; then
+        for stage in clip vae chain; do
+            cargo test --locked --release --features "$gpu" -- --ignored --nocapture --test-threads=1 "step::$stage::"
+        done
+    else
+        cargo test --locked --release --features "$gpu" -- --ignored --nocapture --test-threads=1 --exact "step::device::$gpu"
+    fi
+done
+```
+
+`DIFFUSION_SNAPSHOTS` is optional. When set, the tests write little-endian FP32 files after the allocation checks. Names identify the backend, context length, stage and input. Hidden states have shape `[2, positions, 32]`, each denoiser output `[1, 4, 6, 10]` and RGB `[1, 3, 12, 20]`. Comparing snapshots measures backend differences. To confirm GPU execution, trace the plan submissions separately.

@@ -53,21 +53,25 @@ pub(super) fn encode(model: &mut Model, ids: &Input<2, u32>) -> super::Result<Te
 #[test]
 #[ignore = "run generate_clip.py in the optional Transformers 4.57.3 environment first"]
 fn clip_hidden_states() -> crate::Result<()> {
-    check_clip::<7>("", 5e-6)
+    check_clip::<7>(Device::Scalar)
 }
 
 #[test]
 #[ignore = "requires generate_clip.py --prompt"]
 fn prompt_hidden_states() -> crate::Result<()> {
-    check_clip::<77>("prompt-", 7.3e-6)
+    check_clip::<77>(Device::Scalar)
 }
 
-fn check_clip<const N: usize>(prefix: &str, limit: f32) -> crate::Result<()> {
+pub(super) fn check_clip<const N: usize>(device: Device) -> crate::Result<()> {
+    let (prefix, limit) = if N == 77 {
+        ("prompt-", 7.3e-6)
+    } else {
+        ("", 5e-6)
+    };
     let (mut model, batch) = fixture::<N>(prefix)?;
     let ids = Input::<2, u32>::new([2, N])?;
     let mut outputs = Outputs::new();
     let out = outputs.request(&encode(&mut model, &ids)?);
-    let device = Device::Scalar;
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut tokens = ids.reserve(device)?;
@@ -94,6 +98,7 @@ fn check_clip<const N: usize>(prefix: &str, limit: f32) -> crate::Result<()> {
     };
     let original = run(batch)?;
     check("original", &original, true);
+    super::device::snapshot(device, &format!("{N}.clip.original"), &original)?;
     check("unmasked", &original, false);
     check("gelu", &original, false);
     let same_bits = |a: &[f32], b: &[f32]| {
@@ -113,6 +118,7 @@ fn check_clip<const N: usize>(prefix: &str, limit: f32) -> crate::Result<()> {
         changed[1][pos] = 999;
         let result = run(changed)?;
         check(name, &result, true);
+        super::device::snapshot(device, &format!("{N}.clip.{name}"), &result)?;
         for (i, (a, b)) in original.chunks(32).zip(result.chunks(32)).enumerate() {
             assert_eq!(same_bits(a, b), i < N + pos, "{name} position {i}");
         }
