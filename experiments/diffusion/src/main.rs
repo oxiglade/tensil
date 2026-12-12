@@ -179,6 +179,7 @@ fn prepare(
     let scale = Input::new([2])?;
     let [u, c, guided] = predictions(
         weights(checkpoint)?,
+        &[(32, false), (64, true)],
         &Tensor::input(&latent),
         &Tensor::input(&text),
         &Tensor::input(&timestep),

@@ -163,55 +163,69 @@ impl Model {
     }
 }
 
+// SD 1.x layout: convolutional projections, one transformer per attention and a guidance pair.
 pub(crate) fn predictions(
     weights: Weights,
+    stages: &[(usize, bool)],
     latent: &Tensor<4>,
     text: &Tensor<3>,
     timestep: &Tensor<1>,
 ) -> Result<[Tensor<4>; 3]> {
     let mut net = Model(weights);
-    let indices = Tensor::constant([1, 1, 16], &std::array::from_fn::<_, 16, _>(|i| i as f32))?;
-    let angles = (&indices * (-10000_f32.ln() / 16.)).exp().mul(timestep)?;
+    let first = stages[0].0;
+    let half = first / 2;
+    let indices = (0..half).map(|i| i as f32).collect::<Vec<_>>();
+    let indices = Tensor::constant([1, 1, half], &indices)?;
+    let angles = (&indices * (-10000_f32.ln() / half as f32))
+        .exp()
+        .mul(timestep)?;
     let time = Tensor::concat(&[&angles.cos(), &angles.sin()], 2)?;
     let time = net
-        .linear(&time, "time_embedding.linear_1", 128, true)?
+        .linear(&time, "time_embedding.linear_1", 4 * first, true)?
         .silu();
     let time = net
-        .linear(&time, "time_embedding.linear_2", 128, true)?
+        .linear(&time, "time_embedding.linear_2", 4 * first, true)?
         .silu();
-    let mut x = net.conv(&Tensor::concat(&[latent, latent], 0)?, "conv_in", 32, 3, 1)?;
+    let mut x = net.conv(
+        &Tensor::concat(&[latent, latent], 0)?,
+        "conv_in",
+        first,
+        3,
+        1,
+    )?;
     let mut skips = vec![x.clone()];
-    for (i, c) in [32, 64].into_iter().enumerate() {
+    for (i, &(c, attention)) in stages.iter().enumerate() {
         for j in 0..2 {
             x = net.resnet(&x, &time, &format!("down_blocks.{i}.resnets.{j}"), c)?;
-            if i == 1 {
+            if attention {
                 x = net.transformer(&x, text, &format!("down_blocks.{i}.attentions.{j}"))?;
             }
             skips.push(x.clone());
         }
-        if i == 0 {
-            x = net.conv(&x, "down_blocks.0.downsamplers.0.conv", c, 3, 2)?;
+        if i + 1 < stages.len() {
+            x = net.conv(&x, &format!("down_blocks.{i}.downsamplers.0.conv"), c, 3, 2)?;
             skips.push(x.clone());
         }
     }
-    x = net.resnet(&x, &time, "mid_block.resnets.0", 64)?;
+    let mid = stages.last().unwrap().0;
+    x = net.resnet(&x, &time, "mid_block.resnets.0", mid)?;
     x = net.transformer(&x, text, "mid_block.attentions.0")?;
-    x = net.resnet(&x, &time, "mid_block.resnets.1", 64)?;
-    for (i, c) in [64, 32].into_iter().enumerate() {
+    x = net.resnet(&x, &time, "mid_block.resnets.1", mid)?;
+    for (i, &(c, attention)) in stages.iter().rev().enumerate() {
         for j in 0..3 {
             x = Tensor::concat(&[&x, &skips.pop().unwrap()], 1)?;
             x = net.resnet(&x, &time, &format!("up_blocks.{i}.resnets.{j}"), c)?;
-            if i == 0 {
+            if attention {
                 x = net.transformer(&x, text, &format!("up_blocks.{i}.attentions.{j}"))?;
             }
         }
-        if i == 0 {
+        if i + 1 < stages.len() {
             let [_, _, h, w] = x.dims().map(|d| d.max());
             x = x
                 .reshape([2, c, h, 1, w, 1])?
                 .broadcast_to([2, c, h, 2, w, 2])?
                 .reshape([2, c, 2 * h, 2 * w])?;
-            x = net.conv(&x, "up_blocks.0.upsamplers.0.conv", c, 3, 1)?;
+            x = net.conv(&x, &format!("up_blocks.{i}.upsamplers.0.conv"), c, 3, 1)?;
         }
     }
     assert!(skips.is_empty());
