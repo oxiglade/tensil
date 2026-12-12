@@ -197,10 +197,18 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
                 let plan = plan?;
                 assert_eq!(SELECTED.get(), !stock);
                 let mut dst = out.reserve(device)?;
+                let poison = if stock { 0x55 } else { 0xaa };
+                dst.poison(poison)?;
                 let before = LOWERED.get();
                 plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
                 assert_eq!(LOWERED.get(), before);
-                Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
+                let values = dst.read()?;
+                assert!(values
+                    .iter()
+                    .all(|v| v.to_bits() != u32::from_ne_bytes([poison; 4])));
+                assert!(values.iter().all(|v| v.is_finite()));
+                assert!(values.iter().any(|&v| v != 0.0));
+                Ok(values.iter().map(|v| v.to_bits()).collect())
             };
             assert_eq!(run(true)?, run(false)?);
         }
