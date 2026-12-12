@@ -4805,13 +4805,13 @@ struct AttentionPlan {
 
 extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned kh, unsigned dim,
                                                           unsigned window, unsigned capacity,
-                                                          float scale, const float *sinks,
+                                                          float scale, const float *sinks, bool online,
                                                           const char *const *generated) {
     @autoreleasepool {
         auto device = sharedDevice();
         if (!device || !qh || !kh || qh%kh || !dim || !window || !capacity ||
             uint64_t(window)+capacity > UINT32_MAX || !__builtin_isfinite(scale)) return nullptr;
-        size_t shared = window <= 128 ? ((size_t(window)+1)*sizeof(float)+15)&~size_t(15) : 0;
+        size_t shared = online ? 0 : ((size_t(window)+1)*sizeof(float)+15)&~size_t(15);
         auto rowBytes = [dim](unsigned heads) -> size_t {
             size_t bytes;
             return __builtin_mul_overflow(size_t(heads)*dim, sizeof(float), &bytes) ? 0 : bytes;
@@ -4824,12 +4824,12 @@ extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned k
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else options.fastMathEnabled = NO;
         NSError *err = nil;
-        // `generated` holds attention, attention_online and commit_kv text to build instead of the stock.
+        // `generated` holds the selected attention kernel followed by commit_kv.
         auto library = [&](unsigned i) {
             auto text = generated ? [NSString stringWithUTF8String:generated[i]] : attentionShader;
             return [device newLibraryWithSource:text options:options error:&err];
         };
-        auto lib = library(shared ? 0 : 1), commitLib = generated ? library(2) : lib;
+        auto lib = library(0), commitLib = generated ? library(1) : lib;
         if (!lib || !commitLib) { NSLog(@"%@",err); return nullptr; }
         auto a = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:(shared ? @"attention" : @"attention_online")] error:&err];
         if (!a) { NSLog(@"%@",err); return nullptr; }

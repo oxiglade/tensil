@@ -2448,6 +2448,7 @@ unsafe extern "C" {
         max_rows: u32,
         scale: f32,
         sinks: *const f32,
+        online: bool,
         generated: *const *const std::ffi::c_char,
     ) -> *mut c_void;
     fn tensil_metal_attention_run(
@@ -2475,17 +2476,22 @@ fn expert_step_sources() -> Result<Vec<std::ffi::CString>> {
     Ok(Vec::new())
 }
 
-// The window attention's attention, attention_online and commit_kv text under `cubecl`; empty keeps stock.
-fn window_sources() -> Result<Vec<std::ffi::CString>> {
+const SHARED_WINDOW: u32 = 128;
+
+// The selected attention kernel and commit_kv; None keeps stock.
+fn window_sources(_online: bool) -> Result<Option<[std::ffi::CString; 2]>> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        return (0..3).map(window::source).collect();
+        return Ok(Some([
+            window::source(u32::from(_online))?,
+            window::source(2)?,
+        ]));
     }
-    Ok(Vec::new())
+    Ok(None)
 }
 
 pub(super) struct Attention(NonNull<c_void>);
@@ -2508,16 +2514,13 @@ impl Attention {
         } else {
             sinks.as_ptr()
         };
-        let sources = window_sources()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let generated = if pointers.is_empty() {
-            std::ptr::null()
-        } else {
-            pointers.as_ptr()
-        };
+        let online = window > SHARED_WINDOW;
+        let sources = window_sources(online)?;
+        let pointers = sources.as_ref().map(|s| s.each_ref().map(|s| s.as_ptr()));
+        let generated = pointers.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
         let plan = unsafe {
             tensil_metal_attention_prepare(
-                q_heads, kv_heads, dim, window, max_rows, scale, sinks, generated,
+                q_heads, kv_heads, dim, window, max_rows, scale, sinks, online, generated,
             )
         };
         NonNull::new(plan)

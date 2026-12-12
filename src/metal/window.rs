@@ -1,3 +1,4 @@
+use super::SHARED_WINDOW;
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -14,10 +15,6 @@ const HISTORY: usize = 5;
 const CURSOR: usize = 6;
 const SINKS: usize = 7;
 const SCALE: usize = 8;
-
-// Windows up to this many keys keep every score in threadgroup memory, after which `attention` holds
-// 1/z.
-pub(super) const SHARED_WINDOW: u32 = 128;
 
 #[cube(no_debug_symbols)]
 fn neg_inf() -> f32 {
