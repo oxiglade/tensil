@@ -58,12 +58,15 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
 #[test]
 #[ignore = "requires generate_vae.py fixtures"]
 fn vae_decoded_latents() -> crate::Result<()> {
+    check_vae(Device::Scalar)
+}
+
+pub(super) fn check_vae(device: Device) -> crate::Result<()> {
     let mut model = Model(crate::weights(Path::new("target/vae.safetensors"))?);
     let shape = [1, 4, 6, 10];
     let latent = Input::new(shape)?;
     let mut outputs = Outputs::new();
     let out = outputs.request(&decode(&mut model, &latent)?);
-    let device = Device::Scalar;
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut buf = latent.reserve(device)?;
@@ -96,6 +99,7 @@ fn vae_decoded_latents() -> crate::Result<()> {
             }
             println!("{name}decoded: max_abs={error:e} unscaled={wrong:e} u8={matched}/720");
             assert!(error <= 5e-6 && wrong > 5e-6);
+            super::device::snapshot(device, &format!("7.vae.{name}decoded"), &actual)?;
             Ok((input, actual))
         };
         let (input, a) = decode("")?;

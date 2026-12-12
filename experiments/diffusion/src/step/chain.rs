@@ -17,17 +17,21 @@ fn max_error(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 #[ignore = "requires CLIP, VAE and generate_chain.py fixtures"]
 fn tokens_to_rgb() -> Result<()> {
-    check_chain::<7>("", 1e-5)
+    check_chain::<7>(Device::Scalar)
 }
 
 #[test]
 #[ignore = "requires generate_clip.py and generate_chain.py with --prompt, plus VAE fixtures"]
 fn prompt_to_rgb() -> Result<()> {
-    check_chain::<77>("prompt-", 1.1e-5)
+    check_chain::<77>(Device::Scalar)
 }
 
-fn check_chain<const N: usize>(prefix: &str, rgb_limit: f32) -> Result<()> {
-    let device = Device::Scalar;
+pub(super) fn check_chain<const N: usize>(device: Device) -> Result<()> {
+    let (prefix, rgb_limit) = if N == 77 {
+        ("prompt-", 1.1e-5)
+    } else {
+        ("", 1e-5)
+    };
     let shape = [1, 4, 6, 10];
     let mut reference = Model(weights(Path::new(&format!(
         "target/{prefix}chain.safetensors"
@@ -54,7 +58,7 @@ fn check_chain<const N: usize>(prefix: &str, rgb_limit: f32) -> Result<()> {
     let mut copied_latent = latent.reserve(device)?;
     let mut image = rgb.reserve(device)?;
 
-    let mut run = |batch: [[u32; N]; 2], copy: bool| -> Result<_> {
+    let mut run = |name: &str, batch: [[u32; N]; 2], copy: bool| -> Result<_> {
         let before = ALLOCS.get();
         tokens.fill([2, N], |i| batch[i / N][i % N])?;
         x.fill(shape, |i| initial[i])?;
@@ -95,21 +99,35 @@ fn check_chain<const N: usize>(prefix: &str, rgb_limit: f32) -> Result<()> {
         };
         assert!(values.iter().chain(pixels.iter()).all(|v| v.is_finite()));
         assert_eq!(ALLOCS.get(), before);
-        Ok((values.to_vec(), pixels.to_vec(), gap))
+        let result = (values.to_vec(), pixels.to_vec(), gap);
+        if !copy && std::env::var_os("DIFFUSION_SNAPSHOTS").is_some() {
+            let stage = format!("{N}.chain.{name}");
+            let save = |suffix: &str, data: &[f32]| {
+                super::device::snapshot(device, &format!("{stage}.{suffix}"), data)
+            };
+            save("hidden", text.read()?)?;
+            for (i, row) in states.iter_mut().enumerate() {
+                for (role, buf) in ["u", "c", "guided", "latent"].into_iter().zip(row) {
+                    save(&format!("call{}.{role}", i + 1), buf.read()?)?;
+                }
+            }
+            save("rgb", pixels)?;
+        }
+        Ok(result)
     };
     let bits = |a: &[f32], b: &[f32]| {
         a.iter()
             .map(|x| x.to_bits())
             .eq(b.iter().map(|x| x.to_bits()))
     };
-    let mut pair = |batch| -> Result<_> {
-        let (values, pixels, gap) = run(batch, false)?;
-        let (copied, image, _) = run(batch, true)?;
+    let mut pair = |name: &str, batch| -> Result<_> {
+        let (values, pixels, gap) = run(name, batch, false)?;
+        let (copied, image, _) = run(name, batch, true)?;
         assert!(bits(&values, &copied) && bits(&pixels, &image));
         Ok((values, pixels, gap))
     };
     let mut check = |name: &str, batch| -> Result<_> {
-        let (values, pixels, gap) = pair(batch)?;
+        let (values, pixels, gap) = pair(name, batch)?;
         let expected = reference.take(&format!("{name}.latent"), shape);
         let decoded = reference.take(&format!("{name}.rgb"), [1, 3, 12, 20]);
         let unscaled = reference.take(&format!("{name}.unscaled"), [1, 3, 12, 20]);
@@ -144,7 +162,7 @@ fn check_chain<const N: usize>(prefix: &str, rgb_limit: f32) -> Result<()> {
         println!("pad change={pad_effect:e} short context={truncated:e}");
         assert!(pad_effect > rgb_limit && truncated > rgb_limit);
     }
-    let (replay, image, _) = pair([u, c])?;
+    let (replay, image, _) = pair("replay", [u, c])?;
     assert!(bits(&values, &replay) && bits(&pixels, &image));
     assert!(reference.0.is_empty());
     Ok(())
