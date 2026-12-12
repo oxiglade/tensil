@@ -79,6 +79,8 @@ unsafe extern "C" {
         strict: bool,
     );
     safe fn tensil_metal_decode_split() -> bool;
+    #[cfg(tensil_cubecl)]
+    safe fn tensil_metal_split_kernels() -> u32;
     fn tensil_metal_workspace_drop(workspace: *mut c_void);
     fn tensil_metal_copy_prepare(
         rank: u32,
@@ -219,7 +221,9 @@ unsafe extern "C" {
         writer: *const std::ffi::c_char,
         attention: *const std::ffi::c_char,
     ) -> *mut c_void;
-    fn tensil_metal_decode_attention(generated: *const *const std::ffi::c_char) -> *mut c_void;
+    #[cfg(tensil_cubecl)]
+    safe fn tensil_metal_decode_mode() -> u32;
+    fn tensil_metal_decode_attention(generated: *const std::ffi::c_char) -> *mut c_void;
     fn tensil_metal_view_pipeline() -> *mut c_void;
     fn tensil_metal_concat_pipeline() -> *mut c_void;
     fn tensil_metal_matmul_pipeline() -> *mut c_void;
@@ -1120,7 +1124,7 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        let sources = (0..3)
+        let sources = (0..tensil_metal_split_kernels())
             .map(decode::split_source)
             .collect::<Result<Vec<_>>>()?;
         let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
@@ -1136,22 +1140,20 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
 
 // The fused decode attention: under `cubecl` generated from the route's mode, built once for the process.
 fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
+    let stock = NonNull::new(unsafe { tensil_metal_decode_attention(std::ptr::null()) });
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
-    if generated && unsafe { !tensil_metal_decode_attention(std::ptr::null()).is_null() } {
-        let sources = (0..3).map(decode::source).collect::<Result<Vec<_>>>()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let pipeline = unsafe { tensil_metal_decode_attention(pointers.as_ptr()) };
+    if generated && stock.is_some() {
+        let source = decode::source(tensil_metal_decode_mode())?;
+        let pipeline = unsafe { tensil_metal_decode_attention(source.as_ptr()) };
         return NonNull::new(pipeline).map(Some).ok_or(Error::Device(
             "could not prepare the generated Metal decode attention",
         ));
     }
-    Ok(NonNull::new(unsafe {
-        tensil_metal_decode_attention(std::ptr::null())
-    }))
+    Ok(stock)
 }
 
 // The BF16-input attention and RMSNorm stages: under `cubecl` generated, built once for the process.

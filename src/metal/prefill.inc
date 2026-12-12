@@ -250,7 +250,7 @@ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *at
     }
 }
 
-enum class D513Attention { Direct, Paired, Partitioned };
+enum class D513Attention : uint32_t { Direct, Paired, Partitioned };
 
 static D513Attention d513Attention() {
     static const auto route = [] {
@@ -262,19 +262,21 @@ static D513Attention d513Attention() {
     return route;
 }
 
-// The fused decode attention on the GPUs whose route takes it, or null. With `generated` the decode_attention,
-// ordered-peak and partitioned sources, it builds the one the route takes from that text instead.
-extern "C" void *tensil_metal_decode_attention(const char *const *generated) {
+extern "C" D513Attention tensil_metal_decode_mode() {
+    return tensil_metal_m5_max() ? d513Attention() : D513Attention::Direct;
+}
+
+extern "C" void *tensil_metal_decode_attention(const char *generated) {
     @autoreleasepool {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
-            auto make = [](const char *const *generated) -> id<MTLComputePipelineState> {
+            auto make = [](const char *generated) -> id<MTLComputePipelineState> {
                 auto device = sharedDevice();
                 if (!hasFamily(device, MTLGPUFamilyApple7)) return nil;
                 // Needs only Apple7's simdgroup ops and 2 KB of threadgroup memory per 513 keys; the
                 // capability route runs it on any Apple7 GPU. On M5 TENSIL_M5_D513_ATTENTION=direct
                 // keeps the unfused stages for A/B runs.
-                const auto route = tensil_metal_m5_max() ? d513Attention() : D513Attention::Direct;
+                const auto route = tensil_metal_decode_mode();
                 const bool m1 = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
                 if (tensil_metal_m5_max() ? route == D513Attention::Direct : !m1 && !tensil_metal_capability()) return nil;
                 const bool partition = route == D513Attention::Partitioned;
@@ -282,7 +284,7 @@ extern "C" void *tensil_metal_decode_attention(const char *const *generated) {
                 if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
                 else if (route == D513Attention::Paired)
                     options.preprocessorMacros = @{@"TENSIL_D513_ORDERED_PEAK": @1};
-                NSString *source = generated ? [NSString stringWithUTF8String:generated[int(route)]] : [pointShader stringByAppendingString:@R"msl(
+                NSString *source = generated ? [NSString stringWithUTF8String:generated] : [pointShader stringByAppendingString:@R"msl(
 #ifdef TENSIL_D513_PARTITIONED
 #define DECODE_KERNEL decode_attention_partitioned
 #define DECODE_THREADS (keys == 513 ? 256u : 128u)
@@ -695,17 +697,18 @@ static std::atomic_uint splitRuns, vectorRuns, unsplitRuns;
 // At prepare: whether split decode is on and its pipelines built.
 extern "C" bool tensil_metal_decode_split() { return splitChunk() && splitPipelines(); }
 
+extern "C" uint32_t tensil_metal_split_kernels() { return splitVector() ? 3 : 2; }
+
 // Every split decode fits 192 threadgroups of 130 floats, so one buffer serves any plan.
 static constexpr size_t splitScratchBytes = 192*130*sizeof(float);
 
-// Generated split-decode pipelines from the partial, combine and vector `sources`, compiled once per process
-// with the stock options; null if any fails.
+// Source order: partial, combine, then vector only in vector mode.
 extern "C" const void *tensil_metal_split_generated(const char *const *sources) {
     @autoreleasepool {
         static const SplitPipelines *pipes = [&]() -> const SplitPipelines * {
             auto device = sharedDevice();
             id<MTLComputePipelineState> made[3] = {nil, nil, nil};
-            for (unsigned i = 0; i < (splitVector() ? 3 : 2); ++i) {
+            for (unsigned i = 0; i < tensil_metal_split_kernels(); ++i) {
                 NSError *error = nil;
                 auto text = [NSString stringWithUTF8String:sources[i]];
                 auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&error];
