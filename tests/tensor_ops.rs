@@ -1186,6 +1186,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d_sides(device)?;
     shaped_conv1d(device)?;
     shaped_resample(device)?;
+    shaped_upsample_conv(device)?;
     shaped_window_mask(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
@@ -2170,6 +2171,65 @@ fn shaped_resample(device: tensil::Device) -> Result<(), Error> {
                 .map(|k| pixel(i / 4 * 12 + (i / 2 % 2 * 2 + k / 2) * 3 + i % 2 + k % 2))
                 .sum();
             assert_eq!(v, sum / 4.);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_upsample_conv(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv2d, Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let slot = Input::new((batch, 2, 3, 5))?;
+    let weights = Input::new([3, 2, 3, 3])?;
+    let up = Tensor::input(&slot)
+        .reshape((batch, 2, 3, 1, 5, 1))?
+        .broadcast_to((batch, 2, 3, 2, 5, 2))?
+        .reshape((batch, 2, 6, 10))?;
+    let mut outs = Outputs::new();
+    let resized = outs.request(&up);
+    let out = outs.request(&up.conv2d(
+        &Tensor::input(&weights),
+        Conv2d {
+            padding: [[1, 1], [1, 1]],
+            ..Conv2d::default()
+        },
+    )?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut filter) = (slot.reserve(device)?, weights.reserve(device)?);
+    let (mut big, mut dst) = (resized.reserve(device)?, out.reserve(device)?);
+    let tap = |i: usize| (i % 13) as i32 - 6;
+    filter.fill([3, 2, 3, 3], |i| tap(i) as f32)?;
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        let pixel = |i: usize| ((i + n) % 23) as i32 - 11;
+        let at = |plane: usize, y: usize, x: usize| pixel((plane * 3 + y / 2) * 5 + x / 2);
+        src.fill([n, 2, 3, 5], |i| pixel(i) as f32)?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&src), weights.bind(&filter)],
+            [resized.bind(&mut big), out.bind(&mut dst)],
+        )?;
+        assert_eq!(big.shape(), Some([n, 2, 6, 10]));
+        for (i, &v) in big.read()?.iter().enumerate() {
+            assert_eq!(v, at(i / 60, i / 10 % 6, i % 10) as f32);
+        }
+        assert_eq!(dst.shape(), Some([n, 3, 6, 10]));
+        for (i, &v) in dst.read()?.iter().enumerate() {
+            let (b, o, y, x) = (i / 180, i / 60 % 3, i / 10 % 6, i % 10);
+            let mut sum = 0;
+            for c in 0..2 {
+                for ky in 0..3 {
+                    for kx in 0..3 {
+                        if (1..=6).contains(&(y + ky)) && (1..=10).contains(&(x + kx)) {
+                            let w = tap(((o * 2 + c) * 3 + ky) * 3 + kx);
+                            sum += w * at(b * 2 + c, y + ky - 1, x + kx - 1);
+                        }
+                    }
+                }
+            }
+            assert_eq!(v, sum as f32);
         }
     }
     assert_eq!(ALLOCS.get(), before);
