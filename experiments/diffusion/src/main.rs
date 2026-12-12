@@ -1,9 +1,10 @@
 mod step;
 
-use safetensors::{Dtype, SafeTensors};
+use safetensors::{tensor::Metadata, Dtype};
 use serde_json::Value;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::io::Read;
 use std::path::Path;
 use step::{predictions, Weights};
 use tensil::{Device, Input, IoBuffer, Outputs, RowExecution, RowOutput, Tensor};
@@ -31,20 +32,101 @@ fn decode(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn weights(path: &Path) -> Result<Weights> {
-    let bytes = std::fs::read(path)?;
-    let checkpoint = SafeTensors::deserialize(&bytes)?;
-    checkpoint
-        .iter()
-        .map(|(name, tensor)| {
-            if tensor.dtype() != Dtype::F32 {
-                return Err(format!("{name}: expected F32 checkpoint weights").into());
-            }
-            Ok((
-                name.to_owned(),
-                (tensor.shape().to_vec(), decode(tensor.data())),
-            ))
-        })
-        .collect()
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    read_weights(file, len)
+}
+
+fn read_weights(mut file: impl Read, len: u64) -> Result<Weights> {
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix)?;
+    let size = u64::from_le_bytes(prefix);
+    if size > 100_000_000 || size + 8 > len {
+        return Err("invalid safetensors header length".into());
+    }
+    let mut header = vec![0; size as usize];
+    file.read_exact(&mut header)?;
+    // Metadata deserialization validates contiguous offsets and checked shape sizes.
+    let metadata: Metadata = serde_json::from_slice(&header)?;
+    if metadata.data_len() as u64 != len - 8 - size {
+        return Err("safetensors payload length mismatch".into());
+    }
+    let mut weights = Weights::new();
+    let mut buffer = vec![0; 64 * 1024];
+    for name in metadata.offset_keys() {
+        let info = metadata.info(&name).unwrap();
+        if info.dtype != Dtype::F32 {
+            return Err(format!("{name}: expected F32 checkpoint weights").into());
+        }
+        let (start, end) = info.data_offsets;
+        let mut values = Vec::with_capacity((end - start) / 4);
+        for offset in (start..end).step_by(buffer.len()) {
+            let count = (end - offset).min(buffer.len());
+            file.read_exact(&mut buffer[..count])?;
+            values.extend(
+                buffer[..count]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b)),
+            );
+        }
+        weights.insert(name, (info.shape.clone(), values));
+    }
+    Ok(weights)
+}
+
+#[cfg(test)]
+fn checkpoint(header: Value, payload_len: usize) -> Vec<u8> {
+    let json = header.to_string();
+    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(json.as_bytes());
+    bytes.resize(bytes.len() + payload_len, 0);
+    bytes
+}
+
+#[test]
+fn checkpoint_boundaries() -> Result<()> {
+    let load = |bytes: &[u8]| read_weights(bytes, bytes.len() as u64);
+    let mut bytes = checkpoint(
+        serde_json::json!({
+            "a": {"dtype":"F32", "shape":[1], "data_offsets":[65540,65544]},
+            "z": {"dtype":"F32", "shape":[16385], "data_offsets":[0,65540]},
+        }),
+        65536,
+    );
+    bytes.extend(1.25f32.to_le_bytes());
+    bytes.extend((-3.5f32).to_le_bytes());
+    let weights = load(&bytes)?;
+    assert_eq!(weights["z"].1[16384], 1.25);
+    assert_eq!(weights["a"], (vec![1], vec![-3.5]));
+    assert!(load(&u64::MAX.to_le_bytes()).is_err());
+    assert!(load(&bytes[..7]).is_err());
+    assert!(load(&bytes[..8]).is_err());
+    assert!(load(&bytes[..bytes.len() - 1]).is_err());
+    bytes.push(0);
+    assert!(load(&bytes).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_checkpoint_metadata() {
+    for (dtype, shape, start, end) in [
+        ("I32", [1, 1], 4, 8),
+        ("F32", [1, 2], 4, 8),
+        ("F32", [1, 1], 5, 9),
+        ("F32", [1, 1], 3, 7),
+        ("F32", [usize::MAX, 2], 4, 8),
+    ] {
+        let bytes = checkpoint(
+            serde_json::json!({
+                "a": {"dtype":"F32", "shape":[1], "data_offsets":[0,4]},
+                "b": {"dtype":dtype, "shape":shape, "data_offsets":[start,end]},
+            }),
+            end,
+        );
+        assert!(read_weights(bytes.as_slice(), bytes.len() as u64).is_err());
+    }
 }
 
 fn fixture(dir: &Path, manifest: &Value, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
