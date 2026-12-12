@@ -1456,9 +1456,17 @@ pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && !stock.is_null() {
-        return qkv::source().map_or(std::ptr::null_mut(), |source| unsafe {
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if let Some(&pipeline) = BUILT.get() {
+            return pipeline as *mut c_void;
+        }
+        let pipeline = qkv::source().map_or(std::ptr::null_mut(), |source| unsafe {
             tensil_metal_generated_pipeline(source.as_ptr(), c"post_qkv".as_ptr())
         });
+        if pipeline.is_null() {
+            return pipeline;
+        }
+        return *BUILT.get_or_init(|| pipeline as usize) as *mut c_void;
     }
     stock
 }
