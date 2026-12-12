@@ -3,6 +3,7 @@ use crate::Scan;
 
 const SCAN_PTX: &CStr = ptx(concat!(include_str!("scan.ptx"), "\0"));
 static SCAN_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+pub(super) const RMS_WIDTH: u32 = 1536;
 static RMS: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 const RMS_PTX: &CStr = ptx(concat!(include_str!("rms.ptx"), "\0"));
 
@@ -81,7 +82,13 @@ impl ScanPlan {
         })
     }
 
-    pub(crate) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+    pub(crate) fn normalize(
+        columns: crate::Dim,
+        group_width: u32,
+        kind: u32,
+        eps: f32,
+    ) -> Result<Self> {
+        let width = columns.max() as u32;
         if width == 0
             || group_width == 0
             || !width.is_multiple_of(group_width)
@@ -91,18 +98,19 @@ impl ScanPlan {
         {
             return Err(Error::Invalid("invalid CUDA row normalization"));
         }
-        #[cfg(tensil_cubecl)]
-        let stock = stock();
+        let tree = kind == 0
+            && group_width == width
+            && (columns.min()..=columns.max()).contains(&(RMS_WIDTH as usize));
         Ok(Self {
             kernel: row_scan(4, kind, false)?,
-            rms: match kind {
+            rms: match tree {
+                false => None,
                 #[cfg(tensil_cubecl)]
-                0 if width == super::rms::WIDTH && group_width == width && !stock => {
+                true if !stock() => {
                     let (source, shared) = super::rms::source(eps)?;
                     Some((super::nvrtc::load(&source, c"treerms")?, shared))
                 }
-                0 => Some((BatchKernel::get(&RMS, RMS_PTX, c"treerms")?, 0)),
-                _ => None,
+                true => Some((BatchKernel::get(&RMS, RMS_PTX, c"treerms")?, 0)),
             },
             width,
             op: kind,
@@ -163,8 +171,9 @@ impl ScanPlan {
         if rows == 0 || (input_bytes == 0 && self.mode < 5) {
             return Ok(());
         }
-        if self.mode == 4 && self.op == 0 && width == 1536 && group_width == width {
-            let (kernel, shared) = self.rms.as_ref().unwrap();
+        if let (RMS_WIDTH, Some((kernel, shared))) = (width, &self.rms) {
+            #[cfg(all(test, tensil_cubecl))]
+            super::rms::TREE_SHARED.set(Some(*shared));
             let mut params = [
                 &raw const input.ptr as Handle,
                 &raw const output.ptr as Handle,

@@ -1068,7 +1068,10 @@ impl PreparedRows {
                                     kind,
                                     eps,
                                 } => cuda::BatchStep::Scan(cuda::ScanPlan::normalize(
-                                    *width as u32,
+                                    match extent {
+                                        Extent::InputRows(_) => (*width).into(),
+                                        Extent::Shaped(g) => g.width[0],
+                                    },
                                     *group as u32,
                                     *kind as u32,
                                     *eps,
