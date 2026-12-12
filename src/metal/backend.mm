@@ -2574,7 +2574,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(cons
     return plan->one != nil;
 }
 
-// The base Apple M2. The generated 1536-wide RMSNorm qualified on its 10-core GPU; the 8-core one
+// The base Apple M2. The generated RMSNorm, sum and exp qualified on its 10-core GPU; the 8-core one
 // shares the name and is covered without a measurement.
 extern "C" bool tensil_metal_m2(void) {
     return isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g");

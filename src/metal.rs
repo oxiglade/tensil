@@ -1007,6 +1007,19 @@ fn generated_row(
     Ok(None)
 }
 
+fn qualified_row(
+    name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+    m2: bool,
+) -> Result<Option<NonNull<c_void>>> {
+    if cfg!(tensil_cubecl) || !m2 || !m2_defaults() {
+        return generated_row(name, source);
+    }
+    let source = source()?;
+    let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
+    Ok(NonNull::new(pipeline))
+}
+
 // Whether the generated MPP kernels are eligible here; ineligible keeps stock, decided before any lowering.
 #[cfg(tensil_cubecl)]
 fn mpp_allowed() -> bool {
@@ -1594,6 +1607,7 @@ impl PointPlan {
     pub(super) fn new(
         spec: crate::pointwise::PointSpec,
         source: Option<std::ffi::CString>,
+        m2_exp: bool,
     ) -> Result<Self> {
         let generic = source.is_none();
         let plan = NonNull::new(unsafe {
@@ -1605,8 +1619,11 @@ impl PointPlan {
         .map(Self)
         .ok_or(Error::Device("could not prepare Metal pointwise operation"))?;
         if generic {
-            if let Some(pipeline) = generated_row(c"pointwise", || point::source(spec.op))? {
+            if let Some(pipeline) = qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?
+            {
                 unsafe { tensil_metal_point_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+                #[cfg(all(test, not(tensil_cubecl)))]
+                M2_ROW_INSTALLED.set(true);
             }
         }
         Ok(plan)
@@ -1634,12 +1651,14 @@ impl ScanPlan {
         Ok(plan)
     }
 
-    pub(super) fn reduce(width: u32, op: u32) -> Result<Self> {
+    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool) -> Result<Self> {
         let plan = NonNull::new(unsafe { tensil_metal_reduce_prepare(width, op) })
             .map(Self)
             .ok_or(Error::Device("could not prepare Metal row reduction"))?;
-        if let Some(pipeline) = generated_row(c"reduce_rows", || reduce::source(op))? {
+        if let Some(pipeline) = qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)? {
             unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+            #[cfg(all(test, not(tensil_cubecl)))]
+            M2_ROW_INSTALLED.set(true);
         }
         Ok(plan)
     }
@@ -1693,7 +1712,7 @@ impl ScanPlan {
         // Without `cubecl`, the generated kernels serve 1536-wide RMSNorm only where they qualified, and a
         // failed install keeps the stock kernel. A staged one-row plan keeps rms_single_staged.
         #[cfg(not(tensil_cubecl))]
-        if kind == 0 && width == 1536 && group_width == width && rms_by_default() {
+        if kind == 0 && width == 1536 && group_width == width && m2_defaults() {
             let source = normalize::source(kind)?;
             let pipeline = unsafe {
                 tensil_metal_generated_pipeline(source.as_ptr(), c"normalize_rows".as_ptr())
@@ -2415,9 +2434,102 @@ static COUNTERS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-// Overrides `rms_by_default` in tests.
 #[cfg(test)]
-thread_local!(static RMS_DEFAULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+thread_local!(static M2_DEFAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static M2_ROW_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn generated_sum_and_exp_match_the_stock_kernels() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, RowInput, RowProgram, Tensor};
+    let device = Device::Metal;
+    for (op, width, eligible) in [
+        ("sum", 4096.into(), true),
+        ("sum", 4095.into(), false),
+        ("sum", Dim::dynamic(1..=4096)?, false),
+        ("max", 4096.into(), false),
+        ("exp", 1536.into(), true),
+        ("exp", 1537.into(), false),
+        ("exp", 3072.into(), false),
+        ("exp", Dim::dynamic(1..=1536)?, false),
+        ("neg", 1536.into(), false),
+    ] {
+        let x = Input::new((Dim::dynamic(1..=512)?, width))?;
+        let t = Tensor::input(&x);
+        let result = match op {
+            "sum" => t.sum(1)?,
+            "max" => t.max(1)?,
+            "exp" => t.exp(),
+            "neg" => t.neg(),
+            _ => unreachable!(),
+        };
+        let mut plans = Vec::new();
+        for enabled in [false, true] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&result);
+            M2_ROW_INSTALLED.set(false);
+            M2_DEFAULTS.set(Some(enabled));
+            let plan = outputs.prepare(&mut ws);
+            M2_DEFAULTS.set(None);
+            plans.push((plan?, ws, y));
+            assert_eq!(
+                M2_ROW_INSTALLED.get(),
+                enabled && eligible,
+                "{op} {width:?}"
+            );
+        }
+        if !eligible {
+            continue;
+        }
+        let mut input = x.reserve(device)?;
+        let w = width.max();
+        for n in [1, 7, if op == "sum" { 64 } else { 512 }] {
+            input.fill([n, w], |i| match i {
+                i if i == w => f32::INFINITY,
+                i if i == 2 * w => f32::NEG_INFINITY,
+                i if i == 3 * w => f32::NAN,
+                0 => -0.,
+                1 => 1e-40,
+                2..=7 => [-104., -103.9, -87.34, -87.33, 88.72, 88.73][i - 2],
+                _ => ((i * 2654435761 % 4093) as f32 - 2046.) / 513.,
+            })?;
+            let mut bits = Vec::new();
+            for (plan, ws, y) in &mut plans {
+                let mut out = y.reserve(device)?;
+                plan.run(ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            for (i, (a, b)) in bits[0].iter().zip(&bits[1]).enumerate() {
+                assert_eq!(a, b, "{op} {n} rows, element {i}");
+            }
+        }
+    }
+    let slot = RowInput::matrix(1..=1, 4096)?;
+    let sum = RowProgram::new(&slot)?.reduce(crate::Reduce::Sum);
+    let mut input = device.reserve_io(4096)?;
+    // This row sums to 0 in order, 1 pairwise and 2 backwards.
+    input.fill(4096, |i| match i {
+        0 => 16777216.,
+        1 | 2 => 1.,
+        3 => -16777216.,
+        _ => 0.,
+    })?;
+    for enabled in [false, true] {
+        let mut ws = device.workspace()?;
+        M2_ROW_INSTALLED.set(false);
+        M2_DEFAULTS.set(Some(enabled));
+        let plan = sum.prepare(&mut ws, usize::MAX);
+        M2_DEFAULTS.set(None);
+        let mut out = device.reserve_io(1)?;
+        plan?.run_into(&mut ws, &input, &mut out)?;
+        assert_eq!(M2_ROW_INSTALLED.get(), enabled);
+        assert_eq!(out.read()?[0].to_bits(), 0f32.to_bits());
+    }
+    Ok(())
+}
 
 // Multi-row 1536-wide RMSNorm against the stock kernel the route picks: normalize_rows, or rms_ordered
 // under TENSIL_PREFILL_RMS=ordered or a route that has it by default. Run it on a route with Apple7
@@ -2494,7 +2606,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
         let mut bits = Vec::new();
         for stock in [true, false] {
             STOCK_RMS.set(stock);
-            RMS_DEFAULT.set(Some(!stock));
+            M2_DEFAULTS.set(Some(!stock));
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let normed = Tensor::input(&x).rms_norm(1, eps)?;
@@ -2505,7 +2617,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             });
             let plan = outputs.prepare(&mut ws);
             STOCK_RMS.set(false);
-            RMS_DEFAULT.set(None);
+            M2_DEFAULTS.set(None);
             let plan = plan?;
             let mut out = y.reserve(device)?;
             device.bf16_route(true);
@@ -2553,13 +2665,13 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     let mut plans = Vec::new();
     for stock in [true, false] {
         STOCK_RMS.set(stock);
-        RMS_DEFAULT.set(Some(!stock));
+        M2_DEFAULTS.set(Some(!stock));
         let mut ws = device.workspace()?;
         let mut outputs = Outputs::new();
         let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
         let plan = outputs.prepare(&mut ws);
         STOCK_RMS.set(false);
-        RMS_DEFAULT.set(None);
+        M2_DEFAULTS.set(None);
         plans.push((plan?, ws, y));
     }
     let mut seed = 0x9e3779b97f4a7c15u64;
@@ -6031,12 +6143,11 @@ fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
 }
 
-// The generated 1536-wide RMSNorm has qualified only on the 10-core base M2 (CUBECL-M2-Q5 r11, m2-10c-24g).
+// Q5 r11 timed RMSNorm, sum and exp only on the 10-core base M2 (m2-10c-24g).
 // The 8-core base M2 has the same name and GPU family, so it is covered by name and not measured.
-#[cfg_attr(tensil_cubecl, allow(dead_code))]
-fn rms_by_default() -> bool {
+fn m2_defaults() -> bool {
     #[cfg(test)]
-    if let Some(on) = RMS_DEFAULT.get() {
+    if let Some(on) = M2_DEFAULTS.get() {
         return on;
     }
     unsafe { tensil_metal_m2() }

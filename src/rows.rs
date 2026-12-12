@@ -808,7 +808,10 @@ impl PreparedRows {
                                         .transpose()?;
                                     #[cfg(not(tensil_cubecl))]
                                     let source = None;
-                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source)?)
+                                    // Tensor unary stages flatten the grid, so PointSpec.width is 1.
+                                    let m2_exp = matches!(p.op, Op::Unary(Unary::Exp))
+                                        && matches!(extent, Extent::Shaped(g) if g.out.last() == Some(&1536.into()));
+                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source, m2_exp)?)
                                 }
                                 Stage::Scan {
                                     width,
@@ -821,9 +824,12 @@ impl PreparedRows {
                                     *reverse,
                                     *inclusive,
                                 )?),
-                                Stage::Reduce(w, op) => metal::Stage::Scan(
-                                    metal::ScanPlan::reduce(*w as u32, op.opcode())?,
-                                ),
+                                Stage::Reduce(w, op) => {
+                                    let m2_sum = *w == 4096
+                                        && matches!(op, Reduction::Float(crate::Reduce::Sum))
+                                        && !matches!(extent, Extent::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()));
+                                    metal::Stage::Scan(metal::ScanPlan::reduce(*w as u32, op.opcode(), m2_sum)?)
+                                }
                                 Stage::Argsort(w, desc) => {
                                     metal::Stage::Scan(metal::ScanPlan::argsort(*w as u32, *desc)?)
                                 }
