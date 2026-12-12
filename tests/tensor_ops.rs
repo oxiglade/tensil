@@ -1191,6 +1191,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_time_injection(device)?;
     shaped_upsample_conv(device)?;
     shaped_skip_conv(device)?;
+    shaped_guidance(device)?;
     shaped_window_mask(device)?;
     shaped_image_tokens(device)?;
     shaped_cross_attention(device)?;
@@ -2258,6 +2259,77 @@ fn shaped_skip_conv(device: tensil::Device) -> Result<(), Error> {
         )?;
         assert_eq!(dst.shape(), Some([n, 2, 2, 3]));
         assert_eq!(dst.read()?, expected);
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_guidance(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Outputs, Tensor};
+    let shape = [1, 4, 2, 3];
+    let latent = Input::new(shape)?;
+    let sample = Input::new(shape)?;
+    let history = [Input::new(shape)?, Input::new(shape)?, Input::new(shape)?];
+    let mix = Input::new([4])?;
+    let scale = Input::new([2])?;
+    let x = Tensor::input(&latent);
+    let offsets: [_; 48] = std::array::from_fn(|i| if i < 24 { -3. } else { i as f32 - 22. });
+    let predictions =
+        Tensor::concat(&[&x, &x], 0)?.add(&Tensor::constant([2, 4, 2, 3], &offsets)?)?;
+    let u = predictions.narrow(0, 0, 1)?;
+    let c = predictions.narrow(0, 1, 1)?;
+    let guided = u.add(&(&c.sub(&u)? * 3.5))?;
+    let pair = |slot: &Input<1>, i| Tensor::input(slot).narrow(0, i, 1);
+    let mut noise = guided.mul(&pair(&mix, 0)?)?;
+    for (i, slot) in history.iter().enumerate() {
+        noise = noise.add(&Tensor::input(slot).mul(&pair(&mix, i + 1)?)?)?;
+    }
+    let next = Tensor::input(&sample)
+        .mul(&pair(&scale, 0)?)?
+        .sub(&noise.mul(&pair(&scale, 1)?)?)?;
+    let mut outs = Outputs::new();
+    let [u, c, g, y] = [u, c, guided, next].map(|v| outs.request(&v));
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut x, mut base) = (latent.reserve(device)?, sample.reserve(device)?);
+    let [mut h1, mut h2, mut h3] = [
+        history[0].reserve(device)?,
+        history[1].reserve(device)?,
+        history[2].reserve(device)?,
+    ];
+    let (mut m, mut s) = (mix.reserve(device)?, scale.reserve(device)?);
+    let (mut ub, mut cb) = (u.reserve(device)?, c.reserve(device)?);
+    let (mut gb, mut dst) = (g.reserve(device)?, y.reserve(device)?);
+    let before = ALLOCS.get();
+    for t in [1., -2., 1.] {
+        x.fill(shape, |i| i as f32 - 7. * t)?;
+        base.fill(shape, |i| 3. * t - i as f32)?;
+        h1.fill(shape, |i| i as f32 + t)?;
+        h2.fill(shape, |i| 2. * i as f32 - t)?;
+        h3.fill(shape, |i| 4. * t - i as f32)?;
+        m.fill([4], |i| t * [2., -1.5, 0.75, -0.25][i])?;
+        s.fill([2], |i| t * [1.25, 0.5][i])?;
+        plan.run(
+            &mut ws,
+            (&x, &base, &h1, &h2, &h3, &m, &s),
+            [
+                u.bind(&mut ub),
+                c.bind(&mut cb),
+                g.bind(&mut gb),
+                y.bind(&mut dst),
+            ],
+        )?;
+        for buf in [&ub, &cb, &gb, &dst] {
+            assert_eq!(buf.shape(), Some(shape));
+        }
+        let (u, c, g, y) = (ub.read()?, cb.read()?, gb.read()?, dst.read()?);
+        for i in 0..24 {
+            let j = i as f32;
+            let p = j - 7. * t;
+            assert_eq!((u[i], c[i], g[i]), (p - 3., p + j + 2., p + 3.5 * j + 14.5));
+            let noise = t * (9.25 * j + 29. - 17.25 * t);
+            assert_eq!(y[i], t * (1.25 * (3. * t - j) - 0.5 * noise));
+        }
     }
     assert_eq!(ALLOCS.get(), before);
     Ok(())
