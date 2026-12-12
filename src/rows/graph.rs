@@ -4,7 +4,11 @@ use super::{
 };
 #[cfg(tensil_cubecl)]
 use super::{Binary, Op, Point};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 pub(super) trait ConstantData: Send + Sync {
     fn bytes(&self) -> &[u8];
@@ -103,6 +107,40 @@ enum Source {
     Stage(usize),
 }
 
+fn repack(
+    intervals: &mut [(usize, usize, usize)],
+    base: usize,
+    locations: &mut [u32],
+    scratch: &mut Vec<usize>,
+) {
+    intervals.sort_unstable_by_key(|&(start, _, words)| (Reverse(words), start));
+    let mut slots: Vec<BTreeMap<usize, usize>> = Vec::new();
+    let mut sizes = Vec::new();
+    for &(start, end, words) in intervals.iter() {
+        // Intervals in a slot are disjoint, so only the last one starting by `end` can conflict.
+        let slot = slots.iter_mut().find(|busy| {
+            busy.range(..=end)
+                .next_back()
+                .is_none_or(|(_, &last)| last < start)
+        });
+        if let Some(busy) = slot {
+            busy.insert(start, end);
+        } else {
+            slots.push(BTreeMap::from([(start, end)]));
+            sizes.push(words);
+        }
+    }
+    let total = |sizes: &[usize]| sizes.iter().map(|&n| n as u128).sum::<u128>();
+    if total(&sizes) < total(scratch) {
+        for (slot, busy) in slots.iter().enumerate() {
+            for &i in busy.keys() {
+                locations[i] = (base + slot) as u32;
+            }
+        }
+        *scratch = sizes;
+    }
+}
+
 pub(super) struct Schedule {
     pub steps: Vec<Step>,
     #[cfg(tensil_cuda)]
@@ -187,7 +225,9 @@ impl Value {
         queue: &super::Queue,
         bf16: bool,
     ) -> Result<Schedule> {
-        Self::schedule_fp32(outputs, inputs, limit, queue, bf16, true)
+        // Metal retries with a Scalar queue, but its fusions depend on the original placement.
+        let repack_scalar = matches!(queue, super::Queue::Scalar);
+        Self::schedule_fp32(outputs, inputs, limit, queue, bf16, true, repack_scalar)
     }
 
     // With `_fp32` false, FP32 plans keep the joined, residual and RoPE GEMMs off, so their results
@@ -199,6 +239,7 @@ impl Value {
         _queue: &super::Queue,
         _bf16: bool,
         _fp32: bool,
+        repack_scalar: bool,
     ) -> Result<Schedule> {
         let n = inputs.len();
         let mut constants = Vec::new();
@@ -756,9 +797,9 @@ impl Value {
         let mut equal_rows = Vec::new();
         let mut ends = Vec::new();
         let mut scratch: Vec<usize> = Vec::new();
-        let mut steps = Vec::with_capacity(stages.len());
+        let mut intervals = Vec::new();
         let mut geometry = Vec::with_capacity(stages.len());
-        for (i, (stage, reads, shape)) in stages.into_iter().enumerate() {
+        for (i, (stage, reads, shape)) in stages.iter().copied().enumerate() {
             let extent = if let Some(g) = shape {
                 Extent::Shaped(g.clone())
             } else {
@@ -801,8 +842,24 @@ impl Value {
                 });
                 ends[slot] = last[i];
                 scratch[slot] = scratch[slot].max(words);
+                if repack_scalar {
+                    intervals.push((i, last[i], words));
+                }
                 (leaves + roots.len() + slot) as u32
             };
+            geometry.push(extent);
+            locations.push(dst);
+        }
+        if repack_scalar {
+            repack(
+                &mut intervals,
+                leaves + roots.len(),
+                &mut locations,
+                &mut scratch,
+            );
+        }
+        let mut steps = Vec::with_capacity(stages.len());
+        for ((stage, reads, _), &dst) in stages.into_iter().zip(&locations) {
             let [src, b, c] = reads.map(|r| {
                 r.map_or(u32::MAX, |id| match id {
                     Source::Leaf(i) => i as u32,
@@ -824,8 +881,6 @@ impl Value {
                 *sides = [b, c];
             }
             steps.push((stage, src, dst));
-            geometry.push(extent);
-            locations.push(dst);
         }
         let bytes = scratch
             .iter()
@@ -845,11 +900,20 @@ impl Value {
                     &super::Queue::Scalar,
                     false,
                     _fp32,
+                    repack_scalar,
                 );
             }
             #[cfg(tensil_metal)]
             if fp32_planned {
-                return Self::schedule_fp32(outputs, inputs, limit, _queue, _bf16, false);
+                return Self::schedule_fp32(
+                    outputs,
+                    inputs,
+                    limit,
+                    _queue,
+                    _bf16,
+                    false,
+                    repack_scalar,
+                );
             }
             return Err(Error::Capacity {
                 needed: bytes,
