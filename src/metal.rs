@@ -45,7 +45,6 @@ mod qkv;
 mod reduce;
 mod scan;
 mod strided;
-#[cfg(tensil_cubecl)]
 mod tile;
 mod unique;
 mod view;
@@ -232,9 +231,10 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
+    #[cfg(not(tensil_cubecl))]
+    fn tensil_metal_m2_tile(plan: *const c_void, min: u32, max: u32) -> u32;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_plan_kernels(plan: *const c_void, kernels: *mut u32);
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_use_kernel(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_bf16_gemm_generated(
@@ -714,6 +714,17 @@ impl Plan {
                 return Err(Error::Device(
                     "could not prepare one-row Metal dense projection",
                 ));
+            }
+        }
+        #[cfg(not(tensil_cubecl))]
+        if !bf16_inputs && storage.is_none() && inputs == 1536 {
+            let variant = unsafe {
+                tensil_metal_m2_tile(handle.as_ptr(), *rows.start() as u32, *rows.end() as u32)
+            };
+            if let Some(pipeline) =
+                qualified_row(c"project_tile", || tile::source(variant), variant != 0)?
+            {
+                unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), 14) };
             }
         }
         #[cfg(tensil_cubecl)]
@@ -2436,6 +2447,70 @@ static COUNTERS: Mutex<()> = Mutex::new(());
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
 thread_local!(static M2_DEFAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+#[test]
+fn m2_projection_dispatch_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    unsafe extern "C" {
+        fn tensil_metal_test_m2_fail(fail: bool);
+        fn tensil_metal_test_tile_dispatch() -> u32;
+    }
+    let device = Device::Metal;
+    let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 1536.;
+    let x = Input::new((Dim::dynamic(1..=513)?, 1536))?;
+    let mut input = x.reserve(device)?;
+    for width in [1536, 8960] {
+        let weights = 0..width * 1536;
+        let layer = if width == 1536 {
+            Linear::dense([width, 1536], weights.map(|i| sample(i + 7) / 3.).collect())?
+        } else {
+            Linear::dense_bf16(
+                [width, 1536],
+                weights
+                    .map(|i| ((sample(i) / 16.).to_bits() >> 16) as u16)
+                    .collect(),
+            )?
+        };
+        let mut plans = Vec::new();
+        for (enabled, fail) in [(false, false), (true, false), (true, true)] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&x).project(&layer)?);
+            M2_DEFAULTS.set(Some(enabled));
+            unsafe { tensil_metal_test_m2_fail(fail) };
+            let plan = outputs.prepare(&mut ws);
+            unsafe { tensil_metal_test_m2_fail(false) };
+            M2_DEFAULTS.set(None);
+            plans.push((plan?, ws, y, enabled && !fail));
+        }
+        for n in [1, 31, 32, 33, 511, 512, 513] {
+            input.fill([n, 1536], |i| sample(i + i / 1536))?;
+            let mut stock = Vec::new();
+            let mut stock_route = 0;
+            for (plan, ws, y, installed) in &mut plans {
+                let mut out = y.reserve(device)?;
+                plan.run(ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                let route = unsafe { tensil_metal_test_tile_dispatch() };
+                let bits = out.read()?.iter().map(|v| v.to_bits());
+                if stock.is_empty() {
+                    assert_ne!(route, 2);
+                    stock_route = route;
+                    stock.extend(bits);
+                } else {
+                    let generated = *installed && (n == 512 || (width == 1536 && n == 32));
+                    assert_eq!(
+                        route,
+                        if generated { 2 } else { stock_route },
+                        "{n}x{width}"
+                    );
+                    assert!(bits.eq(stock.iter().copied()), "{n}x{width}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(all(test, not(tensil_cubecl)))]
 thread_local!(static M2_ROW_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -6143,7 +6218,7 @@ fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
 }
 
-// Q5 r11 timed RMSNorm, sum and exp only on the 10-core base M2 (m2-10c-24g).
+// Q5 r11 timed RMSNorm, sum, exp and dense projections only on the 10-core base M2 (m2-10c-24g).
 // The 8-core base M2 has the same name and GPU family, so it is covered by name and not measured.
 fn m2_defaults() -> bool {
     #[cfg(test)]
