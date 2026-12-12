@@ -16,6 +16,8 @@ mod blas;
 mod gated;
 pub(crate) use gated::Gated;
 #[cfg(tensil_cubecl)]
+mod conv;
+#[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
 mod dense_f32;
@@ -287,6 +289,10 @@ impl BatchStep {
 
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        #[cfg(tensil_cubecl)]
+        if !conv::stock() {
+            return Ok(Self::Conv2d(conv::load()?, spec, rhs));
+        }
         Ok(Self::Conv2d(
             BatchKernel::get(
                 &K,
