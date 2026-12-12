@@ -231,6 +231,10 @@ fn global_attention(device: Device) -> Result<(), Error> {
     let p = logits.softmax_sink(3, &Tensor::input(&sink))?;
     let y = p.matmul(&vt)?.mul(&Tensor::input(&gate).sigmoid())?;
     let (p, y) = (outputs.request(&p), outputs.request(&y));
+    if device == Device::Scalar {
+        // The original placement fits in 3960 bytes. Largest-first needs 4080.
+        outputs = outputs.with_scratch_limit(3960);
+    }
     let mut exec = outputs.prepare_in(device.workspace()?)?;
 
     let (mut q, mut r, mut t, mut k, mut v, mut sink, mut gate) = (
