@@ -48,10 +48,16 @@ fn tokens_to_rgb() -> Result<()> {
         let before = ALLOCS.get();
         tokens.fill([2, 7], |i| batch[i / 7][i % 7])?;
         x.fill(shape, |i| initial[i])?;
+        text.fill([2, 7, 32], |_| f32::NAN)?;
+        for buf in states.iter_mut().flatten() {
+            buf.fill(shape, |_| f32::NAN)?;
+        }
+        image.fill([1, 3, 12, 20], |_| f32::NAN)?;
         encode.run([ids.bind(&tokens)], [hidden.bind(&mut text)])?;
         let ctx = if copy {
             let values = text.read()?;
             copied_text.fill([2, 7, 32], |i| values[i])?;
+            text.fill([2, 7, 32], |_| f32::NAN)?;
             &copied_text
         } else {
             &text
@@ -61,6 +67,7 @@ fn tokens_to_rgb() -> Result<()> {
         let input = if copy {
             let values = last.read()?;
             copied_latent.fill(shape, |i| values[i])?;
+            last.fill(shape, |_| f32::NAN)?;
             &copied_latent
         } else {
             &*last
@@ -71,7 +78,11 @@ fn tokens_to_rgb() -> Result<()> {
         for [u, c, _, _] in &mut states {
             gap = gap.max(max_error(u.read()?, c.read()?));
         }
-        let values = states[5][3].read()?;
+        let values = if copy {
+            copied_latent.read()?
+        } else {
+            states[5][3].read()?
+        };
         assert!(values.iter().chain(pixels.iter()).all(|v| v.is_finite()));
         assert_eq!(ALLOCS.get(), before);
         Ok((values.to_vec(), pixels.to_vec(), gap))
