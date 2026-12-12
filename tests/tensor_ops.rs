@@ -1176,6 +1176,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_timestep_embedding(device)?;
     shaped_concat(device)?;
     shaped_geglu(device)?;
+    shaped_projected_geglu(device)?;
     shaped_gate(device)?;
     shaped_pointwise(device)?;
     shaped_masks(device)?;
@@ -2432,6 +2433,64 @@ fn shaped_group_norm(device: tensil::Device) -> Result<(), Error> {
                 let expected = expected * f64::from(gain[c]) + f64::from(bias[c]);
                 assert!((f64::from(scaled[i]) - expected).abs() < 2e-6);
             }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_projected_geglu(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Linear, Outputs, Tensor};
+    let slot = Input::new((Dim::dynamic(1..=2)?, 2, 3))?;
+    let x = Tensor::input(&slot);
+    let linear = |t: &Tensor<3>, n: usize, k: usize, s: usize, b: usize| {
+        let w = (0..n * k)
+            .map(|i| ((i * s % 31) as f32 - 15.) / 27.)
+            .collect();
+        let bias: Vec<_> = (0..n).map(|i| ((i * b % 17) as f32 - 8.) / 19.).collect();
+        t.project(&Linear::dense([n, k], w)?)?
+            .add(&Tensor::constant([n], &bias)?)
+    };
+    let projected = linear(&x, 24, 3, 7, 5)?;
+    let value = projected.narrow(2, 0, 12)?;
+    let gate = projected.narrow(2, 12, 12)?;
+    let y = linear(&value.mul(&gate.gelu())?, 3, 12, 11, 3)?.add(&x)?;
+    let mut outs = Outputs::new();
+    let out = outs.request(&y);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut dst) = (slot.reserve(device)?, out.reserve(device)?);
+    // Both projections and gate * erfc(-gate / sqrt(2)) / 2 evaluated in FP64 on the FP32 operands.
+    let want = [
+        -0.4702442026,
+        0.7376629761,
+        -0.3394442471,
+        0.3929492473,
+        -0.7963757080,
+        0.2219911940,
+        -1.3684016060,
+        0.2939120836,
+        -0.9645332187,
+        -0.3799100335,
+        0.7854586374,
+        -0.2707973992,
+        -1.1500045662,
+        0.3956048814,
+        -0.8265128955,
+        -0.0159455596,
+        -1.4146717069,
+        -0.5082846778,
+    ];
+    let before = ALLOCS.get();
+    for (n, expected) in [(2, &want[..12]), (1, &want[12..])] {
+        let shape = [n, 2, 3];
+        src.fill(shape, |i| (((i * 13 + n * 7) % 29) as f32 - 14.) / 13.)?;
+        plan.run(&mut ws, &src, [out.bind(&mut dst)])?;
+        assert_eq!(dst.shape(), Some(shape));
+        let got = dst.read()?;
+        assert_eq!(got.len(), expected.len());
+        for (&a, &b) in got.iter().zip(expected) {
+            assert!((f64::from(a) - b).abs() < 2e-6);
         }
     }
     assert_eq!(ALLOCS.get(), before);
