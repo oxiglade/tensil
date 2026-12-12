@@ -1640,10 +1640,36 @@ impl Stage {
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
         let stock = || unsafe { tensil_metal_concat_pipeline() };
-        let pipeline = NonNull::new(row_pipeline(stock, c"concat_part", || copy::source(bytes))?)
+        let pipeline = NonNull::new(copy_pipeline(bytes, stock, c"concat_part")?)
             .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
     }
+}
+
+fn copy_pipeline(
+    bytes: u32,
+    stock: impl FnOnce() -> *mut c_void,
+    name: &std::ffi::CStr,
+) -> Result<*mut c_void> {
+    #[cfg(all(test, tensil_cubecl))]
+    if STOCK_COPY.get() {
+        return Ok(stock());
+    }
+    #[cfg(tensil_cubecl)]
+    {
+        use std::sync::OnceLock;
+        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+        let slot = BUILT
+            .get(bytes as usize)
+            .ok_or(Error::Unsupported("Metal concat element size"))?;
+        if let Some(&pipeline) = slot.get() {
+            return Ok(pipeline as *mut c_void);
+        }
+        let pipeline = row_pipeline(stock, name, || copy::source(bytes))?;
+        Ok(*slot.get_or_init(|| pipeline as usize) as *mut c_void)
+    }
+    #[cfg(not(tensil_cubecl))]
+    row_pipeline(stock, name, || copy::source(bytes))
 }
 
 pub(super) struct ViewPlan {
@@ -2139,10 +2165,10 @@ impl Batch {
                         )
                     }
                     Stage::Append => (
-                        NonNull::new(row_pipeline(
+                        NonNull::new(copy_pipeline(
+                            0,
                             || unsafe { tensil_metal_append_pipeline() },
                             c"append_f32",
-                            || copy::source(0),
                         )?)
                         .ok_or(Error::Device("could not prepare Metal append"))?,
                         8,
