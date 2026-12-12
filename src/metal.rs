@@ -1116,6 +1116,21 @@ fn generated_mpp(
     ))
 }
 
+// Each native builder retains one result for the process and ignores later source arguments.
+#[cfg(tensil_cubecl)]
+fn cached_attention<T>(
+    built: &std::sync::OnceLock<usize>,
+    error: &'static str,
+    build: impl FnOnce() -> Result<*mut T>,
+) -> Result<Option<NonNull<T>>> {
+    if let Some(&pipeline) = built.get() {
+        return Ok(NonNull::new(pipeline as *mut T));
+    }
+    let pipeline = NonNull::new(build()?).ok_or(Error::Device(error))?;
+    built.get_or_init(|| pipeline.as_ptr() as usize);
+    Ok(Some(pipeline))
+}
+
 // The generated split-decode pipelines under `cubecl`, built once for the process; None keeps stock.
 fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(test, tensil_cubecl))]
@@ -1124,16 +1139,18 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        let sources = (0..tensil_metal_split_kernels())
-            .map(decode::split_source)
-            .collect::<Result<Vec<_>>>()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let pipes = unsafe { tensil_metal_split_generated(pointers.as_ptr()) };
-        return NonNull::new(pipes.cast_mut())
-            .map(Some)
-            .ok_or(Error::Device(
-                "could not prepare the generated Metal split decode",
-            ));
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return cached_attention(
+            &BUILT,
+            "could not prepare the generated Metal split decode",
+            || {
+                let sources = (0..tensil_metal_split_kernels())
+                    .map(decode::split_source)
+                    .collect::<Result<Vec<_>>>()?;
+                let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+                Ok(unsafe { tensil_metal_split_generated(pointers.as_ptr()) }.cast_mut())
+            },
+        );
     }
     Ok(None)
 }
@@ -1147,11 +1164,15 @@ fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        let source = decode::source(tensil_metal_decode_mode())?;
-        let pipeline = unsafe { tensil_metal_decode_attention(source.as_ptr()) };
-        return NonNull::new(pipeline).map(Some).ok_or(Error::Device(
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal decode attention",
-        ));
+            || {
+                let source = decode::source(tensil_metal_decode_mode())?;
+                Ok(unsafe { tensil_metal_decode_attention(source.as_ptr()) })
+            },
+        );
     }
     Ok(stock)
 }
@@ -1166,22 +1187,20 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
         static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if let Some(&stages) = BUILT.get() {
-            return Ok(NonNull::new(stages as *mut Bf16Stages));
-        }
-        let sources = [
-            flash::source(1)?,
-            norm::gain_bf16_source(false)?,
-            flash::source(2)?,
-            norm::gain_bf16_source(true)?,
-        ];
-        let pointers = sources.each_ref().map(|s| s.as_ptr());
-        let stages = unsafe { tensil_metal_bf16_stages_generated(pointers.as_ptr()) };
-        let stages = NonNull::new(stages.cast_mut()).ok_or(Error::Device(
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal BF16 attention",
-        ))?;
-        BUILT.get_or_init(|| stages.as_ptr() as usize);
-        return Ok(Some(stages));
+            || {
+                let sources = [
+                    flash::source(1)?,
+                    norm::gain_bf16_source(false)?,
+                    flash::source(2)?,
+                    norm::gain_bf16_source(true)?,
+                ];
+                let pointers = sources.each_ref().map(|s| s.as_ptr());
+                Ok(unsafe { tensil_metal_bf16_stages_generated(pointers.as_ptr()) }.cast_mut())
+            },
+        );
     }
     Ok(stock)
 }
@@ -1220,11 +1239,15 @@ fn flash_f32_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        let source = flash::source(0)?;
-        let pipeline = unsafe { tensil_metal_flash_f32(source.as_ptr()) };
-        return NonNull::new(pipeline).map(Some).ok_or(Error::Device(
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal flash attention",
-        ));
+            || {
+                let source = flash::source(0)?;
+                Ok(unsafe { tensil_metal_flash_f32(source.as_ptr()) })
+            },
+        );
     }
     Ok(stock)
 }
@@ -1239,16 +1262,20 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        let variant = unsafe { tensil_metal_prefill_variant() };
-        let sources = prefill::CAPACITIES
-            .iter()
-            .map(|&cap| prefill::source(cap, variant & 1 != 0, variant & 2 != 0, false))
-            .collect::<Result<Vec<_>>>()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let set = unsafe { tensil_metal_prefill_generated(pointers.as_ptr(), pointers.len()) };
-        return NonNull::new(set).map(Some).ok_or(Error::Device(
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal prefill attention",
-        ));
+            || {
+                let variant = unsafe { tensil_metal_prefill_variant() };
+                let sources = prefill::CAPACITIES
+                    .iter()
+                    .map(|&cap| prefill::source(cap, variant & 1 != 0, variant & 2 != 0, false))
+                    .collect::<Result<Vec<_>>>()?;
+                let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+                Ok(unsafe { tensil_metal_prefill_generated(pointers.as_ptr(), pointers.len()) })
+            },
+        );
     }
     Ok(stock)
 }
@@ -1262,13 +1289,17 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && tensil_metal_m5_max() {
-        let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
-        let writer = prefill::tag_source()?;
-        let attention = prefill::source(520, true, reg, true)?;
-        let pair = unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) };
-        return NonNull::new(pair).map(Some).ok_or(Error::Device(
+        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal V-tag pipelines",
-        ));
+            || {
+                let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+                let writer = prefill::tag_source()?;
+                let attention = prefill::source(520, true, reg, true)?;
+                Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
+            },
+        );
     }
     Ok(None)
 }
