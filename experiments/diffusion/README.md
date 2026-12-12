@@ -134,3 +134,34 @@ cargo test --locked --release --features "$gpu" -- --ignored --nocapture --exact
 ```
 
 The large case uses `1.8e-4` for the final latent and `2.2e-5` for RGB, about five times the largest absolute errors observed on x86-64 Scalar (`3.529e-5` and `4.322e-6`). Its snapshot names include `.large.` so they can share a directory with the smaller cases.
+
+## U-Net blocks at 64 × 64 and one CLIP layer
+
+These Scalar tests run individual blocks with synthetic weights. They need no checkpoint. Each test compares every output to a Diffusers or Transformers FP64 reference rounded to FP32, then requires a bitwise match on replay from copied inputs. Both runs share a prepared plan and must allocate nothing on the calling thread. Preparation must fail one byte below the scratch budget and succeed at the limit.
+
+Use the two Python environments above on x86-64 Linux. The fixture hashes depend on PyTorch 2.8.0+cpu, Diffusers 0.35.2 and Transformers 4.57.3. The tests check them with `shasum`. Allow just over 2 GiB of RAM for scratch alone.
+
+```sh
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_attention.py
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_group_norm.py
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_downsample.py
+HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip_layer.py
+cargo test --locked --release -- --ignored step::blocks:: --nocapture --test-threads=1
+```
+
+The attention tests use two 4,096-token sequences with eight heads of width 40. Cross-attention projects keys and values from a separate `[2, 77, 768]` context. Swapping the context batches or reversing only the value tokens must exceed the limit by at least 100×.
+
+| Block | Absolute error limit | Scratch bytes |
+| --- | ---: | ---: |
+| Self-attention | `2.4124831e-6` | 2,157,969,408 |
+| Cross-attention | `2.0542518e-6` | 40,632,320 |
+| Transformer group norm | Up to `3.24e-4` per group | 31,457,280 |
+| Downsample `[2, 320, 64, 64]` | `2.125431e-5` | 5,242,880 |
+| Downsample `[1, 4, 5, 9]` | `5.000556e-7` | 240 |
+| CLIP encoder layer `[2, 77, 768]` | `9.128910e-6` | 6,150,144 |
+
+The attention limits are four times the largest difference between Diffusers in FP32 and FP64. Each attention plan needs two score buffers. The third slot fits the larger of a key projection and the softmax reduction (one value per query per head).
+
+For group norm, convolution and CLIP, the generators also accumulate in sequential FP32 order and take four times the larger of the two errors against FP64. Group norm sets a separate limit for each of the 32 groups in each batch item. A single global limit would miss the error from dividing by 40,959 instead of 40,960. The odd-sized convolution checks the bottom and right padding that stride two skips on even inputs.
+
+The CLIP layer uses 12 causal attention heads of width 64 and a 3,072-wide QuickGELU projection. It uses the same encoder layer as the tiny CLIP tests. The two layer norms have distinct gains and biases so the test catches dropped or swapped parameters. The generator compares Transformers with an explicit FP64 calculation and checks that changing the mask, activation or residual connections breaks the comparison.

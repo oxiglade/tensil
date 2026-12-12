@@ -1,0 +1,168 @@
+use super::{Model, Tensor};
+use crate::{weights, Result, ALLOCS};
+use std::path::Path;
+use std::process::Command;
+use tensil::{Device, Error, Input, Outputs};
+
+#[test]
+#[ignore = "requires generate_attention.py and over 2 GiB of scratch"]
+fn self_attention_4096() -> Result<()> {
+    let rows = 2 * 8 * 4096;
+    check(
+        "target/attention.safetensors",
+        b"b5a11b76091cb1aaadbd310795272d8c967383e38de7065d7848a818acc21671",
+        [("input", [2, 4096, 320])],
+        4 * (2 * rows * 4096 + 2 * 4096 * 320),
+        |model, [x]| model.attention(&x, &x, "attn"),
+    )
+}
+
+#[test]
+#[ignore = "requires generate_attention.py"]
+fn cross_attention_4096() -> Result<()> {
+    let rows = 2 * 8 * 4096;
+    check(
+        "target/cross.safetensors",
+        b"92a19a1624ad9fa53aac36611c54d3d754ccb2b78f39299da4c296d155ea2aec",
+        [("input", [2, 4096, 320]), ("context", [2, 77, 768])],
+        4 * (2 * rows * 77 + rows),
+        |model, [x, ctx]| model.attention(&x, &ctx, "attn"),
+    )
+}
+
+#[test]
+#[ignore = "requires generate_group_norm.py"]
+fn transformer_group_norm() -> Result<()> {
+    check(
+        "target/group_norm.safetensors",
+        b"bef994e2a53bc90a41bf582f04a8fcf45698276ddd4eed273cabb5027768cae5",
+        [("input", [2, 320, 64, 64])],
+        4 * 3 * 2 * 320 * 64 * 64,
+        |model, [x]| model.group_norm(&x, "norm", 1e-6),
+    )
+}
+
+#[test]
+#[ignore = "requires generate_downsample.py"]
+fn downsample() -> Result<()> {
+    check(
+        "target/downsample.safetensors",
+        b"585b4937ff18303080f2dffe6d053367f839b1b56aee366b30314587344001ab",
+        [("input", [2, 320, 64, 64])],
+        4 * 2 * 2 * 320 * 32 * 32,
+        |model, [x]| model.conv(&x, "conv", 320, 3, 2),
+    )
+}
+
+#[test]
+#[ignore = "requires generate_downsample.py"]
+fn downsample_odd() -> Result<()> {
+    check(
+        "target/downsample_odd.safetensors",
+        b"4ebd7362883a8b68a211703cd9bbdb8819fdb0dc492752ef42112b375e870eb5",
+        [("input", [1, 4, 5, 9])],
+        4 * 4 * 3 * 5,
+        |model, [x]| model.conv(&x, "conv", 4, 3, 2),
+    )
+}
+
+#[test]
+#[ignore = "requires generate_clip_layer.py"]
+fn clip_layer() -> Result<()> {
+    check(
+        "target/clip_layer.safetensors",
+        b"07763b3942b95d8b5592e170814372a85760d346816acbebda102709790a17cb",
+        [("input", [2, 77, 768])],
+        4 * 154 * (3 * 3072 + 768),
+        |model, [x]| super::clip::encoder_layer(model, &x, "layer", 12, 3072),
+    )
+}
+
+fn check<const R: usize, const N: usize>(
+    path: &str,
+    digest: &[u8; 64],
+    inputs: [(&str, [usize; R]); N],
+    scratch: usize,
+    build: impl FnOnce(&mut Model, [Tensor<R>; N]) -> super::Result<Tensor<R>>,
+) -> Result<()> {
+    let path = Path::new(path);
+    let hash = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()?;
+    assert!(hash.status.success());
+    assert_eq!(&hash.stdout[..64], digest);
+    let mut model = Model(weights(path)?);
+    let (_, limits) = model.0.remove("limit").unwrap();
+    assert!(limits.iter().all(|v| v.is_finite() && *v > 0.0));
+    let device = Device::Scalar;
+    let mut buffers = Vec::new();
+    for (name, dims) in inputs {
+        let input = Input::new(dims)?;
+        let direct = input.reserve(device)?;
+        let copied = input.reserve(device)?;
+        buffers.push((input, model.take(name, dims), direct, copied));
+    }
+    let y = build(
+        &mut model,
+        std::array::from_fn(|i| Tensor::input(&buffers[i].0)),
+    )?;
+    let shape = y.dims().map(|d| d.max());
+    let expected = model.take("output", shape);
+    let prepare = |limit| {
+        let mut outputs = Outputs::new().with_scratch_limit(limit);
+        let result = outputs.request(&y);
+        let plan = outputs.prepare_in(device.workspace()?)?;
+        Ok::<_, Error>((plan, result))
+    };
+    assert_eq!(
+        prepare(scratch - 1).err(),
+        Some(Error::Capacity {
+            needed: scratch,
+            available: scratch - 1
+        })
+    );
+    let (mut plan, result) = prepare(scratch)?;
+    let mut output = result.reserve(device)?;
+    let mut replay = result.reserve(device)?;
+    let before = ALLOCS.get();
+    for ((_, dims), (_, values, direct, _)) in inputs.iter().zip(&mut buffers) {
+        direct.fill(*dims, |i| values[i])?;
+    }
+    output.fill(shape, |_| f32::NAN)?;
+    let bindings = std::array::from_fn::<_, N, _>(|i| buffers[i].0.bind(&buffers[i].2));
+    plan.run(bindings, [result.bind(&mut output)])?;
+    for ((_, dims), (_, _, direct, copied)) in inputs.iter().zip(&mut buffers) {
+        let source = direct.read()?;
+        copied.fill(*dims, |i| source[i])?;
+        direct.fill(*dims, |_| f32::NAN)?;
+    }
+    replay.fill(shape, |_| f32::INFINITY)?;
+    let bindings = std::array::from_fn::<_, N, _>(|i| buffers[i].0.bind(&buffers[i].3));
+    plan.run(bindings, [result.bind(&mut replay)])?;
+    let actual = output.read()?;
+    let repeated = replay.read()?;
+    assert_eq!(ALLOCS.get(), before);
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.len(), repeated.len());
+    assert_eq!(actual.len() % limits.len(), 0);
+    let group_size = actual.len() / limits.len();
+    let mut worst = (0, 0.0f32);
+    let mut max_ratio = 0.0f32;
+    for (i, &v) in actual.iter().enumerate() {
+        assert!(v.is_finite() && expected[i].is_finite());
+        assert_eq!(v.to_bits(), repeated[i].to_bits(), "replay {i}");
+        let error = (v - expected[i]).abs();
+        let limit = limits[i / group_size];
+        assert!(error <= limit, "element {i}: {error:e} exceeds {limit:e}");
+        max_ratio = max_ratio.max(error / limit);
+        if error > worst.1 {
+            worst = (i, error);
+        }
+    }
+    println!(
+        "max_abs={:e} at {} max_ratio={max_ratio} scratch={scratch}",
+        worst.1, worst.0
+    );
+    Ok(())
+}

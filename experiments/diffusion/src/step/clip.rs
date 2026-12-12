@@ -25,29 +25,45 @@ pub(super) fn encode(model: &mut Model, ids: &Input<2, u32>) -> super::Result<Te
     };
     let mut x = Tensor::input(ids).embedding(&table)?.add(&positions)?;
     for i in 0..5 {
-        let layer = format!("text_model.encoder.layers.{i}");
-        let h = model.layer_norm(&x, &format!("{layer}.layer_norm1"))?;
-        let mut heads = |name| {
-            model
-                .linear(&h, &format!("{layer}.self_attn.{name}_proj"), 32, true)?
-                .reshape([2, n, 4, 8])?
-                .permute([0, 2, 1, 3])
-        };
-        let query = &heads("q")? * 8f32.sqrt().recip();
-        let context = query
-            .matmul(&heads("k")?.permute([0, 1, 3, 2])?)?
-            .mask_causal()?
-            .softmax(3)?
-            .matmul(&heads("v")?)?
-            .permute([0, 2, 1, 3])?
-            .reshape([2, n, 32])?;
-        x = x.add(&model.linear(&context, &format!("{layer}.self_attn.out_proj"), 32, true)?)?;
-        let h = model.layer_norm(&x, &format!("{layer}.layer_norm2"))?;
-        let y = model.linear(&h, &format!("{layer}.mlp.fc1"), 37, true)?;
-        let quick_gelu = y.mul(&(&y * 1.702).sigmoid())?;
-        x = x.add(&model.linear(&quick_gelu, &format!("{layer}.mlp.fc2"), 32, true)?)?;
+        x = encoder_layer(model, &x, &format!("text_model.encoder.layers.{i}"), 4, 37)?;
     }
     model.layer_norm(&x, "text_model.final_layer_norm")
+}
+
+pub(super) fn encoder_layer(
+    model: &mut Model,
+    x: &Tensor<3>,
+    layer: &str,
+    count: usize,
+    intermediate: usize,
+) -> super::Result<Tensor<3>> {
+    let [batch, n, width] = x.dims().map(|d| d.max());
+    let dim = width / count;
+    let h = model.layer_norm(x, &format!("{layer}.layer_norm1"))?;
+    let mut heads = |name| {
+        model
+            .linear(&h, &format!("{layer}.self_attn.{name}_proj"), width, true)?
+            .reshape([batch, n, count, dim])?
+            .permute([0, 2, 1, 3])
+    };
+    let query = &heads("q")? * (dim as f32).sqrt().recip();
+    let context = query
+        .matmul(&heads("k")?.permute([0, 1, 3, 2])?)?
+        .mask_causal()?
+        .softmax(3)?
+        .matmul(&heads("v")?)?
+        .permute([0, 2, 1, 3])?
+        .reshape([batch, n, width])?;
+    let x = x.add(&model.linear(
+        &context,
+        &format!("{layer}.self_attn.out_proj"),
+        width,
+        true,
+    )?)?;
+    let h = model.layer_norm(&x, &format!("{layer}.layer_norm2"))?;
+    let y = model.linear(&h, &format!("{layer}.mlp.fc1"), intermediate, true)?;
+    let quick_gelu = y.mul(&(&y * 1.702).sigmoid())?;
+    x.add(&model.linear(&quick_gelu, &format!("{layer}.mlp.fc2"), width, true)?)
 }
 
 #[test]
