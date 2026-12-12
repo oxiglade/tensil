@@ -247,6 +247,7 @@ unsafe extern "C" {
         sources: *const *const std::ffi::c_char,
         copy: *mut c_void,
     ) -> *const c_void;
+    #[cfg(tensil_cubecl)]
     fn tensil_metal_use_splitk(plan: *mut c_void, partial: *mut c_void, sum: *mut c_void) -> bool;
     fn tensil_metal_drop_splitk(plan: *mut c_void);
     fn tensil_metal_splitk_bytes(plan: *const c_void, rows: u32) -> usize;
