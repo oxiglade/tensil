@@ -7,15 +7,16 @@ let tokens = Dim::dynamic(1..=512)?;
 let x = Input::<2>::new((tokens, 4))?;
 let mut outputs = Outputs::new();
 let sum = outputs.request(&Tensor::input(&x).sum(0)?);
-let mut ws = device.workspace()?;
-let plan = outputs.prepare(&mut ws)?;
+let mut exec = outputs.prepare_in(device.workspace()?)?;
 let mut a = x.reserve(device)?;
 let mut y = sum.reserve(device)?;
 a.fill([2, 4], |i| i as f32)?;
-plan.run(&mut ws, &a, [sum.bind(&mut y)])?;
+exec.run(&a, [sum.bind(&mut y)])?;
 assert_eq!(y.shape(), Some([1, 4]));
 assert_eq!(y.read()?, &[4., 6., 8., 10.]);
 ```
+
+`prepare_in` gives `exec` its own workspace, so you only pass inputs and outputs to `exec.run`. To share one workspace across plans or queue dependent Metal plans without waiting between them, keep the workspace yourself: `let plan = outputs.prepare(&mut ws)?;` then `plan.run(&mut ws, …)`.
 
 `Input::reserve` gives the buffer its input slot. Pass one buffer by reference or several as a tuple, in any order. Use `slot.bind(&previous_output)` to supply a buffer from another slot for one run. Output bindings stay explicit.
 
@@ -27,7 +28,7 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `outputs.with_scratch_limit(bytes)` caps intermediate storage for one plan, whether it borrows a workspace with `prepare` or owns one with `prepare_in`. The planner can choose a smaller route to fit. Zero allows no scratch. Any explicit cap, including `usize::MAX`, rules out CUDA routes whose scratch the planner cannot account for. Omit the cap for unrestricted planning.
 
-A prepared plan is immutable and shareable. `PreparedRows::run` validates the bindings and submits work. Success does not guarantee that the device has finished. Tensil orders dependent work and waits before it exposes or overwrites host data. Calls that return host views or model logits return completed values. A shape describes the submitted extent, not proof that its contents are valid. On a discrete device the first `read` or `view` can block on a download, and `write_rows` can synchronize an upload.
+A plan from `prepare` is immutable and can be shared between workspaces. Both `exec.run` and `plan.run` validate the bindings and submit work. Success does not guarantee that the device has finished. Tensil orders dependent work and waits before it exposes or overwrites host data. Calls that return host views or model logits return completed values. A shape describes the submitted extent, not proof that its contents are valid. On a discrete device the first `read` or `view` can block on a download, and `write_rows` can synchronize an upload.
 
 On Metal, the first access that needs pending work to finish drains the workspace's pending submissions (up to 64) and checks them in order. A failure invalidates outputs written by that submission and by later submissions in the batch. Reading an invalidated output returns `Error::Submission(id)`. The ID is an opaque process-local token; the Metal log records the same ID with the device error. The workspace reports the failure once on its next run even if a buffer access already reported it.
 
