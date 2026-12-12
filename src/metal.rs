@@ -276,7 +276,13 @@ unsafe extern "C" {
         descending: u32,
         generated: *mut c_void,
     ) -> *mut c_void;
-    fn tensil_metal_norm_prepare(width: u32, group_width: u32, kind: u32, eps: f32) -> *mut c_void;
+    fn tensil_metal_norm_prepare(
+        width: u32,
+        group_width: u32,
+        kind: u32,
+        eps: f32,
+        generated: *mut c_void,
+    ) -> *mut c_void;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_ordered(
         plan: *mut c_void,
@@ -307,7 +313,6 @@ unsafe extern "C" {
         generated: *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
-    fn tensil_metal_scan_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_index_prepare(
         spec: *const crate::rows::IndexSpec,
         generated: *mut c_void,
@@ -1741,19 +1746,25 @@ impl ScanPlan {
                 "TENSIL_PREFILL_RMS=lanes without cubecl",
             ));
         }
-        let plan =
-            NonNull::new(unsafe { tensil_metal_norm_prepare(width, group_width, kind, eps) })
-                .map(Self)
-                .ok_or(Error::Device("could not prepare Metal row normalization"))?;
-        if let Some(pipeline) = generated_row(c"normalize_rows", || normalize::source(kind))? {
-            unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-        }
-        #[cfg(all(test, tensil_cubecl))]
+        let rms = kind == 0 && width == 1536 && group_width == width;
+        #[cfg(test)]
         let stock = STOCK_RMS.get();
-        #[cfg(all(not(test), tensil_cubecl))]
+        #[cfg(not(test))]
         let stock = false;
+        let generated = if stock {
+            None
+        } else {
+            qualified_row(c"normalize_rows", || normalize::source(kind), rms)?
+        };
+        let plan = Self::prepare(
+            generated,
+            "could not prepare Metal row normalization",
+            |pipeline| unsafe {
+                tensil_metal_norm_prepare(width, group_width, kind, eps, pipeline)
+            },
+        )?;
         #[cfg(tensil_cubecl)]
-        if kind == 0 && width == 1536 && group_width == width && !stock {
+        if rms && !stock {
             let (source, name) = match lanes_rms() {
                 true => (norm::source(false, false, true)?, c"rms_lanes"),
                 false => (norm::source(false, false, false)?, c"rms_ordered"),
@@ -1773,14 +1784,7 @@ impl ScanPlan {
         // Without `cubecl`, the generated kernels serve 1536-wide RMSNorm only where they qualified, and a
         // failed install keeps the stock kernel. A staged one-row plan keeps rms_single_staged.
         #[cfg(not(tensil_cubecl))]
-        if kind == 0 && width == 1536 && group_width == width && m2_defaults() {
-            let source = normalize::source(kind)?;
-            let pipeline = unsafe {
-                tensil_metal_generated_pipeline(source.as_ptr(), c"normalize_rows".as_ptr())
-            };
-            if !pipeline.is_null() {
-                unsafe { tensil_metal_scan_use(plan.0.as_ptr(), pipeline) }
-            }
+        if rms && !stock && m2_defaults() {
             let source = norm::source(true, false, false)?;
             unsafe {
                 tensil_metal_install_rms_single(plan.0.as_ptr(), source.as_ptr(), std::ptr::null())
@@ -2772,12 +2776,11 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
             let route = device.bf16_route(true).unwrap();
             let runs = counter(&route, "rms_ordered_dispatches");
-            // The gained 512-row plans fuse their norm into rms_gain, which no default replaces.
-            #[cfg(not(tensil_cubecl))]
+            // Fused RMS gain does not increment generated_rms_dispatches.
             if !gained {
                 let runs = counter(&route, "generated_rms_dispatches");
                 let staged = std::env::var_os("TENSIL_DECODE_RMS").is_some();
-                let kept = if n > 1 { stock_ordered } else { staged };
+                let kept = !cfg!(tensil_cubecl) && if n > 1 { stock_ordered } else { staged };
                 assert_eq!(
                     runs,
                     usize::from(!stock && !kept),

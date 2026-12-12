@@ -3329,11 +3329,11 @@ extern "C" __attribute__((visibility("hidden"))) void *tensil_metal_scan_pipelin
     return (__bridge void *)plan->pipeline;
 }
 
-extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWidth, uint32_t kind, float eps) {
+extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWidth, uint32_t kind, float eps, void *generated) {
     @autoreleasepool {
         uint32_t bits;
         std::memcpy(&bits,&eps,sizeof(bits));
-        auto pipeline = rowPipeline(5);
+        auto pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(5);
         auto single = kind == 0 && width == 1536 && groupWidth == width &&
             hasFamily(pipeline.device, MTLGPUFamilyApple7) ? rowPipeline(11) : nil;
         // TENSIL_DECODE_RMS=staged, read once per norm plan, selects rms_single_staged for one-row
@@ -3375,7 +3375,7 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
         }
 #endif
         return pipeline ? new ScanPlan{pipeline, {width,groupWidth,kind,bits}, true, single, ordered, single && single == staged,
-                                       invalid || rmsInvalid} : nullptr;
+                                       invalid || rmsInvalid, generated != nullptr} : nullptr;
     }
 }
 
@@ -3440,11 +3440,6 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
         plan->generatedSingle = true;
         return true;
     }
-}
-
-extern "C" void tensil_metal_scan_use(ScanPlan *plan, void *pipeline) {
-    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
-    plan->generatedPipeline = true;
 }
 
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
