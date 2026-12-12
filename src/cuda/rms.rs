@@ -1,9 +1,8 @@
+use super::scan::RMS_WIDTH as WIDTH;
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Cuda};
 use std::ffi::CString;
-
-pub(super) const WIDTH: u32 = 1536;
 
 // The stock `treerms`: one block of 256 per row, each thread summing squares in f64 at j = t, t + 256, ...,
 // a shuffle-down tree over each warp and then over the eight warp sums, and every element divided in f64.
@@ -51,8 +50,6 @@ fn treerms(x: &[f32], y: &mut [f32], #[comptime] eps: u32) {
 
 // The text and its dynamic shared memory bytes, which the launch must pass.
 pub(super) fn source(eps: f32) -> Result<(CString, u32)> {
-    #[cfg(test)]
-    LOWERED.set(LOWERED.get() + 1);
     let b = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(256).into(),
@@ -86,7 +83,7 @@ pub(super) fn source(eps: f32) -> Result<(CString, u32)> {
 }
 
 #[cfg(test)]
-thread_local!(static LOWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+thread_local!(pub(super) static TREE_SHARED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
 
 #[cfg(test)]
 #[test]
@@ -106,55 +103,87 @@ fn lowers_to_the_checked_in_source() -> Result<()> {
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use super::scan::STOCK_SCAN;
-    use crate::{Device, Dim, Input, Outputs, Tensor};
+    use crate::{Device, Dim, Input, Norm, Outputs, RowInput, RowProgram, Tensor};
     let device = Device::Cuda;
     let mut ws = device.workspace()?;
-    let x = Input::new((Dim::dynamic(1..=512)?, WIDTH as usize))?;
     let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 1536.;
     // Each row is one kind: ordinary values, all zeros, huge, subnormal, mixed scales, one inf, one NaN,
     // and values whose squares underflow f32.
-    let value = |i: usize| {
-        let (row, col) = (i / WIDTH as usize, i % WIDTH as usize);
+    let value = |i: usize, width: usize| {
+        let (row, col) = (i / width, i % width);
         let v = sample(i + row);
         match row % 8 {
             0 => v,
             1 => 0.,
             2 => v * 3e37,
-            3 => f32::from_bits((i as u32 * 2654435761) % 0x00800000),
+            3 => f32::from_bits((i as u32).wrapping_mul(2654435761) % 0x00800000),
             4 => v * [1e-30, 1., 1e30][col % 3],
             5 => [v, f32::INFINITY][usize::from(col == 700)],
             6 => [v, f32::NAN][usize::from(col == 3)],
             _ => v * 1e-24,
         }
     };
-    for eps in [1e-6, 1e-40] {
+    let fixed = &[(1, 1536), (9, 1536), (512, 1536)][..];
+    for (eps, columns, runs) in [
+        (1e-6, 1536.into(), fixed),
+        (1e-40, 1536.into(), fixed),
+        (
+            1e-6,
+            Dim::dynamic(1535..=1537)?,
+            &[(9, 1535), (9, 1536), (9, 1537)],
+        ),
+    ] {
+        let x = Input::new((Dim::dynamic(1..=512)?, columns))?;
         let prepare = |stock: bool, ws: &mut _| -> Result<_> {
             STOCK_SCAN.set(stock);
-            let before = LOWERED.get();
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).rms_norm(1, eps)?);
             let plan = outputs.prepare(ws);
             STOCK_SCAN.set(false);
-            Ok((plan?, y, LOWERED.get() - before))
+            Ok((plan?, y))
         };
-        let (stock, stock_y, lowered) = prepare(true, &mut ws)?;
-        assert_eq!(lowered, 0);
-        let (generated, y, lowered) = prepare(false, &mut ws)?;
-        assert_eq!(lowered, 1);
+        let (stock, stock_y) = prepare(true, &mut ws)?;
+        let (generated, y) = prepare(false, &mut ws)?;
         let mut input = x.reserve(device)?;
         let (mut want, mut got) = (stock_y.reserve(device)?, y.reserve(device)?);
-        for rows in [1, 9, 512] {
-            input.fill([rows, WIDTH as usize], value)?;
+        for &(rows, width) in runs {
+            input.fill([rows, width], |i| value(i, width))?;
             want.poison(0xa5)?;
             got.poison(0x5a)?;
             stock.run(&mut ws, [x.bind(&input)], [stock_y.bind(&mut want)])?;
+            assert_eq!(TREE_SHARED.take(), (width == 1536).then_some(0));
             generated.run(&mut ws, [x.bind(&input)], [y.bind(&mut got)])?;
+            assert_eq!(TREE_SHARED.take(), (width == 1536).then_some(64));
             let (want, got) = (want.read()?, got.read()?);
-            assert_eq!(got.len(), rows * WIDTH as usize);
+            assert_eq!(got.len(), rows * width);
             for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
-                assert_eq!(g.to_bits(), w.to_bits(), "eps {eps:e}, {rows} rows, [{i}]");
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "eps {eps:e}, {rows}x{width}, [{i}]"
+                );
             }
         }
     }
+
+    let x = Input::new((1, 1536))?;
+    let mut input = x.reserve(device)?;
+    input.fill([1, 1536], sample)?;
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&Tensor::input(&x).layer_norm(1, 1e-6)?);
+    let mut out = y.reserve(device)?;
+    outputs
+        .prepare(&mut ws)?
+        .run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+    assert_eq!(TREE_SHARED.take(), None);
+
+    let mut input = device.reserve_io(1536)?;
+    input.fill(1536, sample)?;
+    let mut out = device.reserve_io(1536)?;
+    RowProgram::new(&RowInput::matrix(1..=1, 1536)?)?
+        .normalize(Norm::Rms, 768, 1e-6)?
+        .prepare(&mut ws, 0)?
+        .run_into(&mut ws, &input, &mut out)?;
+    assert_eq!(TREE_SHARED.take(), None);
     Ok(())
 }
