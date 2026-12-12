@@ -390,6 +390,7 @@ pub(super) fn source(variant: u32) -> Result<CString> {
 
 // Sums the d[1] planes of d[0] values in p into y in plane order; with add[0] set, also writes to out that
 // sum plus row e/d[2] of r, whose row stride is d[3].
+#[cfg(tensil_cubecl)]
 #[cube(no_debug_symbols)]
 fn p32_split_sum(p: &[f32], r: &[f32], y: &mut [f32], d: &[u32], add: &[u32], out: &mut [f32]) {
     let len = d[0];
@@ -406,6 +407,7 @@ fn p32_split_sum(p: &[f32], r: &[f32], y: &mut [f32], d: &[u32], add: &[u32], ou
     }
 }
 
+#[cfg(tensil_cubecl)]
 pub(super) fn split_sum_source() -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 static std::atomic_uint resources[4]; // buffers, pipelines, command buffers, encoders
@@ -414,6 +415,7 @@ struct ResidualPlan {
     // TENSIL_P32_SPLITK's split project_tile and its reduce, and the parts it cuts K into; nil and 0 when off.
     id<MTLComputePipelineState> p32Split, p32Sum;
     unsigned p32Parts;
+    id<MTLComputePipelineState> m2Tile;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1359,7 +1361,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
                                 tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
                                 project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded,
-                                nil, nil, 0};
+                                nil, nil, 0, nil};
     }
 }
 
@@ -1426,6 +1428,22 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     [enc dispatchThreadgroups:MTLSizeMake(n/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
+extern "C" unsigned tensil_metal_m2_tile(const ResidualPlan *plan, unsigned minRows, unsigned maxRows) {
+    const bool p512 = minRows <= 512 && maxRows >= 512;
+    if (plan->tileVariant == 64 && plan->width == 1536 && (p512 || (minRows <= 32 && maxRows >= 32)))
+        return plan->tileVariant;
+    if (plan->tileVariant == (64u | 1u << 11) && plan->width == 8960 && p512)
+        return plan->tileVariant;
+    return 0;
+}
+
+#ifdef TENSIL_METAL_TEST_HOOKS
+static thread_local bool failM2Tile;
+static thread_local unsigned tileDispatch;
+extern "C" void tensil_metal_test_m2_fail(bool fail) { failM2Tile = fail; }
+extern "C" unsigned tensil_metal_test_tile_dispatch() { return std::exchange(tileDispatch, 0u); }
+#endif
+
 static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0, bool fusedResidual=false) {
     const bool mlp = n >= 32 && ((plan->groups == 1536 && plan->width == 8960) || (plan->groups == 8960 && plan->width == 1536));
     if (plan->bf16Gemm && n >= 32 && !r && !partial && !joinedWidth) {
@@ -1466,7 +1484,12 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         ++qkvTileRuns;
     const bool widened = gemv && plan->gemvWide;
     if (decode && !gemv) ++decodeMmaRuns;
-    [enc setComputePipelineState:widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : tiled ? plan->tile : vector ? plan->vec : plan->project];
+    const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
+    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? plan->tile : vector ? plan->vec : plan->project;
+    [enc setComputePipelineState:pipeline];
+#ifdef TENSIL_METAL_TEST_HOOKS
+    tileDispatch = pipeline == plan->tile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
+#endif
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -2518,8 +2541,11 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[13] = plan->banded ? plan->tileVariant | (tileBands() << 13) : 0;
 }
 
-// Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
+// Slot 14 keeps the stock tile for rows outside the M2 measurements.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (slot == 14 && failM2Tile) return false;
+#endif
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot >= 9 && slot <= 10 ? 32 : 128))
         return false;
@@ -2528,7 +2554,7 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->decode, &plan->banded};
+                                                     &plan->decode, &plan->banded, &plan->m2Tile};
     *slots[slot] = p;
     return true;
 }
