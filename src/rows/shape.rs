@@ -255,7 +255,7 @@ impl Geometry {
             };
             (d.min..=d.max.min(n)).any(|v| {
                 v.checked_pow(k).is_some_and(|p| {
-                    n % p == 0 && {
+                    n.is_multiple_of(p) && {
                         values.push(v);
                         let found = search(rest, n / p, values, fits);
                         values.pop();
@@ -264,7 +264,7 @@ impl Geometry {
                 })
             })
         }
-        n % fixed == 0 && search(&dynamic, n / fixed, &mut values, &fits)
+        n.is_multiple_of(fixed) && search(&dynamic, n / fixed, &mut values, &fits)
     }
 }
 
