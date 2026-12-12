@@ -159,13 +159,13 @@ fn main() -> Result<()> {
     }
     let (dir, output) = (Path::new(&dir), Path::new(&output));
     let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
-    let net = prepare(device, Path::new(&checkpoint))?;
+    let net = prepare(device, Path::new(&checkpoint), 7)?;
     compare(device, net, dir, output, &manifest)
 }
 
-fn prepare(device: Device, checkpoint: &Path) -> Result<Denoiser> {
+fn prepare(device: Device, checkpoint: &Path, positions: usize) -> Result<Denoiser> {
     let shape = [1, 4, 6, 10];
-    let context = [2, 7, 32];
+    let context = [2, positions, 32];
     let latent = Input::new(shape)?;
     let text = Input::new(context)?;
     let timestep = Input::new([1])?;

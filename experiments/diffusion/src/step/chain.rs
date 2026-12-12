@@ -17,21 +17,31 @@ fn max_error(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 #[ignore = "requires CLIP, VAE and generate_chain.py fixtures"]
 fn tokens_to_rgb() -> Result<()> {
+    check_chain::<7>("", 1e-5)
+}
+
+#[test]
+#[ignore = "requires generate_clip.py and generate_chain.py with --prompt, plus VAE fixtures"]
+fn prompt_to_rgb() -> Result<()> {
+    check_chain::<77>("prompt-", 1.1e-5)
+}
+
+fn check_chain<const N: usize>(prefix: &str, rgb_limit: f32) -> Result<()> {
     let device = Device::Scalar;
     let shape = [1, 4, 6, 10];
-    let mut reference = Model(weights(Path::new("target/chain.safetensors"))?);
+    let mut reference = Model(weights(Path::new(&format!(
+        "target/{prefix}chain.safetensors"
+    )))?);
     let initial = reference.take("initial", shape);
-    let [u, c]: [[u32; 7]; 2] = serde_json::from_slice(&std::fs::read("target/clip-ids.json")?)?;
-
-    let mut encoder = Model(weights(Path::new("target/clip.safetensors"))?);
-    let ids = Input::new([2, 7])?;
+    let (mut encoder, [u, c]) = clip::fixture::<N>(prefix)?;
+    let ids = Input::new([2, N])?;
     let mut outputs = Outputs::new();
     let hidden = outputs.request(&clip::encode(&mut encoder, &ids)?);
     let mut encode = outputs.prepare_in(device.workspace()?)?;
     let mut tokens = ids.reserve(device)?;
     let mut text = hidden.reserve(device)?;
 
-    let mut net = prepare(device, Path::new("target/unet.safetensors"))?;
+    let mut net = prepare(device, Path::new("target/unet.safetensors"), N)?;
     let mut x = net.latent.reserve(device)?;
     let mut states = net.reserve(device)?;
     let mut copied_text = net.text.reserve(device)?;
@@ -44,11 +54,11 @@ fn tokens_to_rgb() -> Result<()> {
     let mut copied_latent = latent.reserve(device)?;
     let mut image = rgb.reserve(device)?;
 
-    let mut run = |batch: [[u32; 7]; 2], copy: bool| -> Result<_> {
+    let mut run = |batch: [[u32; N]; 2], copy: bool| -> Result<_> {
         let before = ALLOCS.get();
-        tokens.fill([2, 7], |i| batch[i / 7][i % 7])?;
+        tokens.fill([2, N], |i| batch[i / N][i % N])?;
         x.fill(shape, |i| initial[i])?;
-        text.fill([2, 7, 32], |_| f32::NAN)?;
+        text.fill([2, N, 32], |_| f32::NAN)?;
         for buf in states.iter_mut().flatten() {
             buf.fill(shape, |_| f32::NAN)?;
         }
@@ -56,8 +66,8 @@ fn tokens_to_rgb() -> Result<()> {
         encode.run([ids.bind(&tokens)], [hidden.bind(&mut text)])?;
         let ctx = if copy {
             let values = text.read()?;
-            copied_text.fill([2, 7, 32], |i| values[i])?;
-            text.fill([2, 7, 32], |_| f32::NAN)?;
+            copied_text.fill([2, N, 32], |i| values[i])?;
+            text.fill([2, N, 32], |_| f32::NAN)?;
             &copied_text
         } else {
             &text
@@ -113,16 +123,26 @@ fn tokens_to_rgb() -> Result<()> {
             .filter(|(a, b)| pixel(**a) == pixel(*b))
             .count();
         println!(
-            "{name}: latent={dx:e} rgb={dy:e} unscaled={wrong:e} max|c-u|={gap:e} u8={matched}/720"
+            "{prefix}{name}: latent={dx:e} rgb={dy:e} unscaled={wrong:e} max|c-u|={gap:e} u8={matched}/720"
         );
-        assert!(dx <= 7e-5 && dy <= 1e-5 && wrong > 1e-5);
+        assert!(dx <= 7e-5 && dy <= rgb_limit && wrong > rgb_limit);
         assert_eq!(gap == 0., name == "duplicated");
         Ok((values, pixels))
     };
     let (values, pixels) = check("original", [u, c])?;
     for (name, batch) in [("duplicated", [u, u]), ("swapped", [c, u])] {
         let (_, changed) = check(name, batch)?;
-        assert!(max_error(&pixels, &changed) > 1e-5);
+        assert!(max_error(&pixels, &changed) > rgb_limit);
+    }
+    if N == 77 {
+        let mut pad = c;
+        pad[40] = 999;
+        let (_, changed) = check("pad", [u, pad])?;
+        let short = reference.take("short.rgb", [1, 3, 12, 20]);
+        let pad_effect = max_error(&pixels, &changed);
+        let truncated = max_error(&pixels, &short);
+        println!("pad change={pad_effect:e} short context={truncated:e}");
+        assert!(pad_effect > rgb_limit && truncated > rgb_limit);
     }
     let (replay, image, _) = pair([u, c])?;
     assert!(bits(&values, &replay) && bits(&pixels, &image));

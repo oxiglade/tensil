@@ -73,3 +73,23 @@ cargo test --locked --release tokens_to_rgb -- --ignored --nocapture
 The final latent and RGB limits are `7e-5` and `1e-5`, about five and four times the largest errors observed on x86-64 Scalar (`1.383e-5` and `2.444e-6`). These limits include upstream errors. The synthetic runner still checks each call at `2e-5`.
 
 Duplicating the unconditional row must eliminate the prediction difference. Both duplication and swapping the rows must change the image. Decoding without latent scaling must miss the RGB limit. Replaying the original input and copying both intermediate buffers through the host must each reproduce the final latent and RGB bits. All eight runs require zero Rust allocations on the calling thread from input fill through output reads. The 8-bit match count is informational.
+
+## A prompt at all 77 positions
+
+The optional Transformers generator tokenizes an empty string and `a lighthouse by the sea` with the checkpoint’s tokenizer. It writes the strings to `target/prompts.json` and the two rows to `target/prompt-clip-ids.json`. The empty row starts with `0` followed by 76 copies of `1` (end of text and padding). The hand-picked seven-token row starts with `0, 2` instead. CLIP keeps its causal mask. Neither CLIP nor the U-Net masks out padding.
+
+Run these commands after the checkpoint, U-Net and VAE steps above, using the same two Python environments:
+
+```sh
+mkdir -p target/checkpoint/tokenizer
+for f in merges.txt vocab.json tokenizer_config.json special_tokens_map.json; do
+    curl -fLsS "$base/resolve/$rev/tokenizer/$f" -o "target/checkpoint/tokenizer/$f"
+done
+HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip.py --prompt
+HF_HUB_OFFLINE=1 target/venv/bin/python generate_chain.py --prompt
+cargo test --locked --release prompt_ -- --ignored --nocapture
+```
+
+The prompt ends at position 14, counting from zero. Changing padding at position 40 must leave earlier hidden states bit-identical, change every position from 40 onward and change the decoded image. On x86-64 Scalar the largest RGB change was `0.00345`. Giving the U-Net only the first seven positions changed RGB by `0.197`. This tiny random checkpoint produces noise. These checks cover tensor shapes and how the stages use the text, not image quality.
+
+The 77-position limits for hidden states, final latent and RGB are `7.3e-6`, `7e-5` and `1.1e-5`, about five times the observed maxima of `1.446e-6`, `1.383e-5` and `2.146e-6`. The seven-position limits stay unchanged.
