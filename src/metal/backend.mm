@@ -3229,7 +3229,7 @@ extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
     return pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 256 : 0;
 }
 
-extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source) {
+extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source, void *generated) {
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline;
         if (source) {
@@ -3240,7 +3240,7 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
             pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
             if (!pipeline) { NSLog(@"broadcast_add unavailable: %@", error); return nullptr; }
             count(1);
-        } else pipeline = rowPipeline(0);
+        } else pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(0);
         return pipeline ? new PointPlan{pipeline, *spec, source != nullptr} : nullptr;
     }
 }
@@ -3249,8 +3249,8 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_point_generat
     return plan->generatedAdd;
 }
 
-extern "C" void tensil_metal_point_use(PointPlan *plan, void *pipeline) {
-    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+extern "C" __attribute__((visibility("hidden"))) void *tensil_metal_point_pipeline(const PointPlan *plan) {
+    return (__bridge void *)plan->pipeline;
 }
 
 extern "C" void tensil_metal_point_drop(PointPlan *plan) {

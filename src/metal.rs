@@ -229,8 +229,8 @@ unsafe extern "C" {
     fn tensil_metal_point_prepare(
         spec: *const crate::pointwise::PointSpec,
         source: *const std::ffi::c_char,
+        generated: *mut c_void,
     ) -> *mut c_void;
-    fn tensil_metal_point_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(not(tensil_cubecl))]
     fn tensil_metal_m2_tile(plan: *const c_void, min: u32, max: u32) -> u32;
@@ -1623,22 +1623,31 @@ impl PointPlan {
         source: Option<std::ffi::CString>,
         m2_exp: bool,
     ) -> Result<Self> {
-        let generic = source.is_none();
+        let generated = if source.is_none() {
+            qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?
+        } else {
+            None
+        };
         let plan = NonNull::new(unsafe {
             tensil_metal_point_prepare(
                 &spec,
                 source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             )
         })
         .map(Self)
         .ok_or(Error::Device("could not prepare Metal pointwise operation"))?;
-        if generic {
-            if let Some(pipeline) = qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?
-            {
-                unsafe { tensil_metal_point_use(plan.0.as_ptr(), pipeline.as_ptr()) }
-                #[cfg(all(test, not(tensil_cubecl)))]
-                M2_ROW_INSTALLED.set(true);
+        #[cfg(test)]
+        if let Some(pipeline) = generated {
+            unsafe extern "C" {
+                fn tensil_metal_point_pipeline(plan: *const c_void) -> *mut c_void;
             }
+            assert_eq!(
+                unsafe { tensil_metal_point_pipeline(plan.0.as_ptr()) },
+                pipeline.as_ptr()
+            );
+            #[cfg(not(tensil_cubecl))]
+            M2_ROW_INSTALLED.set(true);
         }
         Ok(plan)
     }
