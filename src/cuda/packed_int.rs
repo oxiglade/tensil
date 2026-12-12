@@ -131,18 +131,10 @@ pub(super) fn stock() -> bool {
     false
 }
 
-// Points `plan` at the generated function and keeps its module alive with the plan.
-pub(super) fn select(plan: &mut super::Plan) -> Result<()> {
-    let loaded = load()?;
-    plan.kernel = loaded.function;
+// One module while any plan holds it; the text depends on nothing.
+pub(super) fn load() -> Result<Arc<BatchKernel>> {
     #[cfg(test)]
     SELECTED.set(SELECTED.get() + 1);
-    plan.dense.push(loaded);
-    Ok(())
-}
-
-// One module while any plan holds it; the text depends on nothing.
-fn load() -> Result<Arc<BatchKernel>> {
     static CACHE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
     let mut cached = CACHE.lock().unwrap();
     if let Some(loaded) = cached.upgrade() {

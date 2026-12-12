@@ -755,6 +755,19 @@ impl Plan {
             let source = mx::source(inputs as u32 / 32, outputs as u32)?;
             plan.mx_one = Some(nvrtc::load(&source, c"mx_raw_row")?);
         }
+        #[cfg(tensil_cubecl)]
+        if let Some(loaded) = match &layer.0.host {
+            Weights::Dense { .. } if !dense_f32::stock() => Some(dense_f32::load()?),
+            Weights::Mx(_) | Weights::Nv(_) if !fp4::stock() => Some(fp4::load()?),
+            Weights::Int(_) if !packed_int::stock() => Some(packed_int::load()?),
+            _ => None,
+        } {
+            #[cfg(test)]
+            assert!(plan.module.is_null());
+            plan.kernel = loaded.function;
+            plan.dense.push(loaded);
+            return Ok(plan);
+        }
         unsafe {
             let mut module = null_mut();
             check(
@@ -829,22 +842,6 @@ impl Plan {
                     dense.push(loaded);
                 }
             }
-        }
-        #[cfg(tensil_cubecl)]
-        if matches!(layer.0.host, Weights::Dense { .. }) && !dense_f32::stock() {
-            let loaded = dense_f32::load()?;
-            plan.kernel = loaded.function;
-            plan.dense.push(loaded);
-        }
-        #[cfg(tensil_cubecl)]
-        if matches!(layer.0.host, Weights::Mx(_) | Weights::Nv(_)) && !fp4::stock() {
-            let loaded = fp4::load()?;
-            plan.kernel = loaded.function;
-            plan.dense.push(loaded);
-        }
-        #[cfg(tensil_cubecl)]
-        if matches!(layer.0.host, Weights::Int(_)) && !packed_int::stock() {
-            packed_int::select(&mut plan)?;
         }
         Ok(plan)
     }
