@@ -36,7 +36,9 @@ def generate():
     for layer in model.text_model.encoder.layers:
         layer.mlp.activation_fn = torch.nn.GELU()
     state['gelu'] = model(ids).last_hidden_state.contiguous()
-    save_file(state, 'target/clip.safetensors')
+    path = Path('target/clip.safetensors')
+    save_file(state, path)
+    path.with_suffix('.sha256').write_text(sha256(path.read_bytes()).hexdigest())
 
 
 if __name__ == '__main__':

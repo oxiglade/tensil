@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::Path;
 use step::{predictions, Weights};
-use tensil::{Device, Input, IoBuffer, Outputs, Tensor};
+use tensil::{Device, Input, IoBuffer, Outputs, RowExecution, RowOutput, Tensor};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -57,6 +57,88 @@ fn fixture(dir: &Path, manifest: &Value, name: &str, shape: &[usize]) -> Result<
     Ok(data)
 }
 
+const PRIOR: [&[usize]; 6] = [&[], &[0], &[0], &[2, 0], &[3, 2, 0], &[4, 3, 2]];
+
+struct Denoiser {
+    plan: RowExecution,
+    latent: Input<4>,
+    text: Input<3>,
+    sample: Input<4>,
+    history: [Input<4>; 3],
+    mix: Input<1>,
+    scale: Input<1>,
+    outputs: [RowOutput<4>; 4],
+    schedule: [(IoBuffer<1>, IoBuffer<1>, IoBuffer<1>); 6],
+    zero: IoBuffer<4>,
+}
+
+impl Denoiser {
+    fn reserve(&self, device: Device) -> Result<Vec<[IoBuffer<4>; 4]>> {
+        let [u, c, g, y] = &self.outputs;
+        (0..6)
+            .map(|_| {
+                Ok([
+                    u.reserve(device)?,
+                    c.reserve(device)?,
+                    g.reserve(device)?,
+                    y.reserve(device)?,
+                ])
+            })
+            .collect()
+    }
+
+    fn step(
+        &mut self,
+        i: usize,
+        ctx: &IoBuffer<3>,
+        input: &IoBuffer<4>,
+        base: &IoBuffer<4>,
+        old: [Option<&IoBuffer<4>>; 3],
+        [ub, cb, gb, yb]: [&mut IoBuffer<4>; 4],
+    ) -> Result<()> {
+        let (ts, m, s) = &self.schedule[i];
+        let [u, c, g, y] = &self.outputs;
+        let old = old.map(|buf| buf.unwrap_or(&self.zero));
+        self.plan.run(
+            (
+                self.latent.bind(input),
+                self.sample.bind(base),
+                self.history[0].bind(old[0]),
+                self.history[1].bind(old[1]),
+                self.history[2].bind(old[2]),
+                self.text.bind(ctx),
+                ts,
+                self.mix.bind(m),
+                self.scale.bind(s),
+            ),
+            [u.bind(ub), c.bind(cb), g.bind(gb), y.bind(yb)],
+        )?;
+        Ok(())
+    }
+
+    fn trajectory(
+        &mut self,
+        x: &IoBuffer<4>,
+        ctx: &IoBuffer<3>,
+        states: &mut [[IoBuffer<4>; 4]],
+    ) -> Result<()> {
+        for (i, calls) in PRIOR.iter().enumerate() {
+            let (done, rest) = states.split_at_mut(i);
+            let input = done.last().map_or(x, |last| &last[3]);
+            let old = std::array::from_fn(|j| calls.get(j).map(|&k| &done[k][2]));
+            self.step(
+                i,
+                ctx,
+                input,
+                if i == 1 { x } else { input },
+                old,
+                rest[0].each_mut(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let usage =
@@ -77,6 +159,11 @@ fn main() -> Result<()> {
     }
     let (dir, output) = (Path::new(&dir), Path::new(&output));
     let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
+    let net = prepare(device, Path::new(&checkpoint))?;
+    compare(device, net, dir, output, &manifest)
+}
+
+fn prepare(device: Device, checkpoint: &Path) -> Result<Denoiser> {
     let shape = [1, 4, 6, 10];
     let context = [2, 7, 32];
     let latent = Input::new(shape)?;
@@ -87,7 +174,7 @@ fn main() -> Result<()> {
     let mix = Input::new([4])?;
     let scale = Input::new([2])?;
     let [u, c, guided] = predictions(
-        weights(Path::new(&checkpoint))?,
+        weights(checkpoint)?,
         &Tensor::input(&latent),
         &Tensor::input(&text),
         &Tensor::input(&timestep),
@@ -102,28 +189,9 @@ fn main() -> Result<()> {
         .sub(&noise.mul(&pair(&scale, 1)?)?)?;
     let mut outputs = Outputs::new();
     let [u, c, g, y] = [u, c, guided, next].map(|v| outputs.request(&v));
-    let mut ws = device.workspace()?;
-    let plan = outputs.prepare(&mut ws)?;
-    let (mut x, mut ctx) = (latent.reserve(device)?, text.reserve(device)?);
+    let plan = outputs.prepare_in(device.workspace()?)?;
     let mut zero = history[0].reserve(device)?;
     zero.fill(shape, |_| 0.)?;
-    let reserve = || -> Result<_> {
-        Ok([
-            u.reserve(device)?,
-            c.reserve(device)?,
-            g.reserve(device)?,
-            y.reserve(device)?,
-        ])
-    };
-    let mut states = (0..6).map(|_| reserve()).collect::<Result<Vec<_>>>()?;
-    let (mut ub, mut cb) = (u.reserve(device)?, c.reserve(device)?);
-    let mut guided_ring = [
-        g.reserve(device)?,
-        g.reserve(device)?,
-        g.reserve(device)?,
-        g.reserve(device)?,
-    ];
-    let mut latents = [y.reserve(device)?, y.reserve(device)?];
     let parameters = |t, a: f32, b: f32, weights: [f32; 4]| -> Result<_> {
         let denom = a * (1. - b).sqrt() + (a * (1. - a) * b).sqrt();
         let scales = [(b / a).sqrt(), (b - a) / denom];
@@ -148,6 +216,40 @@ fn main() -> Result<()> {
         parameters(201., a201, a1, four)?,
         parameters(1., a1, a0, four)?,
     ];
+    Ok(Denoiser {
+        plan,
+        latent,
+        text,
+        sample,
+        history,
+        mix,
+        scale,
+        outputs: [u, c, g, y],
+        schedule,
+        zero,
+    })
+}
+
+fn compare(
+    device: Device,
+    mut net: Denoiser,
+    dir: &Path,
+    output: &Path,
+    manifest: &Value,
+) -> Result<()> {
+    let shape = [1, 4, 6, 10];
+    let context = [2, 7, 32];
+    let (mut x, mut ctx) = (net.latent.reserve(device)?, net.text.reserve(device)?);
+    let mut states = net.reserve(device)?;
+    let [u, c, g, y] = &net.outputs;
+    let (mut ub, mut cb) = (u.reserve(device)?, c.reserve(device)?);
+    let mut guided_ring = [
+        g.reserve(device)?,
+        g.reserve(device)?,
+        g.reserve(device)?,
+        g.reserve(device)?,
+    ];
+    let mut latents = [y.reserve(device)?, y.reserve(device)?];
     let names = [
         "prediction.unconditional",
         "prediction.conditional",
@@ -161,9 +263,8 @@ fn main() -> Result<()> {
     };
     let mut passed = true;
     for prefix in ["decoy.", ""] {
-        let load = |name: &str, shape: &[usize]| {
-            fixture(dir, &manifest, &format!("{prefix}{name}"), shape)
-        };
+        let load =
+            |name: &str, shape: &[usize]| fixture(dir, manifest, &format!("{prefix}{name}"), shape);
         let initial = load("input.latent", &shape)?;
         let embeddings = load("input.text_embeddings", &context)?;
         let before = ALLOCS.get();
@@ -172,41 +273,7 @@ fn main() -> Result<()> {
         for buf in states.iter_mut().flatten() {
             buf.fill(shape, |_| f32::NAN)?;
         }
-        let mut run = |i: usize,
-                       input: &IoBuffer<4>,
-                       base: &IoBuffer<4>,
-                       old: [&IoBuffer<4>; 3],
-                       [ub, cb, gb, yb]: [&mut IoBuffer<4>; 4]| {
-            let (ts, m, s) = &schedule[i];
-            plan.run(
-                &mut ws,
-                (
-                    latent.bind(input),
-                    sample.bind(base),
-                    history[0].bind(old[0]),
-                    history[1].bind(old[1]),
-                    history[2].bind(old[2]),
-                    &ctx,
-                    ts,
-                    mix.bind(m),
-                    scale.bind(s),
-                ),
-                [u.bind(ub), c.bind(cb), g.bind(gb), y.bind(yb)],
-            )
-        };
-        let prior: [&[usize]; 6] = [&[], &[0], &[0], &[2, 0], &[3, 2, 0], &[4, 3, 2]];
-        for (i, calls) in prior.iter().enumerate() {
-            let (done, rest) = states.split_at_mut(i);
-            let input = done.last().map_or(&x, |last| &last[3]);
-            let old = std::array::from_fn(|j| calls.get(j).map_or(&zero, |&k| &done[k][2]));
-            run(
-                i,
-                input,
-                if i == 1 { &x } else { input },
-                old,
-                rest[0].each_mut(),
-            )?;
-        }
+        net.trajectory(&x, &ctx, &mut states)?;
         let mut actual = [[&[][..]; 4]; 6];
         for (dest, buf) in actual.iter_mut().flatten().zip(states.iter_mut().flatten()) {
             *dest = buf.read()?;
@@ -248,14 +315,15 @@ fn main() -> Result<()> {
         {
             buf.fill(shape, |_| f32::NAN)?;
         }
-        for (i, calls) in prior.iter().enumerate() {
+        for (i, calls) in PRIOR.iter().enumerate() {
             let [prev, next] = &mut latents;
             let input = if i == 0 { &x } else { &*prev };
             let [h1, h2, h3, dest] = &mut guided_ring;
             let saved = [&*h1, &*h2, &*h3];
-            let old = std::array::from_fn(|j| if j < calls.len() { saved[j] } else { &zero });
-            run(
+            let old = std::array::from_fn(|j| (j < calls.len()).then_some(saved[j]));
+            net.step(
                 i,
+                &ctx,
                 input,
                 if i == 1 { &x } else { input },
                 old,

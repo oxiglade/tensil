@@ -2,17 +2,13 @@ use super::{Linear, Model, Tensor};
 use std::path::Path;
 use tensil::{Device, Input, Outputs};
 
-#[test]
-#[ignore = "run generate_clip.py in the optional Transformers 4.57.3 environment first"]
-fn clip_hidden_states() -> crate::Result<()> {
-    let mut model = Model(crate::weights(Path::new("target/clip.safetensors"))?);
-    let ids = Input::<2, u32>::new([2, 7])?;
+pub(super) fn encode(model: &mut Model, ids: &Input<2, u32>) -> super::Result<Tensor<3>> {
     let table = Linear::dense(
         [1000, 32],
         model.take("text_model.embeddings.token_embedding.weight", [1000, 32]),
     )?;
     let positions = model.weight("text_model.embeddings.position_embedding.weight", [77, 32])?;
-    let mut x = Tensor::input(&ids)
+    let mut x = Tensor::input(ids)
         .embedding(&table)?
         .add(&positions.narrow(0, 0, 7)?)?;
     for i in 0..5 {
@@ -38,8 +34,16 @@ fn clip_hidden_states() -> crate::Result<()> {
         let quick_gelu = y.mul(&(&y * 1.702).sigmoid())?;
         x = x.add(&model.linear(&quick_gelu, &format!("{layer}.mlp.fc2"), 32, true)?)?;
     }
+    model.layer_norm(&x, "text_model.final_layer_norm")
+}
+
+#[test]
+#[ignore = "run generate_clip.py in the optional Transformers 4.57.3 environment first"]
+fn clip_hidden_states() -> crate::Result<()> {
+    let mut model = Model(crate::weights(Path::new("target/clip.safetensors"))?);
+    let ids = Input::<2, u32>::new([2, 7])?;
     let mut outputs = Outputs::new();
-    let out = outputs.request(&model.layer_norm(&x, "text_model.final_layer_norm")?);
+    let out = outputs.request(&encode(&mut model, &ids)?);
     let device = Device::Scalar;
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;

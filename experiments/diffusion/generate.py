@@ -27,8 +27,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-@torch.inference_mode()
-def generate(checkpoint, output, export_weights):
+def load_unet(checkpoint, export_weights=None):
     assert (torch.__version__, diffusers.__version__, np.__version__) == ('2.8.0+cpu', '0.35.2', '2.2.6')
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
@@ -48,6 +47,12 @@ def generate(checkpoint, output, export_weights):
         save_file({k: v.contiguous() for k, v in state.items()}, export_weights)
 
     scheduler = PNDMScheduler.from_config(json.loads((checkpoint / 'scheduler/scheduler_config.json').read_text()))
+    return unet, scheduler
+
+
+@torch.inference_mode()
+def generate(checkpoint, output, export_weights):
+    unet, scheduler = load_unet(checkpoint, export_weights)
     scheduler.set_timesteps(5, device='cpu')
     t, prev_t = map(int, scheduler.timesteps[:2])
     assert (t, prev_t, scheduler.counter, len(scheduler.ets)) == (801, 601, 0, 0)
@@ -181,7 +186,7 @@ def generate(checkpoint, output, export_weights):
                       'counter_before': 0, 'counter_after': scheduler.counter, 'prediction_type': 'epsilon',
                       'alphas_cumprod': {j: float(scheduler.alphas_cumprod[j]) for j in (801, 601, 401, 201, 1, 0)}},
         'validation': {
-            'strict_loaded_fp32_tensors': len(state),
+            'strict_loaded_fp32_tensors': len(unet.state_dict()),
             'cfg_branch_max_abs_difference': float((prediction[1] - prediction[0]).abs().max()),
             'batched_vs_separate_max_abs_error': float((prediction - single).abs().max()),
             'attention_reconstruction_max_abs_error': float((mixed - values['attention_probe.mixed_values']).abs().max()),
