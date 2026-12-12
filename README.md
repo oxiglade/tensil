@@ -83,17 +83,21 @@ Use `fill_with(len, |dst| ...)` to run a host operation directly on a zeroed sli
 ```rust
 let weights = Linear::from_rows(vec![[2., -3., 1.], [1., 2., 3.]])?;
 let reverse = Layout::contiguous([3])?.slice(0, 2, 3, -1)?;
-let plan = RowProgram::new(&weights.input(1..=5))?
-    .copy(reverse)?.project(&weights)?.cast::<i32>()
-    .prepare(&mut workspace, 100)?;
+let input = weights.input(1..=5);
+let rows = RowProgram::new(&input)?.copy(reverse)?.project(&weights)?.cast::<i32>();
+let mut outputs = Outputs::new();
+let result = outputs.request(&rows);
+let plan = outputs.with_scratch_limit(100).prepare(&mut workspace)?;
 let mut x = device.reserve_io(15)?;
-let mut y = device.reserve_io(10)?;
+let mut y = result.reserve(device)?;
 x.fill(3, |i| [0.5, 1.75, 2.25][i])?;
-plan.run_into(&mut workspace, &x, &mut y)?;
+plan.run_bound_into(&mut workspace, [input.bind_arg(&x)], [result.bind(&mut y)])?;
 assert_eq!(y.read()?, &[0, 7]);
 ```
 
 At five rows, the reversed FP32 input needs 60 bytes and the projected FP32 rows need 40. A 99-byte limit fails at preparation. Preparation reserves scratch for intermediate values until their last read. Serial plans share slots; each slot retains its largest reservation. The limit covers this plan's scratch, not I/O, weights, earlier reservations or driver memory. A second worker can share the plan after calling `plan.reserve_workspace(&mut other_workspace)?` during setup.
+
+For a single typed result, `RowProgram::prepare` returns a `RowPlan` that takes the destination directly. Here `usize::MAX` means unrestricted planning. With `Outputs`, omit `with_scratch_limit` for the same policy.
 
 Elementwise stages can read a named input or another computed row. Preparing one output schedules only its reachable stages; two uses of the same row share its computation. For example, a SwiGLU uses an ordinary multiply:
 
@@ -101,7 +105,7 @@ Elementwise stages can read a named input or another computed row. Preparing one
 let gate = RowInput::matrix(1..=5, 128)?;
 let up = RowInput::matrix(1..=5, 128)?;
 let plan = RowProgram::new(&gate)?.unary(Unary::Silu)
-    .binary(Binary::Mul, &up)?.prepare(&mut workspace, 5 * 128 * 4)?;
+    .binary(Binary::Mul, &up)?.prepare(&mut workspace, usize::MAX)?;
 plan.run_bound_into(&mut workspace, [up.bind_arg(&u), gate.bind_arg(&g)], &mut y)?;
 ```
 
