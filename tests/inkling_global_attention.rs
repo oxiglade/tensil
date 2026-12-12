@@ -231,8 +231,7 @@ fn global_attention(device: Device) -> Result<(), Error> {
     let p = logits.softmax_sink(3, &Tensor::input(&sink))?;
     let y = p.matmul(&vt)?.mul(&Tensor::input(&gate).sigmoid())?;
     let (p, y) = (outputs.request(&p), outputs.request(&y));
-    let mut ws = device.workspace()?;
-    let plan = outputs.prepare(&mut ws)?;
+    let mut exec = outputs.prepare_in(device.workspace()?)?;
 
     let (mut q, mut r, mut t, mut k, mut v, mut sink, mut gate) = (
         q.reserve(device)?,
@@ -255,8 +254,7 @@ fn global_attention(device: Device) -> Result<(), Error> {
         v.fill([queries, KV * D], |i| w.v[s.start * KV * D + i])?;
         sink.fill([KV, REP, queries, 1], |i| s.sink[i])?;
         gate.fill([KV, REP, queries, D], |i| s.gate[i])?;
-        plan.run(
-            &mut ws,
+        exec.run(
             (&gate, &r, &t, &v, &k, &sink, &q),
             [
                 p.bind(&mut pb),

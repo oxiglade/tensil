@@ -196,8 +196,7 @@ fn window_attention(device: Device) -> Result<(), Error> {
 
         let mut outputs = Outputs::new();
         let (p, y) = (outputs.request(&p), outputs.request(&y));
-        let mut ws = device.workspace()?;
-        let plan = outputs.prepare(&mut ws)?;
+        let mut exec = outputs.prepare_in(device.workspace()?)?;
         let (mut q, mut r, mut k, mut v, mut sink, mut gate, mut pad) = (
             q.reserve(device)?,
             r.reserve(device)?,
@@ -217,8 +216,7 @@ fn window_attention(device: Device) -> Result<(), Error> {
             sink.fill([KV, REP, queries, 1], |i| data.sink[i])?;
             gate.fill([KV, REP, queries, D], |i| data.gate[i])?;
             pad.fill([queries, keys], |i| data.pad[i])?;
-            plan.run(
-                &mut ws,
+            exec.run(
                 (&gate, &r, &v, &k, &sink, &q, &pad),
                 [p.bind(&mut pb), y.bind(&mut yb)],
             )?;
@@ -335,8 +333,7 @@ fn moving_cache(device: Device) -> Result<(), Error> {
         )?
         .mul(&Tensor::constant([KV, REP, 1, D], &data.gate)?.sigmoid())?;
     let dst = outputs.request(&y);
-    let mut ws = device.workspace()?;
-    let plan = outputs.prepare(&mut ws)?;
+    let mut exec = outputs.prepare_in(device.workspace()?)?;
     let (mut kb, mut vb) = (kh.reserve(device)?, vh.reserve(device)?);
     let (mut kr, mut vr) = (ki.reserve(device)?, vi.reserve(device)?);
     let mut qb = q.reserve(device)?;
@@ -379,8 +376,7 @@ fn moving_cache(device: Device) -> Result<(), Error> {
         n += 1;
         qb.fill([KV, REP, 1, D], |i| data.q[i])?;
         mb.fill([1, WINDOW], |i| data.pad[i])?;
-        plan.run(
-            &mut ws,
+        exec.run(
             (&vr, &mb, &qb, &kr),
             [dst.bind(&mut out), vh.bind(&mut vb), kh.bind(&mut kb)],
         )?;
