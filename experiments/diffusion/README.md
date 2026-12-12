@@ -28,4 +28,22 @@ For each call the runner writes both predictions, the guided prediction and the 
 
 The default backend is Scalar. To use Metal on macOS or CUDA on x86-64 Linux, pass `--features metal` or `--features cuda` to Cargo and append `metal` or `cuda` after `target/results`.
 
-The caller prepares one graph and reserves its buffers once. It runs the trajectory with the latent shifted by 0.25 and the text batches swapped, then with the original inputs. Each trajectory runs twice: once with separate destinations so every output survives for comparison, then with two latent buffers, four guided prediction buffers and a single unconditional/conditional pair. Neither run reads or refills intermediate state on the host. All eight final buffers from the bounded run must match the corresponding fresh outputs bit for bit. Both runs count Rust allocations on the calling thread through their final host reads and require zero. There is no text encoder, VAE, image generation or performance measurement.
+The caller prepares one graph and reserves its buffers once. It runs the trajectory with the latent shifted by 0.25 and the text batches swapped, then with the original inputs. Each trajectory runs twice: once with separate destinations so every output survives for comparison, then with two latent buffers, four guided prediction buffers and a single unconditional/conditional pair. Neither run reads or refills intermediate state on the host. All eight final buffers from the bounded run must match the corresponding fresh outputs bit for bit. Both runs count Rust allocations on the calling thread through their final host reads and require zero. The six calls use synthetic embeddings and stop at the final latent.
+
+## CLIP hidden states
+
+This separate Scalar test compares the five-layer encoder’s final hidden states with Transformers. Changing the first or last token of the second sequence must affect that position and every later one in that sequence only. Replaying the original input must reproduce every bit. The `5e-6` limit allows five times the observed maximum error (`9.54e-7`). Removing the causal mask or replacing QuickGELU with GELU must exceed it.
+
+Use `base` and `rev` from above and a separate environment because Transformers and the Diffusers lock require different versions of `huggingface-hub`.
+
+```sh
+mkdir -p target/checkpoint/text_encoder
+for f in config.json pytorch_model.bin; do
+    curl -fLsS "$base/resolve/$rev/text_encoder/$f" -o "target/checkpoint/text_encoder/$f"
+done
+uv venv --python 3.13 target/clip-env
+uv pip install --python target/clip-env/bin/python torch==2.8.0+cpu numpy==2.2.6 safetensors==0.6.2 transformers==4.57.3 \
+    --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+HF_HUB_OFFLINE=1 target/clip-env/bin/python generate_clip.py
+cargo test --locked --release clip_hidden_states -- --ignored
+```

@@ -4,9 +4,12 @@ use tensil::{Conv2d, Error, Linear, Tensor};
 type Result<T> = std::result::Result<T, Error>;
 pub(crate) type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
 
-struct Unet(Weights);
+#[cfg(test)]
+mod clip;
 
-impl Unet {
+struct Model(Weights);
+
+impl Model {
     fn take<const R: usize>(&mut self, name: &str, shape: [usize; R]) -> Vec<f32> {
         let (actual, data) = self
             .0
@@ -158,7 +161,7 @@ pub(crate) fn predictions(
     text: &Tensor<3>,
     timestep: &Tensor<1>,
 ) -> Result<[Tensor<4>; 3]> {
-    let mut net = Unet(weights);
+    let mut net = Model(weights);
     let indices = Tensor::constant([1, 1, 16], &std::array::from_fn::<_, 16, _>(|i| i as f32))?;
     let angles = (&indices * (-10000_f32.ln() / 16.)).exp().mul(timestep)?;
     let time = Tensor::concat(&[&angles.cos(), &angles.sin()], 2)?;
