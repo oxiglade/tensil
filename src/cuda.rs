@@ -798,6 +798,8 @@ impl Plan {
             }
             return Ok(plan);
         }
+        #[cfg(all(test, tensil_cubecl))]
+        assert!(plan.dense.is_empty());
         unsafe {
             let mut module = null_mut();
             check(

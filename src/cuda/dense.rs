@@ -290,8 +290,6 @@ impl Kernel {
 // The text of one stock entry point, with stock's eight parameters (w, x, r, y, k, c, count, flags), and its
 // dynamic shared memory bytes, which the launch must pass.
 pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
-    #[cfg(test)]
-    LOWERED.set(LOWERED.get() + 1);
     let b = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(if kernel == Kernel::DecodeK { 256 } else { 128 }).into(),
@@ -348,7 +346,7 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
 }
 
 #[cfg(test)]
-thread_local!(pub(super) static LOWERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+thread_local!(static SELECTED: std::cell::RefCell<Vec<Kernel>> = const { std::cell::RefCell::new(Vec::new()) });
 
 #[cfg(test)]
 thread_local!(pub(super) static STOCK_DENSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -363,6 +361,8 @@ pub(super) fn stock() -> bool {
 // The loaded kernel and its dynamic shared memory bytes. The text does not depend on the shape, so every
 // plan shares one module per entry point while any plan holds it.
 pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
+    #[cfg(test)]
+    SELECTED.with_borrow_mut(|entries| entries.push(kernel));
     static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; 5] =
         [const { Mutex::new((Weak::new(), 0)) }; 5];
     let mut cached = CACHE[kernel as usize].lock().unwrap();
@@ -376,6 +376,8 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
         let (text, shared) = source(kernel)?;
         (super::nvrtc::load(&text, kernel.entry())?, shared)
     };
+    #[cfg(test)]
+    assert_ne!(shared, 0, "stock {kernel:?} in generated parity arm");
     *cached = (Arc::downgrade(&loaded), shared);
     Ok((loaded, shared))
 }
@@ -389,18 +391,24 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
 #[ignore = "requires CUDA and a Pascal-capable NVRTC"]
 fn generated_dense_matches_the_stock_kernel() -> Result<()> {
     use crate::{storage::Projection, Device, Linear};
+    use Kernel::*;
     let device = Device::Cuda;
     let hash = |i: usize, seed: usize| ((i * 2654435761 + seed * 40503) >> 7) as u32;
     let value = |i: usize, seed: usize| match hash(i, seed) % 29 {
         0 => -0.,
         h => (h as f32 - 14.) * 0.173 + (i % 97) as f32 * 1e-3,
     };
-    // (inputs, outputs, rows, kernels lowered by the generated plans)
+    let tiled = &[Prefill, DecodeK, Prefill32x64, Prefill16][..];
     for (inputs, outputs, rows, kernels) in [
-        (96, 48, &[1, 7, 16, 32, 512][..], 3),
-        (97, 37, &[1, 7, 16, 33][..], 2),
-        (1536, 8960, &[1, 64][..], 4),
-        (8960, 1536, &[1, 32, 48][..], 4),
+        (
+            96,
+            48,
+            &[1, 7, 16, 32, 512][..],
+            &[Prefill, DecodeK, Prefill16][..],
+        ),
+        (97, 37, &[1, 7, 16, 33][..], &[Prefill, Decode]),
+        (1536, 8960, &[1, 64][..], tiled),
+        (8960, 1536, &[1, 32, 48][..], tiled),
     ] {
         let data = (0..outputs * inputs)
             .map(|i| (value(i, outputs).to_bits() >> 16) as u16)
@@ -410,11 +418,16 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
         let mut runs = Vec::new();
         for stock in [true, false] {
             STOCK_DENSE.set(stock);
-            let before = LOWERED.get();
+            SELECTED.take();
             let p = Projection::new(device, &layer, max, inputs);
             STOCK_DENSE.set(false);
             let mut p = p?;
-            assert_eq!(LOWERED.get() - before, if stock { 0 } else { kernels });
+            assert_eq!(SELECTED.take(), if stock { &[][..] } else { kernels });
+            if !stock {
+                // Prepare while the first plan holds the cache entries, then run after it drops.
+                p = Projection::new(device, &layer, max, inputs)?;
+                assert_eq!(SELECTED.take(), kernels);
+            }
             let mut bits = Vec::new();
             for &n in rows {
                 let y = p.run(n, if stock { 0xa5 } else { 0x5a }, |i, j| {
