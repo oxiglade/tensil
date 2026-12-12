@@ -123,6 +123,7 @@ fn run(
     #[comptime] fused: bool,
     #[comptime] bf16: bool,
     #[comptime] split: bool,
+    #[comptime] bands: u32,
 ) {
     let (m, n) = (d[0], d[2]);
     let mut k4 = d[1] / 4;
@@ -134,8 +135,15 @@ fn run(
     let qid = lane / 4;
     let sm = (qid & 4) + (lane / 2) % 4;
     let sn = (qid & 2) * 2 + (lane % 2) * 2;
-    let row = CUBE_POS_Y * 32;
-    let col = CUBE_POS_X * cols;
+    let (row, col) = if comptime![bands == 0] {
+        (CUBE_POS_Y * 32, CUBE_POS_X * cols)
+    } else {
+        let tiles = m.div_ceil(32);
+        let first = CUBE_POS_X / (bands * tiles) * bands;
+        let at = CUBE_POS_X % (bands * tiles);
+        let across = u32::min(bands, n / cols - first);
+        (at / across * 32, (first + at % across) * cols)
+    };
     let mut xs = Shared::<[f32]>::new_slice(comptime![(32 * LD) as usize]);
     let mut ws = Shared::<[f32]>::new_slice(comptime![(cols * LD) as usize]);
     let nj = comptime![cols / 16];
@@ -280,16 +288,18 @@ fn tile(
     #[comptime] fused: bool,
     #[comptime] bf16: bool,
     #[comptime] split: bool,
+    #[comptime] bands: u32,
 ) {
     if comptime![mx] {
         let mut table = e2m1(UNIT_POS);
         run(
             x, side, w, wb, codes, codes4, scales, y, d, &mut table, cols, mx, group, fused, bf16,
-            split,
+            split, bands,
         );
     } else {
         run(
-            x, side, w, wb, codes, codes4, scales, y, d, spare, cols, mx, group, fused, bf16, split,
+            x, side, w, wb, codes, codes4, scales, y, d, spare, cols, mx, group, fused, bf16,
+            split, bands,
         );
     }
 }
@@ -298,15 +308,17 @@ fn tile(
 pub(super) const SPLIT: u32 = 0x1000;
 
 // Variant bits as `ResidualPlan::tileVariant`: the tile width in the low byte, then MXFP4, grouped MXFP4
-// loads, the fused residual and BF16 weights; then SPLIT, for 64-column BF16 tiles only.
+// loads, the fused residual and BF16 weights; then SPLIT and the band width in tiles.
 pub(super) fn source(variant: u32) -> Result<CString> {
     let cols = variant & 0xff;
     let (mx, group) = (variant & 0x100 != 0, variant & 0x200 != 0);
     let (fused, bf16) = (variant & 0x400 != 0, variant & 0x800 != 0);
     let split = variant & SPLIT != 0;
+    let bands = variant >> 13;
     if ![16, 32, 64].contains(&cols)
-        || variant >> 13 != 0
-        || (split && (cols != 64 || !bf16 || fused))
+        || bands > 16
+        || (split && bands != 0)
+        || ((split || bands != 0) && (cols != 64 || !bf16 || fused))
         || (group && (!mx || cols != 64))
         || (bf16 && mx)
         || (fused && cols == 32)
@@ -368,7 +380,7 @@ pub(super) fn source(variant: u32) -> Result<CString> {
     let (mut side, mut y, mut spare) = (view!(f32, gside), view!(f32, gy), view!(f32, gy));
     tile::expand(
         scope, &x, &mut side, &w, &wb, &codes, &codes4, &scales, &mut y, &d, &mut spare, cols, mx,
-        group, fused, bf16, split,
+        group, fused, bf16, split, bands,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())

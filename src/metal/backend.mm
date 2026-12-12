@@ -448,8 +448,7 @@ static unsigned qkv32Cols() {
 // TENSIL_TILE_BANDS=1..16 runs project_tile over more than 32 rows of BF16 weights band by band: each band of
 // that many 64-column tiles covers every row tile before the next band starts, so its weights stay in cache
 // instead of every row tile streaming the whole matrix from memory. Each output keeps its summation order. Any
-// other value, or a banded pipeline that does not build, fails preparation. The banded kernel is always this
-// MSL, also in builds that install generated project_tile kernels.
+// other value, or a banded pipeline that does not build, fails preparation.
 static unsigned tileBands() {
     static const unsigned bands = [] {
         const char *mode = std::getenv("TENSIL_TILE_BANDS");
@@ -2500,8 +2499,8 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
 // pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant, vec's
-// (16 + its columns), for expansion its inputs, and 1 for decode_mma. singleDown's generated kernel is installed by
-// tensil_metal_install_dense_one.
+// (16 + its columns), for expansion its inputs, 1 for decode_mma, and the tile variant with the band width
+// starting at bit 13. tensil_metal_install_dense_one installs singleDown's generated kernel.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
     kernels[1] = plan->gate32 ? plan->narrowCols | 1u << 11 : 0;
@@ -2516,6 +2515,7 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
     kernels[11] = plan->expansion ? plan->groups : 0;
     kernels[12] = plan->decode != nil;
+    kernels[13] = plan->banded ? plan->tileVariant | (tileBands() << 13) : 0;
 }
 
 // Replaces the plan's pipeline in `slot`, as tensil_metal_plan_kernels numbers them, with a generated one.
@@ -2528,7 +2528,7 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->decode};
+                                                     &plan->decode, &plan->banded};
     *slots[slot] = p;
     return true;
 }

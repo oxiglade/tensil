@@ -718,12 +718,12 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         {
-            let mut variants = [0u32; 13];
+            let mut variants = [0u32; 14];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
                     (_, 0) => continue,
-                    (0 | 1, _) => generated_row(c"project_tile", || tile::source(variant))?,
+                    (0 | 1 | 13, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
                     (3, _) => generated_row(c"expand16", || mlp::source(true))?,
                     (4, _) => generated_row(c"gate_up_prefill", || gate::source(true))?,
