@@ -1190,6 +1190,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_resample(device)?;
     shaped_time_injection(device)?;
     shaped_upsample_conv(device)?;
+    shaped_skip_conv(device)?;
     shaped_window_mask(device)?;
     shaped_image_tokens(device)?;
     shaped_cross_attention(device)?;
@@ -2214,6 +2215,49 @@ fn shaped_time_injection(device: tensil::Device) -> Result<(), Error> {
         for (i, &v) in got.iter().enumerate() {
             assert_eq!(v, 2. * (i as f32 - 60.) + projected[i / 20 % 3]);
         }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_skip_conv(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Conv2d, Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let x = Input::new((batch, 2, 2, 3))?;
+    let skip = Input::new((batch, 1, 2, 3))?;
+    let up = &Tensor::input(&x) * 2.;
+    let joined = Tensor::concat(&[&up, &Tensor::input(&skip)], 1)?;
+    let weights: [_; 54] = std::array::from_fn(|i| (i * 7 % 17) as f32 - 8.);
+    let y = joined.conv2d(
+        &Tensor::constant([2, 3, 3, 3], &weights)?,
+        Conv2d {
+            padding: [[1, 1], [1, 1]],
+            ..Conv2d::default()
+        },
+    )?;
+    let shortcut = Tensor::constant([2, 3, 1, 1], &[1., -2., 3., -4., 2., 1.])?;
+    let mut outs = Outputs::new();
+    let out = outs.request(&y.add(&joined.conv2d(&shortcut, Conv2d::default())?)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut src, mut saved) = (x.reserve(device)?, skip.reserve(device)?);
+    let mut dst = out.reserve(device)?;
+    let want = [
+        -204., -90., 214., 30., -14., 277., -2., -82., -208., 54., 46., -17., -52., 100., -217.,
+        80., 142., -224., -112., 18., 89., 114., -30., -96., -135., -140., 280., 40., -62., 318.,
+        79., -63., -266., 42., -44., 36.,
+    ];
+    let before = ALLOCS.get();
+    for (n, expected) in [(2, &want[..24]), (1, &want[24..])] {
+        src.fill([n, 2, 2, 3], |i| ((i * 7 + n) % 19) as f32 - 9.)?;
+        saved.fill([n, 1, 2, 3], |i| ((i * 5 + 3 * n) % 13) as f32 - 6.)?;
+        plan.run(
+            &mut ws,
+            [x.bind(&src), skip.bind(&saved)],
+            [out.bind(&mut dst)],
+        )?;
+        assert_eq!(dst.shape(), Some([n, 2, 2, 3]));
+        assert_eq!(dst.read()?, expected);
     }
     assert_eq!(ALLOCS.get(), before);
     Ok(())
