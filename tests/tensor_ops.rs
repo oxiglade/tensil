@@ -1187,6 +1187,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_conv2d_sides(device)?;
     shaped_conv1d(device)?;
     shaped_resample(device)?;
+    shaped_time_injection(device)?;
     shaped_upsample_conv(device)?;
     shaped_window_mask(device)?;
     shaped_cross_attention(device)?;
@@ -2173,6 +2174,43 @@ fn shaped_resample(device: tensil::Device) -> Result<(), Error> {
                 .map(|k| pixel(i / 4 * 12 + (i / 2 % 2 * 2 + k / 2) * 3 + i % 2 + k % 2))
                 .sum();
             assert_eq!(v, sum / 4.);
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_time_injection(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Input, Linear, Outputs, Tensor};
+    let image = Input::new([2, 3, 4, 5])?;
+    let time = Input::new([1, 1, 128])?;
+    let weights = (0..3 * 128).map(|i| (i % 11) as f32 - 5.).collect();
+    let bias = [1., -3., 7.];
+    let t = Tensor::input(&time)
+        .project(&Linear::dense([3, 128], weights)?)?
+        .add(&Tensor::constant([3], &bias)?)?
+        .reshape([1, 3, 1, 1])?;
+    let y = &Tensor::input(&image) * 2.;
+    let mut outs = Outputs::new();
+    let out = outs.request(&y.add(&t)?);
+    let mut ws = device.workspace()?;
+    let plan = outs.prepare(&mut ws)?;
+    let (mut x, mut step) = (image.reserve(device)?, time.reserve(device)?);
+    let mut dst = out.reserve(device)?;
+    x.fill([2, 3, 4, 5], |i| i as f32 - 60.)?;
+    let before = ALLOCS.get();
+    for (offset, projected) in [(0, [-11., -157., 129.]), (5, [-64., 6., 79.])] {
+        step.fill([1, 1, 128], |i| ((i + offset) % 17) as f32 - 8.)?;
+        plan.run(
+            &mut ws,
+            [image.bind(&x), time.bind(&step)],
+            [out.bind(&mut dst)],
+        )?;
+        assert_eq!(dst.shape(), Some([2, 3, 4, 5]));
+        let got = dst.read()?;
+        assert_eq!(got.len(), 120);
+        for (i, &v) in got.iter().enumerate() {
+            assert_eq!(v, 2. * (i as f32 - 60.) + projected[i / 20 % 3]);
         }
     }
     assert_eq!(ALLOCS.get(), before);
