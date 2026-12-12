@@ -38,7 +38,11 @@ pub(super) fn check_chain<const N: usize>(device: Device) -> Result<()> {
 #[test]
 #[ignore = "requires generate_chain.py --large"]
 fn large_latent_to_rgb() -> Result<()> {
-    check::<77>(Device::Scalar, "large-", [64, 64], 1.8e-4, 2.2e-5)
+    check_large(Device::Scalar)
+}
+
+pub(super) fn check_large(device: Device) -> Result<()> {
+    check::<77>(device, "large-", [64, 64], 1.8e-4, 2.2e-5)
 }
 
 fn check<const N: usize>(

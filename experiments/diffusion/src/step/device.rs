@@ -38,3 +38,17 @@ fn metal() -> crate::Result<()> {
 fn cuda() -> crate::Result<()> {
     check(Device::Cuda)
 }
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires generate_chain.py --large and Metal"]
+fn large_metal() -> crate::Result<()> {
+    super::chain::check_large(Device::Metal)
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires generate_chain.py --large and CUDA"]
+fn large_cuda() -> crate::Result<()> {
+    super::chain::check_large(Device::Cuda)
+}

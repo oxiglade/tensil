@@ -117,13 +117,20 @@ done
 
 `DIFFUSION_SNAPSHOTS` is optional. When set, the tests write little-endian FP32 files after the allocation checks. Names identify the backend, context length, stage and input. Hidden states have shape `[2, positions, 32]`, each denoiser output `[1, 4, 6, 10]` and RGB `[1, 3, 12, 20]`. Comparing snapshots measures backend differences. To confirm GPU execution, trace the plan submissions separately.
 
-## A 64×64 latent on Scalar
+## A 64×64 latent
 
 After generating the 77-position prompt, run the same controls at a larger spatial size. The tiny VAE doubles each dimension, so this produces 128×128 RGB. Its attention covers 4,096 tokens, as in Stable Diffusion 1.5 at 512×512. The tiny U-Net attends only after downsampling, at 1,024 tokens. Testing the 4,096-token U-Net level and the 8× decoder requires the full model. Keep the 6×10 case to catch height and width swaps.
 
 ```sh
 HF_HUB_OFFLINE=1 target/venv/bin/python generate_chain.py --large
 cargo test --locked --release large_latent_to_rgb -- --ignored --nocapture
+```
+
+Run Scalar first on the same host. The 64×64 Metal and CUDA tests are separate from the 6×10 checks. Neither has run on hardware yet.
+
+```sh
+gpu=metal # or cuda
+cargo test --locked --release --features "$gpu" -- --ignored --nocapture --exact "step::device::large_$gpu"
 ```
 
 The large case uses `1.8e-4` for the final latent and `2.2e-5` for RGB, about five times the largest absolute errors observed on x86-64 Scalar (`3.529e-5` and `4.322e-6`). Its snapshot names include `.large.` so they can share a directory with the smaller cases.
