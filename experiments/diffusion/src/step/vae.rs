@@ -20,6 +20,7 @@ fn block(model: &mut Model, x: &Tensor<4>, name: &str, c: usize) -> Result<Tenso
 }
 
 pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> {
+    let [_, _, h, w] = latent.dims().map(|d| d.max());
     let x = Tensor::input(latent).div(&Tensor::constant([1], &[0.18215])?)?;
     let x = model.conv(&x, "post_quant_conv", 4, 1, 1)?;
     let x = model.conv(&x, "decoder.conv_in", 64, 3, 1)?;
@@ -27,7 +28,7 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
     let name = "decoder.mid_block.attentions.0";
     let y = model
         .group_norm(&x, &format!("{name}.group_norm"), 1e-6)?
-        .reshape([1, 64, 60])?
+        .reshape([1, 64, h * w])?
         .permute([0, 2, 1])?;
     let mut project =
         |input: &Tensor<3>, suffix| model.linear(input, &format!("{name}.{suffix}"), 64, true);
@@ -36,7 +37,7 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
     let x = x.add(
         &project(&context, "to_out.0")?
             .permute([0, 2, 1])?
-            .reshape([1, 64, 6, 10])?,
+            .reshape([1, 64, h, w])?,
     )?;
     let mut x = block(model, &x, "decoder.mid_block.resnets.1", 64)?;
     for (i, c) in [64, 32].into_iter().enumerate() {
@@ -45,9 +46,9 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
         }
         if i == 0 {
             x = x
-                .reshape([1, c, 6, 1, 10, 1])?
-                .broadcast_to([1, c, 6, 2, 10, 2])?
-                .reshape([1, c, 12, 20])?;
+                .reshape([1, c, h, 1, w, 1])?
+                .broadcast_to([1, c, h, 2, w, 2])?
+                .reshape([1, c, 2 * h, 2 * w])?;
             x = model.conv(&x, "decoder.up_blocks.0.upsamplers.0.conv", c, 3, 1)?;
         }
     }

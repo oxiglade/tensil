@@ -10,7 +10,7 @@ from generate_vae import load_vae
 
 
 @torch.inference_mode()
-def generate(prompt):
+def generate(prompt, large):
     prefix = 'prompt-' if prompt else ''
     path = Path(f'target/{prefix}clip.safetensors')
     data = path.read_bytes()
@@ -19,7 +19,11 @@ def generate(prompt):
     text = clip['original']
     unet, scheduler = load_unet(Path('target/checkpoint'))
     vae = load_vae()
-    initial = torch.from_numpy(np.fromfile('target/fixture/tensors/input.latent.f32', dtype='<f4')).reshape(1, 4, 6, 10)
+    if large:
+        prefix = 'large-'
+        initial = ((torch.arange(4 * 64 * 64) * 37 + 11) % 257 - 128).float().reshape(1, 4, 64, 64) / 128
+    else:
+        initial = torch.from_numpy(np.fromfile('target/fixture/tensors/input.latent.f32', dtype='<f4')).reshape(1, 4, 6, 10)
     state = {'initial': initial}
     cases = [('original', text), ('duplicated', text[[0, 0]]), ('swapped', text.flip(0))]
     if prompt:
@@ -42,4 +46,6 @@ def generate(prompt):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--prompt', action='store_true')
-    generate(parser.parse_args().prompt)
+    parser.add_argument('--large', action='store_true', help='use the 77-position prompt with a 64 by 64 latent')
+    args = parser.parse_args()
+    generate(args.prompt or args.large, args.large)

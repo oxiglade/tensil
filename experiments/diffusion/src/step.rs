@@ -204,10 +204,11 @@ pub(crate) fn predictions(
             }
         }
         if i == 0 {
+            let [_, _, h, w] = x.dims().map(|d| d.max());
             x = x
-                .reshape([2, c, 3, 1, 5, 1])?
-                .broadcast_to([2, c, 3, 2, 5, 2])?
-                .reshape([2, c, 6, 10])?;
+                .reshape([2, c, h, 1, w, 1])?
+                .broadcast_to([2, c, h, 2, w, 2])?
+                .reshape([2, c, 2 * h, 2 * w])?;
             x = net.conv(&x, "up_blocks.0.upsamplers.0.conv", c, 3, 1)?;
         }
     }
