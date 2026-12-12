@@ -369,8 +369,13 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
     if let Some(loaded) = cached.0.upgrade() {
         return Ok((loaded, cached.1));
     }
-    let (text, shared) = source(kernel)?;
-    let loaded = super::nvrtc::load(&text, kernel.entry())?;
+    // Generated decode_k was slower on the GTX 1060 (C3-T). Tests still lower it for parity.
+    let (loaded, shared) = if kernel == Kernel::DecodeK && !cfg!(test) {
+        (BatchKernel::load(super::BF16_PTX, kernel.entry())?, 0)
+    } else {
+        let (text, shared) = source(kernel)?;
+        (super::nvrtc::load(&text, kernel.entry())?, shared)
+    };
     *cached = (Arc::downgrade(&loaded), shared);
     Ok((loaded, shared))
 }

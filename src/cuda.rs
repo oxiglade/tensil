@@ -768,6 +768,36 @@ impl Plan {
             plan.dense.push(loaded);
             return Ok(plan);
         }
+        let bf16 = entry == c"dense_prefill";
+        plan.parallel_decode = bf16 && inputs.is_multiple_of(2);
+        let gateup = matches!((inputs, outputs), (1536, 8960) | (8960, 1536));
+        let wide = inputs.is_multiple_of(32) && outputs.is_multiple_of(16);
+        #[cfg(tensil_cubecl)]
+        if bf16 && !dense::stock() {
+            use dense::Kernel;
+            let decode = if plan.parallel_decode {
+                Kernel::DecodeK
+            } else {
+                Kernel::Decode
+            };
+            for (i, (handle, kernel)) in [
+                (&mut plan.prefill, Some(Kernel::Prefill)),
+                (&mut plan.decode, Some(decode)),
+                (&mut plan.gateup, gateup.then_some(Kernel::Prefill32x64)),
+                (&mut plan.wide, wide.then_some(Kernel::Prefill16)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(kernel) = kernel {
+                    let (loaded, bytes) = dense::load(kernel)?;
+                    *handle = loaded.function;
+                    plan.shared[i] = bytes;
+                    plan.dense.push(loaded);
+                }
+            }
+            return Ok(plan);
+        }
         unsafe {
             let mut module = null_mut();
             check(
@@ -779,12 +809,11 @@ impl Plan {
                 (api.get_function)(&mut plan.kernel, module, entry.as_ptr()),
                 "cuModuleGetFunction",
             )?;
-            if entry == c"dense_prefill" {
+            if bf16 {
                 check(
                     (api.get_function)(&mut plan.prefill, module, c"dense_prefill".as_ptr()),
                     "cuModuleGetFunction dense_prefill",
                 )?;
-                plan.parallel_decode = inputs.is_multiple_of(2);
                 let decode = if plan.parallel_decode {
                     c"dense_decode_k"
                 } else {
@@ -794,52 +823,17 @@ impl Plan {
                     (api.get_function)(&mut plan.decode, module, decode.as_ptr()),
                     "cuModuleGetFunction dense_decode",
                 )?;
-                if matches!((inputs, outputs), (1536, 8960) | (8960, 1536)) {
+                if gateup {
                     check(
                         (api.get_function)(&mut plan.gateup, module, c"prefill32x64".as_ptr()),
                         "cuModuleGetFunction prefill32x64",
                     )?;
                 }
-                if inputs.is_multiple_of(32) && outputs.is_multiple_of(16) {
+                if wide {
                     check(
                         (api.get_function)(&mut plan.wide, module, c"dense_prefill16".as_ptr()),
                         "cuModuleGetFunction dense_prefill16",
                     )?;
-                }
-            }
-        }
-        #[cfg(tensil_cubecl)]
-        if !plan.prefill.is_null() && !dense::stock() {
-            // The generated decode_k matches stock's bits but was slower on the gtx1060 (C3-T), so plans keep
-            // stock's until it qualifies; tests still lower it for parity.
-            let decode = if plan.parallel_decode {
-                cfg!(test).then_some(dense::Kernel::DecodeK)
-            } else {
-                Some(dense::Kernel::Decode)
-            };
-            let Self {
-                prefill,
-                decode: decode_handle,
-                gateup,
-                wide,
-                shared,
-                dense,
-                ..
-            } = &mut plan;
-            for (i, (handle, kernel)) in [
-                (prefill, Some(dense::Kernel::Prefill)),
-                (decode_handle, decode),
-                (gateup, Some(dense::Kernel::Prefill32x64)),
-                (wide, Some(dense::Kernel::Prefill16)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if let (false, Some(kernel)) = (handle.is_null(), kernel) {
-                    let (loaded, bytes) = dense::load(kernel)?;
-                    *handle = loaded.function;
-                    shared[i] = bytes;
-                    dense.push(loaded);
                 }
             }
         }
