@@ -308,15 +308,17 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn tensil_metal_scan_drop(plan: *mut c_void);
     fn tensil_metal_scan_use(plan: *mut c_void, pipeline: *mut c_void);
-    fn tensil_metal_index_prepare(spec: *const crate::rows::IndexSpec) -> *mut c_void;
+    fn tensil_metal_index_prepare(
+        spec: *const crate::rows::IndexSpec,
+        generated: *mut c_void,
+    ) -> *mut c_void;
     fn tensil_metal_index_drop(plan: *mut c_void);
-    fn tensil_metal_index_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_bank_prepare(
         spec: *const crate::rows::BankSpec,
         weights: *mut c_void,
         scales: *mut c_void,
+        generated: *mut c_void,
     ) -> *mut c_void;
-    fn tensil_metal_bank_use(plan: *mut c_void, pipeline: *mut c_void);
     fn tensil_metal_bank_drop(plan: *mut c_void);
     fn tensil_metal_expert_steps(
         b1: *const f32,
@@ -1809,12 +1811,24 @@ pub(super) struct IndexPlan(NonNull<c_void>);
 
 impl IndexPlan {
     pub(super) fn new(spec: crate::rows::IndexSpec) -> Result<Self> {
-        let plan = NonNull::new(unsafe { tensil_metal_index_prepare(&spec) })
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal row indexing"))?;
-        if let Some(pipeline) = generated_row(c"index_rows", || index::source(spec.op, spec.size))?
-        {
-            unsafe { tensil_metal_index_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        let generated = generated_row(c"index_rows", || index::source(spec.op, spec.size))?;
+        let plan = NonNull::new(unsafe {
+            tensil_metal_index_prepare(
+                &spec,
+                generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+            )
+        })
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal row indexing"))?;
+        #[cfg(test)]
+        if let Some(pipeline) = generated {
+            unsafe extern "C" {
+                fn tensil_metal_index_pipeline(plan: *const c_void) -> *mut c_void;
+            }
+            assert_eq!(
+                unsafe { tensil_metal_index_pipeline(plan.0.as_ptr()) },
+                pipeline.as_ptr()
+            );
         }
         Ok(plan)
     }
@@ -1882,15 +1896,26 @@ impl BankPlan {
         let scales = scales
             .as_ref()
             .map_or(std::ptr::null_mut(), |s| s.handle().as_ptr());
+        let generated = generated_row(c"project_indexed", || bank::source(mx, spec.checked != 0))?;
         let plan = NonNull::new(unsafe {
-            tensil_metal_bank_prepare(&spec, packed.handle().as_ptr(), scales)
+            tensil_metal_bank_prepare(
+                &spec,
+                packed.handle().as_ptr(),
+                scales,
+                generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+            )
         })
         .map(Self)
         .ok_or(Error::Device("could not prepare Metal indexed projection"))?;
-        if let Some(pipeline) =
-            generated_row(c"project_indexed", || bank::source(mx, spec.checked != 0))?
-        {
-            unsafe { tensil_metal_bank_use(plan.0.as_ptr(), pipeline.as_ptr()) }
+        #[cfg(test)]
+        if let Some(pipeline) = generated {
+            unsafe extern "C" {
+                fn tensil_metal_bank_pipeline(plan: *const c_void) -> *mut c_void;
+            }
+            assert_eq!(
+                unsafe { tensil_metal_bank_pipeline(plan.0.as_ptr()) },
+                pipeline.as_ptr()
+            );
         }
         Ok(plan)
     }

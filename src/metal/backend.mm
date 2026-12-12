@@ -3526,15 +3526,15 @@ struct IndexPlan {
     IndexSpec spec;
 };
 
-extern "C" IndexPlan *tensil_metal_index_prepare(const IndexSpec *spec) {
+extern "C" IndexPlan *tensil_metal_index_prepare(const IndexSpec *spec, void *generated) {
     @autoreleasepool {
-        auto pipeline = rowPipeline(4);
+        auto pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(4);
         return pipeline ? new IndexPlan{pipeline, *spec} : nullptr;
     }
 }
 
-extern "C" void tensil_metal_index_use(IndexPlan *plan, void *pipeline) {
-    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+extern "C" __attribute__((visibility("hidden"))) void *tensil_metal_index_pipeline(const IndexPlan *plan) {
+    return (__bridge void *)plan->pipeline;
 }
 
 extern "C" void tensil_metal_index_drop(IndexPlan *plan) {
@@ -3549,15 +3549,15 @@ struct BankPlan {
     BankSpec spec;
 };
 
-extern "C" BankPlan *tensil_metal_bank_prepare(const BankSpec *spec, void *weights, void *scales) {
+extern "C" BankPlan *tensil_metal_bank_prepare(const BankSpec *spec, void *weights, void *scales, void *generated) {
     @autoreleasepool {
-        auto pipeline = rowPipeline(7);
+        auto pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(7);
         return pipeline ? new BankPlan{pipeline, (__bridge id<MTLBuffer>)weights, (__bridge id<MTLBuffer>)scales, *spec} : nullptr;
     }
 }
 
-extern "C" void tensil_metal_bank_use(BankPlan *plan, void *pipeline) {
-    plan->pipeline = (__bridge id<MTLComputePipelineState>)pipeline;
+extern "C" __attribute__((visibility("hidden"))) void *tensil_metal_bank_pipeline(const BankPlan *plan) {
+    return (__bridge void *)plan->pipeline;
 }
 
 extern "C" void tensil_metal_bank_drop(BankPlan *plan) {
