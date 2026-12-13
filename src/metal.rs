@@ -1743,6 +1743,31 @@ fn cached_row_pipeline(
     Ok(pipeline as *mut c_void)
 }
 
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn concurrent_cold_prepares_lower_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slot = RowPipeline::new();
+    let start = std::sync::Barrier::new(4);
+    let builds = AtomicUsize::new(0);
+    let prepare = || {
+        start.wait();
+        cached_row_pipeline(&slot, std::ptr::null_mut, c"copy_view", || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            view::source(4)
+        })
+        .unwrap() as usize
+    };
+    std::thread::scope(|scope| {
+        let workers = [(); 4].map(|_| scope.spawn(prepare));
+        let pipelines = workers.map(|worker| worker.join().unwrap());
+        assert_ne!(pipelines[0], 0);
+        assert_eq!(pipelines, [pipelines[0]; 4]);
+    });
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
+}
+
 pub(super) struct ViewPlan {
     pipeline: NonNull<c_void>,
     element_bytes: u32,
