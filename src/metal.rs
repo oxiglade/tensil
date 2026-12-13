@@ -1841,8 +1841,14 @@ impl ScanPlan {
     }
 
     pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
+        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
         let op = op.opcode();
-        let generated = generated_row(c"scan_rows", || scan::source(op))?;
+        let generated = NonNull::new(cached_row_pipeline(
+            &BUILT[op as usize],
+            std::ptr::null_mut,
+            c"scan_rows",
+            || scan::source(op),
+        )?);
         Self::prepare(
             generated,
             "could not prepare Metal row scan",
@@ -1862,7 +1868,13 @@ impl ScanPlan {
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        let generated = generated_row(c"argsort_rows", argsort::source)?;
+        static BUILT: OnceLock<usize> = OnceLock::new();
+        let generated = NonNull::new(cached_row_pipeline(
+            &BUILT,
+            std::ptr::null_mut,
+            c"argsort_rows",
+            argsort::source,
+        )?);
         Self::prepare(
             generated,
             "could not prepare Metal row ordering",
