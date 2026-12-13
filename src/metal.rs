@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 mod argsort;
 #[cfg(tensil_cubecl)]
@@ -1639,37 +1639,37 @@ impl Stage {
     }
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
+        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+        let slot = BUILT
+            .get(bytes as usize)
+            .ok_or(Error::Unsupported("Metal concat element size"))?;
         let stock = || unsafe { tensil_metal_concat_pipeline() };
-        let pipeline = NonNull::new(copy_pipeline(bytes, stock, c"concat_part")?)
-            .ok_or(Error::Device("could not prepare Metal concat"))?;
+        let pipeline = NonNull::new(cached_row_pipeline(slot, stock, c"concat_part", || {
+            copy::source(bytes)
+        })?)
+        .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
     }
 }
 
-fn copy_pipeline(
-    bytes: u32,
+// The native row pipeline cache retains this pipeline for the process lifetime.
+fn cached_row_pipeline(
+    slot: &OnceLock<usize>,
     stock: impl FnOnce() -> *mut c_void,
     name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
 ) -> Result<*mut c_void> {
     #[cfg(all(test, tensil_cubecl))]
     if STOCK_COPY.get() {
         return Ok(stock());
     }
-    #[cfg(tensil_cubecl)]
-    {
-        use std::sync::OnceLock;
-        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
-        let slot = BUILT
-            .get(bytes as usize)
-            .ok_or(Error::Unsupported("Metal concat element size"))?;
-        if let Some(&pipeline) = slot.get() {
-            return Ok(pipeline as *mut c_void);
-        }
-        let pipeline = row_pipeline(stock, name, || copy::source(bytes))?;
-        Ok(*slot.get_or_init(|| pipeline as usize) as *mut c_void)
+    if let Some(&pipeline) = slot.get() {
+        return Ok(pipeline as *mut c_void);
     }
-    #[cfg(not(tensil_cubecl))]
-    row_pipeline(stock, name, || copy::source(bytes))
+    let Some(pipeline) = generated_row(name, source)? else {
+        return Ok(stock());
+    };
+    Ok(*slot.get_or_init(|| pipeline.as_ptr() as usize) as *mut c_void)
 }
 
 pub(super) struct ViewPlan {
@@ -1682,11 +1682,14 @@ impl ViewPlan {
         if !matches!(element_bytes, 1 | 2 | 4) {
             return Err(Error::Invalid("invalid Metal view element size"));
         }
-        // The native row pipeline cache retains this pipeline for the process lifetime.
+        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
         let stock = || unsafe { tensil_metal_view_pipeline() };
-        let pipeline = NonNull::new(row_pipeline(stock, c"copy_view", || {
-            view::source(element_bytes)
-        })?)
+        let pipeline = NonNull::new(cached_row_pipeline(
+            &BUILT[element_bytes as usize],
+            stock,
+            c"copy_view",
+            || view::source(element_bytes),
+        )?)
         .ok_or(Error::Device("could not prepare Metal view"))?;
         Ok(Self {
             pipeline,
@@ -1699,10 +1702,13 @@ pub(super) struct MatmulPlan(NonNull<c_void>);
 
 impl MatmulPlan {
     pub(super) fn new() -> Result<Self> {
+        static BUILT: OnceLock<usize> = OnceLock::new();
         let stock = || unsafe { tensil_metal_matmul_pipeline() };
-        NonNull::new(row_pipeline(stock, c"matmul_dense", || view::source(0))?)
-            .map(Self)
-            .ok_or(Error::Device("could not prepare Metal matmul"))
+        NonNull::new(cached_row_pipeline(&BUILT, stock, c"matmul_dense", || {
+            view::source(0)
+        })?)
+        .map(Self)
+        .ok_or(Error::Device("could not prepare Metal matmul"))
     }
 }
 
@@ -2164,16 +2170,18 @@ impl Batch {
                             0,
                         )
                     }
-                    Stage::Append => (
-                        NonNull::new(copy_pipeline(
-                            0,
-                            || unsafe { tensil_metal_append_pipeline() },
+                    Stage::Append => {
+                        static BUILT: OnceLock<usize> = OnceLock::new();
+                        let stock = || unsafe { tensil_metal_append_pipeline() };
+                        let pipeline = NonNull::new(cached_row_pipeline(
+                            &BUILT,
+                            stock,
                             c"append_f32",
+                            || copy::source(0),
                         )?)
-                        .ok_or(Error::Device("could not prepare Metal append"))?,
-                        8,
-                        0,
-                    ),
+                        .ok_or(Error::Device("could not prepare Metal append"))?;
+                        (pipeline, 8, 0)
+                    }
                 };
                 Ok(StageDesc {
                     plan,
