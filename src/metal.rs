@@ -761,7 +761,7 @@ impl Plan {
                     (_, 0) => continue,
                     (0 | 1 | 13, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2 | 3, _) => {
-                        static BUILT: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
+                        static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
                         let wide = slot == 3;
                         let name = if wide { c"expand16" } else { c"mlp_k64" };
                         NonNull::new(cached_row_pipeline(
@@ -773,7 +773,7 @@ impl Plan {
                     }
                     (4, _) => gate_up_prefill()?,
                     (5..=8, _) => {
-                        static BUILT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
+                        static BUILT: [RowPipeline; 4] = [const { RowPipeline::new() }; 4];
                         let kind = slot - 5;
                         let name = [
                             c"decode_gemv",
@@ -790,7 +790,7 @@ impl Plan {
                     }
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
                     (12, _) => {
-                        static BUILT: OnceLock<usize> = OnceLock::new();
+                        static BUILT: RowPipeline = RowPipeline::new();
                         NonNull::new(cached_row_pipeline(
                             &BUILT,
                             std::ptr::null_mut,
@@ -799,7 +799,7 @@ impl Plan {
                         )?)
                     }
                     _ => {
-                        static BUILT: [OnceLock<usize>; 21] = [const { OnceLock::new() }; 21];
+                        static BUILT: [RowPipeline; 21] = [const { RowPipeline::new() }; 21];
                         let cache = BUILT
                             .get(variant as usize)
                             .ok_or(Error::Unsupported("Metal projection variant"))?;
@@ -1585,7 +1585,7 @@ impl Stage {
 
 #[cfg(tensil_cubecl)]
 fn gate_up_prefill() -> Result<Option<NonNull<c_void>>> {
-    static BUILT: OnceLock<usize> = OnceLock::new();
+    static BUILT: RowPipeline = RowPipeline::new();
     cached_row_pipeline(&BUILT, std::ptr::null_mut, c"gate_up_prefill", || {
         gate::source(true)
     })
@@ -1594,7 +1594,7 @@ fn gate_up_prefill() -> Result<Option<NonNull<c_void>>> {
 
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
-        static BUILT: OnceLock<usize> = OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_gate_up_pipeline() };
         let pipeline =
             cached_row_pipeline(&BUILT, stock, c"gate_up_direct", || gate::source(false)).ok()?;
@@ -1688,7 +1688,7 @@ impl Stage {
     }
 
     pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
-        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+        static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
         let slot = BUILT
             .get(bytes as usize)
             .ok_or(Error::Unsupported("Metal concat element size"))?;
@@ -1702,8 +1702,22 @@ impl Stage {
 }
 
 // The native row pipeline cache retains this pipeline for the process lifetime.
+struct RowPipeline {
+    pipeline: OnceLock<usize>,
+    build: Mutex<()>,
+}
+
+impl RowPipeline {
+    const fn new() -> Self {
+        Self {
+            pipeline: OnceLock::new(),
+            build: Mutex::new(()),
+        }
+    }
+}
+
 fn cached_row_pipeline(
-    slot: &OnceLock<usize>,
+    slot: &RowPipeline,
     stock: impl FnOnce() -> *mut c_void,
     name: &std::ffi::CStr,
     source: impl FnOnce() -> Result<std::ffi::CString>,
@@ -1712,13 +1726,21 @@ fn cached_row_pipeline(
     if STOCK_COPY.get() {
         return Ok(stock());
     }
-    if let Some(&pipeline) = slot.get() {
+    if !cfg!(tensil_cubecl) {
+        return Ok(stock());
+    }
+    if let Some(&pipeline) = slot.pipeline.get() {
+        return Ok(pipeline as *mut c_void);
+    }
+    let _guard = slot.build.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&pipeline) = slot.pipeline.get() {
         return Ok(pipeline as *mut c_void);
     }
     let Some(pipeline) = generated_row(name, source)? else {
         return Ok(stock());
     };
-    Ok(*slot.get_or_init(|| pipeline.as_ptr() as usize) as *mut c_void)
+    slot.pipeline.set(pipeline.as_ptr() as usize).unwrap();
+    Ok(pipeline.as_ptr())
 }
 
 pub(super) struct ViewPlan {
@@ -1731,7 +1753,7 @@ impl ViewPlan {
         if !matches!(element_bytes, 1 | 2 | 4) {
             return Err(Error::Invalid("invalid Metal view element size"));
         }
-        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+        static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
         let stock = || unsafe { tensil_metal_view_pipeline() };
         let pipeline = NonNull::new(cached_row_pipeline(
             &BUILT[element_bytes as usize],
@@ -1751,7 +1773,7 @@ pub(super) struct MatmulPlan(NonNull<c_void>);
 
 impl MatmulPlan {
     pub(super) fn new() -> Result<Self> {
-        static BUILT: OnceLock<usize> = OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_matmul_pipeline() };
         NonNull::new(cached_row_pipeline(&BUILT, stock, c"matmul_dense", || {
             view::source(0)
@@ -1841,7 +1863,7 @@ impl ScanPlan {
     }
 
     pub(super) fn new(width: u32, op: crate::Scan, reverse: bool, inclusive: bool) -> Result<Self> {
-        static BUILT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+        static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
         let op = op.opcode();
         let generated = NonNull::new(cached_row_pipeline(
             &BUILT[op as usize],
@@ -1868,7 +1890,7 @@ impl ScanPlan {
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        static BUILT: OnceLock<usize> = OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         let generated = NonNull::new(cached_row_pipeline(
             &BUILT,
             std::ptr::null_mut,
@@ -2232,7 +2254,7 @@ impl Batch {
                         )
                     }
                     Stage::Append => {
-                        static BUILT: OnceLock<usize> = OnceLock::new();
+                        static BUILT: RowPipeline = RowPipeline::new();
                         let stock = || unsafe { tensil_metal_append_pipeline() };
                         let pipeline = NonNull::new(cached_row_pipeline(
                             &BUILT,
