@@ -760,8 +760,17 @@ impl Plan {
                 let pipeline = match (slot, variant) {
                     (_, 0) => continue,
                     (0 | 1 | 13, _) => generated_row(c"project_tile", || tile::source(variant))?,
-                    (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
-                    (3, _) => generated_row(c"expand16", || mlp::source(true))?,
+                    (2 | 3, _) => {
+                        static BUILT: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
+                        let wide = slot == 3;
+                        let name = if wide { c"expand16" } else { c"mlp_k64" };
+                        NonNull::new(cached_row_pipeline(
+                            &BUILT[wide as usize],
+                            std::ptr::null_mut,
+                            name,
+                            || mlp::source(wide),
+                        )?)
+                    }
                     (4, _) => gate_up_prefill()?,
                     (5..=8, _) => {
                         static BUILT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
