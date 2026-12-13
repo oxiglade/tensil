@@ -799,13 +799,22 @@ impl Plan {
                         )?)
                     }
                     _ => {
+                        static BUILT: [OnceLock<usize>; 21] = [const { OnceLock::new() }; 21];
+                        let cache = BUILT
+                            .get(variant as usize)
+                            .ok_or(Error::Unsupported("Metal projection variant"))?;
                         let name = match variant {
                             1 | 2 => c"project_f32",
                             3 | 4 => c"project_fp4",
                             17 | 20 => c"project_mx_vec",
                             _ => c"project_int",
                         };
-                        generated_row(name, || project::source(variant))?
+                        NonNull::new(cached_row_pipeline(
+                            cache,
+                            std::ptr::null_mut,
+                            name,
+                            || project::source(variant),
+                        )?)
                     }
                 };
                 if let Some(pipeline) = pipeline {
