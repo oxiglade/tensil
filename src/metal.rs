@@ -1157,15 +1157,19 @@ fn generated_mpp(
 // Each native builder retains one result for the process and ignores later source arguments.
 #[cfg(tensil_cubecl)]
 fn cached_attention<T>(
-    built: &std::sync::OnceLock<usize>,
+    slot: &RowPipeline,
     error: &'static str,
     build: impl FnOnce() -> Result<*mut T>,
 ) -> Result<Option<NonNull<T>>> {
-    if let Some(&pipeline) = built.get() {
+    if let Some(&pipeline) = slot.pipeline.get() {
+        return Ok(NonNull::new(pipeline as *mut T));
+    }
+    let _guard = slot.build.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&pipeline) = slot.pipeline.get() {
         return Ok(NonNull::new(pipeline as *mut T));
     }
     let pipeline = NonNull::new(build()?).ok_or(Error::Device(error))?;
-    built.get_or_init(|| pipeline.as_ptr() as usize);
+    slot.pipeline.set(pipeline.as_ptr() as usize).unwrap();
     Ok(Some(pipeline))
 }
 
@@ -1177,7 +1181,7 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal split decode",
@@ -1202,7 +1206,7 @@ fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal decode attention",
@@ -1224,7 +1228,7 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal BF16 attention",
@@ -1277,7 +1281,7 @@ fn flash_f32_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal flash attention",
@@ -1300,7 +1304,7 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal prefill attention",
@@ -1327,7 +1331,7 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && tensil_metal_m5_max() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static BUILT: RowPipeline = RowPipeline::new();
         return cached_attention(
             &BUILT,
             "could not prepare the generated Metal V-tag pipelines",
