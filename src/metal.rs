@@ -1256,18 +1256,22 @@ fn fp16x2_kernels() -> Result<Option<NonNull<c_void>>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && tensil_metal_fp16x2_bytes() != 0 && mpp_allowed() {
-        let sources = [
-            fp16x2::split_source()?,
-            mpp::fp16x2_source(0)?,
-            mpp::fp16x2_source(1)?,
-            mpp::fp16x2_source(2)?,
-            mpp::fp16x2_source(3)?,
-        ];
-        let pointers = sources.each_ref().map(|s| s.as_ptr());
-        let set = unsafe { tensil_metal_fp16x2_generated(pointers.as_ptr()) };
-        return NonNull::new(set.cast_mut()).map(Some).ok_or(Error::Device(
+        static BUILT: RowPipeline = RowPipeline::new();
+        return cached_attention(
+            &BUILT,
             "could not prepare the generated Metal fp16x2 kernels",
-        ));
+            || {
+                let sources = [
+                    fp16x2::split_source()?,
+                    mpp::fp16x2_source(0)?,
+                    mpp::fp16x2_source(1)?,
+                    mpp::fp16x2_source(2)?,
+                    mpp::fp16x2_source(3)?,
+                ];
+                let pointers = sources.each_ref().map(|s| s.as_ptr());
+                Ok(unsafe { tensil_metal_fp16x2_generated(pointers.as_ptr()) }.cast_mut())
+            },
+        );
     }
     Ok(None)
 }
