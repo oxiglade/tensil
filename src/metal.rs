@@ -789,7 +789,15 @@ impl Plan {
                         )?)
                     }
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
-                    (12, _) => generated_row(c"decode_mma", gemv::mma_source)?,
+                    (12, _) => {
+                        static BUILT: OnceLock<usize> = OnceLock::new();
+                        NonNull::new(cached_row_pipeline(
+                            &BUILT,
+                            std::ptr::null_mut,
+                            c"decode_mma",
+                            gemv::mma_source,
+                        )?)
+                    }
                     _ => {
                         let name = match variant {
                             1 | 2 => c"project_f32",
