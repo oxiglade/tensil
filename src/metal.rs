@@ -1072,13 +1072,14 @@ fn generated_row(
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        let source = source()?;
-        let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
-        return NonNull::new(pipeline)
-            .map(Some)
-            .ok_or(Error::Device("could not prepare a generated Metal kernel"));
+        return build_row_pipeline(name, &source()?).map(Some);
     }
     Ok(None)
+}
+
+fn build_row_pipeline(name: &std::ffi::CStr, source: &std::ffi::CStr) -> Result<NonNull<c_void>> {
+    let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
+    NonNull::new(pipeline).ok_or(Error::Device("could not prepare a generated Metal kernel"))
 }
 
 fn qualified_row(
@@ -1161,16 +1162,11 @@ fn cached_pipeline<T>(
     error: &'static str,
     build: impl FnOnce() -> Result<*mut T>,
 ) -> Result<Option<NonNull<T>>> {
-    if let Some(&pipeline) = slot.pipeline.get() {
-        return Ok(NonNull::new(pipeline as *mut T));
-    }
-    let _guard = slot.build.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&pipeline) = slot.pipeline.get() {
-        return Ok(NonNull::new(pipeline as *mut T));
-    }
-    let pipeline = NonNull::new(build()?).ok_or(Error::Device(error))?;
-    slot.pipeline.set(pipeline.as_ptr() as usize).unwrap();
-    Ok(Some(pipeline))
+    let pipeline = slot.get_or_build(|| {
+        let pipeline = NonNull::new(build()?).ok_or(Error::Device(error))?;
+        Ok(pipeline.as_ptr() as usize)
+    })?;
+    Ok(NonNull::new(pipeline as *mut T))
 }
 
 // The generated split-decode pipelines under `cubecl`, built once for the process; None keeps stock.
@@ -1496,17 +1492,13 @@ pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated && !stock.is_null() {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if let Some(&pipeline) = BUILT.get() {
-            return pipeline as *mut c_void;
-        }
-        let pipeline = qkv::source().map_or(std::ptr::null_mut(), |source| unsafe {
-            tensil_metal_generated_pipeline(source.as_ptr(), c"post_qkv".as_ptr())
-        });
-        if pipeline.is_null() {
-            return pipeline;
-        }
-        return *BUILT.get_or_init(|| pipeline as usize) as *mut c_void;
+        static BUILT: RowPipeline = RowPipeline::new();
+        return BUILT
+            .get_or_build(|| {
+                let pipeline = build_row_pipeline(c"post_qkv", &qkv::source()?)?;
+                Ok(pipeline.as_ptr() as usize)
+            })
+            .unwrap_or(0) as *mut c_void;
     }
     stock
 }
@@ -1704,17 +1696,30 @@ impl Stage {
 }
 
 // The native row pipeline cache retains this pipeline for the process lifetime.
-struct RowPipeline {
-    pipeline: OnceLock<usize>,
+struct RowPipeline<T = usize> {
+    pipeline: OnceLock<T>,
     build: Mutex<()>,
 }
 
-impl RowPipeline {
+impl<T: Copy> RowPipeline<T> {
     const fn new() -> Self {
         Self {
             pipeline: OnceLock::new(),
             build: Mutex::new(()),
         }
+    }
+
+    fn get_or_build(&self, build: impl FnOnce() -> Result<T>) -> Result<T> {
+        if let Some(&pipeline) = self.pipeline.get() {
+            return Ok(pipeline);
+        }
+        let _guard = self.build.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&pipeline) = self.pipeline.get() {
+            return Ok(pipeline);
+        }
+        let pipeline = build()?;
+        assert!(self.pipeline.set(pipeline).is_ok());
+        Ok(pipeline)
     }
 }
 
@@ -1731,18 +1736,11 @@ fn cached_row_pipeline(
     if !cfg!(tensil_cubecl) {
         return Ok(stock());
     }
-    if let Some(&pipeline) = slot.pipeline.get() {
-        return Ok(pipeline as *mut c_void);
-    }
-    let _guard = slot.build.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&pipeline) = slot.pipeline.get() {
-        return Ok(pipeline as *mut c_void);
-    }
-    let Some(pipeline) = generated_row(name, source)? else {
-        return Ok(stock());
-    };
-    slot.pipeline.set(pipeline.as_ptr() as usize).unwrap();
-    Ok(pipeline.as_ptr())
+    let pipeline = slot.get_or_build(|| {
+        let pipeline = build_row_pipeline(name, &source()?)?;
+        Ok(pipeline.as_ptr() as usize)
+    })?;
+    Ok(pipeline as *mut c_void)
 }
 
 pub(super) struct ViewPlan {
@@ -2592,23 +2590,18 @@ fn expert_pipelines() -> Result<Option<[*mut c_void; 2]>> {
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        static BUILT: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
-        if let Some(pipelines) = BUILT.get() {
-            return Ok(Some(pipelines.map(|p| p as *mut c_void)));
-        }
-        let mut pipelines = [0; 2];
-        for (i, name) in [c"activate", c"add_bias"].into_iter().enumerate() {
-            let source = mlp::steps_source(i as u32)?;
-            let pipeline =
-                unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
-            if pipeline.is_null() {
-                return Err(Error::Device("could not prepare Metal expert"));
+        static BUILT: RowPipeline<[usize; 2]> = RowPipeline::new();
+        let pipelines = BUILT.get_or_build(|| {
+            let mut pipelines = [0; 2];
+            for (i, name) in [c"activate", c"add_bias"].into_iter().enumerate() {
+                let source = mlp::steps_source(i as u32)?;
+                let pipeline = build_row_pipeline(name, &source)
+                    .map_err(|_| Error::Device("could not prepare Metal expert"))?;
+                pipelines[i] = pipeline.as_ptr() as usize;
             }
-            pipelines[i] = pipeline as usize;
-        }
-        return Ok(Some(
-            BUILT.get_or_init(|| pipelines).map(|p| p as *mut c_void),
-        ));
+            Ok(pipelines)
+        })?;
+        return Ok(Some(pipelines.map(|p| p as *mut c_void)));
     }
     Ok(None)
 }
