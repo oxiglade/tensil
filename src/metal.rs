@@ -763,10 +763,22 @@ impl Plan {
                     (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
                     (3, _) => generated_row(c"expand16", || mlp::source(true))?,
                     (4, _) => gate_up_prefill()?,
-                    (5, _) => generated_row(c"decode_gemv", || gemv::source(0))?,
-                    (6, _) => generated_row(c"decode_gemv_residual", || gemv::source(1))?,
-                    (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
-                    (8, _) => generated_row(c"decode_gemv_qkv", || gemv::source(3))?,
+                    (5..=8, _) => {
+                        static BUILT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
+                        let kind = slot - 5;
+                        let name = [
+                            c"decode_gemv",
+                            c"decode_gemv_residual",
+                            c"decode_gemv_wide4",
+                            c"decode_gemv_qkv",
+                        ][kind as usize];
+                        NonNull::new(cached_row_pipeline(
+                            &BUILT[kind as usize],
+                            std::ptr::null_mut,
+                            name,
+                            || gemv::source(kind),
+                        )?)
+                    }
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
                     (12, _) => generated_row(c"decode_mma", gemv::mma_source)?,
                     _ => {
