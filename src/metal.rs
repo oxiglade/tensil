@@ -762,7 +762,7 @@ impl Plan {
                     (0 | 1 | 13, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2, _) => generated_row(c"mlp_k64", || mlp::source(false))?,
                     (3, _) => generated_row(c"expand16", || mlp::source(true))?,
-                    (4, _) => generated_row(c"gate_up_prefill", || gate::source(true))?,
+                    (4, _) => gate_up_prefill()?,
                     (5, _) => generated_row(c"decode_gemv", || gemv::source(0))?,
                     (6, _) => generated_row(c"decode_gemv_residual", || gemv::source(1))?,
                     (7, _) => generated_row(c"decode_gemv_wide4", || gemv::source(2))?,
@@ -1088,7 +1088,7 @@ fn limb_pipelines() -> Result<Option<[NonNull<c_void>; 5]>> {
                 None => return Ok(None),
             }
         }
-        if let Some(point) = generated_row(c"gate_up_prefill", || gate::source(true))? {
+        if let Some(point) = gate_up_prefill()? {
             made.push(point);
             return Ok(made.try_into().ok());
         }
@@ -1545,10 +1545,21 @@ impl Stage {
     }
 }
 
+#[cfg(tensil_cubecl)]
+fn gate_up_prefill() -> Result<Option<NonNull<c_void>>> {
+    static BUILT: OnceLock<usize> = OnceLock::new();
+    cached_row_pipeline(&BUILT, std::ptr::null_mut, c"gate_up_prefill", || {
+        gate::source(true)
+    })
+    .map(NonNull::new)
+}
+
 impl GateUp {
     pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
+        static BUILT: OnceLock<usize> = OnceLock::new();
         let stock = || unsafe { tensil_metal_gate_up_pipeline() };
-        let pipeline = row_pipeline(stock, c"gate_up_direct", || gate::source(false)).ok()?;
+        let pipeline =
+            cached_row_pipeline(&BUILT, stock, c"gate_up_direct", || gate::source(false)).ok()?;
         NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
