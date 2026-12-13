@@ -833,7 +833,7 @@ impl Plan {
             None
         };
         if let Some(gemm) = gemm {
-            unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+            unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm.as_ptr()) }
         }
         #[cfg(tensil_cubecl)]
         if !bf16_inputs
@@ -847,7 +847,7 @@ impl Plan {
             && (inputs * width) as u64 <= u32::MAX as u64
         {
             if let Some(gemm) = f32_gemm()? {
-                unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm) }
+                unsafe { tensil_metal_use_gemm(handle.as_ptr(), gemm.as_ptr()) }
                 if let Some((partial, sum)) = f32_splitk()? {
                     if !unsafe {
                         tensil_metal_use_splitk(handle.as_ptr(), partial.as_ptr(), sum.as_ptr())
@@ -1156,7 +1156,7 @@ fn generated_mpp(
 
 // Each native builder retains one result for the process and ignores later source arguments.
 #[cfg(tensil_cubecl)]
-fn cached_attention<T>(
+fn cached_pipeline<T>(
     slot: &RowPipeline,
     error: &'static str,
     build: impl FnOnce() -> Result<*mut T>,
@@ -1182,7 +1182,7 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal split decode",
             || {
@@ -1207,7 +1207,7 @@ fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal decode attention",
             || {
@@ -1229,7 +1229,7 @@ fn bf16_stages() -> Result<Option<NonNull<Bf16Stages>>> {
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal BF16 attention",
             || {
@@ -1257,7 +1257,7 @@ fn fp16x2_kernels() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated && tensil_metal_fp16x2_bytes() != 0 && mpp_allowed() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal fp16x2 kernels",
             || {
@@ -1286,7 +1286,7 @@ fn flash_f32_pipeline() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal flash attention",
             || {
@@ -1309,7 +1309,7 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated && stock.is_some() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal prefill attention",
             || {
@@ -1336,7 +1336,7 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     #[cfg(tensil_cubecl)]
     if generated && tensil_metal_m5_max() {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_attention(
+        return cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal V-tag pipelines",
             || {
@@ -1368,25 +1368,21 @@ fn lanes_rms() -> bool {
 // TENSIL_FP32_SPLITK=1 also splits K across threadgroups in its 32-row residual projections, such as
 // down at P32, and sums the parts in a fixed order in a second pass; any other value fails the same way.
 #[cfg(tensil_cubecl)]
-fn f32_gemm() -> Result<Option<*const c_void>> {
+fn f32_gemm() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_GEMM") {
         None => return Ok(None),
         Some(v) if v == "mma" => {}
         Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_GEMM: expected mma")),
     }
-    static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(&gemm) = BUILT.get() {
-        return Ok(Some(gemm as *const c_void));
-    }
-    let sources = (gemm::VARIANTS..gemm::VARIANTS + gemm::F32_VARIANTS)
-        .map(gemm::source)
-        .collect::<Result<Vec<_>>>()?;
-    let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-    let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr(), copy4()?) };
-    if gemm.is_null() {
-        return Err(Error::Device("could not prepare the FP32 Metal GEMM"));
-    }
-    Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void))
+    static BUILT: RowPipeline = RowPipeline::new();
+    cached_pipeline(&BUILT, "could not prepare the FP32 Metal GEMM", || {
+        let sources = (gemm::VARIANTS..gemm::VARIANTS + gemm::F32_VARIANTS)
+            .map(gemm::source)
+            .collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+        let gemm = unsafe { tensil_metal_f32_gemm_generated(pointers.as_ptr(), copy4()?) };
+        Ok(gemm.cast_mut())
+    })
 }
 
 // TENSIL_P32_SPLITK=N, 2 to 16, splits K into N parts in the 32-row Q, K, V, O and down projections that
@@ -1462,28 +1458,26 @@ fn copy4() -> Result<*mut c_void> {
 }
 
 // The generated simdgroup-matrix BF16 GEMM variants under `cubecl`, built once for the process.
-fn generated_gemm() -> Result<Option<*const c_void>> {
+fn generated_gemm() -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
     #[cfg(tensil_cubecl)]
     if generated {
-        static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if let Some(&gemm) = BUILT.get() {
-            return Ok(Some(gemm as *const c_void));
-        }
-        let sources = (0..gemm::VARIANTS)
-            .map(gemm::source)
-            .collect::<Result<Vec<_>>>()?;
-        let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
-        let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy4()?) };
-        if gemm.is_null() {
-            return Err(Error::Device(
-                "could not prepare the generated Metal BF16 GEMM",
-            ));
-        }
-        return Ok(Some(*BUILT.get_or_init(|| gemm as usize) as *const c_void));
+        static BUILT: RowPipeline = RowPipeline::new();
+        return cached_pipeline(
+            &BUILT,
+            "could not prepare the generated Metal BF16 GEMM",
+            || {
+                let sources = (0..gemm::VARIANTS)
+                    .map(gemm::source)
+                    .collect::<Result<Vec<_>>>()?;
+                let pointers: Vec<_> = sources.iter().map(|s| s.as_ptr()).collect();
+                let gemm = unsafe { tensil_metal_bf16_gemm_generated(pointers.as_ptr(), copy4()?) };
+                Ok(gemm.cast_mut())
+            },
+        );
     }
     Ok(None)
 }
