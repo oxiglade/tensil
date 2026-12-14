@@ -3368,16 +3368,35 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
         assert!(x.narrow(axis, start, len).is_err());
     }
     assert!(x.tail(1, 2).is_err());
+    assert!(Tensor::constant([], &[1.])?.swap_axes(0, 0).is_err());
+    let vector = Tensor::constant([2], &[1., 2.])?;
+    assert!(vector.swap_axes(1, 1).is_err());
+    assert_eq!(vector.swap_axes(0, 0)?.dims(), vector.dims());
+    for (a, b) in [(3, 0), (1, usize::MAX), (3, 3)] {
+        assert!(x.swap_axes(a, b).is_err());
+    }
     let mut outputs = Outputs::new();
-    let mid = outputs.request(&x.tail(1, 1)?.narrow(2, 1, 2)?);
+    let window = x.tail(1, 1)?.narrow(2, 1, 2)?;
+    let mid = outputs.request(&window.swap_axes(0, 2)?.swap_axes(2, 0)?);
+    let swapped = outputs.request(&x.swap_axes(2, 0)?.swap_axes(1, 1)?);
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut input = slot.reserve(device)?;
     let mut out = mid.reserve(device)?;
+    let mut transposed = swapped.reserve(device)?;
     let before = ALLOCS.get();
     for (b, t) in [(2, 3), (1, 5), (1, 2), (3, 1)] {
         input.fill([b, t, 4], |i| (100 * t + i) as u16)?;
-        plan.run(&mut ws, [slot.bind(&input)], [mid.bind(&mut out)])?;
+        plan.run(
+            &mut ws,
+            [slot.bind(&input)],
+            [mid.bind(&mut out), swapped.bind(&mut transposed)],
+        )?;
+        assert_eq!(transposed.shape(), Some([4, t, b]));
+        for (i, &v) in transposed.read()?.iter().enumerate() {
+            let source = (i % b * t + i / b % t) * 4 + i / (b * t);
+            assert_eq!(v, (100 * t + source) as u16);
+        }
         assert_eq!(out.shape(), Some([b, 1, 2]));
         for (j, row) in out.read()?.as_chunks::<2>().0.iter().enumerate() {
             let base = (100 * t + (j * t + t - 1) * 4) as u16;
@@ -3690,7 +3709,7 @@ fn shaped_cross_attention(device: tensil::Device) -> Result<(), Error> {
     let q = Tensor::input(&image)
         .project(&Linear::dense([32, 32], wq.clone())?)?
         .reshape((batch, 3, 8, 4))?
-        .permute([0, 2, 1, 3])?;
+        .swap_axes(1, 2)?;
     let ctx = Tensor::input(&context);
     let k = ctx
         .project(&Linear::dense([32, 6], wk.clone())?)?
@@ -3699,12 +3718,9 @@ fn shaped_cross_attention(device: tensil::Device) -> Result<(), Error> {
     let v = ctx
         .project(&Linear::dense([32, 6], wv.clone())?)?
         .reshape((batch, 5, 8, 4))?
-        .permute([0, 2, 1, 3])?;
+        .swap_axes(2, 1)?;
     let p = (&q.matmul(&k)? * 0.5).softmax(3)?;
-    let y = p
-        .matmul(&v)?
-        .permute([0, 2, 1, 3])?
-        .reshape((batch, 3, 32))?;
+    let y = p.matmul(&v)?.swap_axes(1, 2)?.reshape((batch, 3, 32))?;
     let result = y
         .project(&Linear::dense([32, 32], wo.clone())?)?
         .add(&Tensor::constant([32], &bias)?)?;
