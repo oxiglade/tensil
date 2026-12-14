@@ -104,8 +104,8 @@ pub(crate) struct ConvSpec {
 /// filter row, filter column order.
 ///
 /// Only the active prefix of `out` is written, and errors leave it unchanged.
-/// To add bias, broadcast a `[1, O, 1, 1]` tensor to the output shape and use
-/// [`TensorView::add_into`] with a separate output buffer.
+/// To add bias, broadcast a `[1, O, 1, 1]` tensor to the output shape and call
+/// `add_into` on the returned [`TensorView`] with a separate output buffer.
 pub fn conv2d_into<'out>(
     input: &TensorView<'_, 4>,
     weights: &TensorView<'_, 4>,
