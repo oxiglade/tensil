@@ -124,7 +124,7 @@ impl Model {
         let k = self
             .linear(ctx, &format!("{name}.to_k"), c, false)?
             .reshape([n, keys, 8, dim])?
-            .permute([0, 2, 3, 1])?;
+            .move_axis(1, 3)?;
         let v = self
             .linear(ctx, &format!("{name}.to_v"), c, false)?
             .reshape([n, keys, 8, dim])?
@@ -143,7 +143,7 @@ impl Model {
         let y = self.group_norm(x, &format!("{name}.norm"), 1e-6)?;
         let y = self
             .conv(&y, &format!("{name}.proj_in"), c, 1, 1)?
-            .permute([0, 2, 3, 1])?
+            .move_axis(1, 3)?
             .reshape([n, h * w, c])?;
         let block = format!("{name}.transformer_blocks.0");
         let norm = self.layer_norm(&y, &format!("{block}.norm1"))?;
@@ -158,7 +158,7 @@ impl Model {
         let y = y
             .add(&self.linear(&ff, &format!("{block}.ff.net.2"), c, true)?)?
             .reshape([n, h, w, c])?
-            .permute([0, 3, 1, 2])?;
+            .move_axis(3, 1)?;
         self.conv(&y, &format!("{name}.proj_out"), c, 1, 1)?.add(x)
     }
 }

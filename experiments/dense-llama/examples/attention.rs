@@ -95,21 +95,21 @@ fn main() -> Result<()> {
     let h = (&x.rms_norm(1, 1e-5)? * &Tensor::constant([H], &gain)?)?;
     let q = rotate(h.project(&projection("q", H)?)?, H / D, &rotation)?
         .reshape((rows, KV_HEADS, GROUPS, D))?
-        .permute([1, 2, 0, 3])?;
+        .move_axis(0, 2)?;
     let mut outputs = Outputs::new();
     let (k, key) = rotate(h.project(&projection("k", KV)?)?, KV_HEADS, &rotation)?
         .append_rows(keys, &mut outputs)?;
     let (v, value) = h
         .project(&projection("v", KV)?)?
         .append_rows(keys, &mut outputs)?;
-    let k = k.reshape((keys, KV_HEADS, 1, D))?.permute([1, 2, 3, 0])?;
-    let v = v.reshape((keys, KV_HEADS, 1, D))?.permute([1, 2, 0, 3])?;
+    let k = k.reshape((keys, KV_HEADS, 1, D))?.move_axis(0, 3)?;
+    let v = v.reshape((keys, KV_HEADS, 1, D))?.move_axis(0, 2)?;
     let scores = &q.matmul(&k)? * (D as f32).sqrt().recip();
     let att = scores
         .mask_causal()?
         .softmax(3)?
         .matmul(&v)?
-        .permute([2, 0, 1, 3])?
+        .move_axis(2, 0)?
         .reshape((rows, H))?;
     let residual = outputs.request(&(&x + &att.project(&projection("o", H)?)?)?);
 
