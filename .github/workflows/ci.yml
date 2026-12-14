@@ -24,6 +24,20 @@ jobs:
         run: test "$(cargo tree --locked --offline --edges normal,build --format '{lib}')" = tensil
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+      - name: Check public documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          check_docs() {
+            cargo doc --locked --offline --no-deps "$@"
+            test -s target/doc/tensil/index.html
+            # Rustdoc can leave links on type aliases as literal text without warning.
+            status=0
+            grep -rnoE --include='*.html' '\[<code>[^<]+</code>\]' target/doc/tensil || status=$?
+            test "$status" = 1
+          }
+          check_docs
+          check_docs --all-features
       - run: cargo test --locked --offline --release --all-features
       - name: Check that a debug build lowers the same kernel text
         run: cargo test --locked --offline --all-features --lib lowers_to_the_checked_in_source
