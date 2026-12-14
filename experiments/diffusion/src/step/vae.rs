@@ -29,14 +29,14 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
     let y = model
         .group_norm(&x, &format!("{name}.group_norm"), 1e-6)?
         .reshape([1, 64, h * w])?
-        .permute([0, 2, 1])?;
+        .swap_axes(1, 2)?;
     let mut project =
         |input: &Tensor<3>, suffix| model.linear(input, &format!("{name}.{suffix}"), 64, true);
-    let scores = &project(&y, "to_q")?.matmul(&project(&y, "to_k")?.permute([0, 2, 1])?)? * 0.125;
+    let scores = &project(&y, "to_q")?.matmul(&project(&y, "to_k")?.swap_axes(1, 2)?)? * 0.125;
     let context = scores.softmax(2)?.matmul(&project(&y, "to_v")?)?;
     let x = x.add(
         &project(&context, "to_out.0")?
-            .permute([0, 2, 1])?
+            .swap_axes(1, 2)?
             .reshape([1, 64, h, w])?,
     )?;
     let mut x = block(model, &x, "decoder.mid_block.resnets.1", 64)?;

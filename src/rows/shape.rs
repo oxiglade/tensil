@@ -546,11 +546,15 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     }
 
     fn axis_last(axis: usize) -> Result<[usize; R]> {
-        if axis >= R {
+        Self::swapped_axes(axis, R.saturating_sub(1))
+    }
+
+    fn swapped_axes(a: usize, b: usize) -> Result<[usize; R]> {
+        if a >= R || b >= R {
             return Err(Error::Invalid("axis outside tensor rank"));
         }
         let mut axes = std::array::from_fn(|i| i);
-        axes.swap(axis, R - 1);
+        axes.swap(a, b);
         Ok(axes)
     }
 
@@ -616,6 +620,11 @@ impl<const R: usize, T: Element> Tensor<R, T> {
             seen[axis] = true;
         }
         self.view(axes.map(|i| self.dims[i]), axes)
+    }
+
+    /// Exchange two axes of a prepared tensor. Equal in-range axes leave it unchanged.
+    pub fn swap_axes(&self, a: usize, b: usize) -> Result<Self> {
+        self.permute(Self::swapped_axes(a, b)?)
     }
 
     /// Align trailing axes; repeat fixed singleton axes and missing leading axes.
