@@ -675,6 +675,45 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         self.permute(axes)
     }
 
+    /// Repeat each element consecutively along each axis, keeping the rank.
+    /// A factor of two turns `ab` into `aabb`, not `abab`. All ones return the input.
+    /// Factors must be positive and dynamic axes require a factor of one.
+    /// Each repeated axis adds one axis to the internal 16-axis broadcast view.
+    pub fn repeat_interleave(&self, factors: [usize; R]) -> Result<Self> {
+        if factors == [1; R] {
+            return Ok(self.clone());
+        }
+        let mut dims = self.dims;
+        let mut expanded = Vec::new();
+        let mut axes = Vec::new();
+        for (i, factor) in factors.into_iter().enumerate() {
+            expanded.push(dims[i]);
+            axes.push(i);
+            if factor == 1 {
+                continue;
+            }
+            if factor == 0 || dims[i].is_dynamic() {
+                return Err(Error::Invalid(
+                    "repeat needs positive factors on fixed axes",
+                ));
+            }
+            dims[i] = dims[i]
+                .max()
+                .checked_mul(factor)
+                .ok_or(Error::Invalid("repeat extent overflow"))?
+                .into();
+            expanded.push(factor.into());
+            axes.push(usize::MAX);
+        }
+        Self::check_view_rank(expanded.len())?;
+        max_elements(&dims)?;
+        let mut size = Geometry::flat(&expanded);
+        size.layouts = Some(Layouts::View((self.dims.into(), axes.into())));
+        let mut result: Self = self.stage(Stage::View(size_of::<T>()), dims, size);
+        result.value.dims = Some(dims.into());
+        Ok(result)
+    }
+
     /// Align trailing axes; repeat fixed singleton axes and missing leading axes.
     pub fn broadcast_to<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         let leading = N
