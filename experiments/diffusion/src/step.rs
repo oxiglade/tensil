@@ -219,11 +219,7 @@ pub(crate) fn predictions(
             }
         }
         if i + 1 < stages.len() {
-            let [_, _, h, w] = x.dims().map(|d| d.max());
-            x = x
-                .reshape([2, c, h, 1, w, 1])?
-                .broadcast_to([2, c, h, 2, w, 2])?
-                .reshape([2, c, 2 * h, 2 * w])?;
+            x = x.repeat_interleave([1, 1, 2, 2])?;
             x = net.conv(&x, &format!("up_blocks.{i}.upsamplers.0.conv"), c, 3, 1)?;
         }
     }

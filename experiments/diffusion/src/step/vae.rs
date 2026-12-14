@@ -45,10 +45,7 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
             x = block(model, &x, &format!("decoder.up_blocks.{i}.resnets.{j}"), c)?;
         }
         if i == 0 {
-            x = x
-                .reshape([1, c, h, 1, w, 1])?
-                .broadcast_to([1, c, h, 2, w, 2])?
-                .reshape([1, c, 2 * h, 2 * w])?;
+            x = x.repeat_interleave([1, 1, 2, 2])?;
             x = model.conv(&x, "decoder.up_blocks.0.upsamplers.0.conv", c, 3, 1)?;
         }
     }
