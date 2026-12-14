@@ -120,7 +120,7 @@ impl Model {
         let q = self
             .linear(x, &format!("{name}.to_q"), c, false)?
             .reshape([n, queries, 8, dim])?
-            .permute([0, 2, 1, 3])?;
+            .swap_axes(1, 2)?;
         let k = self
             .linear(ctx, &format!("{name}.to_k"), c, false)?
             .reshape([n, keys, 8, dim])?
@@ -128,12 +128,12 @@ impl Model {
         let v = self
             .linear(ctx, &format!("{name}.to_v"), c, false)?
             .reshape([n, keys, 8, dim])?
-            .permute([0, 2, 1, 3])?;
+            .swap_axes(1, 2)?;
         let scores = &q.matmul(&k)? * (dim as f32).sqrt().recip();
         let y = scores
             .softmax(3)?
             .matmul(&v)?
-            .permute([0, 2, 1, 3])?
+            .swap_axes(1, 2)?
             .reshape([n, queries, c])?;
         self.linear(&y, &format!("{name}.to_out.0"), c, true)
     }

@@ -43,12 +43,10 @@ fn rotate(
     rotation: &Tensor<5>,
 ) -> std::result::Result<Tensor<2>, Error> {
     let [n, width] = x.dims();
-    let halves = x
-        .reshape((n, heads, 2, D / 2, 1))?
-        .permute([0, 1, 3, 2, 4])?;
+    let halves = x.reshape((n, heads, 2, D / 2, 1))?.swap_axes(2, 3)?;
     rotation
         .matmul(&halves)?
-        .permute([0, 1, 3, 2, 4])?
+        .swap_axes(2, 3)?
         .reshape((n, width))
 }
 

@@ -132,12 +132,10 @@ fn rotate(
     rotation: &Tensor<5>,
 ) -> std::result::Result<Tensor<2>, tensil::Error> {
     let [tokens, width] = x.dims();
-    let pairs = x
-        .reshape((tokens, heads, 2, d / 2, 1))?
-        .permute([0, 1, 3, 2, 4])?;
+    let pairs = x.reshape((tokens, heads, 2, d / 2, 1))?.swap_axes(2, 3)?;
     rotation
         .matmul(&pairs)?
-        .permute([0, 1, 3, 2, 4])?
+        .swap_axes(2, 3)?
         .reshape((tokens, width))
 }
 

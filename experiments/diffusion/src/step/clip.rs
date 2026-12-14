@@ -44,15 +44,15 @@ pub(super) fn encoder_layer(
         model
             .linear(&h, &format!("{layer}.self_attn.{name}_proj"), width, true)?
             .reshape([batch, n, count, dim])?
-            .permute([0, 2, 1, 3])
+            .swap_axes(1, 2)
     };
     let query = &heads("q")? * (dim as f32).sqrt().recip();
     let context = query
-        .matmul(&heads("k")?.permute([0, 1, 3, 2])?)?
+        .matmul(&heads("k")?.swap_axes(2, 3)?)?
         .mask_causal()?
         .softmax(3)?
         .matmul(&heads("v")?)?
-        .permute([0, 2, 1, 3])?
+        .swap_axes(1, 2)?
         .reshape([batch, n, width])?;
     let x = x.add(&model.linear(
         &context,
