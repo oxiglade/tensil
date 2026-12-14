@@ -24,6 +24,8 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
 
+`let [value, gate] = projected.split_axis(2)?;` halves the third axis. The array length sets the number of parts. It must be positive and divide the fixed axis evenly. Each part keeps the other dimensions, including dynamic ones, and materializes like `narrow`. A single part reuses the input.
+
 `IoBuffer::shape()` reads host metadata without fetching device data. An unused buffer or a failed ordinary output has no readable value. A rejected binding leaves all previous results and their shapes intact. A completed output can bind as the input to another plan without a host read.
 
 `outputs.with_scratch_limit(bytes)` caps intermediate storage for one plan, whether it borrows a workspace with `prepare` or owns one with `prepare_in`. The planner can choose a smaller route to fit. Zero allows no scratch. Any explicit cap, including `usize::MAX`, rules out CUDA routes whose scratch the planner cannot account for. Omit the cap for unrestricted planning.
