@@ -3408,6 +3408,41 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
 }
 
 #[test]
+fn move_axis_uses_the_destination_in_the_result() -> Result<(), Error> {
+    use tensil::{Device, Outputs, Tensor};
+    let values: [u16; 120] = std::array::from_fn(|i| i as u16);
+    let x = Tensor::constant([2, 3, 4, 5], &values)?;
+    for (from, to, axes) in [
+        (0, 2, [1, 2, 0, 3]),
+        (0, 3, [1, 2, 3, 0]),
+        (2, 0, [2, 0, 1, 3]),
+        (1, 3, [0, 2, 3, 1]),
+        (3, 1, [0, 3, 1, 2]),
+        (2, 1, [0, 2, 1, 3]),
+        (2, 2, [0, 1, 2, 3]),
+    ] {
+        assert_eq!(x.move_axis(from, to)?.dims(), axes.map(|i| x.dims()[i]));
+    }
+    for (from, to) in [(4, 0), (0, usize::MAX), (4, 4)] {
+        assert!(x.move_axis(from, to).is_err());
+    }
+    assert!(Tensor::constant([], &[1.])?.move_axis(0, 0).is_err());
+
+    let mut outputs = Outputs::new();
+    let moved = outputs.request(&x.move_axis(0, 2)?);
+    let mut ws = Device::Scalar.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut out = moved.reserve(Device::Scalar)?;
+    plan.run(&mut ws, [], [moved.bind(&mut out)])?;
+    assert_eq!(out.shape(), Some([3, 4, 2, 5]));
+    for (i, row) in out.read()?.as_chunks::<5>().0.iter().enumerate() {
+        let start = (i % 2 * 12 + i / 2) * 5;
+        assert_eq!(row, &values[start..start + 5]);
+    }
+    Ok(())
+}
+
+#[test]
 fn requested_reshapes_are_distinct_by_producer_and_shape() -> Result<(), Error> {
     use tensil::{Device, Input, Outputs, Tensor};
     let x = Input::<2>::new([2, 3])?;

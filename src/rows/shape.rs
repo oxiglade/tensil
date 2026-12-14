@@ -549,11 +549,15 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Self::swapped_axes(axis, R.saturating_sub(1))
     }
 
-    fn swapped_axes(a: usize, b: usize) -> Result<[usize; R]> {
+    fn checked_axes(a: usize, b: usize) -> Result<[usize; R]> {
         if a >= R || b >= R {
             return Err(Error::Invalid("axis outside tensor rank"));
         }
-        let mut axes = std::array::from_fn(|i| i);
+        Ok(std::array::from_fn(|i| i))
+    }
+
+    fn swapped_axes(a: usize, b: usize) -> Result<[usize; R]> {
+        let mut axes = Self::checked_axes(a, b)?;
         axes.swap(a, b);
         Ok(axes)
     }
@@ -625,6 +629,18 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     /// Exchange two axes of a prepared tensor. Equal in-range axes leave it unchanged.
     pub fn swap_axes(&self, a: usize, b: usize) -> Result<Self> {
         self.permute(Self::swapped_axes(a, b)?)
+    }
+
+    /// Move axis `from` to position `to` in the result, keeping the other axes in order.
+    /// For adjacent axes this is equivalent to [`Tensor::swap_axes`].
+    pub fn move_axis(&self, from: usize, to: usize) -> Result<Self> {
+        let mut axes = Self::checked_axes(from, to)?;
+        if from < to {
+            axes[from..=to].rotate_left(1);
+        } else {
+            axes[to..=from].rotate_right(1);
+        }
+        self.permute(axes)
     }
 
     /// Align trailing axes; repeat fixed singleton axes and missing leading axes.

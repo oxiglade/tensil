@@ -250,17 +250,17 @@ impl Model {
             let mut outputs = Outputs::new();
             let q = rotate(&project("q", h)?, cfg.num_attention_heads, d, &rotation)?
                 .reshape((tokens, heads, groups, d))?
-                .permute([1, 2, 0, 3])?;
+                .move_axis(0, 2)?;
             let (k, key) =
                 rotate(&project("k", kv)?, heads, d, &rotation)?.append_rows(keys, &mut outputs)?;
             let (v, value) = project("v", kv)?.append_rows(keys, &mut outputs)?;
-            let k = k.reshape((keys, heads, 1, d))?.permute([1, 2, 3, 0])?;
-            let v = v.reshape((keys, heads, 1, d))?.permute([1, 2, 0, 3])?;
+            let k = k.reshape((keys, heads, 1, d))?.move_axis(0, 3)?;
+            let v = v.reshape((keys, heads, 1, d))?.move_axis(0, 2)?;
             let scores = &q.matmul(&k)? * (d as f32).sqrt().recip();
             let probabilities = scores.mask_causal()?.softmax(3)?;
             let attention = probabilities
                 .matmul(&v)?
-                .permute([2, 0, 1, 3])?
+                .move_axis(2, 0)?
                 .reshape((tokens, h))?;
             let (residual_input, attention) = if i + 1 == cfg.num_hidden_layers {
                 (x.tail(0, 1)?, attention.tail(0, 1)?)
