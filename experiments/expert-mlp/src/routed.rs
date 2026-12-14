@@ -199,8 +199,9 @@ fn expert_sum(
     };
     let shared = x.reshape((tokens, 1, K))?;
     let pairs = project(shared, "mlp1.bin", "b1.bin", 2 * K)?.reshape((tokens, TOP, K, 2))?;
-    let gate = pairs.narrow(3, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
-    let linear = pairs.narrow(3, 1, 1)?.clamp(-7., 7.)?;
+    let [gate, linear] = pairs.split_axis(3)?;
+    let gate = gate.clamp(f32::NEG_INFINITY, 7.)?;
+    let linear = linear.clamp(-7., 7.)?;
     let glu = (&gate * &(&gate * 1.702).sigmoid())?;
     let shifted = (&linear + &Tensor::constant([], &[1.])?)?;
     let hidden = (&glu * &shifted)?.reshape((tokens, TOP, K))?;

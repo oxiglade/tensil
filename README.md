@@ -154,7 +154,7 @@ Selection preserves the chosen element's bits, including a NaN payload or negati
 
 For a shaped expert projection, `x.reshape((tokens, 1, k))?.indexed_project(&bank, &ids)?` shares the token activation without copying it. With a different activation per route, pass `[tokens, routes, k]` directly. IDs have shape `[tokens, routes]`; the result is `[tokens, routes, outputs]` in slot order, even for repeated IDs. In-plan top-k IDs need no bounds check when the bank covers the score axis. Reshaping those IDs preserves the bound; narrowing them or supplying external IDs requires a check.
 
-The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the biased projection to `[tokens, routes, k, 2]` and narrows the last axis to select gate and linear lanes. `gate.clamp(f32::NEG_INFINITY, 7.)?` caps only the gate’s upper tail. `sigmoid()` and ordinary arithmetic feed the down projection in the same plan. To combine its `[tokens, routes, k]` result, reshape the router weights to `[tokens, 1, routes]` and call `weights.matmul(&parts)?`. The fixed-route `indexed-check` reads only the final `[tokens, k]` values. `computed-check` takes only `x` and returns both the weighted sum and the four expert IDs in descending score order.
+The [gpt-oss diagnostic](experiments/expert-mlp/src/routed.rs) reshapes the biased projection to `[tokens, routes, k, 2]` and splits the last axis into gate and linear lanes. `gate.clamp(f32::NEG_INFINITY, 7.)?` caps only the gate’s upper tail. `sigmoid()` and ordinary arithmetic feed the down projection in the same plan. To combine its `[tokens, routes, k]` result, reshape the router weights to `[tokens, 1, routes]` and call `weights.matmul(&parts)?`. The fixed-route `indexed-check` reads only the final `[tokens, k]` values. `computed-check` takes only `x` and returns both the weighted sum and the four expert IDs in descending score order.
 
 | Other inference operations | CPU | Metal | CUDA |
 | --- | --- | --- | --- |
@@ -283,8 +283,9 @@ The same expert is a composition of public `Tensor` operations. With `x` declare
 ```rust
 let pairs = (&Tensor::input(&x).project(&up)? + &Tensor::constant([2 * h], &b1)?)?
     .reshape((rows, h, 2))?;
-let gate = pairs.narrow(2, 0, 1)?.clamp(f32::NEG_INFINITY, 7.)?;
-let linear = pairs.narrow(2, 1, 1)?.clamp(-7., 7.)?;
+let [gate, linear] = pairs.split_axis(2)?;
+let gate = gate.clamp(f32::NEG_INFINITY, 7.)?;
+let linear = linear.clamp(-7., 7.)?;
 let glu = (&gate * &(&gate * 1.702).sigmoid())?;
 let hidden = (&glu * &(&linear + &Tensor::constant([], &[1.])?)?)?.reshape((rows, h))?;
 let y = outputs.request(&(&hidden.project(&down)? + &Tensor::constant([width], &b2)?)?);

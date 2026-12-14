@@ -152,9 +152,8 @@ impl Model {
         let y = y.add(&self.attention(&norm, text, &format!("{block}.attn2"))?)?;
         let norm = self.layer_norm(&y, &format!("{block}.norm3"))?;
         let projected = self.linear(&norm, &format!("{block}.ff.net.0.proj"), c * 8, true)?;
-        let ff = projected
-            .narrow(2, 0, c * 4)?
-            .mul(&projected.narrow(2, c * 4, c * 4)?.gelu())?;
+        let [value, gate] = projected.split_axis(2)?;
+        let ff = value.mul(&gate.gelu())?;
         let y = y
             .add(&self.linear(&ff, &format!("{block}.ff.net.2"), c, true)?)?
             .reshape([n, h, w, c])?
@@ -236,7 +235,7 @@ pub(crate) fn predictions(
         "unused checkpoint weights: {:?}",
         net.0.keys()
     );
-    let (u, c) = (x.narrow(0, 0, 1)?, x.narrow(0, 1, 1)?);
+    let [u, c] = x.split_axis(0)?;
     let guided = u.add(&(&c.sub(&u)? * 3.5))?;
     Ok([u, c, guided])
 }
