@@ -2389,12 +2389,14 @@ fn shaped_upsample_conv(device: tensil::Device) -> Result<(), Error> {
     let batch = Dim::dynamic(1..=2)?;
     let slot = Input::new((batch, 2, 3, 5))?;
     let weights = Input::new([3, 2, 3, 3])?;
-    let up = Tensor::input(&slot)
+    let x = Tensor::input(&slot);
+    let up = x
         .reshape((batch, 2, 3, 1, 5, 1))?
         .broadcast_to((batch, 2, 3, 2, 5, 2))?
         .reshape((batch, 2, 6, 10))?;
     let mut outs = Outputs::new();
     let resized = outs.request(&up);
+    let repeated = outs.request(&x.repeat_interleave([1, 1, 2, 2])?);
     let out = outs.request(&up.conv2d(
         &Tensor::input(&weights),
         Conv2d {
@@ -2406,6 +2408,7 @@ fn shaped_upsample_conv(device: tensil::Device) -> Result<(), Error> {
     let plan = outs.prepare(&mut ws)?;
     let (mut src, mut filter) = (slot.reserve(device)?, weights.reserve(device)?);
     let (mut big, mut dst) = (resized.reserve(device)?, out.reserve(device)?);
+    let mut pixels = repeated.reserve(device)?;
     let tap = |i: usize| (i % 13) as i32 - 6;
     filter.fill([3, 2, 3, 3], |i| tap(i) as f32)?;
     let before = ALLOCS.get();
@@ -2416,9 +2419,15 @@ fn shaped_upsample_conv(device: tensil::Device) -> Result<(), Error> {
         plan.run(
             &mut ws,
             [slot.bind(&src), weights.bind(&filter)],
-            [resized.bind(&mut big), out.bind(&mut dst)],
+            [
+                resized.bind(&mut big),
+                repeated.bind(&mut pixels),
+                out.bind(&mut dst),
+            ],
         )?;
         assert_eq!(big.shape(), Some([n, 2, 6, 10]));
+        assert_eq!(pixels.shape(), big.shape());
+        assert_eq!(pixels.read()?, big.read()?);
         for (i, &v) in big.read()?.iter().enumerate() {
             assert_eq!(v, at(i / 60, i / 10 % 6, i % 10) as f32);
         }
@@ -3404,6 +3413,45 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn repeat_interleave_repeats_neighbors_without_tiling() -> Result<(), Error> {
+    use tensil::{Device, Dim, Input, Outputs, Tensor};
+    let rows = Dim::dynamic(1..=2)?;
+    let slot = Input::<3, u16>::new((2, rows, 2))?;
+    let x = Tensor::input(&slot);
+    let repeated = x.repeat_interleave([2, 1, 3])?;
+    assert_eq!(repeated.dims(), [4.into(), rows, 6.into()]);
+    let mut outputs = Outputs::new();
+    let result = outputs.request(&repeated);
+    let device = Device::Scalar;
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut out = result.reserve(device)?;
+    for n in [2, 1] {
+        input.fill([2, n, 2], |i| (7 * i + 1) as u16)?;
+        plan.run(&mut ws, &input, [result.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([4, n, 6]));
+        for (i, &v) in out.read()?.iter().enumerate() {
+            let source = (i / (12 * n) * n + i / 6 % n) * 2 + i % 6 / 3;
+            assert_eq!(v, (7 * source + 1) as u16);
+        }
+    }
+    assert!(x.repeat_interleave([1, 2, 1]).is_err());
+    assert!(x.repeat_interleave([0, 1, 1]).is_err());
+    assert!(x.repeat_interleave([1, 1, usize::MAX / 2 + 2]).is_err());
+    assert!(x.repeat_interleave([1 << 30, 1, 1]).is_err());
+    let high = Tensor::constant([1; 17], &[3.])?;
+    assert_eq!(high.repeat_interleave([1; 17])?.dims(), high.dims());
+    let mut factors = [1; 16];
+    factors[0] = 2;
+    assert!(matches!(
+        Tensor::constant([1; 16], &[3.])?.repeat_interleave(factors),
+        Err(Error::Unsupported(_))
+    ));
     Ok(())
 }
 
