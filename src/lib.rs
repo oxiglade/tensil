@@ -44,7 +44,7 @@ pub use rows::{
 };
 pub use storage::{Element, IoBuffer, Materialize, Workspace};
 use storage::{Memory, Queue};
-pub use tensor::{dot, Comparison, Layout, Scan, TensorView};
+pub use tensor::{dot, Comparison, Layout, Scan, StridedView, TensorView};
 pub use unary::Unary;
 type Result<T> = std::result::Result<T, Error>;
 

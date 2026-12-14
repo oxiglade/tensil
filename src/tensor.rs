@@ -1,6 +1,9 @@
 use super::{Error, Result};
 use std::ops::Index;
 
+/// A rank-`R` view with shape, strides and an offset. For [`TensorView`], `S`
+/// is a borrowed slice `&[T]`. For [`Layout`], `S` is the allocation's element
+/// count (`usize`), so the view need not borrow storage.
 #[derive(Clone, Copy, Debug)]
 pub struct StridedView<const R: usize, S> {
     pub(crate) data: S,
@@ -10,9 +13,11 @@ pub struct StridedView<const R: usize, S> {
 }
 
 /// A borrowed, strided view in CPU memory. Rank zero represents one scalar.
+/// See [`StridedView`] for shape operations such as [`StridedView::broadcast_to`].
 pub type TensorView<'a, const R: usize = 2, T = f32> = StridedView<R, &'a [T]>;
 
 /// An immutable view of a logical allocation, independent of its address and device.
+/// See [`StridedView`] for shape operations such as [`StridedView::slice`].
 pub type Layout<const R: usize> = StridedView<R, usize>;
 
 /// FP32 prefix operations. Minimum and maximum propagate NaNs. On a tie,
@@ -212,10 +217,12 @@ fn at(offset: usize, stride: isize, index: usize) -> usize {
 }
 
 impl<const R: usize, S: Copy> StridedView<R, S> {
+    /// Length of each axis in the view.
     pub fn shape(&self) -> [usize; R] {
         self.shape
     }
 
+    /// Number of logical elements, counting repeated elements in a broadcast.
     pub fn numel(&self) -> usize {
         if self.shape.contains(&0) {
             0
