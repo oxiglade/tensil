@@ -3408,6 +3408,74 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
 }
 
 #[test]
+fn split_axis_keeps_equal_parts_in_order() -> Result<(), Error> {
+    use tensil::{Device, Dim, Input, Outputs, Tensor};
+    let rows = Dim::dynamic(2..=3)?;
+    let slot = Input::<2, u16>::new((rows, 6))?;
+    let x = Tensor::input(&slot);
+    let [whole] = x.split_axis(1)?;
+    assert_eq!(whole.dims(), x.dims());
+    let [a, b, c] = x.split_axis(1)?;
+    for part in [&a, &b, &c] {
+        assert_eq!(part.dims(), [rows, 2.into()]);
+    }
+    let mut outputs = Outputs::new();
+    let [all, first, middle, last] = [&whole, &a, &b, &c].map(|t| outputs.request(t));
+    let device = Device::Scalar;
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut original = all.reserve(device)?;
+    let mut left = first.reserve(device)?;
+    let mut mid = middle.reserve(device)?;
+    let mut right = last.reserve(device)?;
+    let values = [
+        1, 7, 3, 5, 9, 2, 8, 4, 6, 12, 14, 11, 17, 15, 13, 16, 10, 18,
+    ];
+    for n in [3, 2] {
+        input.fill([n, 6], |i| values[i])?;
+        plan.run(
+            &mut ws,
+            &input,
+            [
+                all.bind(&mut original),
+                first.bind(&mut left),
+                middle.bind(&mut mid),
+                last.bind(&mut right),
+            ],
+        )?;
+        assert_eq!(original.read()?, &values[..6 * n]);
+        assert_eq!(left.read()?, &[1, 7, 8, 4, 17, 15][..2 * n]);
+        assert_eq!(mid.read()?, &[3, 5, 6, 12, 13, 16][..2 * n]);
+        assert_eq!(right.read()?, &[9, 2, 14, 11, 10, 18][..2 * n]);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_axis_requires_a_fixed_axis_and_exact_division() -> Result<(), Error> {
+    use tensil::{Dim, Input, Tensor};
+    let slot = Input::<2>::new((Dim::dynamic(2..=4)?, 6))?;
+    let x = Tensor::input(&slot);
+    assert!(x.split_axis::<0>(1).is_err());
+    assert!(x.split_axis::<4>(1).is_err());
+    assert!(x.split_axis::<7>(1).is_err());
+    assert!(x.split_axis::<2>(0).is_err());
+    assert!(x.split_axis::<1>(0).is_err());
+    assert!(x.split_axis::<1>(2).is_err());
+    assert!(Tensor::constant([], &[1.])?.split_axis::<1>(0).is_err());
+    let mut shape = [1; 17];
+    shape[16] = 2;
+    let high = Tensor::constant(shape, &[1., 2.])?;
+    assert_eq!(high.split_axis::<1>(16)?[0].dims(), high.dims());
+    assert!(matches!(
+        high.split_axis::<2>(16),
+        Err(Error::Unsupported(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn move_axis_uses_the_destination_in_the_result() -> Result<(), Error> {
     use tensil::{Device, Outputs, Tensor};
     let values: [u16; 120] = std::array::from_fn(|i| i as u16);

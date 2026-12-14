@@ -501,13 +501,18 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Ok(Tensor::from_value(value, dims))
     }
 
+    fn check_view_rank(rank: usize) -> Result<()> {
+        if rank > 16 {
+            return Err(Error::Unsupported("tensor views support at most 16 axes"));
+        }
+        Ok(())
+    }
+
     fn view<const N: usize>(&self, dims: [Dim; N], axes: [usize; N]) -> Result<Tensor<N, T>> {
         if R == N && axes.iter().copied().eq(0..R) {
             return Ok(Tensor::from_value(self.value.clone(), dims));
         }
-        if N > 16 {
-            return Err(Error::Unsupported("tensor views support at most 16 axes"));
-        }
+        Self::check_view_rank(N)?;
         let mut size = Geometry::flat(&dims);
         size.layouts = Some(Layouts::View((Arc::from(self.dims), Arc::from(axes))));
         Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
@@ -516,6 +521,31 @@ impl<const R: usize, T: Element> Tensor<R, T> {
     /// Materialize a fixed, nonempty window that fits every declared extent of `axis`.
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
         self.window(axis, Some(start), len)
+    }
+
+    /// Split a fixed axis into `N` equal, nonempty parts in order.
+    /// `let [value, gate] = projected.split_axis(2)?;` halves the third axis.
+    /// Each part keeps the rank and materializes separately like [`Self::narrow`].
+    /// A single part returns the original tensor.
+    pub fn split_axis<const N: usize>(&self, axis: usize) -> Result<[Self; N]> {
+        let extent = self
+            .dims
+            .get(axis)
+            .ok_or(Error::Invalid("invalid split axis"))?;
+        if extent.is_dynamic() {
+            return Err(Error::Invalid("split axis must be fixed"));
+        }
+        if N == 0 || !extent.min().is_multiple_of(N) {
+            return Err(Error::Invalid("split count must evenly divide the axis"));
+        }
+        if N == 1 {
+            return Ok(std::array::from_fn(|_| self.clone()));
+        }
+        Self::check_view_rank(R)?;
+        let len = extent.min() / N;
+        Ok(std::array::from_fn(|i| {
+            self.window_view(axis, Some(i * len), len)
+        }))
     }
 
     /// Materialize the last `len` elements of the live axis, keeping its rank.
@@ -531,9 +561,11 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         if len == 0 || len > extent.min() || start.unwrap_or(0) > extent.min() - len {
             return Err(Error::Invalid("narrow range outside axis"));
         }
-        if R > 16 {
-            return Err(Error::Unsupported("tensor views support at most 16 axes"));
-        }
+        Self::check_view_rank(R)?;
+        Ok(self.window_view(axis, start, len))
+    }
+
+    fn window_view(&self, axis: usize, start: Option<usize>, len: usize) -> Self {
         let mut dims = self.dims;
         dims[axis] = len.into();
         let mut size = Geometry::flat(&dims);
@@ -542,7 +574,7 @@ impl<const R: usize, T: Element> Tensor<R, T> {
             axis,
             start,
         ));
-        Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
+        self.stage(Stage::View(size_of::<T>()), dims, size)
     }
 
     fn axis_last(axis: usize) -> Result<[usize; R]> {
