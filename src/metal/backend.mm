@@ -1543,7 +1543,7 @@ static thread_local void *matmulPipeline, *viewPipeline;
 static thread_local unsigned convCount, concatCount;
 static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
-static thread_local void *pointPipelines[3], *scanPipelines[2];
+static thread_local void *pointPipelines[4], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
     return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
 }
@@ -3132,16 +3132,16 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 }
 
 #ifdef TENSIL_METAL_TEST_HOOKS
-static bool testPoints(bool stock) {
-    if (pointCount != 3) return false;
+static bool testPoints(bool stock, unsigned points = 3) {
+    if (pointCount != points) return false;
     @autoreleasepool {
         auto point = (__bridge void *)rowPipeline(0);
-        for (auto p : pointPipelines) if ((p == point) != stock) return false;
+        for (unsigned i = 0; i < points; ++i) if ((pointPipelines[i] == point) != stock) return false;
         return true;
     }
 }
-static bool testRows(bool stock, unsigned scans, unsigned kind) {
-    if (scanCount != scans || !testPoints(stock)) return false;
+static bool testRows(bool stock, unsigned scans, unsigned kind, unsigned points = 3) {
+    if (scanCount != scans || !testPoints(stock, points)) return false;
     @autoreleasepool {
         auto scan = (__bridge void *)rowPipeline(kind);
         for (unsigned i = 0; i < scans; ++i) if ((scanPipelines[i] == scan) != stock) return false;
@@ -3149,6 +3149,7 @@ static bool testRows(bool stock, unsigned scans, unsigned kind) {
     }
 }
 extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2, 2); }
+extern "C" bool tensil_metal_test_causal_softmax(bool stock) { return testRows(stock, 2, 2, 4); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
@@ -3323,7 +3324,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     if (size.width) s.width = size.width;
     s.queries = size.shape[0];
 #ifdef TENSIL_METAL_TEST_HOOKS
-    if (pointCount < 3) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
+    if (pointCount < 4) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
     ++pointCount;
 #endif
     [enc setComputePipelineState:plan->pipeline];

@@ -77,6 +77,7 @@ jobs:
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal,cubecl --lib -- metal::m5_optins metal::generated_diffusion_ | tee "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_matmuls_match_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_softmax_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
+          grep -Fx 'test metal::generated_diffusion_causal_softmax_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_group_norm_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_geglu_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_upsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
