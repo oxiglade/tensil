@@ -1539,7 +1539,7 @@ struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides
 
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount;
-static thread_local void *matmulPipeline;
+static thread_local void *matmulPipeline, *viewPipeline;
 static thread_local unsigned pointCount, scanCount;
 static thread_local void *pointPipelines[3], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
@@ -3130,18 +3130,27 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 }
 
 #ifdef TENSIL_METAL_TEST_HOOKS
-static bool testRows(bool stock, unsigned scans, unsigned kind) {
-    if (pointCount != 3 || scanCount != scans) return false;
+static bool testPoints(bool stock) {
+    if (pointCount != 3) return false;
     @autoreleasepool {
         auto point = (__bridge void *)rowPipeline(0);
-        auto scan = (__bridge void *)rowPipeline(kind);
         for (auto p : pointPipelines) if ((p == point) != stock) return false;
+        return true;
+    }
+}
+static bool testRows(bool stock, unsigned scans, unsigned kind) {
+    if (scanCount != scans || !testPoints(stock)) return false;
+    @autoreleasepool {
+        auto scan = (__bridge void *)rowPipeline(kind);
         for (unsigned i = 0; i < scans; ++i) if ((scanPipelines[i] == scan) != stock) return false;
         return true;
     }
 }
 extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2, 2); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
+extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
+    return viewCount == 2 && viewPipeline == view && testPoints(stock);
+}
 #endif
 
 extern "C" void *tensil_metal_view_pipeline() {
@@ -4566,7 +4575,12 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 else if (stage.kind == 7) [enc setBuffer:slots[stage.param] offset:size_t(size.rhsOffset)*sizeof(float) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
 #ifdef TENSIL_METAL_TEST_HOOKS
-                if (stage.kind == 6) ++viewCount;
+                if (stage.kind == 6) {
+                    void *bound = (__bridge void *)pipeline;
+                    if (!viewCount) viewPipeline = bound;
+                    if (viewPipeline != bound) viewPipeline = nullptr;
+                    ++viewCount;
+                }
                 if (stage.kind == 7) {
                     void *bound = (__bridge void *)pipeline;
                     if (!matmulCount) matmulPipeline = bound;
