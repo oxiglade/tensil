@@ -79,6 +79,7 @@ jobs:
           grep -Fx 'test metal::generated_diffusion_softmax_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_causal_softmax_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_group_norm_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
+          grep -Fx 'test metal::generated_diffusion_quick_gelu_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_geglu_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_upsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           for t in fp16x2_sites_are_unsupported_without_pipelines fp16x2_non_sites_prepare_without_pipelines limbs_are_unsupported_without_pipelines limbs_non_sites_prepare_without_pipelines; do

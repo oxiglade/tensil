@@ -3151,6 +3151,7 @@ static bool testRows(bool stock, unsigned scans, unsigned kind, unsigned points 
 extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2, 2); }
 extern "C" bool tensil_metal_test_causal_softmax(bool stock) { return testRows(stock, 2, 2, 4); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
+extern "C" bool tensil_metal_test_quick_gelu(bool stock) { return testPoints(stock); }
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
