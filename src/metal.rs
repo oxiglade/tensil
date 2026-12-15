@@ -761,6 +761,15 @@ impl Plan {
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
                     (_, 0) => continue,
+                    (0 | 1 | 13, 0x840) => {
+                        static BUILT: RowPipeline = RowPipeline::new();
+                        NonNull::new(cached_row_pipeline(
+                            &BUILT,
+                            std::ptr::null_mut,
+                            c"project_tile",
+                            || tile::source(variant),
+                        )?)
+                    }
                     (0 | 1 | 13, _) => generated_row(c"project_tile", || tile::source(variant))?,
                     (2 | 3, _) => {
                         static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
