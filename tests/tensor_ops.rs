@@ -3431,16 +3431,39 @@ fn flatten_keeps_outer_axes_and_logical_order() -> Result<(), Error> {
     assert!(x.flatten::<3>(3..=4).is_err());
     assert!(x.flatten::<3>(std::ops::RangeInclusive::new(2, 1)).is_err());
 
+    let restored = flat.unflatten::<4>(1, [3, 2])?.swap_axes(1, 2)?;
+    assert_eq!(restored.dims(), slot.dims());
+    let expanded = flat.swap_axes(0, 1)?.unflatten::<5>(0, [3, 1, 2])?;
+    assert_eq!(
+        expanded.dims(),
+        [3.into(), 1.into(), 2.into(), rows, 5.into()]
+    );
+    assert!(expanded.unflatten::<4>(1, []).is_err());
+    assert!(flat.unflatten::<4>(0, [1, 3]).is_err());
+    assert!(flat.unflatten::<4>(1, [2, 4]).is_err());
+    assert!(flat.unflatten::<4>(1, [0, 6]).is_err());
+    assert!(flat.unflatten::<4>(1, [usize::MAX, 2]).is_err());
+    assert!(flat.unflatten::<4>(3, [1, 5]).is_err());
+    assert!(flat.unflatten::<3>(1, [3, 2]).is_err());
+
     let mut outputs = Outputs::new();
     let result = outputs.request(&flat);
+    let original = outputs.request(&restored);
     let device = Device::Scalar;
     let mut ws = device.workspace()?;
     let plan = outputs.prepare(&mut ws)?;
     let mut input = slot.reserve(device)?;
     let mut out = result.reserve(device)?;
+    let mut back = original.reserve(device)?;
     for n in [3, 1] {
         input.fill([n, 2, 3, 5], |i| i as u16)?;
-        plan.run(&mut ws, &input, [result.bind(&mut out)])?;
+        plan.run(
+            &mut ws,
+            &input,
+            [result.bind(&mut out), original.bind(&mut back)],
+        )?;
+        assert_eq!(back.shape(), Some([n, 2, 3, 5]));
+        assert_eq!(back.read()?, input.read()?);
         assert_eq!(out.shape(), Some([n, 6, 5]));
         for (i, &v) in out.read()?.iter().enumerate() {
             let source = i / 30 * 30 + i / 5 % 2 * 15 + i / 10 % 3 * 5 + i % 5;
