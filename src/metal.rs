@@ -280,6 +280,7 @@ unsafe extern "C" {
         width: u32,
         descending: u32,
         generated: *mut c_void,
+        parallel: bool,
     ) -> *mut c_void;
     fn tensil_metal_norm_prepare(
         width: u32,
@@ -1861,6 +1862,8 @@ struct RmsKernels {
 
 pub(super) struct ScanPlan(NonNull<c_void>);
 
+const RANK_MIN: u32 = 8;
+
 impl ScanPlan {
     fn prepare(
         generated: Option<NonNull<c_void>>,
@@ -1915,17 +1918,24 @@ impl ScanPlan {
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        static BUILT: RowPipeline = RowPipeline::new();
-        let generated = NonNull::new(cached_row_pipeline(
-            &BUILT,
-            std::ptr::null_mut,
-            c"argsort_rows",
-            argsort::source,
-        )?);
+        static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
+        let parallel = (RANK_MIN..=32).contains(&width);
+        let generated = if width < RANK_MIN {
+            None
+        } else {
+            NonNull::new(cached_row_pipeline(
+                &BUILT[parallel as usize],
+                std::ptr::null_mut,
+                c"argsort_rows",
+                || argsort::source(parallel),
+            )?)
+        };
         Self::prepare(
             generated,
             "could not prepare Metal row ordering",
-            |pipeline| unsafe { tensil_metal_argsort_prepare(width, descending.into(), pipeline) },
+            |pipeline| unsafe {
+                tensil_metal_argsort_prepare(width, descending.into(), pipeline, parallel)
+            },
         )
     }
 
@@ -4111,27 +4121,31 @@ fn generated_argsort_matches_the_stock_kernel() -> Result<()> {
         -2.,
         1e-45,
     ];
-    let x = Input::new((Dim::dynamic(1..=6)?, 29))?;
-    for descending in [false, true] {
-        let mut runs = Vec::new();
-        for stock in [true, false] {
-            STOCK_COPY.set(stock);
-            let mut ws = device.workspace()?;
-            let mut outputs = Outputs::new();
-            let y = outputs.request(&Tensor::input(&x).argsort(1, descending)?);
-            let plan = outputs.prepare(&mut ws);
-            STOCK_COPY.set(false);
-            let plan = plan?;
-            let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
-            let mut got = Vec::new();
-            for n in [6, 1, 4] {
-                xb.fill([n, 29], |i| values[(i * 7 + i / 29 * 3 + n) % values.len()])?;
-                plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
-                got.push(yb.read()?.to_vec());
+    for width in [1, 7, 8, 9, 29, 32, 33] {
+        let x = Input::new((Dim::dynamic(1..=6)?, width))?;
+        for descending in [false, true] {
+            let mut runs = Vec::new();
+            for stock in [true, false] {
+                STOCK_COPY.set(stock);
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let y = outputs.request(&Tensor::input(&x).argsort(1, descending)?);
+                let plan = outputs.prepare(&mut ws);
+                STOCK_COPY.set(false);
+                let plan = plan?;
+                let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+                let mut got = Vec::new();
+                for n in [6, 1, 4] {
+                    xb.fill([n, width], |i| {
+                        values[(i * 7 + i / width * 3 + n) % values.len()]
+                    })?;
+                    plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                    got.push(yb.read()?.to_vec());
+                }
+                runs.push(got);
             }
-            runs.push(got);
+            assert_eq!(runs[0], runs[1], "width {width}, descending {descending}");
         }
-        assert_eq!(runs[0], runs[1], "descending {descending}");
     }
     Ok(())
 }

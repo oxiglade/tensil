@@ -20,6 +20,20 @@ fn before(src: &[f32], base: u64, a: u32, b: u32, descending: bool) -> bool {
     )
 }
 
+// The column tie-break in before gives every thread a distinct destination, even for NaNs.
+#[cube(no_debug_symbols)]
+fn rank_columns(src: &[f32], dst: &mut [u32], d: &[u32]) {
+    let width = d[0];
+    let descending = d[1] != 0;
+    let base = u64::cast_from(ABSOLUTE_POS_Y) * u64::cast_from(width);
+    let column = ABSOLUTE_POS_X;
+    let mut rank = 0u32;
+    for i in 0..width {
+        rank += u32::cast_from(before(src, base, i, column, descending));
+    }
+    dst[(base + u64::cast_from(rank)) as usize] = column;
+}
+
 #[cube(no_debug_symbols)]
 fn sift(src: &[f32], heap: &mut [u32], base: u64, start: u32, size: u32, descending: bool) {
     let mut root = start;
@@ -73,7 +87,7 @@ fn argsort(src: &[f32], heap: &mut [u32], d: &[u32]) {
     }
 }
 
-pub(super) fn source() -> Result<CString> {
+pub(super) fn source(parallel: bool) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -95,8 +109,14 @@ pub(super) fn source() -> Result<CString> {
             )
         };
     }
-    let mut heap = buffer!(u32, 1);
-    argsort::expand(scope, &buffer!(f32, 0), &mut heap, &buffer!(u32, 2));
+    let src = buffer!(f32, 0);
+    let mut dst = buffer!(u32, 1);
+    let dims = buffer!(u32, 2);
+    if parallel {
+        rank_columns::expand(scope, &src, &mut dst, &dims);
+    } else {
+        argsort::expand(scope, &src, &mut dst, &dims);
+    }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal argsort"))?;
