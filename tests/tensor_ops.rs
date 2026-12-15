@@ -3474,6 +3474,61 @@ fn flatten_keeps_outer_axes_and_logical_order() -> Result<(), Error> {
 }
 
 #[test]
+fn squeeze_removes_only_the_named_fixed_one() -> Result<(), Error> {
+    use tensil::{Dim, Input, Tensor};
+    let scalar = Tensor::constant([], &[7.])?;
+    let one = scalar.unsqueeze::<1>(0)?;
+    assert_eq!(one.dims(), [1.into()]);
+    assert_eq!(one.squeeze::<0>(0)?.dims(), scalar.dims());
+    assert!(scalar.squeeze::<0>(0).is_err());
+
+    let x = Tensor::constant([1, 3, 1, 2], &[0.; 6])?;
+    assert_eq!(x.squeeze::<3>(0)?.dims(), [3.into(), 1.into(), 2.into()]);
+    assert_eq!(x.squeeze::<3>(2)?.dims(), [1.into(), 3.into(), 2.into()]);
+    assert!(x.squeeze::<3>(1).is_err());
+    assert!(x.squeeze::<3>(4).is_err());
+    assert!(x.squeeze::<4>(0).is_err());
+    assert!(x.unsqueeze::<5>(5).is_err());
+    assert!(x.unsqueeze::<4>(0).is_err());
+    let named = Input::<1>::new([Dim::dynamic(1..=1)?])?;
+    assert!(Tensor::input(&named).squeeze::<0>(0).is_err());
+    Ok(())
+}
+
+#[test]
+fn singleton_axes_preserve_dynamic_shapes_and_view_order() -> Result<(), Error> {
+    use tensil::{Device, Dim, Input, Outputs, Tensor};
+    let rows = Dim::dynamic(1..=3)?;
+    let slot = Input::<3, u16>::new((rows, 2, 3))?;
+    let [a, b] = Tensor::input(&slot).split_axis(1)?;
+    assert!(a.squeeze::<2>(0).is_err());
+    let left = a.squeeze::<2>(1)?.unsqueeze::<3>(0)?;
+    let right = b.swap_axes(0, 2)?.squeeze::<2>(1)?.unsqueeze::<3>(2)?;
+    assert_eq!(left.dims(), [1.into(), rows, 3.into()]);
+    assert_eq!(right.dims(), [3.into(), rows, 1.into()]);
+    assert_eq!(left.squeeze::<2>(0)?.unsqueeze::<3>(1)?.dims(), a.dims());
+
+    let mut outputs = Outputs::new();
+    let first = outputs.request(&left);
+    let second = outputs.request(&right);
+    let device = Device::Scalar;
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut x = first.reserve(device)?;
+    let mut y = second.reserve(device)?;
+    for (n, expected) in [(2, &[3, 9, 4, 10, 5, 11][..]), (1, &[3, 4, 5])] {
+        input.fill([n, 2, 3], |i| i as u16)?;
+        plan.run(&mut ws, &input, [first.bind(&mut x), second.bind(&mut y)])?;
+        assert_eq!(x.shape(), Some([1, n, 3]));
+        assert_eq!(y.shape(), Some([3, n, 1]));
+        assert_eq!(x.read()?, &[0, 1, 2, 6, 7, 8][..3 * n]);
+        assert_eq!(y.read()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn repeat_interleave_repeats_neighbors_without_tiling() -> Result<(), Error> {
     use tensil::{Device, Dim, Input, Outputs, Tensor};
     let rows = Dim::dynamic(1..=2)?;

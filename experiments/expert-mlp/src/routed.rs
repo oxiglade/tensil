@@ -178,7 +178,6 @@ impl Layer {
 
 fn expert_sum(
     dir: &Path,
-    tokens: tensil::Dim,
     x: &tensil::Tensor<2>,
     routes: &tensil::Tensor<2, u32>,
     gates: &tensil::Tensor<2>,
@@ -197,19 +196,16 @@ fn expert_sum(
         let projected = input.indexed_project(&bank, routes)?;
         Ok((&projected + &routes.embedding(&bias)?)?)
     };
-    let shared = x.reshape((tokens, 1, K))?;
-    let pairs = project(shared, "mlp1.bin", "b1.bin", 2 * K)?.reshape((tokens, TOP, K, 2))?;
+    let shared = x.unsqueeze(1)?;
+    let pairs = project(shared, "mlp1.bin", "b1.bin", 2 * K)?.unflatten::<4>(2, [K, 2])?;
     let [gate, linear] = pairs.split_axis(3)?;
     let gate = gate.clamp(f32::NEG_INFINITY, 7.)?;
     let linear = linear.clamp(-7., 7.)?;
     let glu = (&gate * &(&gate * 1.702).sigmoid())?;
     let shifted = (&linear + &Tensor::constant([], &[1.])?)?;
-    let hidden = (&glu * &shifted)?.reshape((tokens, TOP, K))?;
+    let hidden = (&glu * &shifted)?.squeeze(3)?;
     let parts = project(hidden, "mlp2.bin", "b2.bin", K)?;
-    Ok(gates
-        .reshape((tokens, 1, TOP))?
-        .matmul(&parts)?
-        .reshape((tokens, K))?)
+    Ok(gates.unsqueeze::<3>(1)?.matmul(&parts)?.squeeze(1)?)
 }
 
 fn indexed_check(device: Device, dir: &Path) -> Result<()> {
@@ -222,7 +218,6 @@ fn indexed_check(device: Device, dir: &Path) -> Result<()> {
     let mut outputs = Outputs::new();
     let result = outputs.request(&expert_sum(
         dir,
-        tokens,
         &Tensor::input(&x),
         &Tensor::input(&ids),
         &Tensor::input(&gates),
@@ -262,7 +257,7 @@ fn computed_check(device: Device, dir: &Path) -> Result<()> {
     let ids = logits.topk_indices(1, TOP)?;
     let gates = logits.take_along(1, &ids)?.softmax(1)?;
     let mut outputs = Outputs::new();
-    let result = outputs.request(&expert_sum(dir, tokens, &x, &ids, &gates)?);
+    let result = outputs.request(&expert_sum(dir, &x, &ids, &gates)?);
     let routes = outputs.request(&ids);
     let scratch = INDEXED_SCRATCH + INDEXED_CAP * EXPERTS * size_of::<f32>();
     let plan = outputs.with_scratch_limit(scratch).prepare(&mut ws)?;

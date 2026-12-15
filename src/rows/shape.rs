@@ -517,6 +517,31 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         self.reshape(dims)
     }
 
+    /// Insert a fixed axis of size one at position `0..=R`. `N` is the output rank.
+    pub fn unsqueeze<const N: usize>(&self, axis: usize) -> Result<Tensor<N, T>> {
+        if axis > R || N != R + 1 {
+            return Err(Error::Invalid("invalid unsqueeze axis or output rank"));
+        }
+        let mut dims = [1.into(); N];
+        dims[..axis].copy_from_slice(&self.dims[..axis]);
+        dims[axis + 1..].copy_from_slice(&self.dims[axis..]);
+        self.reshape(dims)
+    }
+
+    /// Remove one fixed axis of size one. `N` is the output rank.
+    pub fn squeeze<const N: usize>(&self, axis: usize) -> Result<Tensor<N, T>> {
+        if axis >= R || N != R - 1 {
+            return Err(Error::Invalid("invalid squeeze axis or output rank"));
+        }
+        if self.dims[axis] != 1.into() {
+            return Err(Error::Invalid("squeeze requires a fixed axis of size one"));
+        }
+        let mut dims = [1.into(); N];
+        dims[..axis].copy_from_slice(&self.dims[..axis]);
+        dims[axis..].copy_from_slice(&self.dims[axis + 1..]);
+        self.reshape(dims)
+    }
+
     /// Regroup fixed axes without moving elements across a dynamic axis.
     pub fn reshape<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         fn boundaries(dims: &[Dim]) -> impl Iterator<Item = (usize, Dim)> + '_ {
