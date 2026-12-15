@@ -3930,6 +3930,7 @@ unsafe extern "C" {
     fn tensil_metal_test_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
+    fn tensil_metal_test_upsample(stock: bool) -> bool;
 }
 
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
@@ -4232,6 +4233,85 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
             runs.push(bits);
         }
         assert!(runs[0] == runs[1], "GEGLU bits differ at width {width}");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_upsample_matches_stock() -> Result<()> {
+    use crate::{Conv2d, Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let batch = Dim::dynamic(1..=2)?;
+    for (c, h, w, side) in [(3, 5, 7, 2), (32, 16, 16, 32), (64, 3, 5, 32)] {
+        let x = Input::new((batch, c, h, w))?;
+        let skip = Input::new((batch, side, 2 * h, 2 * w))?;
+        let mut xb = x.reserve(device)?;
+        let mut sb = skip.reserve(device)?;
+        let up = Tensor::input(&x).repeat_interleave([1, 1, 2, 2])?;
+        let weights = (0..c * c * 9).map(|i| (i % 37) as f32 / 19. - 1.).collect();
+        let conv = up.conv2d(
+            &Tensor::constant_owned([c, c, 3, 3], weights)?,
+            Conv2d {
+                padding: [[1; 2]; 2],
+                ..Conv2d::default()
+            },
+        )?;
+        let bias: Vec<_> = (0..c).map(|i| i as f32 / 7. - 1.).collect();
+        let biased = conv.add(&Tensor::constant([c, 1, 1], &bias)?)?;
+        let joined = Tensor::concat(&[&biased, &Tensor::input(&skip)], 1)?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let resized = outputs.request(&up);
+            let raw = outputs.request(&conv);
+            let out = outputs.request(&joined);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut a = resized.reserve(device)?;
+            let mut b = raw.reserve(device)?;
+            let mut y = out.reserve(device)?;
+            let mut bits = Vec::new();
+            for n in [2, 1] {
+                let sample = |i: usize| ((i * 13 + n) % 103) as f32 / 31. - 2.;
+                let extra =
+                    |i: usize| f32::from_bits((i as u32 + n as u32).wrapping_mul(0x9e3779b1));
+                xb.fill([n, c, h, w], sample)?;
+                sb.fill([n, side, 2 * h, 2 * w], extra)?;
+                plan.run(
+                    &mut ws,
+                    [x.bind(&xb), skip.bind(&sb)],
+                    [resized.bind(&mut a), raw.bind(&mut b), out.bind(&mut y)],
+                )?;
+                assert!(unsafe { tensil_metal_test_upsample(stock) });
+                assert_eq!(a.shape(), Some([n, c, 2 * h, 2 * w]));
+                assert_eq!(b.shape(), a.shape());
+                assert_eq!(y.shape(), Some([n, c + side, 2 * h, 2 * w]));
+                for (i, &v) in a.read()?.iter().enumerate() {
+                    let src = i / (4 * w) * w + i % (2 * w) / 2;
+                    assert_eq!(v.to_bits(), sample(src).to_bits());
+                }
+                let area = 4 * h * w;
+                let raw = b.read()?;
+                for (batch, row) in y.read()?.chunks_exact((c + side) * area).enumerate() {
+                    for (i, &v) in row[..c * area].iter().enumerate() {
+                        assert_eq!(
+                            v.to_bits(),
+                            (raw[batch * c * area + i] + bias[i / area]).to_bits()
+                        );
+                    }
+                    for (i, &v) in row[c * area..].iter().enumerate() {
+                        assert_eq!(v.to_bits(), extra(batch * side * area + i).to_bits());
+                    }
+                }
+                bits.extend(raw.iter().map(|v| v.to_bits()));
+            }
+            runs.push(bits);
+        }
+        assert!(runs[0] == runs[1], "conv bits differ for {c}×{h}×{w}");
     }
     Ok(())
 }
