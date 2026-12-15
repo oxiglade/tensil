@@ -49,7 +49,10 @@ fn flash_prefill_matches_reference() -> Result<(), tensil::Error> {
             let q = (&Tensor::input(&x) * 1.)
                 .reshape((rows, 2, 6, 128))?
                 .permute([1, 2, 0, 3])?;
-            let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+            let kt = kc
+                .reshape((keys, 2, 1, 128))?
+                .move_axis(0, 2)?
+                .swap_axes(2, 3)?;
             let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
             let p = (&q.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
             let y = outputs.request(
