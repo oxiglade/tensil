@@ -4048,6 +4048,44 @@ fn generated_scan_matches_the_stock_kernel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, tensil_cubecl))]
+#[test]
+fn generated_unique_counts_match_stock() -> Result<()> {
+    use crate::{Device, RowInput, RowProgram};
+    let device = Device::Metal;
+    for width in [1, 31, 32, 33, 65, 257] {
+        let slot = RowInput::matrix(1..=5, width)?;
+        let counts = RowProgram::new(&slot)?.unique(1, -1.)?.1;
+        let mut x = device.reserve_io(5 * width)?;
+        let mut y = device.reserve_io::<u32>(5)?;
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            STOCK_COPY.set(stock);
+            let plan = counts.prepare(&mut ws, usize::MAX);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            for rows in [5, 1, 4] {
+                x.fill(rows * width, |i| {
+                    let col = i % width;
+                    match i / width {
+                        0 => f32::from_bits(col as u32),
+                        1 => [0., -0.][col % 2],
+                        2 => f32::NAN,
+                        3 => (col / 32) as f32,
+                        _ => (col / 33) as f32,
+                    }
+                })?;
+                y.fill(rows, |_| 0)?;
+                plan.run_into(&mut ws, &x, &mut y)?;
+                let n = width as u32;
+                let expected = [n, 1, n, n.div_ceil(32), n.div_ceil(33)];
+                assert_eq!(y.read()?, &expected[..rows], "width {width}, stock {stock}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Argsort both ways against the stock kernel, on rows full of ties, NaNs, -0 beside +0 and subnormals,
 // whose order Metal float compares can lose.
 #[cfg(all(test, tensil_cubecl))]

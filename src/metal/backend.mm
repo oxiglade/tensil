@@ -3300,6 +3300,7 @@ struct ScanPlan {
     // fail.
     bool invalid = false;
     bool generatedPipeline = false, generatedSingle = false, generatedOrdered = false;
+    bool countGroups = false;
 };
 
 // 1536-wide RMSNorm dispatches by kernel, for the route record.
@@ -3447,7 +3448,9 @@ extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {
 extern "C" ScanPlan *tensil_metal_unique_prepare(uint32_t width, uint32_t capacity, float fill, uint32_t count, void *generated) {
     uint32_t bits;
     std::memcpy(&bits,&fill,sizeof(bits));
-    return scanPlan(6, generated, width, capacity, bits, count);
+    auto plan = scanPlan(6, generated, width, capacity, bits, count);
+    if (plan) plan->countGroups = generated && count;
+    return plan;
 }
 
 static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, id<MTLBuffer> src,
@@ -3472,7 +3475,7 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
     auto lanes = MTLSizeMake(parallel && plan->staged ? 512 : pipeline.threadExecutionWidth,1,1);
-    if (ordered || parallel) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
+    if (ordered || parallel || plan->countGroups) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
     else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
 }
 
