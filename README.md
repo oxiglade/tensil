@@ -24,6 +24,8 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
 
+`image.flatten::<3>(1..=2)?` turns `[batch, height, width, channels]` into `[batch, height × width, channels]`. Both endpoints count. The axes you combine must be fixed, but the batch can stay dynamic. Omit `::<3>` when Rust can infer the output rank.
+
 `let [value, gate] = projected.split_axis(2)?;` halves the third axis. The array length sets the number of parts. It must be positive and divide the fixed axis evenly. Each part keeps the other dimensions, including dynamic ones, and materializes like `narrow`. A single part reuses the input.
 
 For nearest-neighbor upsampling by whole factors, use `x.repeat_interleave([1, 1, 2, 3])?`. This repeats each pixel of an NCHW image twice vertically and three times horizontally in one broadcast. Each axis takes a positive factor. Use 1 for dynamic axes and any axis you want to keep unchanged.
