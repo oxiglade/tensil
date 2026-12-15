@@ -3928,6 +3928,7 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
 unsafe extern "C" {
     fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
     fn tensil_metal_test_softmax(stock: bool) -> bool;
+    fn tensil_metal_test_causal_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
     fn tensil_metal_test_upsample(stock: bool) -> bool;
@@ -4088,6 +4089,58 @@ fn generated_diffusion_softmax_matches_stock() -> Result<()> {
         check([1, 3, keys])?;
         check([1, 8, 3, keys])?;
     }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_causal_softmax_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let tokens = 77;
+    let shape = [2, 12, tokens, tokens];
+    let slot = Input::new(shape)?;
+    let mut logits = slot.reserve(device)?;
+    let score = |i: usize| ((i * 17 % 97) as f32 - 48.) / 16.;
+    logits.fill(shape, score)?;
+    let masked = Tensor::input(&slot).mask_causal()?;
+    let probs = masked.softmax(3)?;
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let raw = outputs.request(&masked);
+        let prob = outputs.request(&probs);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let mut a = raw.reserve(device)?;
+        let mut b = prob.reserve(device)?;
+        plan?.run(
+            &mut ws,
+            [slot.bind(&logits)],
+            [raw.bind(&mut a), prob.bind(&mut b)],
+        )?;
+        assert!(unsafe { tensil_metal_test_causal_softmax(stock) });
+        let probabilities = b.read()?;
+        for (i, &value) in a.read()?.iter().enumerate() {
+            let visible = i % tokens <= i / tokens % tokens;
+            let expected = if visible { score(i) } else { f32::NEG_INFINITY };
+            assert_eq!(value.to_bits(), expected.to_bits(), "score {i}");
+            if visible {
+                assert!(probabilities[i] > 0. && probabilities[i] <= 1.);
+            } else {
+                assert_eq!(probabilities[i].to_bits(), 0, "masked probability {i}");
+            }
+        }
+        runs.push(
+            probabilities
+                .iter()
+                .map(|p| p.to_bits())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(runs[0] == runs[1], "causal probabilities differ");
     Ok(())
 }
 
