@@ -1036,14 +1036,15 @@ static id<MTLComputePipelineState> gemvKernel(id<MTLDevice> device, MTLCompileOp
     return p;
 }
 
-enum class DecodeGemv { Default, Wide, Tile, Invalid };
+enum class DecodeGemv { Default, Wide, Small, Tile, Invalid };
 static DecodeGemv decodeGemv() {
     static const auto choice = [] {
         const char *mode = std::getenv("TENSIL_DECODE_GEMV");
         if (!mode) return DecodeGemv::Default;
         if (!strcmp(mode,"wide4")) return DecodeGemv::Wide;
+        if (!strcmp(mode,"wide4-small")) return DecodeGemv::Small;
         if (!strcmp(mode,"tile")) return DecodeGemv::Tile;
-        NSLog(@"invalid TENSIL_DECODE_GEMV=%s: expected wide4 or tile", mode);
+        NSLog(@"invalid TENSIL_DECODE_GEMV=%s: expected wide4, wide4-small or tile", mode);
         return DecodeGemv::Invalid;
     }();
     return choice;
@@ -1067,13 +1068,12 @@ extern "C" bool tensil_metal_fuse_residual() {
 }
 
 // TENSIL_DECODE_FUSE_QKV=1 ends a one-token K or V wide4 GEMV in its post_qkv when the graph proved
-// the projection has no other reader. It needs TENSIL_DECODE_GEMV=wide4; without it, or with any
-// value other than 1, every stage run fails.
+// the projection has no other reader.
 static bool fuseQkvInvalid() {
     static const bool invalid = [] {
         const char *v = std::getenv("TENSIL_DECODE_FUSE_QKV");
-        if (!v || (!strcmp(v,"1") && decodeGemv() == DecodeGemv::Wide)) return false;
-        NSLog(@"invalid TENSIL_DECODE_FUSE_QKV=%s: expected 1, which needs TENSIL_DECODE_GEMV=wide4", v);
+        if (!v || (!strcmp(v,"1") && (decodeGemv() == DecodeGemv::Wide || decodeGemv() == DecodeGemv::Small))) return false;
+        NSLog(@"invalid TENSIL_DECODE_FUSE_QKV=%s: expected 1, which needs TENSIL_DECODE_GEMV=wide4 or wide4-small", v);
         return true;
     }();
     return invalid;
@@ -1265,9 +1265,10 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 banded = pipeline;
             }
             const bool m1Max = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
-            const bool wide = decodeGemv() == DecodeGemv::Wide;
+            const bool small = decodeGemv() == DecodeGemv::Small;
+            const bool wide = decodeGemv() == DecodeGemv::Wide || (small && width < 4096);
             const bool anyBf16 = rawBf16 && (tensil_metal_capability() || (apple7 &&
-                (m1Max || isGpu(device, @"Apple M5 Max", @"applegpu_g17s") || wide)));
+                (m1Max || isGpu(device, @"Apple M5 Max", @"applegpu_g17s") || wide || small)));
             if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 // Tile has a different reduction order. Only an explicit request can select it here.
                 if (decodeGemv() == DecodeGemv::Tile) {
@@ -1506,6 +1507,14 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     if (gemv) {
         unsigned groups = width >= 4096 ? 8 : 4;
         [enc dispatchThreadgroups:MTLSizeMake(width/(4*groups),1,1) threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
+        if (decodeGemv() == DecodeGemv::Wide || decodeGemv() == DecodeGemv::Small) {
+            for (auto &shape : gemvShapes) {
+                if (shape.inputs == plan->groups && shape.width == width) {
+                    ++(pipeline == plan->gemvWide ? shape.wide : shape.plain);
+                    break;
+                }
+            }
+        }
     } else if (down) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else if (expansion) {
@@ -4445,6 +4454,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     [enc setBuffer:q.rot offset:0 atIndex:5]; [enc setBytes:q.shape length:sizeof(q.shape) atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(plan->width/16,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                     ++fusedQkvRuns;
+                    ++(q.rotate ? fusedKeyRuns : fusedValueRuns);
                     i = q.end;
                     h.after(i != len-1);
                     continue;

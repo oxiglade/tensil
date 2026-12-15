@@ -808,21 +808,26 @@ impl Plan {
                         if STOCK_COPY.get() {
                             continue;
                         }
-                        static BUILT: [OnceLock<Result<usize>>; 4] = [const { OnceLock::new() }; 4];
+                        static BUILT: [OnceLock<Result<usize>>; 6] = [const { OnceLock::new() }; 6];
                         let kind = slot - 5;
+                        let quartet = kind >= 2 && width < 4096;
                         let name = [
                             c"decode_gemv",
                             c"decode_gemv_residual",
                             c"decode_gemv_wide4",
                             c"decode_gemv_qkv",
                         ][kind as usize];
-                        let pipeline = BUILT[kind as usize].get_or_init(|| {
-                            #[cfg(test)]
-                            if gemv_miss == slot + 10 {
-                                return Err(Error::Device("forced generated GEMV failure"));
-                            }
-                            Ok(build_row_pipeline(name, &gemv::source(kind)?)?.as_ptr() as usize)
-                        });
+                        let pipeline =
+                            BUILT[kind as usize + 2 * usize::from(quartet)].get_or_init(|| {
+                                #[cfg(test)]
+                                if gemv_miss == slot + 10 {
+                                    return Err(Error::Device("forced generated GEMV failure"));
+                                }
+                                Ok(
+                                    build_row_pipeline(name, &gemv::source(kind, quartet)?)?
+                                        .as_ptr() as usize,
+                                )
+                            });
                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
                     }
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,

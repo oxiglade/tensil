@@ -688,6 +688,17 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             route[@"tile_bands"] = @(tileBands());
             route[@"tile_bands_dispatches"] = @(reset ? bandedTileRuns.exchange(0) : bandedTileRuns.load());
         }
+        if (decodeGemv() == DecodeGemv::Wide || decodeGemv() == DecodeGemv::Small) {
+            NSMutableDictionary *plain = [NSMutableDictionary dictionary], *wide = [NSMutableDictionary dictionary];
+            for (auto &shape : gemvShapes) {
+                NSString *key = [NSString stringWithFormat:@"%ux%u", shape.inputs, shape.width];
+                plain[key] = @(reset ? shape.plain.exchange(0) : shape.plain.load());
+                wide[key] = @(reset ? shape.wide.exchange(0) : shape.wide.load());
+            }
+            route[@"decode_gemv_shapes"] = @{@"plain": plain, @"wide4": wide,
+                @"fused_k": @(reset ? fusedKeyRuns.exchange(0) : fusedKeyRuns.load()),
+                @"fused_v": @(reset ? fusedValueRuns.exchange(0) : fusedValueRuns.load())};
+        }
         // Only under TENSIL_P32_SPLITK, so a timed arm without them is not the split.
         if (const char *parts = std::getenv("TENSIL_P32_SPLITK")) {
             route[@"p32_splitk_parts"] = @(atoi(parts));
