@@ -2,7 +2,7 @@
 
 use tensil::{Device, Dim, Input, Outputs, Tensor, WorkingPrecision};
 
-// Switches are read once per process, so this binary holds only this test. 32 keys per split
+// Switches are read once per process. 32 keys per split
 // puts the 1-, 2- and 16-split boundaries for 12 heads inside the 513 keys an FP32 plan fuses.
 // An outer TENSIL_DECODE_SPLIT=vector is kept instead: every row above 16 keys is one
 // decode_vector dispatch, whose simdgroups carry a running max and sum only past 1024 keys, which
@@ -55,13 +55,34 @@ fn split_decode_matches_reference() -> Result<(), tensil::Error> {
         2100,
         vector,
         // 16 splits hold at most 2048 keys; past that one-row attention runs unfused.
-        &[(1025, 16), (2049, 0), (2100, 0)],
+        &[
+            (1024, 16),
+            (1025, 16),
+            (2047, 16),
+            (2048, 16),
+            (2049, 0),
+            (2100, 0),
+        ],
         &[
             // Simdgroup 0's first block (keys 0, 32, ..., 992); its second, key 1024, is finite.
             (1025, 16, (0..1024).step_by(32).collect(), ninf),
             // The first of 16 splits of 65 keys.
             (1025, 16, (0..65).collect(), ninf),
         ],
+    )
+}
+
+// First-key worst errors at 513/1025/2049/4097 keys reached 0.312/0.600/1.168/2.368
+// times the bound. At 2049, head 7's first score leads by 10.797 before softmax.
+#[test]
+#[ignore = "unfused softmax misses the FP64 bound with a dominant first key"]
+fn unfused_first_key_dominates() -> Result<(), tensil::Error> {
+    check(
+        WorkingPrecision::F32,
+        2049,
+        false,
+        &[],
+        &[(2049, 0, vec![0], 128.)],
     )
 }
 
@@ -110,7 +131,8 @@ fn check(
     let poked = masked
         .iter()
         .map(|(c, s, m, p)| (*c, *s, false, m.clone(), *p));
-    for (count, splits, rising, mask, poke) in plain.chain(poked) {
+    let mut pending: std::collections::VecDeque<_> = plain.chain(poked).collect();
+    while let Some((count, splits, rising, mask, poke)) = pending.pop_front() {
         let salt = count as u32;
         let cached = count - 1;
         // Rising: positive queries and keys that gain 0.002 per row in every channel, so scores
@@ -159,6 +181,11 @@ fn check(
                 && kernel.is_none_or(|k| route.contains(&format!("\"decode_attn_fn\":{k}"))),
             "{count} keys: expected {ran} split dispatches by {kernel:?} in {route}"
         );
+        if rising && route.contains("\"decode_split_dispatches\":1") {
+            for key in [0, count - 1] {
+                pending.push_back((count, splits, false, vec![key], 128.));
+            }
+        }
 
         let (qs, ks, vs) = (qb.read()?, kcb.read()?, vcb.read()?);
         let out = yb.read()?;

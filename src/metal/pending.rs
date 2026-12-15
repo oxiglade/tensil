@@ -9,6 +9,8 @@ use std::{
 };
 
 unsafe extern "C" {
+    #[cfg(all(test, tensil_metal_test_hooks))]
+    fn tensil_metal_test_fail_command(command: *mut c_void);
     fn tensil_metal_finish_rows(
         commands: *mut *mut c_void,
         origins: *const u64,
@@ -159,10 +161,14 @@ impl Pending {
             return;
         }
         let n = self.commands.len();
+        #[cfg(all(test, tensil_metal_test_hooks))]
+        if let Some(i) = self.fail_at.take() {
+            unsafe { tensil_metal_test_fail_command(self.commands[i]) };
+        }
         let first = unsafe {
             tensil_metal_finish_rows(self.commands.as_mut_ptr(), self.origins.as_ptr(), n)
         };
-        #[cfg(test)]
+        #[cfg(all(test, not(tensil_metal_test_hooks)))]
         let first = first.min(self.fail_at.take().unwrap_or(n));
         if first < n {
             let origin = self.origins[first];
@@ -301,7 +307,15 @@ fn failed_submission_poisons_only_the_suffix() -> Result<()> {
     };
     let error = {
         let mut window = queue.2.lock().unwrap();
-        window.fail_at = Some(1);
+        let batched = std::env::var_os("TENSIL_DECODE_ONE_CB").is_some();
+        assert_ne!(window.commands[0], window.commands[1]);
+        assert_eq!(window.commands[1] == window.commands[2], batched);
+        // With hooks, fail C's actual command buffer. Its first write was B's append.
+        window.fail_at = Some(if batched && cfg!(tensil_metal_test_hooks) {
+            2
+        } else {
+            1
+        });
         Error::Submission(window.origins[1])
     };
     std::thread::scope(|s| s.spawn(|| assert_eq!(c.read(), Err(error))).join().unwrap());
@@ -441,6 +455,50 @@ fn failed_owned_handoff_keeps_consumer_destination() -> Result<()> {
 }
 
 #[test]
+fn synchronous_consumers_drain_open_submissions() -> Result<()> {
+    use crate::storage::{Memory, Queue};
+    use crate::{Device, Input, Layout, Linear, Outputs, Tensor};
+    let d = Device::Metal;
+    let mut ws = d.workspace()?;
+    let input = Input::<1>::new([2])?;
+    let mut outputs = Outputs::new();
+    let dst = outputs.request(&(&Tensor::input(&input) * 2.));
+    let plan = outputs.prepare(&mut ws)?;
+    let mut x = input.reserve(d)?;
+    let mut y = dst.reserve(d)?;
+    let mut out = d.reserve_io(2)?;
+    let copy = d.prepare_copy(Layout::contiguous([2])?)?;
+    let up = Linear::from_rows(vec![[1.], [0.]])?;
+    let down = Linear::from_rows(vec![[1.]])?;
+    let slot = up.input(1..=2);
+    let mut expert = d.prepare_gpt_oss_expert_plan(&up.forward(&slot), &[0.; 2], &down, &[0.])?;
+    expert.reserve_workspace(&mut ws)?;
+    let mut projection = super::Plan::new(&down, &(1..=2), false, false)?;
+    let mut submit = |ws: &mut _, y: &mut _, value: f32| -> Result<()> {
+        x.fill(2, |i| value + i as f32)?;
+        plan.run(ws, [input.bind(&x)], [dst.bind(y)])?;
+        plan.run(ws, [input.bind(&x)], [dst.bind(y)])
+    };
+    submit(&mut ws, &mut y, 1.)?;
+    copy.run_into(&mut ws, &y, &mut out)?;
+    assert_eq!(out.read()?, &[2., 4.]);
+    submit(&mut ws, &mut y, 2.)?;
+    expert.run_into(&mut ws, slot.bind_io(&y)?, &mut out)?;
+    for (&got, t) in out.read()?.iter().zip([4f32, 6.]) {
+        assert!((got - t / (1. + (-1.702 * t).exp())).abs() < 2e-5);
+    }
+    submit(&mut ws, &mut y, 3.)?;
+    let (Queue::Metal(queue), Memory::Metal(src), Memory::Metal(dst)) =
+        (&mut ws.0, &y.memory, &mut out.memory)
+    else {
+        unreachable!()
+    };
+    projection.run(queue, src, None, dst, 2)?;
+    assert_eq!(dst.as_slice(), &[6., 8.]);
+    Ok(())
+}
+
+#[test]
 fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
     use crate::{Device, Input, Outputs, Tensor};
     let d = Device::Metal;
@@ -455,6 +513,7 @@ fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
     let mut y = dst.reserve(d)?;
     let mut z = dst.reserve(d)?;
     x.fill(2, |i| (i + 2) as f32)?;
+    plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut z)])?;
     plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut y)])?;
     std::thread::scope(|s| {
         let (b, y, z, plan, slot, dst) = (&mut b, &mut y, &mut z, &plan, &slot, &dst);
@@ -464,8 +523,22 @@ fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
     })?;
     y.fill(2, |_| -1.)?;
     assert_eq!(z.read()?, &[8., 12.]);
+    plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut z)])?;
+    plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut y)])?;
+    std::thread::scope(|s| -> Result<()> {
+        let reader = s.spawn(|| assert_eq!(y.read().unwrap(), &[4., 6.]));
+        for _ in 0..64 {
+            plan.run(&mut a, [slot.bind(&x)], [dst.bind(&mut z)])?;
+        }
+        reader.join().unwrap();
+        Ok(())
+    })?;
+    assert_eq!(z.read()?, &[4., 6.]);
+    y.fill(2, |_| -1.)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut ws = a;
+        plan.run(&mut ws, [slot.bind(&x)], [dst.bind(&mut z)])
+            .unwrap();
         plan.run(&mut ws, [slot.bind(&y)], [dst.bind(&mut z)])
             .unwrap();
         panic!("after submit");
