@@ -3929,6 +3929,7 @@ unsafe extern "C" {
     fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
     fn tensil_metal_test_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
+    fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
 }
 
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
@@ -4158,6 +4159,79 @@ fn generated_diffusion_group_norm_matches_stock() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_geglu_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let batch = Dim::dynamic(1..=2)?;
+    let hand = unsafe { tensil_metal_view_pipeline() };
+    let generated = ViewPlan::new(4)?.pipeline.as_ptr();
+    assert_ne!(hand, generated);
+    for width in [33, 1280, 2560, 5120] {
+        let slot = Input::new((batch, 15, 2 * width))?;
+        let mut x = slot.reserve(device)?;
+        let bias: Vec<_> = (0..2 * width)
+            .map(|i| (i % 23) as f32 / 32. - 0.5)
+            .collect();
+        let projected = Tensor::input(&slot).add(&Tensor::constant([2 * width], &bias)?)?;
+        let [value, gate] = projected.split_axis(2)?;
+        let active = gate.gelu();
+        let product = value.mul(&active)?;
+        let mut runs = Vec::new();
+        for view in [hand, generated] {
+            let stock = view == hand;
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let halves = [outputs.request(&value), outputs.request(&gate)];
+            let gelu = outputs.request(&active);
+            let out = outputs.request(&product);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut a = halves[0].reserve(device)?;
+            let mut b = halves[1].reserve(device)?;
+            let mut g = gelu.reserve(device)?;
+            let mut y = out.reserve(device)?;
+            let mut bits = Vec::new();
+            for n in [2, 1] {
+                let sample = |i: usize| ((i * 37 + n) % 521) as f32 / 32. - 8.;
+                x.fill([n, 15, 2 * width], sample)?;
+                plan.run(
+                    &mut ws,
+                    &x,
+                    [
+                        halves[0].bind(&mut a),
+                        halves[1].bind(&mut b),
+                        gelu.bind(&mut g),
+                        out.bind(&mut y),
+                    ],
+                )?;
+                assert!(unsafe { tensil_metal_test_geglu(stock, view) });
+                for dst in [&a, &b, &g, &y] {
+                    assert_eq!(dst.shape(), Some([n, 15, width]));
+                }
+                let (a, b, g, y) = (a.read()?, b.read()?, g.read()?, y.read()?);
+                for i in 0..n * 15 * width {
+                    let col = i % width;
+                    let j = i / width * 2 * width + col;
+                    assert_eq!(a[i].to_bits(), (sample(j) + bias[col]).to_bits());
+                    assert_eq!(
+                        b[i].to_bits(),
+                        (sample(j + width) + bias[col + width]).to_bits()
+                    );
+                    assert_eq!(y[i].to_bits(), (a[i] * g[i]).to_bits());
+                    bits.push(g[i].to_bits());
+                }
+            }
+            runs.push(bits);
+        }
+        assert!(runs[0] == runs[1], "GEGLU bits differ at width {width}");
     }
     Ok(())
 }
