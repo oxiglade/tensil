@@ -2334,14 +2334,25 @@ impl Batch {
             let generated = true;
             #[cfg(tensil_cubecl)]
             let stock = match stock {
-                Some(_) if generated && lanes_rms() => Some(
-                    generated_row(c"rms_lanes_gain", || norm::source(false, true, true))?
-                        .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
-                ),
-                Some(_) if generated => Some(
-                    generated_row(c"rms_ordered_gain", || norm::source(false, true, false))?
-                        .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
-                ),
+                Some(_) if generated => {
+                    static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
+                    let lanes = lanes_rms();
+                    let name = if lanes {
+                        c"rms_lanes_gain"
+                    } else {
+                        c"rms_ordered_gain"
+                    };
+                    let pipeline = cached_row_pipeline(
+                        &BUILT[lanes as usize],
+                        std::ptr::null_mut,
+                        name,
+                        || norm::source(false, true, lanes),
+                    )?;
+                    Some(
+                        NonNull::new(pipeline)
+                            .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
+                    )
+                }
                 stock => stock,
             };
             stock
