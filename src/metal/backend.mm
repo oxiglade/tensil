@@ -1537,6 +1537,14 @@ struct PointSpec {
 
 struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16], rhsOffset; };
 
+#ifdef TENSIL_METAL_TEST_HOOKS
+static thread_local unsigned matmulCount, viewCount;
+static thread_local void *matmulPipeline;
+extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
+    return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
+}
+#endif
+
 static NSString *const pointShader = @R"msl(
 #include <metal_stdlib>
 #pragma clang fp contract(off)
@@ -3974,6 +3982,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         auto &ws = *static_cast<Workspace *>(workspace);
         const Fp16x2 *f16 = fp16x2Generated ? static_cast<const Fp16x2 *>(fp16x2Generated) : fp16x2();
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
+#ifdef TENSIL_METAL_TEST_HOOKS
+        matmulCount = viewCount = 0;
+#endif
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
         // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
         // are its attention's queries, its gate projection's rows, or its RMSNorm's rows.
@@ -4516,6 +4527,15 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 if (stage.kind == 6) [enc setBytes:&stage.param length:sizeof(stage.param) atIndex:3];
                 else if (stage.kind == 7) [enc setBuffer:slots[stage.param] offset:size_t(size.rhsOffset)*sizeof(float) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+#ifdef TENSIL_METAL_TEST_HOOKS
+                if (stage.kind == 6) ++viewCount;
+                if (stage.kind == 7) {
+                    void *bound = (__bridge void *)pipeline;
+                    if (!matmulCount) matmulPipeline = bound;
+                    if (viewCount || matmulPipeline != bound) matmulPipeline = nullptr;
+                    ++matmulCount;
+                }
+#endif
             } else {
                 auto plan = static_cast<const IndexPlan *>(stage.plan);
                 auto s = plan->spec;

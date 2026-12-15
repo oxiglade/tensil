@@ -3922,6 +3922,102 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
     Ok(())
 }
 
+// Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
+// compare the two dots separately here so softmax cannot hide a difference in the scores.
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_matmuls_match_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    fn check<const N: usize, const R: usize>(
+        inputs: [&Input<4>; N],
+        y: Tensor<R>,
+        dots: u32,
+        views: u32,
+    ) -> Result<()> {
+        unsafe extern "C" {
+            fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
+        }
+        let device = Device::Metal;
+        let mut buffers = inputs
+            .iter()
+            .map(|x| x.reserve(device))
+            .collect::<Result<Vec<_>>>()?;
+        let hand = unsafe { tensil_metal_matmul_pipeline() };
+        let generated = MatmulPlan::new()?.0.as_ptr();
+        assert_ne!(hand, generated);
+        let mut runs = Vec::new();
+        for pipeline in [hand, generated] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let out = outputs.request(&y);
+            STOCK_COPY.set(pipeline == hand);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut dst = out.reserve(device)?;
+            let mut got = Vec::new();
+            for batch in [2, 1] {
+                for (j, buf) in buffers.iter_mut().enumerate() {
+                    let mut shape = inputs[j].dims().map(Dim::max);
+                    shape[0] = batch;
+                    buf.fill(shape, |i| {
+                        if i % 11 == 0 {
+                            -0.
+                        } else {
+                            let h = (i as u32 ^ (j as u32 * 1013 + batch as u32))
+                                .wrapping_mul(0x9e3779b1);
+                            (h >> 8) as f32 / 8388608. - 1.
+                        }
+                    })?;
+                }
+                let args: [_; N] = std::array::from_fn(|i| inputs[i].bind(&buffers[i]));
+                plan.run(&mut ws, args, [out.bind(&mut dst)])?;
+                assert!(unsafe { tensil_metal_test_matmuls(pipeline, dots, views) });
+                let mut shape = y.dims().map(Dim::max);
+                shape[0] = batch;
+                assert_eq!(dst.shape(), Some(shape));
+                let bits = dst.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                if batch == 2 {
+                    assert_ne!(bits[..bits.len() / 2], bits[bits.len() / 2..]);
+                }
+                got.push(bits);
+            }
+            runs.push(got);
+        }
+        assert!(runs[0] == runs[1], "matmul bits differ for {:?}", y.dims());
+        Ok(())
+    }
+    let batch = Dim::dynamic(1..=2)?;
+    for (heads, queries, keys, dim) in [
+        (8, 15, 77, 40),
+        (8, 13, 77, 80),
+        (8, 14, 14, 160),
+        (8, 13, 1, 128),
+        (3, 5, 7, 11),
+    ] {
+        let q = Input::new((batch, queries, heads, dim))?;
+        let k = Input::new((batch, keys, heads, dim))?;
+        let v = Input::new((batch, keys, heads, dim))?;
+        let p = Input::new((batch, heads, queries, keys))?;
+        let scores = Tensor::input(&q)
+            .swap_axes(1, 2)?
+            .matmul(&Tensor::input(&k).move_axis(1, 3)?)?;
+        let values = Tensor::input(&v).swap_axes(1, 2)?;
+        check([&q, &k], scores.clone(), 1, 0)?;
+        check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
+        if dim == 40 {
+            let probs = (&scores * (dim as f32).sqrt().recip()).softmax(3)?;
+            let context =
+                probs
+                    .matmul(&values)?
+                    .swap_axes(1, 2)?
+                    .reshape((batch, queries, heads * dim))?;
+            check([&q, &k, &v], context, 2, 1)?;
+        }
+    }
+    Ok(())
+}
+
 // Every cast between the five element types, and plain copies of each width, against the stock
 // strided_copy. F32 sources hold NaN, ±inf, -0, values past each integer range and fractions.
 #[cfg(all(test, tensil_cubecl))]
