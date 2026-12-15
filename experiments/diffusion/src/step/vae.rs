@@ -28,7 +28,7 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
     let name = "decoder.mid_block.attentions.0";
     let y = model
         .group_norm(&x, &format!("{name}.group_norm"), 1e-6)?
-        .reshape([1, 64, h * w])?
+        .flatten(2..=3)?
         .swap_axes(1, 2)?;
     let mut project =
         |input: &Tensor<3>, suffix| model.linear(input, &format!("{name}.{suffix}"), 64, true);

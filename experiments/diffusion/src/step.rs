@@ -144,7 +144,7 @@ impl Model {
         let y = self
             .conv(&y, &format!("{name}.proj_in"), c, 1, 1)?
             .move_axis(1, 3)?
-            .reshape([n, h * w, c])?;
+            .flatten(1..=2)?;
         let block = format!("{name}.transformer_blocks.0");
         let norm = self.layer_norm(&y, &format!("{block}.norm1"))?;
         let y = y.add(&self.attention(&norm, &norm, &format!("{block}.attn1"))?)?;
