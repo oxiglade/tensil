@@ -3930,6 +3930,7 @@ unsafe extern "C" {
     fn tensil_metal_test_softmax(stock: bool) -> bool;
     fn tensil_metal_test_causal_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
+    fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
     fn tensil_metal_test_upsample(stock: bool) -> bool;
@@ -4212,6 +4213,59 @@ fn generated_diffusion_group_norm_matches_stock() -> Result<()> {
                         );
                     }
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_clip_embedding_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let weight = |i: usize| (i as f32 - 16000.) / 113.;
+    let table = Linear::dense([1000, 32], (0..1000 * 32).map(weight).collect())?;
+    let position = |i: usize| (i as f32 - 1232.) / 71.;
+    let positions = Tensor::constant_owned([77, 32], (0..77 * 32).map(position).collect())?;
+    for n in [7, 77] {
+        let slot = Input::<2, u32>::new([2, n])?;
+        let mut ids = slot.reserve(device)?;
+        let token = |i: usize| match i % n {
+            0 => 999,
+            1 => 0,
+            _ => (i * 37 % 1000) as u32,
+        };
+        ids.fill([2, n], token)?;
+        let words = Tensor::input(&slot).embedding(&table)?;
+        let sum = if n == 77 {
+            words.add(&positions)?
+        } else {
+            words.add(&positions.narrow(0, 0, n)?)?
+        };
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let raw = outputs.request(&words);
+            let out = outputs.request(&sum);
+            STOCK_EMBEDDING.set(stock);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            STOCK_EMBEDDING.set(false);
+            let mut a = raw.reserve(device)?;
+            let mut b = out.reserve(device)?;
+            plan?.run(&mut ws, &ids, [raw.bind(&mut a), out.bind(&mut b)])?;
+            assert!(
+                unsafe { tensil_metal_test_clip_embedding(stock, u32::from(n < 77)) },
+                "{n} tokens, stock={stock}"
+            );
+            let (a, b) = (a.read()?, b.read()?);
+            for i in 0..2 * n * 32 {
+                let word = weight(token(i / 32) as usize * 32 + i % 32);
+                let expected = word + position(i % (n * 32));
+                assert_eq!(a[i].to_bits(), word.to_bits(), "token element {i}");
+                assert_eq!(b[i].to_bits(), expected.to_bits(), "sum element {i}");
             }
         }
     }
