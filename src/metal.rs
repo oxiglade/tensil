@@ -1827,6 +1827,8 @@ impl PointPlan {
         source: Option<std::ffi::CString>,
         m2_exp: bool,
     ) -> Result<Self> {
+        #[cfg(all(test, tensil_cubecl))]
+        let source = source.filter(|_| !STOCK_COPY.get());
         let generated = if source.is_none() {
             qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?
         } else {
@@ -3922,6 +3924,12 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+unsafe extern "C" {
+    fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
+    fn tensil_metal_test_softmax(stock: bool) -> bool;
+}
+
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
 // compare the two dots separately here so softmax cannot hide a difference in the scores.
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
@@ -3934,9 +3942,6 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         dots: u32,
         views: u32,
     ) -> Result<()> {
-        unsafe extern "C" {
-            fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
-        }
         let device = Device::Metal;
         let mut buffers = inputs
             .iter()
@@ -4014,6 +4019,71 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                     .reshape((batch, queries, heads * dim))?;
             check([&q, &k, &v], context, 2, 1)?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_softmax_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+
+    fn check<const R: usize>(shape: [usize; R]) -> Result<()> {
+        let device = Device::Metal;
+        let keys = shape[R - 1];
+        let x = Input::new(shape)?;
+        let mut logits = x.reserve(device)?;
+        // Each tail term is below half an ulp at one. Reverse the row to sum the tails first.
+        logits.fill(shape, |i| {
+            let k = i % keys;
+            match i / keys % 3 {
+                0 if k == 0 => 0.,
+                1 if k == keys - 1 => 0.,
+                2 => (k * 17 % 31) as f32 * 0.125,
+                _ => -16.7,
+            }
+        })?;
+        let p = Tensor::input(&x).softmax(R - 1)?;
+        let dim = if R == 3 { 64 } else { 40 };
+        let values = (0..keys * dim)
+            .map(|i| (i * 13 % 251) as f32 / 64. - 2.)
+            .collect();
+        let y = p.matmul(&Tensor::constant_owned([keys, dim], values)?)?;
+        let hand = unsafe { tensil_metal_matmul_pipeline() };
+        let generated = MatmulPlan::new()?.0.as_ptr();
+        assert_ne!(hand, generated);
+        let mut runs = Vec::new();
+        for pipeline in [hand, generated] {
+            let stock = pipeline == hand;
+            let mut outputs = Outputs::new();
+            let prob = outputs.request(&p);
+            let dot = outputs.request(&y);
+            let mut ws = device.workspace()?;
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let mut a = prob.reserve(device)?;
+            let mut b = dot.reserve(device)?;
+            plan?.run(
+                &mut ws,
+                [x.bind(&logits)],
+                [prob.bind(&mut a), dot.bind(&mut b)],
+            )?;
+            assert!(unsafe { tensil_metal_test_softmax(stock) });
+            assert!(unsafe { tensil_metal_test_matmuls(pipeline, 1, 0) });
+            let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let probabilities = a.read()?;
+            assert!(probabilities[0] > probabilities[keys - 1]);
+            assert!(probabilities[keys] < probabilities[2 * keys - 1]);
+            runs.push((bits(probabilities), bits(b.read()?)));
+        }
+        assert!(runs[0].0 == runs[1].0, "probabilities differ for {shape:?}");
+        assert!(runs[0].1 == runs[1].1, "dots differ for {shape:?}");
+        Ok(())
+    }
+    for keys in [77, 2049, 4096, 16384] {
+        check([1, 3, keys])?;
+        check([1, 8, 3, keys])?;
     }
     Ok(())
 }

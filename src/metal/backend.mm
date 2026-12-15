@@ -1540,6 +1540,8 @@ struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount;
 static thread_local void *matmulPipeline;
+static thread_local unsigned pointCount, scanCount;
+static thread_local void *pointPipelines[3], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
     return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
 }
@@ -3127,6 +3129,15 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
     return pipeline;
 }
 
+#ifdef TENSIL_METAL_TEST_HOOKS
+extern "C" bool tensil_metal_test_softmax(bool stock) {
+    if (pointCount != 3 || scanCount != 2) return false;
+    for (auto p : pointPipelines) if ((p == (__bridge void *)rowPipeline(0)) != stock) return false;
+    for (auto p : scanPipelines) if ((p == (__bridge void *)rowPipeline(2)) != stock) return false;
+    return true;
+}
+#endif
+
 extern "C" void *tensil_metal_view_pipeline() {
     @autoreleasepool { return (__bridge void *)rowPipeline(8); }
 }
@@ -3284,6 +3295,10 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     auto s = plan->spec;
     if (size.width) s.width = size.width;
     s.queries = size.shape[0];
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (pointCount < 3) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
+    ++pointCount;
+#endif
     [enc setComputePipelineState:plan->pipeline];
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
@@ -3484,6 +3499,10 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     const bool parallel = plan->single && size.rows == 1 && groups == 1 && dims[1] == 1536;
     const bool ordered = plan->ordered && size.rows > 1 && groups == 1 && dims[1] == 1536;
     auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (scanCount < 2) scanPipelines[scanCount] = (__bridge void *)pipeline;
+    ++scanCount;
+#endif
     if (parallel) ++(plan->staged ? rmsStagedRuns : rmsSingleRuns);
     if (ordered) ++rmsOrderedRuns;
     if (plan->norm && dims[2] == 0 && groups == 1 && dims[1] == 1536 &&
@@ -3984,6 +4003,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
 #ifdef TENSIL_METAL_TEST_HOOKS
         matmulCount = viewCount = 0;
+        pointCount = scanCount = 0;
 #endif
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
         // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
