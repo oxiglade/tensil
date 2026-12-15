@@ -3930,6 +3930,7 @@ unsafe extern "C" {
     fn tensil_metal_test_softmax(stock: bool) -> bool;
     fn tensil_metal_test_causal_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
+    fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
     fn tensil_metal_test_upsample(stock: bool) -> bool;
 }
@@ -4214,6 +4215,60 @@ fn generated_diffusion_group_norm_matches_stock() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_quick_gelu_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let shape = [2, 77, 3072];
+    let slot = Input::new(shape)?;
+    let mut x = slot.reserve(device)?;
+    // Straddle the sigmoid tail at -80 after scaling, including subnormal gates.
+    let sample = |i: usize| match i % 521 {
+        0 => -0.,
+        1 => -47.,
+        2 => -47.01,
+        3 => -55.,
+        4 => -62.,
+        _ => ((i * 37 % 523) as f32 - 261.) / 19.,
+    };
+    x.fill(shape, sample)?;
+    let input = Tensor::input(&slot);
+    let scaled = &input * 1.702;
+    let gate = scaled.sigmoid();
+    let product = input.mul(&gate)?;
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let t = outputs.request(&scaled);
+        let g = outputs.request(&gate);
+        let y = outputs.request(&product);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let mut a = t.reserve(device)?;
+        let mut b = g.reserve(device)?;
+        let mut c = y.reserve(device)?;
+        plan?.run(
+            &mut ws,
+            &x,
+            [t.bind(&mut a), g.bind(&mut b), y.bind(&mut c)],
+        )?;
+        assert!(unsafe { tensil_metal_test_quick_gelu(stock) });
+        let (a, b, c) = (a.read()?, b.read()?, c.read()?);
+        assert!(b[3].is_subnormal());
+        assert_eq!(b[4].to_bits(), 0);
+        for i in 0..shape.iter().product() {
+            assert_eq!(a[i].to_bits(), (sample(i) * 1.702).to_bits(), "scale {i}");
+            assert_eq!(c[i].to_bits(), (sample(i) * b[i]).to_bits(), "product {i}");
+        }
+        runs.push(b.iter().map(|g| g.to_bits()).collect::<Vec<_>>());
+    }
+    assert!(runs[0] == runs[1], "QuickGELU sigmoid bits differ");
     Ok(())
 }
 
