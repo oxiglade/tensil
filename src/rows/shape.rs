@@ -497,6 +497,26 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         self.reshape(dims)
     }
 
+    /// Replace a fixed axis with one or more axes whose sizes multiply to its extent.
+    /// `N` is the output rank. Other axes keep their dimensions, including dynamic ones.
+    pub fn unflatten<const N: usize>(
+        &self,
+        axis: usize,
+        sizes: impl AsRef<[usize]>,
+    ) -> Result<Tensor<N, T>> {
+        let sizes = sizes.as_ref();
+        if axis >= R || sizes.is_empty() || N != R - 1 + sizes.len() {
+            return Err(Error::Invalid("invalid unflatten axis or output rank"));
+        }
+        let mut dims = [self.dims[axis]; N];
+        dims[..axis].copy_from_slice(&self.dims[..axis]);
+        for (i, &size) in sizes.iter().enumerate() {
+            dims[axis + i] = size.into();
+        }
+        dims[axis + sizes.len()..].copy_from_slice(&self.dims[axis + 1..]);
+        self.reshape(dims)
+    }
+
     /// Regroup fixed axes without moving elements across a dynamic axis.
     pub fn reshape<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         fn boundaries(dims: &[Dim]) -> impl Iterator<Item = (usize, Dim)> + '_ {

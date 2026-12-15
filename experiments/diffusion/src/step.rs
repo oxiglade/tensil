@@ -139,7 +139,7 @@ impl Model {
     }
 
     fn transformer(&mut self, x: &Tensor<4>, text: &Tensor<3>, name: &str) -> Result<Tensor<4>> {
-        let [n, c, h, w] = x.dims().map(|d| d.max());
+        let [_, c, h, w] = x.dims().map(|d| d.max());
         let y = self.group_norm(x, &format!("{name}.norm"), 1e-6)?;
         let y = self
             .conv(&y, &format!("{name}.proj_in"), c, 1, 1)?
@@ -156,7 +156,7 @@ impl Model {
         let ff = value.mul(&gate.gelu())?;
         let y = y
             .add(&self.linear(&ff, &format!("{block}.ff.net.2"), c, true)?)?
-            .reshape([n, h, w, c])?
+            .unflatten(1, [h, w])?
             .move_axis(3, 1)?;
         self.conv(&y, &format!("{name}.proj_out"), c, 1, 1)?.add(x)
     }

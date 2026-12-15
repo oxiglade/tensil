@@ -37,7 +37,7 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
     let x = x.add(
         &project(&context, "to_out.0")?
             .swap_axes(1, 2)?
-            .reshape([1, 64, h, w])?,
+            .unflatten::<4>(2, [h, w])?,
     )?;
     let mut x = block(model, &x, "decoder.mid_block.resnets.1", 64)?;
     for (i, c) in [64, 32].into_iter().enumerate() {

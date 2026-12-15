@@ -24,7 +24,7 @@ Each `Dim::dynamic` declares an independent, nonempty extent. Reuse the same `Di
 
 `x.narrow(axis, start, len)?` selects a fixed window; `x.tail(axis, len)?` selects the last `len` elements of the live axis. Both keep the rank, and the nonempty window must fit the smallest declared extent. Apply the window before a permutation when possible: the window materializes, so slicing after a permutation can copy the whole source first.
 
-`image.flatten::<3>(1..=2)?` turns `[batch, height, width, channels]` into `[batch, height × width, channels]`. Both endpoints count. The axes you combine must be fixed, but the batch can stay dynamic. Omit `::<3>` when Rust can infer the output rank.
+`image.flatten::<3>(1..=2)?` turns `[batch, height, width, channels]` into `[batch, height × width, channels]`. Both endpoints count. `tokens.unflatten::<4>(1, [height, width])?` restores the image shape. The axes you combine or expand must be fixed, but the batch can stay dynamic. Omit the rank when Rust can infer it.
 
 `let [value, gate] = projected.split_axis(2)?;` halves the third axis. The array length sets the number of parts. It must be positive and divide the fixed axis evenly. Each part keeps the other dimensions, including dynamic ones, and materializes like `narrow`. A single part reuses the input.
 
