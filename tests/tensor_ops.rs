@@ -3417,6 +3417,40 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
 }
 
 #[test]
+fn flatten_keeps_outer_axes_and_logical_order() -> Result<(), Error> {
+    use tensil::{Device, Dim, Input, Outputs, Tensor};
+    let rows = Dim::dynamic(1..=3)?;
+    let slot = Input::<4, u16>::new((rows, 2, 3, 5))?;
+    let x = Tensor::input(&slot).swap_axes(1, 2)?;
+    let flat = x.flatten::<3>(1..=2)?;
+    assert_eq!(flat.dims(), [rows, 6.into(), 5.into()]);
+    assert_eq!(x.flatten::<2>(1..=3)?.dims(), [rows, 30.into()]);
+    assert_eq!(x.flatten::<4>(0..=0)?.dims(), x.dims());
+    assert!(x.flatten::<3>(0..=1).is_err());
+    assert!(x.flatten::<2>(1..=2).is_err());
+    assert!(x.flatten::<3>(3..=4).is_err());
+    assert!(x.flatten::<3>(std::ops::RangeInclusive::new(2, 1)).is_err());
+
+    let mut outputs = Outputs::new();
+    let result = outputs.request(&flat);
+    let device = Device::Scalar;
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut out = result.reserve(device)?;
+    for n in [3, 1] {
+        input.fill([n, 2, 3, 5], |i| i as u16)?;
+        plan.run(&mut ws, &input, [result.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([n, 6, 5]));
+        for (i, &v) in out.read()?.iter().enumerate() {
+            let source = i / 30 * 30 + i / 5 % 2 * 15 + i / 10 % 3 * 5 + i % 5;
+            assert_eq!(v, source as u16);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeat_interleave_repeats_neighbors_without_tiling() -> Result<(), Error> {
     use tensil::{Device, Dim, Input, Outputs, Tensor};
     let rows = Dim::dynamic(1..=2)?;

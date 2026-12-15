@@ -475,6 +475,28 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Self::concat(&parts.iter().collect::<Vec<_>>(), axis)
     }
 
+    /// Combine consecutive fixed axes into one, including both endpoints.
+    /// A single axis stays unchanged, even if dynamic. `N` is the output rank.
+    pub fn flatten<const N: usize>(
+        &self,
+        axes: std::ops::RangeInclusive<usize>,
+    ) -> Result<Tensor<N, T>> {
+        if axes.is_empty() || *axes.end() >= R {
+            return Err(Error::Invalid("invalid flatten axes"));
+        }
+        let (first, last) = axes.into_inner();
+        if N != R - (last - first) {
+            return Err(Error::Invalid("wrong output rank for flatten"));
+        }
+        let mut dims = [self.dims[first]; N];
+        dims[..first].copy_from_slice(&self.dims[..first]);
+        if first != last {
+            dims[first] = max_elements(&self.dims[first..=last])?.into();
+        }
+        dims[first + 1..].copy_from_slice(&self.dims[last + 1..]);
+        self.reshape(dims)
+    }
+
     /// Regroup fixed axes without moving elements across a dynamic axis.
     pub fn reshape<const N: usize>(&self, shape: impl IntoShape<N>) -> Result<Tensor<N, T>> {
         fn boundaries(dims: &[Dim]) -> impl Iterator<Item = (usize, Dim)> + '_ {
