@@ -1387,14 +1387,13 @@ impl<const R: usize> Tensor<R> {
     /// Indices of the `k` largest values along a fixed axis, in descending order.
     /// Ties favor the lower index. NaNs sort last, so a selection can omit a NaN
     /// and `k = 1` can differ from [`Self::argmax`]. Metal sorts the entire lane
-    /// in one GPU thread using one `u32` index per element, even for small `k`.
+    /// using one `u32` index per element, even for small `k`.
     pub fn topk_indices(&self, axis: usize, k: usize) -> Result<Tensor<R, u32>> {
         self.ordered_indices(axis, true, Some(k))
     }
 
     /// Return indices in numeric order along a fixed axis. In both directions, ties
     /// keep their original order (including signed zeros) and NaNs sort last.
-    /// Metal sorts each lane with a heapsort in one GPU thread.
     pub fn argsort(&self, axis: usize, descending: bool) -> Result<Tensor<R, u32>> {
         self.ordered_indices(axis, descending, None)
     }
