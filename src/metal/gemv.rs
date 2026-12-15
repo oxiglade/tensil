@@ -154,6 +154,8 @@ pub(super) fn source(kind: u32, quartet: bool) -> Result<CString> {
     let (name, threads) = match kind {
         0 => ("decode_gemv", 256),
         1 => ("decode_gemv_residual", 256),
+        2 if quartet => ("decode_gemv_quartet", 256),
+        3 if quartet => ("decode_gemv_quartet_qkv", 128),
         2 => ("decode_gemv_wide4", 256),
         3 => ("decode_gemv_qkv", 128),
         _ => return Err(Error::Unsupported("Metal decode GEMV kind")),

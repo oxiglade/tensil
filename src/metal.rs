@@ -182,6 +182,8 @@ unsafe extern "C" {
         idle: bool,
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
+    #[cfg(tensil_cubecl)]
+    safe fn tensil_metal_prefill_32_only() -> bool;
     pub(super) safe fn tensil_metal_fp16x2_bytes() -> usize;
     pub(super) safe fn tensil_metal_capability() -> bool;
     pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
@@ -810,24 +812,26 @@ impl Plan {
                         }
                         static BUILT: [OnceLock<Result<usize>>; 6] = [const { OnceLock::new() }; 6];
                         let kind = slot - 5;
-                        let quartet = kind >= 2 && width < 4096;
+                        let quartet = variant == 2;
+                        let index = kind as usize + 2 * usize::from(quartet);
                         let name = [
                             c"decode_gemv",
                             c"decode_gemv_residual",
                             c"decode_gemv_wide4",
                             c"decode_gemv_qkv",
-                        ][kind as usize];
-                        let pipeline =
-                            BUILT[kind as usize + 2 * usize::from(quartet)].get_or_init(|| {
-                                #[cfg(test)]
-                                if gemv_miss == slot + 10 {
-                                    return Err(Error::Device("forced generated GEMV failure"));
-                                }
-                                Ok(
-                                    build_row_pipeline(name, &gemv::source(kind, quartet)?)?
-                                        .as_ptr() as usize,
-                                )
-                            });
+                            c"decode_gemv_quartet",
+                            c"decode_gemv_quartet_qkv",
+                        ][index];
+                        let pipeline = BUILT[index].get_or_init(|| {
+                            #[cfg(test)]
+                            if gemv_miss == slot + 10 {
+                                return Err(Error::Device("forced generated GEMV failure"));
+                            }
+                            Ok(
+                                build_row_pipeline(name, &gemv::source(kind, quartet)?)?.as_ptr()
+                                    as usize,
+                            )
+                        });
                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
                     }
                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
@@ -2038,14 +2042,21 @@ impl ScanPlan {
         let kernels = unsafe { tensil_metal_rms_kernels(handle) };
         #[cfg(tensil_cubecl)]
         if kernels.ordered {
-            let (source, name) = match lanes_rms() {
-                true => (norm::source(false, false, true)?, c"rms_lanes"),
-                false => (norm::source(false, false, false)?, c"rms_ordered"),
+            let install = |lanes| {
+                let name = if lanes { c"rms_lanes" } else { c"rms_ordered" };
+                let source = norm::source(false, false, lanes)?;
+                if !unsafe {
+                    tensil_metal_install_rms_ordered(handle, source.as_ptr(), name.as_ptr())
+                } {
+                    return Err(Error::Device("could not prepare Metal RMSNorm"));
+                }
+                Ok(())
             };
-            if !unsafe { tensil_metal_install_rms_ordered(handle, source.as_ptr(), name.as_ptr()) }
-            {
-                return Err(Error::Device("could not prepare Metal RMSNorm"));
+            let lanes = lanes_rms();
+            if lanes && tensil_metal_prefill_32_only() {
+                install(false)?;
             }
+            install(lanes)?;
         }
         if kernels.single {
             let source = if kernels.staged {
@@ -2410,7 +2421,7 @@ impl Batch {
             let stock = match stock {
                 Some(_) if generated => {
                     static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
-                    let lanes = lanes_rms();
+                    let lanes = lanes_rms() && !tensil_metal_prefill_32_only();
                     let name = if lanes {
                         c"rms_lanes_gain"
                     } else {

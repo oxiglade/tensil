@@ -458,9 +458,10 @@ static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Project
     decodeGemvRuns, decodeWideRuns, decodeBypassRuns, decodeGemvFailures, ropeQkvRuns;
 static struct {
     unsigned inputs, width;
-    std::atomic_uint plain, wide;
+    std::atomic_uint plain, wide, quartet;
 } gemvShapes[] = {{1536,256}, {1536,1536}, {1536,8960}, {8960,1536}, {1536,17920}, {1536,151936}};
-static std::atomic_uint fusedKeyRuns, fusedValueRuns;
+static std::atomic_uint fusedKeyRuns, fusedValueRuns, quartetKeyRuns, quartetValueRuns;
+static std::atomic<void *> quartetPipeline, quartetQkvPipeline;
 // Set only by tests, to run the joined GEMM and post_qkv that the RoPE GEMM replaces.
 static std::atomic_bool ropeQkvOff;
 extern "C" void tensil_metal_test_rope_qkv_off(bool off) { ropeQkvOff = off; }
