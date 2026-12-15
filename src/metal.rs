@@ -276,11 +276,12 @@ unsafe extern "C" {
         generated: *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_reduce_prepare(width: u32, op: u32, generated: *mut c_void) -> *mut c_void;
+    fn tensil_metal_max_threads(pipeline: *mut c_void) -> usize;
     fn tensil_metal_argsort_prepare(
         width: u32,
         descending: u32,
         generated: *mut c_void,
-        parallel: bool,
+        padded: u32,
     ) -> *mut c_void;
     fn tensil_metal_norm_prepare(
         width: u32,
@@ -1918,23 +1919,32 @@ impl ScanPlan {
     }
 
     pub(super) fn argsort(width: u32, descending: bool) -> Result<Self> {
-        static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
-        let parallel = (RANK_MIN..=32).contains(&width);
+        use argsort::Sort;
+        static BUILT: [RowPipeline; 3] = [const { RowPipeline::new() }; 3];
+        let (sort, padded) = match width {
+            ..=32 => (Sort::Rank, 0),
+            33..=1024 => (Sort::Bitonic, width.next_power_of_two()),
+            _ => (Sort::Heap, 0),
+        };
         let generated = if width < RANK_MIN {
             None
         } else {
             NonNull::new(cached_row_pipeline(
-                &BUILT[parallel as usize],
+                &BUILT[sort as usize],
                 std::ptr::null_mut,
                 c"argsort_rows",
-                || argsort::source(parallel),
+                || argsort::source(sort),
             )?)
+            .filter(|p| {
+                padded == 0
+                    || unsafe { tensil_metal_max_threads(p.as_ptr()) >= padded as usize / 2 }
+            })
         };
         Self::prepare(
             generated,
             "could not prepare Metal row ordering",
             |pipeline| unsafe {
-                tensil_metal_argsort_prepare(width, descending.into(), pipeline, parallel)
+                tensil_metal_argsort_prepare(width, descending.into(), pipeline, padded)
             },
         )
     }
@@ -4132,7 +4142,9 @@ fn generated_argsort_matches_the_stock_kernel() -> Result<()> {
         -2.,
         1e-45,
     ];
-    for width in [1, 7, 8, 9, 29, 32, 33] {
+    for width in [
+        1, 7, 8, 9, 29, 32, 33, 64, 65, 129, 256, 257, 513, 1024, 1025,
+    ] {
         let x = Input::new((Dim::dynamic(1..=6)?, width))?;
         for descending in [false, true] {
             let mut runs = Vec::new();

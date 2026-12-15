@@ -35,6 +35,55 @@ fn rank_columns(src: &[f32], dst: &mut [u32], d: &[u32]) {
 }
 
 #[cube(no_debug_symbols)]
+fn bitonic(src: &[f32], dst: &mut [u32], d: &[u32]) {
+    let width = d[0];
+    let padded = d[2];
+    let base = u64::cast_from(CUBE_POS_X) * u64::cast_from(width);
+    let mut keys = Shared::<[i32]>::new_slice(1024usize);
+    let mut columns = Shared::<[u32]>::new_slice(1024usize);
+    let t = UNIT_POS;
+    for half in 0..2u32 {
+        let c = t + half * (padded / 2);
+        // Padding shares the NaN key but has larger column indices than any real NaN.
+        let mut key = 0x7fffffffi32;
+        if c < width {
+            let x = src[(base + u64::cast_from(c)) as usize];
+            if !x.is_nan() {
+                let k = order_key(x);
+                key = select(d[1] != 0, -k, k);
+            }
+        }
+        keys[c as usize] = key;
+        columns[c as usize] = c;
+    }
+    sync_cube();
+    let mut size = 2u32;
+    while size <= padded {
+        let mut stride = size / 2;
+        while stride != 0 {
+            let i = (t + (t & !(stride - 1))) as usize;
+            let j = i + stride as usize;
+            let (a, b) = (keys[i], keys[j]);
+            let (x, y) = (columns[i], columns[j]);
+            let swap = (a > b || (a == b && x > y)) != ((i as u32 & size) != 0);
+            keys[i] = select(swap, b, a);
+            keys[j] = select(swap, a, b);
+            columns[i] = select(swap, y, x);
+            columns[j] = select(swap, x, y);
+            sync_cube();
+            stride /= 2;
+        }
+        size *= 2;
+    }
+    for half in 0..2u32 {
+        let c = t + half * (padded / 2);
+        if c < width {
+            dst[(base + u64::cast_from(c)) as usize] = columns[c as usize];
+        }
+    }
+}
+
+#[cube(no_debug_symbols)]
 fn sift(src: &[f32], heap: &mut [u32], base: u64, start: u32, size: u32, descending: bool) {
     let mut root = start;
     let column = heap[(base + u64::cast_from(root)) as usize];
@@ -87,10 +136,22 @@ fn argsort(src: &[f32], heap: &mut [u32], d: &[u32]) {
     }
 }
 
-pub(super) fn source(parallel: bool) -> Result<CString> {
+#[derive(Clone, Copy)]
+pub(super) enum Sort {
+    Rank,
+    Bitonic,
+    Heap,
+}
+
+pub(super) fn source(sort: Sort) -> Result<CString> {
+    let threads = if matches!(sort, Sort::Bitonic) {
+        512
+    } else {
+        32
+    };
     let builder = KernelBuilder::new(
         KernelSettings::new(
-            CubeDim::new_1d(32).into(),
+            CubeDim::new_1d(threads).into(),
             ExecutionMode::Unchecked,
             AddressType::U64,
         )
@@ -112,10 +173,10 @@ pub(super) fn source(parallel: bool) -> Result<CString> {
     let src = buffer!(f32, 0);
     let mut dst = buffer!(u32, 1);
     let dims = buffer!(u32, 2);
-    if parallel {
-        rank_columns::expand(scope, &src, &mut dst, &dims);
-    } else {
-        argsort::expand(scope, &src, &mut dst, &dims);
+    match sort {
+        Sort::Rank => rank_columns::expand(scope, &src, &mut dst, &dims),
+        Sort::Bitonic => bitonic::expand(scope, &src, &mut dst, &dims),
+        Sort::Heap => argsort::expand(scope, &src, &mut dst, &dims),
     }
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
