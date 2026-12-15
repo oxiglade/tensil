@@ -1540,6 +1540,8 @@ struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount;
 static thread_local void *matmulPipeline, *viewPipeline;
+static thread_local unsigned convCount, concatCount;
+static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
 static thread_local void *pointPipelines[3], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
@@ -3151,6 +3153,16 @@ extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
+extern "C" bool tensil_metal_test_upsample(bool stock) {
+    // Both the spatial repeat and the channel bias broadcast use copy_view.
+    if (viewCount != 2 || !viewPipeline || pointCount != 1 || convCount != 1 || concatCount != 1) return false;
+    @autoreleasepool {
+        return (viewPipeline == (__bridge void *)rowPipeline(8)) == stock &&
+            (convPipeline == (__bridge void *)rowPipeline(16)) == stock &&
+            (pointPipelines[0] == (__bridge void *)rowPipeline(0)) == stock &&
+            (concatPipeline == (__bridge void *)rowPipeline(15)) == stock;
+    }
+}
 #endif
 
 extern "C" void *tensil_metal_view_pipeline() {
@@ -4031,6 +4043,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
 #ifdef TENSIL_METAL_TEST_HOOKS
         matmulCount = viewCount = 0;
         pointCount = scanCount = 0;
+        convCount = concatCount = 0;
 #endif
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
         // bf16In all run BF16 GEMMs; neither side may fall back to an FP32 kernel. A value's rows
@@ -4545,6 +4558,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 struct ConvPlan { void *pipeline; struct { uint32_t shape[10]; uint64_t params[6]; } spec; };
                 auto plan = static_cast<const ConvPlan *>(stage.plan);
                 auto pipeline = (__bridge id<MTLComputePipelineState>)plan->pipeline;
+#ifdef TENSIL_METAL_TEST_HOOKS
+                convPipeline = (__bridge void *)pipeline;
+                ++convCount;
+#endif
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:slots[stage.param] offset:0 atIndex:1];
@@ -4555,6 +4572,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 struct ConcatPlan { void *pipeline; uint32_t sides[2]; };
                 auto plan = static_cast<const ConcatPlan *>(stage.plan);
                 auto pipeline = (__bridge id<MTLComputePipelineState>)plan->pipeline;
+#ifdef TENSIL_METAL_TEST_HOOKS
+                concatPipeline = (__bridge void *)pipeline;
+                ++concatCount;
+#endif
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:dst offset:0 atIndex:1];
                 uint32_t offset = 0;
