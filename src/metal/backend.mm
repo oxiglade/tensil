@@ -1540,6 +1540,8 @@ struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount;
 static thread_local void *matmulPipeline, *viewPipeline;
+static thread_local unsigned embeddingCount;
+static thread_local void *embeddingPipeline;
 static thread_local unsigned convCount, concatCount;
 static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
@@ -3152,6 +3154,13 @@ extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2
 extern "C" bool tensil_metal_test_causal_softmax(bool stock) { return testRows(stock, 2, 2, 4); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
 extern "C" bool tensil_metal_test_quick_gelu(bool stock) { return testPoints(stock); }
+extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
+    if (embeddingCount != 1 || viewCount != views || !testPoints(stock, 1)) return false;
+    @autoreleasepool {
+        return (embeddingPipeline == (__bridge void *)rowPipeline(17)) == stock &&
+            (!views || (viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock));
+    }
+}
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
@@ -4044,6 +4053,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
 #ifdef TENSIL_METAL_TEST_HOOKS
         matmulCount = viewCount = 0;
+        embeddingCount = 0;
         pointCount = scanCount = 0;
         convCount = concatCount = 0;
 #endif
@@ -4547,6 +4557,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 struct EmbeddingPlan { void *pipeline; const MetalWeights *weights; uint32_t dims[3]; };
                 auto p = static_cast<const EmbeddingPlan *>(stage.plan);
                 auto pipeline = (__bridge id<MTLComputePipelineState>)p->pipeline;
+#ifdef TENSIL_METAL_TEST_HOOKS
+                embeddingPipeline = p->pipeline;
+                ++embeddingCount;
+#endif
                 [enc setComputePipelineState:pipeline];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:p->weights->codes offset:0 atIndex:1];
