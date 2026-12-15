@@ -3130,12 +3130,18 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 }
 
 #ifdef TENSIL_METAL_TEST_HOOKS
-extern "C" bool tensil_metal_test_softmax(bool stock) {
-    if (pointCount != 3 || scanCount != 2) return false;
-    for (auto p : pointPipelines) if ((p == (__bridge void *)rowPipeline(0)) != stock) return false;
-    for (auto p : scanPipelines) if ((p == (__bridge void *)rowPipeline(2)) != stock) return false;
-    return true;
+static bool testRows(bool stock, unsigned scans, unsigned kind) {
+    if (pointCount != 3 || scanCount != scans) return false;
+    @autoreleasepool {
+        auto point = (__bridge void *)rowPipeline(0);
+        auto scan = (__bridge void *)rowPipeline(kind);
+        for (auto p : pointPipelines) if ((p == point) != stock) return false;
+        for (unsigned i = 0; i < scans; ++i) if ((scanPipelines[i] == scan) != stock) return false;
+        return true;
+    }
 }
+extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2, 2); }
+extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
 #endif
 
 extern "C" void *tensil_metal_view_pipeline() {
