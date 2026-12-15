@@ -3302,6 +3302,7 @@ struct ScanPlan {
     bool generatedPipeline = false, generatedSingle = false, generatedOrdered = false;
     bool countGroups = false;
     bool rankColumns = false;
+    uint32_t sortThreads = 0;
 };
 
 // 1536-wide RMSNorm dispatches by kernel, for the route record.
@@ -3323,9 +3324,16 @@ extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op, vo
     return scanPlan(2, generated, width, op, 0, 0);
 }
 
-extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t descending, void *generated, bool parallel) {
-    auto plan = scanPlan(3, generated, width, descending, 0, 0);
-    if (plan) plan->rankColumns = generated && parallel;
+extern "C" size_t tensil_metal_max_threads(void *pipeline) {
+    return ((__bridge id<MTLComputePipelineState>)pipeline).maxTotalThreadsPerThreadgroup;
+}
+
+extern "C" ScanPlan *tensil_metal_argsort_prepare(uint32_t width, uint32_t descending, void *generated, uint32_t padded) {
+    auto plan = scanPlan(3, generated, width, descending, padded, 0);
+    if (plan && generated) {
+        plan->rankColumns = width <= 32;
+        plan->sortThreads = padded / 2;
+    }
     return plan;
 }
 
@@ -3478,7 +3486,8 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
     auto lanes = MTLSizeMake(parallel && plan->staged ? 512 : pipeline.threadExecutionWidth,1,1);
-    if (ordered || parallel || plan->countGroups) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
+    if (plan->sortThreads) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->sortThreads,1,1)];
+    else if (ordered || parallel || plan->countGroups) [enc dispatchThreadgroups:MTLSizeMake(size.rows,1,1) threadsPerThreadgroup:lanes];
     else if (plan->rankColumns) [enc dispatchThreads:MTLSizeMake(dims[0],size.rows,1) threadsPerThreadgroup:lanes];
     else [enc dispatchThreads:MTLSizeMake(size.rows,groups,1) threadsPerThreadgroup:lanes];
 }
