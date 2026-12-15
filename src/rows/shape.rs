@@ -1207,24 +1207,35 @@ impl<const R: usize> Tensor<R> {
 
     fn matrix_operand(&self, dims: &[Dim]) -> (Arc<graph::Node>, ViewAxes) {
         let leading = dims.len() - R;
-        let axes =
-            (0..dims.len()).map(|i| i.checked_sub(leading).filter(|&j| self.dims[j] == dims[i]));
-        if let graph::Node::Apply(Stage::View(_), [Some(src), _, _], Some(g)) = &*self.value.node {
-            if let Some(Layouts::View((source, perm))) = &g.layouts {
-                // A reshape shares the node but changes the meaning of its axes.
-                if *g.out == self.dims {
-                    let mapped = axes.map(|j| j.map_or(usize::MAX, |j| perm[j])).collect();
-                    return (src.clone(), (source.clone(), mapped));
-                }
+        let mut axes: [usize; R] = std::array::from_fn(|i| i);
+        let mut node = &self.value.node;
+        let mut shape: Option<&Arc<[Dim]>> = None;
+        while let graph::Node::Apply(Stage::View(_), [Some(src), _, _], Some(g)) = &**node {
+            let Some(Layouts::View((source, perm))) = &g.layouts else {
+                break;
+            };
+            // A reshape shares the node but changes the meaning of its axes.
+            if g.out.as_ref() != shape.map_or(&self.dims[..], |s| s.as_ref()) {
+                break;
+            }
+            let broadcast = perm.contains(&usize::MAX);
+            if broadcast && shape.is_some() {
+                break;
+            }
+            axes = axes.map(|i| perm[i]);
+            node = src;
+            shape = Some(source);
+            if broadcast {
+                break;
             }
         }
-        (
-            self.value.node.clone(),
-            (
-                self.dims.into(),
-                axes.map(|j| j.unwrap_or(usize::MAX)).collect(),
-            ),
-        )
+        let mapped = (0..dims.len()).map(|i| {
+            i.checked_sub(leading)
+                .filter(|&j| self.dims[j] == dims[i])
+                .map_or(usize::MAX, |j| axes[j])
+        });
+        let source = shape.cloned().unwrap_or_else(|| self.dims.into());
+        (node.clone(), (source, mapped.collect()))
     }
 
     /// Multiply the trailing matrices, broadcasting leading batch axes to the left rank.

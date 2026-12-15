@@ -3717,7 +3717,7 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
     let key = Input::new((k, 2, 1, 2))?;
     let value = Input::new((k, 2, 1, 1))?;
     let qt = Tensor::input(&query).permute([1, 2, 0, 3])?;
-    let kt = Tensor::input(&key).permute([1, 2, 3, 0])?;
+    let kt = Tensor::input(&key).move_axis(0, 2)?.swap_axes(2, 3)?;
     let vt = Tensor::input(&value).permute([1, 2, 0, 3])?;
     let dots = qt.matmul(&kt)?;
     let mut ws = device.workspace()?;
@@ -3775,6 +3775,48 @@ fn computed_matmul(device: tensil::Device) -> Result<(), Error> {
         .matmul(&Tensor::input(&Input::new((k, 1))?))
         .is_err());
     assert!(a.matmul(&Tensor::input(&Input::new([1])?)).is_err());
+
+    let matrix = Input::new([3, 2])?;
+    let transposed = Tensor::input(&matrix).swap_axes(0, 1)?;
+    let weights = Tensor::constant([3, 1], &[1., 10., 100.])?;
+    let mut outputs = Outputs::new();
+    let lhs = transposed.reshape([3, 2])?.swap_axes(0, 1)?;
+    let dst = outputs.request(&lhs.matmul(&weights)?);
+    let batch = outputs.request(&transposed.broadcast_to([4, 2, 3])?.matmul(&weights)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut backing, mut result) = (matrix.reserve(device)?, dst.reserve(device)?);
+    let mut repeated = batch.reserve(device)?;
+    backing.fill([3, 2], |i| (i + 1) as f32)?;
+    plan.run(
+        &mut ws,
+        &backing,
+        [dst.bind(&mut result), batch.bind(&mut repeated)],
+    )?;
+    assert_eq!(result.read()?, [451., 623.]);
+    assert_eq!(
+        repeated.read()?,
+        [531., 642., 531., 642., 531., 642., 531., 642.]
+    );
+
+    let input = Input::new([2, 3, 4])?;
+    let shared = Tensor::input(&input).swap_axes(0, 1)?;
+    let lhs = shared.swap_axes(1, 2)?.move_axis(0, 2)?;
+    let rhs = Tensor::constant([4, 1], &[99., 2., -1., 3.])?
+        .tail(0, 3)?
+        .swap_axes(0, 1)?
+        .swap_axes(0, 1)?;
+    let mut outputs = Outputs::new();
+    let mid = outputs.request(&shared);
+    let dst = outputs.request(&lhs.matmul(&rhs)?);
+    let plan = outputs.with_scratch_limit(0).prepare(&mut ws)?;
+    let mut x = input.reserve(device)?;
+    let (mut y, mut z) = (mid.reserve(device)?, dst.reserve(device)?);
+    x.fill([2, 3, 4], |i| i as f32)?;
+    plan.run(&mut ws, &x, [mid.bind(&mut y), dst.bind(&mut z)])?;
+    for i in 0..24 {
+        assert_eq!(y.read()?[i], (i / 8 * 4 + i / 4 % 2 * 12 + i % 4) as f32);
+    }
+    assert_eq!(z.read()?, [20., 68., 24., 72., 28., 76., 32., 80.]);
 
     let cache = Input::new((Dim::dynamic(2..=5)?, 3))?;
     let weights = Tensor::constant([1, 2], &[2., -1.])?;
