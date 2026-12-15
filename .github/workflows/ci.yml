@@ -151,7 +151,9 @@ jobs:
           cargo test --release --locked --offline --features metal --test inkling_window_attention
           cargo test --release --locked --offline --features metal --test inkling_global_attention
           cargo test --release --locked --offline --features metal --test inkling_short_conv
-          TENSIL_DECODE_ONE_CB=1 cargo test --release --locked --offline --features metal --lib metal::pending
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER='perl -e alarm(30);exec(@ARGV)||die'
+          TENSIL_DECODE_ONE_CB=1 TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal,cubecl --test decode_split --test decode_folds
+          TENSIL_METAL_TEST_HOOKS=1 TENSIL_DECODE_ONE_CB=1 cargo test --release --locked --offline --features metal --lib metal::pending
 
   arm64:
     name: ARM64 tensor tests

@@ -39,6 +39,40 @@ fn fused_qkv_writes_requested_projection() -> Result<(), tensil::Error> {
     check("fused_qkv_writes_requested_projection", true)
 }
 
+#[test]
+fn invalid_decode_switches_reject_stage_runs() {
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(
+            run_qkv(false, 1, 1536, 256),
+            Err(tensil::Error::Device("Metal stage dispatch failed"))
+        );
+        return;
+    }
+    for (switch, value) in [
+        ("TENSIL_DECODE_FUSE_QKV", "1"),
+        ("TENSIL_DECODE_ONE_CB", "0"),
+    ] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "invalid_decode_switches_reject_stage_runs",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("TENSIL_DECODE_GEMV")
+            .env_remove("TENSIL_DECODE_FUSE_QKV")
+            .env_remove("TENSIL_DECODE_ONE_CB")
+            .env(switch, value)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && log.contains(&format!("invalid {switch}")),
+            "{log}"
+        );
+    }
+}
+
 // TENSIL_DECODE_GEMV=wide4 alone opens the decode GEMV on any Apple7 GPU: the forced m1 route, which
 // no name gate admits, must fuse the residual like the capability route and write the same bits, each
 // within 2^-20 of its sum of magnitudes from a host FP64 product, which x rounded to BF16 would miss.
@@ -117,7 +151,12 @@ fn run_residual() -> Result<(), tensil::Error> {
 
 fn check(name: &str, request_projection: bool) -> Result<(), tensil::Error> {
     if std::env::var_os(CHILD).is_some() {
-        return run_qkv(request_projection);
+        if !request_projection {
+            run_qkv(false, 2, 1536, 256)?;
+            run_qkv(false, 1, 1024, 256)?;
+            run_qkv(false, 1, 1536, 128)?;
+        }
+        return run_qkv(request_projection, 1, 1536, 256);
     }
     let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
     let route = match route.as_str() {
@@ -150,23 +189,31 @@ fn check(name: &str, request_projection: bool) -> Result<(), tensil::Error> {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     });
-    assert_eq!(off.len(), 4, "{off:?}");
+    assert_eq!(off.len(), if request_projection { 4 } else { 16 });
     assert_eq!(off, on);
     Ok(())
 }
 
-fn run_qkv(request_projection: bool) -> Result<(), tensil::Error> {
+fn run_qkv(
+    request_projection: bool,
+    n: usize,
+    inputs: usize,
+    v_width: usize,
+) -> Result<(), tensil::Error> {
     let fused = std::env::var_os("TENSIL_DECODE_FUSE_QKV").is_some();
     let device = Device::Metal;
     let mut ws = device.workspace()?;
     let rows = Dim::dynamic(1..=8)?;
     let keys = Dim::dynamic(1..=8)?;
-    let (x, rot) = (Input::new((rows, 1536))?, Input::new((rows, 1, 64, 2, 2))?);
+    let (x, rot) = (
+        Input::new((rows, inputs))?,
+        Input::new((rows, 1, 64, 2, 2))?,
+    );
     let xt = Tensor::input(&x);
     let rotation = Tensor::input(&rot);
     let project = |salt, width| -> Result<(Tensor<2>, Tensor<2>), tensil::Error> {
         let bias = (0..width).map(|i| sample(i, salt ^ 0x55)).collect();
-        let p = xt.project(&weights(width, 1536, salt, 1. / 16.)?)?;
+        let p = xt.project(&weights(width, inputs, salt, 1. / 16.)?)?;
         let sum = (&p + &Tensor::constant_owned([width], bias)?)?;
         Ok((p, sum))
     };
@@ -183,20 +230,20 @@ fn run_qkv(request_projection: bool) -> Result<(), tensil::Error> {
     let mut outputs = Outputs::new();
     let q = outputs.request(&rope(project(6, 1536)?.1, 12)?);
     let (_, k) = rope(ks, 2)?.append_rows(keys, &mut outputs)?;
-    let (_, v) = project(2, 256)?.1.append_rows(keys, &mut outputs)?;
+    let (_, v) = project(2, v_width)?.1.append_rows(keys, &mut outputs)?;
     let projection = request_projection.then(|| outputs.request(&kp));
     let plan = outputs.prepare(&mut ws)?;
 
     let (mut xb, mut rb) = (x.reserve(device)?, rot.reserve(device)?);
-    xb.fill([1, 1536], |i| sample(i, 3))?;
-    rb.fill([1, 1, 64, 2, 2], |i| {
+    xb.fill([n, inputs], |i| sample(i, 3))?;
+    rb.fill([n, 1, 64, 2, 2], |i| {
         let angle = (i / 4) as f32 * 0.37;
         let (s, c) = angle.sin_cos();
         [c, -s, s, c][i % 4]
     })?;
     let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
     kb.fill([3, 256], |i| sample(i, 4))?;
-    vb.fill([3, 256], |i| sample(i, 5))?;
+    vb.fill([3, v_width], |i| sample(i, 5))?;
     let bits = |b: &[f32]| {
         b.iter()
             .map(|v| format!("{:08x}", v.to_bits()))
@@ -231,15 +278,19 @@ fn run_qkv(request_projection: bool) -> Result<(), tensil::Error> {
         }
     };
     let route = device.bf16_route(true).unwrap();
-    let expected = match (fused, request_projection) {
-        (false, _) => [0, 3],
-        (true, false) => [2, 1],
-        (true, true) => [1, 2],
+    let eligible = fused && n == 1 && inputs == 1536;
+    let folded =
+        usize::from(eligible && !request_projection) + usize::from(eligible && v_width == 256);
+    let posts = if n == 1 {
+        2 + usize::from(v_width == 256)
+    } else {
+        0
     };
+    let expected = [folded, posts - folded];
     let ran = ["fused_qkv_dispatches", "post_qkv_dispatches"].map(|n| counter(&route, n));
     assert_eq!(ran, expected, "fused {fused}: {route}");
     let key = kb.read()?;
-    assert_eq!(key.len(), 4 * 256);
+    assert_eq!(key.len(), (3 + n) * 256);
     println!("bits Q {}", bits(qb.read()?));
     println!("bits K {}", bits(key));
     println!("bits V {}", bits(vb.read()?));

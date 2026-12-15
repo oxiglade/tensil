@@ -130,8 +130,10 @@ pub enum WorkingPrecision {
     /// BF16-weight projections whose input count is a multiple of 16 and output count a
     /// multiple of 64, and to Q, K and V inside fused causal prefill attention. Calls with
     /// fewer rows, such as decode, round nothing, so one prepared plan has FP32 inputs at
-    /// 31 rows and BF16-rounded inputs at 32. One-row calls run the same FP32 attention
-    /// as an `F32` plan. Past 513 keys, that is `decode_vector` under
+    /// 31 rows and BF16-rounded inputs at 32. One-row calls use FP32 arithmetic.
+    /// An `F32` plan whose key range extends past 513 uses unfused attention even for
+    /// shorter prefixes. A `Bf16Inputs` plan can still fuse one-row attention past
+    /// 513 keys: `decode_vector` under
     /// `TENSIL_DECODE_SPLIT=vector`; the split-key decode kernel under `on` or a key count
     /// from 16 to 128, up to 2048 keys with 12 query heads (192 threadgroups of at most
     /// 128 keys); and otherwise, including `off` or unset, unfused FP32 stages, as for 2

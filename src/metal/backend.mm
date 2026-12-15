@@ -3891,6 +3891,11 @@ extern "C" bool tensil_metal_reserve_vtags(Workspace *ws, bool generated) {
     }
 }
 
+#ifdef TENSIL_METAL_TEST_HOOKS
+static thread_local void *failedCommand;
+extern "C" void tensil_metal_test_fail_command(void *command) { failedCommand = command; }
+#endif
+
 extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *origins, size_t count) {
     @autoreleasepool {
         for (size_t i = 0; i < count; ++i) {
@@ -3902,7 +3907,14 @@ extern "C" size_t tensil_metal_finish_rows(void **commands, const uint64_t *orig
         for (size_t i = 0; i < count; ++i) {
             id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)commands[i];
             if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted && first == count) {
+            bool failed = cb.status != MTLCommandBufferStatusCompleted;
+#ifdef TENSIL_METAL_TEST_HOOKS
+            if (commands[i] == failedCommand) {
+                failedCommand = nullptr;
+                failed = true;
+            }
+#endif
+            if (failed && first == count) {
                 first = i;
                 NSLog(@"Metal submission %llu failed: %@", origins[i], cb.error);
             }

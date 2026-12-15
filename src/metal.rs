@@ -5772,7 +5772,14 @@ fn generated_fused_qkv_matches_the_stock_kernel() -> Result<()> {
         for b in [qb.read()?, kb.read()?, vb.read()?] {
             out.extend(b.iter().map(|v| v.to_bits()));
         }
-        outs.push((out, runs(&route, "fused_qkv_dispatches")));
+        let fused = runs(&route, "fused_qkv_dispatches");
+        if std::env::var_os("TENSIL_DECODE_FUSE_QKV").is_some() && tensil_metal_capability() {
+            assert_eq!(fused, 2, "{route}");
+            assert_eq!(runs(&route, "post_qkv_dispatches"), 1, "{route}");
+        } else if std::env::var_os("TENSIL_DECODE_FUSE_QKV").is_none() {
+            assert_eq!(fused, 0, "{route}");
+        }
+        outs.push((out, fused));
     }
     assert_eq!(outs[0].1, outs[1].1, "fused dispatches differ");
     let at = outs[0].0.iter().zip(&outs[1].0).position(|(a, b)| a != b);
@@ -6413,7 +6420,11 @@ fn generated_split_decode_matches_the_stock_kernels() -> Result<()> {
             513,
             &[33usize, 64, 65, 255, 481, 513][..],
         ),
-        (WorkingPrecision::Bf16Inputs, 2100, &[1025, 2048][..]),
+        (
+            WorkingPrecision::Bf16Inputs,
+            2100,
+            &[1024, 1025, 2047, 2048, 2049][..],
+        ),
     ] {
         let rows = Dim::dynamic(1..=8)?;
         let keys = Dim::dynamic(1..=max_keys)?;
@@ -6484,6 +6495,11 @@ fn generated_split_decode_matches_the_stock_kernels() -> Result<()> {
                     [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
                 )?;
                 let route = device.bf16_route(true).unwrap();
+                if tensil_metal_split_kernels() == 3 {
+                    for field in ["\"decode_vector\":1", "\"split\":0", "\"unsplit\":0"] {
+                        assert!(route.contains(field), "{count} keys: {route}");
+                    }
+                }
                 outs.push((
                     yb.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     route.contains("\"decode_split_dispatches\":1"),
