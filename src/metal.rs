@@ -3928,6 +3928,7 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
 unsafe extern "C" {
     fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
     fn tensil_metal_test_softmax(stock: bool) -> bool;
+    fn tensil_metal_test_group_norm(stock: bool) -> bool;
 }
 
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
@@ -4084,6 +4085,79 @@ fn generated_diffusion_softmax_matches_stock() -> Result<()> {
     for keys in [77, 2049, 4096, 16384] {
         check([1, 3, keys])?;
         check([1, 8, 3, keys])?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_group_norm_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let batch = Dim::dynamic(1..=2)?;
+    for (c, h, w, eps) in [(32, 7, 9, 1e-6), (64, 64, 64, 1e-6), (320, 64, 64, 1e-5)] {
+        let shape = (batch, c, h, w);
+        let width = c * h * w / 32;
+        let slot = Input::new(shape)?;
+        let mut x = slot.reserve(device)?;
+        let norm = Tensor::input(&slot)
+            .reshape((batch, 32, width))?
+            .layer_norm(2, eps)?
+            .reshape(shape)?;
+        let gain =
+            Tensor::constant_owned([c, 1, 1], (0..c).map(|i| i as f32 / c as f32).collect())?;
+        let bias =
+            Tensor::constant_owned([c, 1, 1], (0..c).map(|i| (i % 7) as f32 - 3.).collect())?;
+        let affine = norm.mul(&gain)?.add(&bias)?;
+        let mut reference = std::collections::VecDeque::new();
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let raw = outputs.request(&norm);
+            let scaled = outputs.request(&affine);
+            let activated = outputs.request(&affine.silu());
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut a = raw.reserve(device)?;
+            let mut b = scaled.reserve(device)?;
+            let mut y = activated.reserve(device)?;
+            for n in [2, 1] {
+                let dims = [n, c, h, w];
+                x.fill(dims, |i| {
+                    let v = ((i * 17 + n) % 79) as f32 - 39.;
+                    match i / width {
+                        0 => -0.,
+                        1 => 1024. + v / 8192.,
+                        2 => v * 0.1,
+                        _ => v / 16.,
+                    }
+                })?;
+                plan.run(
+                    &mut ws,
+                    &x,
+                    [
+                        raw.bind(&mut a),
+                        scaled.bind(&mut b),
+                        activated.bind(&mut y),
+                    ],
+                )?;
+                assert!(unsafe { tensil_metal_test_group_norm(stock) });
+                for (stage, dst) in [("norm", &mut a), ("affine", &mut b), ("silu", &mut y)] {
+                    assert_eq!(dst.shape(), Some(dims));
+                    let bits = dst.read()?.iter().map(|v| v.to_bits());
+                    if stock {
+                        reference.push_back(bits.collect::<Vec<_>>());
+                    } else {
+                        assert!(
+                            bits.eq(reference.pop_front().unwrap()),
+                            "{stage} bits differ for {dims:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
