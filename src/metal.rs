@@ -3930,6 +3930,7 @@ unsafe extern "C" {
     fn tensil_metal_test_softmax(stock: bool) -> bool;
     fn tensil_metal_test_causal_softmax(stock: bool) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
+    fn tensil_metal_test_layer_norm(stock: bool) -> bool;
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
@@ -4215,6 +4216,56 @@ fn generated_diffusion_group_norm_matches_stock() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_layer_norm_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    for (tokens, width) in [(7, 32), (77, 768)] {
+        let shape = [2, tokens, width];
+        let slot = Input::new(shape)?;
+        let mut x = slot.reserve(device)?;
+        x.fill(shape, |i| {
+            let v = ((i * 17 % 97) as f32 - 48.) / 13.;
+            match i / width {
+                0 => 1024.,
+                1 => 1024. + v / 1024.,
+                _ => v,
+            }
+        })?;
+        let gain: Vec<_> = (0..width).map(|i| (i % 23) as f32 / 7. - 1.).collect();
+        let bias: Vec<_> = (0..width).map(|i| (i % 19) as f32 / 11. - 0.5).collect();
+        let norm = Tensor::input(&slot).layer_norm(2, 1e-5)?;
+        let affine = norm
+            .mul(&Tensor::constant([width], &gain)?)?
+            .add(&Tensor::constant([width], &bias)?)?;
+        let mut runs = Vec::new();
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let raw = outputs.request(&norm);
+            let out = outputs.request(&affine);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let mut a = raw.reserve(device)?;
+            let mut b = out.reserve(device)?;
+            plan?.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut b)])?;
+            assert!(unsafe { tensil_metal_test_layer_norm(stock) });
+            let (a, b) = (a.read()?, b.read()?);
+            assert_eq!(&b[..width], &bias);
+            for i in 0..2 * tokens * width {
+                let col = i % width;
+                let expected = a[i] * gain[col] + bias[col];
+                assert_eq!(b[i].to_bits(), expected.to_bits(), "affine element {i}");
+            }
+            runs.push(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert!(runs[0] == runs[1], "layer norm bits differ for {shape:?}");
     }
     Ok(())
 }
