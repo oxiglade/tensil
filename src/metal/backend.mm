@@ -3153,6 +3153,7 @@ static bool testRows(bool stock, unsigned scans, unsigned kind, unsigned points 
 extern "C" bool tensil_metal_test_softmax(bool stock) { return testRows(stock, 2, 2); }
 extern "C" bool tensil_metal_test_causal_softmax(bool stock) { return testRows(stock, 2, 2, 4); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
+extern "C" bool tensil_metal_test_layer_norm(bool stock) { return testRows(stock, 1, 5, 2); }
 extern "C" bool tensil_metal_test_quick_gelu(bool stock) { return testPoints(stock); }
 extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
     if (embeddingCount != 1 || viewCount != views || !testPoints(stock, 1)) return false;
