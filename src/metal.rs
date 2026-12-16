@@ -3934,6 +3934,7 @@ unsafe extern "C" {
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
+    fn tensil_metal_test_timestep(stock: bool) -> bool;
     fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
 }
 
@@ -4447,6 +4448,53 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
         }
         assert!(runs[0] == runs[1], "GEGLU bits differ at width {width}");
     }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_timestep_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let slot = Input::new([1])?;
+    let mut x = slot.reserve(device)?;
+    let half = 160;
+    let indices = Tensor::constant_owned([1, 1, half], (0..half).map(|i| i as f32).collect())?;
+    let angles = (&indices * (-10000_f32.ln() / half as f32))
+        .exp()
+        .mul(&Tensor::input(&slot))?;
+    let time = Tensor::concat(&[&angles.cos(), &angles.sin()], 2)?;
+    let mut runs = Vec::new();
+    for stock in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let raw = outputs.request(&angles);
+        let out = outputs.request(&time);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut a = raw.reserve(device)?;
+        let mut y = out.reserve(device)?;
+        let mut bits = Vec::new();
+        for step in [999., 0., 37.] {
+            x.fill([1], |_| step)?;
+            plan.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut y)])?;
+            assert!(unsafe { tensil_metal_test_timestep(stock) });
+            assert_eq!(a.shape(), Some([1, 1, half]));
+            assert_eq!(y.shape(), Some([1, 1, 2 * half]));
+            let (a, y) = (a.read()?, y.read()?);
+            for (i, &angle) in a.iter().enumerate() {
+                let expected = step / 10000_f32.powf(i as f32 / half as f32);
+                assert!((angle - expected).abs() <= 2e-6 * expected);
+                assert!((y[i] - angle.cos()).abs() < 2e-6);
+                assert!((y[half + i] - angle.sin()).abs() < 2e-6);
+            }
+            bits.extend(a.iter().chain(y.iter()).map(|v| v.to_bits()));
+        }
+        runs.push(bits);
+    }
+    assert!(runs[0] == runs[1], "timestep embedding bits differ");
     Ok(())
 }
 
