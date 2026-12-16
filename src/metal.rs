@@ -4056,15 +4056,13 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         let values = Tensor::input(&v).swap_axes(1, 2)?;
         check([&q, &k], scores.clone(), 1, 0)?;
         check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
-        if dim == 40 {
-            let probs = (&scores * (dim as f32).sqrt().recip()).softmax(3)?;
-            let context =
-                probs
-                    .matmul(&values)?
-                    .swap_axes(1, 2)?
-                    .reshape((batch, queries, heads * dim))?;
-            check([&q, &k, &v], context, 2, 1)?;
-        }
+        let probs = (&scores * (dim as f32).sqrt().recip()).softmax(3)?;
+        let context =
+            probs
+                .matmul(&values)?
+                .swap_axes(1, 2)?
+                .reshape((batch, queries, heads * dim))?;
+        check([&q, &k, &v], context, 2, 1)?;
     }
     Ok(())
 }
