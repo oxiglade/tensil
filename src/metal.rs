@@ -3940,7 +3940,7 @@ unsafe extern "C" {
         points: u32,
     ) -> bool;
     fn tensil_metal_test_timestep(stock: bool) -> bool;
-    fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
+    fn tensil_metal_test_conv(stock: bool, views: u32, points: u32, join: bool) -> bool;
 }
 
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
@@ -4695,6 +4695,63 @@ fn generated_diffusion_timestep_matches_stock() -> Result<()> {
 
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 #[test]
+fn generated_diffusion_decoder_input_matches_stock() -> Result<()> {
+    use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
+    let device = Device::Metal;
+    let shape = [1, 4, 6, 10];
+    let filter = [4, 4, 1, 1];
+    let weights: Vec<_> = (0..16).map(|i| (i * 7 % 17) as f32 / 9. - 1.).collect();
+    let bias = [0.125, -0.75, 0.3, -0.2];
+    let slot = Input::new(shape)?;
+    let mut x = slot.reserve(device)?;
+    let scaled = Tensor::input(&slot).div(&Tensor::constant([1], &[0.18215])?)?;
+    let projected = scaled
+        .conv2d(&Tensor::constant(filter, &weights)?, Conv2d::default())?
+        .add(&Tensor::constant([4, 1, 1], &bias)?)?;
+    for stock in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let raw = outputs.request(&scaled);
+        let out = outputs.request(&projected);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut a = raw.reserve(device)?;
+        let mut y = out.reserve(device)?;
+        for seed in [0, 113] {
+            let sample = |i: usize| ((i * 37 + seed) % 251) as f32 / 31. - 4.;
+            x.fill(shape, sample)?;
+            plan.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut y)])?;
+            assert!(unsafe { tensil_metal_test_conv(stock, 0, 2, false) });
+            assert_eq!(a.shape(), Some(shape));
+            assert_eq!(y.shape(), Some(shape));
+            let (a, y) = (a.read()?, y.read()?);
+            let values: Vec<_> = (0..shape.iter().product())
+                .map(|i| sample(i) / 0.18215)
+                .collect();
+            let mut expected = vec![0.; values.len()];
+            conv2d_into(
+                &TensorView::view(&values, shape)?,
+                &TensorView::view(&weights, filter)?,
+                Conv2d::default(),
+                &mut expected,
+            )?;
+            for (i, &v) in expected.iter().enumerate() {
+                assert_eq!(a[i].to_bits(), values[i].to_bits(), "latent {i}");
+                assert_eq!(
+                    y[i].to_bits(),
+                    (v + bias[i / (shape[2] * shape[3])]).to_bits(),
+                    "projection {i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
 fn generated_diffusion_downsample_matches_stock() -> Result<()> {
     use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
     let device = Device::Metal;
@@ -4738,7 +4795,7 @@ fn generated_diffusion_downsample_matches_stock() -> Result<()> {
             let mut b = out.reserve(device)?;
             plan?.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut b)])?;
             // A single image can add one bias per plane without a broadcast view.
-            assert!(unsafe { tensil_metal_test_resample(stock, u32::from(n > 1), false) });
+            assert!(unsafe { tensil_metal_test_conv(stock, u32::from(n > 1), 1, false) });
             assert_eq!(a.shape(), Some(dims));
             assert_eq!(b.shape(), Some(dims));
             let (a, b) = (a.read()?, b.read()?);
@@ -4804,7 +4861,7 @@ fn generated_diffusion_upsample_matches_stock() -> Result<()> {
                     [x.bind(&xb), skip.bind(&sb)],
                     [resized.bind(&mut a), raw.bind(&mut b), out.bind(&mut y)],
                 )?;
-                assert!(unsafe { tensil_metal_test_resample(stock, 2, true) });
+                assert!(unsafe { tensil_metal_test_conv(stock, 2, 1, true) });
                 assert_eq!(a.shape(), Some([n, c, 2 * h, 2 * w]));
                 assert_eq!(b.shape(), a.shape());
                 assert_eq!(y.shape(), Some([n, c + side, 2 * h, 2 * w]));
