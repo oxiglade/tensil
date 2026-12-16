@@ -2018,6 +2018,10 @@ impl ScanPlan {
                 "TENSIL_PREFILL_RMS=lanes without cubecl",
             ));
         }
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_PREFILL_32_ONLY").is_some() {
+            return Err(Error::Unsupported("TENSIL_PREFILL_32_ONLY without cubecl"));
+        }
         let rms = kind == 0 && width == 1536 && group_width == width;
         #[cfg(test)]
         let stock = STOCK_RMS.get();

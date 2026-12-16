@@ -571,6 +571,16 @@ extern "C" bool tensil_metal_m5_max() {
     return supported;
 }
 
+static bool prefill32OnlyInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_PREFILL_32_ONLY");
+        if (!mode || !strcmp(mode, "1")) return false;
+        NSLog(@"invalid TENSIL_PREFILL_32_ONLY=%s: expected 1", mode);
+        return true;
+    }();
+    return invalid;
+}
+
 extern "C" bool tensil_metal_prefill_32_only() {
     static const bool enabled = [] {
         const char *mode = std::getenv("TENSIL_PREFILL_32_ONLY");
@@ -4138,7 +4148,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         }
         if (barrierMode() == Barriers::Invalid || decodeGemv() == DecodeGemv::Invalid || splitInvalid() || fuseResidualInvalid() ||
             oneCommandBufferInvalid() || fuseQkvInvalid() || m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
-            prefillGemmInvalid()) return false;
+            prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
             if (stages[i].kind == 8 && sizes[i].rows && (sizes[i].rows > slots[stages[i].src].length/sizeof(float) ||
@@ -4783,7 +4793,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -4800,7 +4810,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
