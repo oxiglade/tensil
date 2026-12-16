@@ -4817,24 +4817,31 @@ fn generated_diffusion_shortcut_matches_stock() -> Result<()> {
 
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 #[test]
-fn generated_diffusion_downsample_matches_stock() -> Result<()> {
+fn generated_diffusion_padded_conv_matches_stock() -> Result<()> {
     use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
     let device = Device::Metal;
-    let params = Conv2d {
-        stride: [2; 2],
-        padding: [[1; 2]; 2],
-        ..Conv2d::default()
-    };
-    for [n, c, h, w] in [[1usize, 4, 5, 9], [2, 8, 64, 64]] {
-        let shape = [n, c, h, w];
-        let filter = [c, c, 3, 3];
+    for (shape, channels, stride) in [
+        ([1usize, 4, 5, 9], 4, 2),
+        ([2, 8, 64, 64], 8, 2),
+        ([1, 4, 6, 10], 64, 1),
+        ([1, 32, 12, 20], 3, 1),
+    ] {
+        let [n, c, h, w] = shape;
+        let params = Conv2d {
+            stride: [stride; 2],
+            padding: [[1; 2]; 2],
+            ..Conv2d::default()
+        };
+        let filter = [channels, c, 3, 3];
         let values: Vec<_> = (0..n * c * h * w)
             .map(|i| (i * 37 % 251) as f32 / 31. - 4.)
             .collect();
-        let weights: Vec<_> = (0..c * c * 9).map(|i| (i % 37) as f32 / 19. - 1.).collect();
-        let bias: Vec<_> = (0..c).map(|i| i as f32 / 7. - 1.).collect();
-        let plane = h.div_ceil(2) * w.div_ceil(2);
-        let mut expected = vec![0.; n * c * plane];
+        let weights: Vec<_> = (0..channels * c * 9)
+            .map(|i| (i % 37) as f32 / 19. - 1.)
+            .collect();
+        let bias: Vec<_> = (0..channels).map(|i| i as f32 / 7. - 1.).collect();
+        let plane = h.div_ceil(stride) * w.div_ceil(stride);
+        let mut expected = vec![0.; n * channels * plane];
         let dims = conv2d_into(
             &TensorView::view(&values, shape)?,
             &TensorView::view(&weights, filter)?,
@@ -4847,7 +4854,7 @@ fn generated_diffusion_downsample_matches_stock() -> Result<()> {
         x.fill(shape, |i| values[i])?;
         let conv =
             Tensor::input(&slot).conv2d(&Tensor::constant_owned(filter, weights)?, params)?;
-        let biased = conv.add(&Tensor::constant([c, 1, 1], &bias)?)?;
+        let biased = conv.add(&Tensor::constant([channels, 1, 1], &bias)?)?;
         for stock in [true, false] {
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
@@ -4865,11 +4872,11 @@ fn generated_diffusion_downsample_matches_stock() -> Result<()> {
             assert_eq!(b.shape(), Some(dims));
             let (a, b) = (a.read()?, b.read()?);
             for (i, &v) in expected.iter().enumerate() {
-                assert_eq!(a[i].to_bits(), v.to_bits(), "conv {i}");
+                assert_eq!(a[i].to_bits(), v.to_bits(), "conv {shape:?} at {i}");
                 assert_eq!(
                     b[i].to_bits(),
-                    (v + bias[i / plane % c]).to_bits(),
-                    "bias {i}"
+                    (v + bias[i / plane % channels]).to_bits(),
+                    "bias {shape:?} at {i}"
                 );
             }
         }
