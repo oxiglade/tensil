@@ -1195,6 +1195,7 @@ fn shaped_values(device: tensil::Device) -> Result<(), Error> {
     shaped_window_mask(device)?;
     shaped_image_tokens(device)?;
     shaped_cross_attention(device)?;
+    shaped_decoder_attention(device)?;
     shaped_embedding(device)?;
     shaped_routes(device)?;
     shaped_scatter(device)?;
@@ -4096,6 +4097,65 @@ fn shaped_cross_attention(device: tensil::Device) -> Result<(), Error> {
                     .sum::<f64>()
                     + f64::from(bias[d]);
                 assert!((f64::from(z[row * 32 + d]) - expected).abs() < 2e-6);
+            }
+        }
+    }
+    assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+fn shaped_decoder_attention(device: tensil::Device) -> Result<(), Error> {
+    use tensil::{Dim, Input, Outputs, Tensor};
+    let batch = Dim::dynamic(1..=2)?;
+    let shape = (batch, 60, 64);
+    let query = Input::new(shape)?;
+    let key = Input::new(shape)?;
+    let value = Input::new(shape)?;
+    let scores = Tensor::input(&query).matmul(&Tensor::input(&key).swap_axes(1, 2)?)?;
+    let context = (&scores * 0.125)
+        .softmax(2)?
+        .matmul(&Tensor::input(&value))?;
+    let mut outputs = Outputs::new();
+    let raw = outputs.request(&scores);
+    let out = outputs.request(&context);
+    let mut ws = device.workspace()?;
+    let plan = outputs.prepare(&mut ws)?;
+    let mut q = query.reserve(device)?;
+    let mut k = key.reserve(device)?;
+    let mut v = value.reserve(device)?;
+    let mut a = raw.reserve(device)?;
+    let mut y = out.reserve(device)?;
+    let before = ALLOCS.get();
+    for n in [2, 1] {
+        // Multiples of 1/64 below one keep all 64 products and their sum exact in f32.
+        let data = |i: usize, step: usize| (((i * step + n * 13) % 127) as f32 - 63.) / 64.;
+        q.fill([n, 60, 64], |i| data(i, 17))?;
+        k.fill([n, 60, 64], |i| data(i, 31))?;
+        v.fill([n, 60, 64], |i| data(i, 47))?;
+        plan.run(&mut ws, (&q, &k, &v), [raw.bind(&mut a), out.bind(&mut y)])?;
+        assert_eq!(a.shape(), Some([n, 60, 60]));
+        assert_eq!(y.shape(), Some([n, 60, 64]));
+        let (a, y) = (a.read()?, y.read()?);
+        for row in 0..n * 60 {
+            let first = row / 60 * 60;
+            let exp: [f64; 60] = std::array::from_fn(|j| {
+                let dot: f64 = (0..64)
+                    .map(|d| {
+                        f64::from(data(row * 64 + d, 17))
+                            * f64::from(data((first + j) * 64 + d, 31))
+                    })
+                    .sum();
+                assert_eq!(f64::from(a[row * 60 + j]), dot);
+                (dot / 8.).exp()
+            });
+            let sum = exp.iter().sum::<f64>();
+            for d in 0..64 {
+                let weighted: f64 = exp
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| e * f64::from(data((first + j) * 64 + d, 47)))
+                    .sum();
+                assert!((f64::from(y[row * 64 + d]) - weighted / sum).abs() < 2e-6);
             }
         }
     }
