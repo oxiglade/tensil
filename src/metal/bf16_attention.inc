@@ -688,6 +688,23 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             route[@"tile_bands"] = @(tileBands());
             route[@"tile_bands_dispatches"] = @(reset ? bandedTileRuns.exchange(0) : bandedTileRuns.load());
         }
+        if (tensil_metal_prefill_32_only())
+            route[@"rms_lanes32_dispatches"] = @(reset ? rmsLanes32Runs.exchange(0) : rmsLanes32Runs.load());
+        if (wideDecodeGemv()) {
+            NSMutableDictionary *plain = [NSMutableDictionary dictionary], *wide = [NSMutableDictionary dictionary];
+            NSMutableDictionary *quartet = [NSMutableDictionary dictionary];
+            for (auto &shape : gemvShapes) {
+                NSString *key = [NSString stringWithFormat:@"%ux%u", shape.inputs, shape.width];
+                plain[key] = @(reset ? shape.plain.exchange(0) : shape.plain.load());
+                wide[key] = @(reset ? shape.wide.exchange(0) : shape.wide.load());
+                quartet[key] = @(reset ? shape.quartet.exchange(0) : shape.quartet.load());
+            }
+            route[@"decode_gemv_shapes"] = @{@"plain": plain, @"wide4": wide, @"quartet": quartet,
+                @"quartet_k": @(reset ? quartetKeyRuns.exchange(0) : quartetKeyRuns.load()),
+                @"quartet_v": @(reset ? quartetValueRuns.exchange(0) : quartetValueRuns.load()),
+                @"fused_k": @(reset ? fusedKeyRuns.exchange(0) : fusedKeyRuns.load()),
+                @"fused_v": @(reset ? fusedValueRuns.exchange(0) : fusedValueRuns.load())};
+        }
         // Only under TENSIL_P32_SPLITK, so a timed arm without them is not the split.
         if (const char *parts = std::getenv("TENSIL_P32_SPLITK")) {
             route[@"p32_splitk_parts"] = @(atoi(parts));

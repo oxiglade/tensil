@@ -182,6 +182,8 @@ unsafe extern "C" {
         idle: bool,
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
+    #[cfg(tensil_cubecl)]
+    pub(super) safe fn tensil_metal_prefill_32_only() -> bool;
     pub(super) safe fn tensil_metal_fp16x2_bytes() -> usize;
     pub(super) safe fn tensil_metal_capability() -> bool;
     pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
@@ -693,6 +695,14 @@ impl Plan {
         bf16_inputs: bool,
         can_run_one: bool,
     ) -> Result<Self> {
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_DECODE_GEMV")
+            .is_some_and(|v| v == "wide4-small" || v == "wide4-mixed")
+        {
+            return Err(Error::Unsupported(
+                "TENSIL_DECODE_GEMV=wide4-small or wide4-mixed without cubecl",
+            ));
+        }
         let (inputs, width) = layer.widths();
         let weights = storage
             .is_none()
@@ -808,20 +818,27 @@ impl Plan {
                         if STOCK_COPY.get() {
                             continue;
                         }
-                        static BUILT: [OnceLock<Result<usize>>; 4] = [const { OnceLock::new() }; 4];
+                        static BUILT: [OnceLock<Result<usize>>; 6] = [const { OnceLock::new() }; 6];
                         let kind = slot - 5;
+                        let quartet = variant == 2;
+                        let index = kind as usize + 2 * usize::from(quartet);
                         let name = [
                             c"decode_gemv",
                             c"decode_gemv_residual",
                             c"decode_gemv_wide4",
                             c"decode_gemv_qkv",
-                        ][kind as usize];
-                        let pipeline = BUILT[kind as usize].get_or_init(|| {
+                            c"decode_gemv_quartet",
+                            c"decode_gemv_quartet_qkv",
+                        ][index];
+                        let pipeline = BUILT[index].get_or_init(|| {
                             #[cfg(test)]
                             if gemv_miss == slot + 10 {
                                 return Err(Error::Device("forced generated GEMV failure"));
                             }
-                            Ok(build_row_pipeline(name, &gemv::source(kind)?)?.as_ptr() as usize)
+                            Ok(
+                                build_row_pipeline(name, &gemv::source(kind, quartet)?)?.as_ptr()
+                                    as usize,
+                            )
                         });
                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
                     }
@@ -2009,6 +2026,16 @@ impl ScanPlan {
                 "TENSIL_PREFILL_RMS=lanes without cubecl",
             ));
         }
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_PREFILL_32_ONLY").is_some() {
+            return Err(Error::Unsupported("TENSIL_PREFILL_32_ONLY without cubecl"));
+        }
+        #[cfg(tensil_cubecl)]
+        if tensil_metal_prefill_32_only() && !mpp_allowed() {
+            return Err(Error::Unsupported(
+                "TENSIL_PREFILL_32_ONLY needs the generated MPP kernels",
+            ));
+        }
         let rms = kind == 0 && width == 1536 && group_width == width;
         #[cfg(test)]
         let stock = STOCK_RMS.get();
@@ -2033,14 +2060,21 @@ impl ScanPlan {
         let kernels = unsafe { tensil_metal_rms_kernels(handle) };
         #[cfg(tensil_cubecl)]
         if kernels.ordered {
-            let (source, name) = match lanes_rms() {
-                true => (norm::source(false, false, true)?, c"rms_lanes"),
-                false => (norm::source(false, false, false)?, c"rms_ordered"),
+            let install = |lanes| {
+                let name = if lanes { c"rms_lanes" } else { c"rms_ordered" };
+                let source = norm::source(false, false, lanes)?;
+                if !unsafe {
+                    tensil_metal_install_rms_ordered(handle, source.as_ptr(), name.as_ptr())
+                } {
+                    return Err(Error::Device("could not prepare Metal RMSNorm"));
+                }
+                Ok(())
             };
-            if !unsafe { tensil_metal_install_rms_ordered(handle, source.as_ptr(), name.as_ptr()) }
-            {
-                return Err(Error::Device("could not prepare Metal RMSNorm"));
+            let lanes = lanes_rms();
+            if lanes && tensil_metal_prefill_32_only() {
+                install(false)?;
             }
+            install(lanes)?;
         }
         if kernels.single {
             let source = if kernels.staged {
@@ -2405,7 +2439,7 @@ impl Batch {
             let stock = match stock {
                 Some(_) if generated => {
                     static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
-                    let lanes = lanes_rms();
+                    let lanes = lanes_rms() && !tensil_metal_prefill_32_only();
                     let name = if lanes {
                         c"rms_lanes_gain"
                     } else {

@@ -543,6 +543,12 @@ impl Value {
                         _ => continue,
                     };
                     if post_bias.is_empty() && crate::metal::post_qkv_pipeline(_bf16).is_null() {
+                        #[cfg(tensil_cubecl)]
+                        if crate::metal::tensil_metal_prefill_32_only() {
+                            return Err(Error::Device(
+                                "TENSIL_PREFILL_32_ONLY needs the fused post_qkv kernel",
+                            ));
+                        }
                         break;
                     }
                     // Bit 8: the add is the projection's only reader and the projection is not an

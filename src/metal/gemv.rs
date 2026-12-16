@@ -1,3 +1,5 @@
+use super::mx::Quad;
+use super::tile::{widen, Bf16x4};
 use crate::{Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
@@ -41,11 +43,14 @@ fn gemv(
     x: &[f32],
     residual: &[f32],
     w: &[u32],
+    x4: &[Quad],
+    w4: &[Bf16x4],
     y: &mut [f32],
     dims: &[u32],
     rot: &[u32],
     shape: &[u32],
     #[comptime] kind: u32,
+    #[comptime] quartet: bool,
 ) {
     let group = ABSOLUTE_POS_X / 32;
     let lane = UNIT_POS % 32;
@@ -65,14 +70,42 @@ fn gemv(
         }
     }
     let mut sums = Array::<f32>::new(4usize);
-    #[unroll]
-    for r in 0..4usize {
-        let dot = if comptime![kind < 2] {
-            row_dot(x, w, rows[r], k, lane, 4u32)
-        } else {
-            row_dot(x, w, rows[r], k, lane, 8u32)
-        };
-        sums[r] = plane_sum(dot);
+    if comptime![quartet] {
+        #[unroll]
+        for r in 0..4usize {
+            sums[r] = 0.0;
+        }
+        let stride = k / 4;
+        let mut block = lane * 2;
+        while block < stride {
+            #[unroll]
+            for q in 0..2u32 {
+                let input = x4[(block + q) as usize];
+                #[unroll]
+                for r in 0..4usize {
+                    let weights = widen(w4[(rows[r] * stride + block + q) as usize]);
+                    #[unroll]
+                    for e in 0..4usize {
+                        sums[r] += input.extract(e) * weights.extract(e);
+                    }
+                }
+            }
+            block += 64;
+        }
+        #[unroll]
+        for r in 0..4usize {
+            sums[r] = plane_sum(sums[r]);
+        }
+    } else {
+        #[unroll]
+        for r in 0..4usize {
+            let dot = if comptime![kind < 2] {
+                row_dot(x, w, rows[r], k, lane, 4u32)
+            } else {
+                row_dot(x, w, rows[r], k, lane, 8u32)
+            };
+            sums[r] = plane_sum(dot);
+        }
     }
     if lane == 0 {
         if comptime![kind == 3] {
@@ -117,10 +150,12 @@ fn gemv(
 
 // Kind 0 `decode_gemv`, 1 `decode_gemv_residual`, 2 `decode_gemv_wide4`, 3 `decode_gemv_qkv`. Their float
 // contraction stays as Metal compiles the stock text.
-pub(super) fn source(kind: u32) -> Result<CString> {
+pub(super) fn source(kind: u32, quartet: bool) -> Result<CString> {
     let (name, threads) = match kind {
         0 => ("decode_gemv", 256),
         1 => ("decode_gemv_residual", 256),
+        2 if quartet => ("decode_gemv_quartet", 256),
+        3 if quartet => ("decode_gemv_quartet_qkv", 128),
         2 => ("decode_gemv_wide4", 256),
         3 => ("decode_gemv_qkv", 128),
         _ => return Err(Error::Unsupported("Metal decode GEMV kind")),
@@ -135,37 +170,43 @@ pub(super) fn source(kind: u32) -> Result<CString> {
         .kernel_name(name),
     );
     let scope = &builder.scope;
-    macro_rules! buffer {
-        ($ty:ty, $slot:literal) => {
+    macro_rules! view {
+        ($ty:ty, $global:expr) => {
             slice::from_raw_parts::<$ty>(
                 scope,
-                scope.global($slot, None, <$ty>::__expand_as_type(scope)),
+                $global,
                 0usize.into_expand(scope),
                 usize::MAX.into_expand(scope),
             )
         };
     }
-    let (x, w) = (buffer!(f32, 0), buffer!(u32, 2));
-    let mut y = buffer!(f32, 3);
-    let global = |slot| scope.global(slot, None, <u32>::__expand_as_type(scope));
-    let view = |global| {
-        slice::from_raw_parts::<u32>(
-            scope,
-            global,
-            0usize.into_expand(scope),
-            usize::MAX.into_expand(scope),
-        )
+    macro_rules! global {
+        ($ty:ty, $slot:literal) => {
+            scope.global($slot, None, <$ty>::__expand_as_type(scope))
+        };
+    }
+    let (x, w, x4, w4) = if quartet {
+        let (gx, gw) = (global!(Quad, 0), global!(Bf16x4, 2));
+        let (x, w) = (view!(f32, gx), view!(u32, gw));
+        (x, w, view!(Quad, gx), view!(Bf16x4, gw))
+    } else {
+        let (x, w) = (view!(f32, global!(f32, 0)), view!(u32, global!(u32, 2)));
+        let (x4, w4) = (x.expand.clone().into(), w.expand.clone().into());
+        (x, w, x4, w4)
     };
-    let gd = global(4);
-    let dims = view(gd);
-    let residual = buffer!(f32, 1);
+    let mut y = view!(f32, global!(f32, 3));
+    let gd = global!(u32, 4);
+    let dims = view!(u32, gd);
+    let residual = view!(f32, global!(f32, 1));
     let (gr, gs) = if kind == 3 {
-        (global(5), global(6))
+        (global!(u32, 5), global!(u32, 6))
     } else {
         (gd, gd)
     };
-    let (rot, shape) = (view(gr), view(gs));
-    gemv::expand(scope, &x, &residual, &w, &mut y, &dims, &rot, &shape, kind);
+    let (rot, shape) = (view!(u32, gr), view!(u32, gs));
+    gemv::expand(
+        scope, &x, &residual, &w, &x4, &w4, &mut y, &dims, &rot, &shape, kind, quartet,
+    );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())
         .map_err(|_| Error::Device("could not lower Metal decode GEMV"))?;
