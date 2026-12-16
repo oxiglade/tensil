@@ -1062,15 +1062,6 @@ pub(super) struct Bf16Stages {
     rms_out: *mut c_void,
 }
 
-// The generated row kernel `name` under `cubecl`, else `stock`.
-fn row_pipeline(
-    stock: impl FnOnce() -> *mut c_void,
-    name: &std::ffi::CStr,
-    source: impl FnOnce() -> Result<std::ffi::CString>,
-) -> Result<*mut c_void> {
-    Ok(generated_row(name, source)?.map_or_else(stock, NonNull::as_ptr))
-}
-
 // The generated row kernel `name` under `cubecl`, compiled once for the process; None without `cubecl`.
 #[cfg_attr(not(tensil_cubecl), allow(unused_variables))]
 fn generated_row(
@@ -1684,8 +1675,9 @@ impl Stage {
     }
 
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
+        static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_conv2d_pipeline() };
-        let pipeline = NonNull::new(row_pipeline(stock, c"conv2d", conv::source)?)
+        let pipeline = NonNull::new(cached_row_pipeline(&BUILT, stock, c"conv2d", conv::source)?)
             .ok_or(Error::Device("could not prepare Metal conv2d"))?;
         #[cfg(all(test, tensil_cubecl))]
         CONV_PIPELINE.set(Some(pipeline));
