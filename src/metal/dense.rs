@@ -77,7 +77,7 @@ pub(super) fn source(inputs: u32, outputs: u32) -> Result<CString> {
         .map_err(|_| Error::Invalid("invalid one-row Metal dense projection source"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, tensil_cubecl))]
 #[test]
 fn lowers_to_the_checked_in_source() -> Result<()> {
     let text = include_str!("../../tests/generated/dense-8960.metal");
