@@ -267,7 +267,6 @@ kernel void project_tile(device const float4 *x [[buffer(0)]],
 )";
 
 #include "mlp_geometry.inc"
-#include "decode.inc"
 #include "gemv.inc"
 
 struct Bf16Gemm;
@@ -411,7 +410,6 @@ struct ResidualPlan {
     id<MTLComputePipelineState> singleDown;
     size_t weightOffset;
     id<MTLComputePipelineState> mlpP512;
-    id<MTLComputePipelineState> decode;
     id<MTLComputePipelineState> expand16;
     id<MTLComputePipelineState> gateUpPrefill;
     id<MTLComputePipelineState> gemv;
@@ -428,7 +426,6 @@ struct ResidualPlan {
     // project_tile's switches for `tile`, or 0 without one: TILE_COLS, then MX, GROUP_LOAD, FUSED and BF16
     // from bit 8.
     unsigned tileVariant;
-    // A generated decode_gemv_qkv for this plan's fused K or V decode, in place of the stock one.
     id<MTLComputePipelineState> gemvQkv;
     // `project`'s kernel for tensil_metal_plan_kernels, or 0 without one: 1 project_f32, 2 over BF16, 3
     // project_fp4 over MXFP4, 4 over NVFP4, 8 + bits project_int.
@@ -1025,10 +1022,10 @@ extern "C" void tensil_metal_drop_weights(MetalWeights *weights) {
     @autoreleasepool { delete weights; }
 }
 
-// Builds one kernel of gemvExtraShader, or nil.
-static id<MTLComputePipelineState> gemvExtra(id<MTLDevice> device, MTLCompileOptions *options, NSString *name) {
+static id<MTLComputePipelineState> gemvKernel(id<MTLDevice> device, MTLCompileOptions *options, NSString *name) {
     NSError *error = nil;
-    auto lib = [device newLibraryWithSource:gemvExtraShader options:options error:&error];
+    auto source = [name isEqualToString:@"decode_gemv"] ? gemvShader : gemvExtraShader;
+    auto lib = [device newLibraryWithSource:source options:options error:&error];
     auto fn = [lib newFunctionWithName:name];
     auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
@@ -1039,17 +1036,17 @@ static id<MTLComputePipelineState> gemvExtra(id<MTLDevice> device, MTLCompileOpt
     return p;
 }
 
-// TENSIL_DECODE_GEMV=wide4 selects the 16-byte-load decode GEMV with four rows per simdgroup, and lets
-// any Apple7 GPU take the decode GEMV, which otherwise only M1 Max, M5 Max and the capability route
-// do. Any other value makes every run fail.
-static bool decodeGemvInvalid() {
-    static const bool invalid = [] {
+enum class DecodeGemv { Default, Wide, Tile, Invalid };
+static DecodeGemv decodeGemv() {
+    static const auto choice = [] {
         const char *mode = std::getenv("TENSIL_DECODE_GEMV");
-        if (!mode || !strcmp(mode,"wide4")) return false;
-        NSLog(@"invalid TENSIL_DECODE_GEMV=%s: expected wide4", mode);
-        return true;
+        if (!mode) return DecodeGemv::Default;
+        if (!strcmp(mode,"wide4")) return DecodeGemv::Wide;
+        if (!strcmp(mode,"tile")) return DecodeGemv::Tile;
+        NSLog(@"invalid TENSIL_DECODE_GEMV=%s: expected wide4 or tile", mode);
+        return DecodeGemv::Invalid;
     }();
-    return invalid;
+    return choice;
 }
 
 // TENSIL_METAL_FUSE_RESIDUAL=1 fuses a one-row projection's residual add into its GEMV. Any other
@@ -1069,27 +1066,13 @@ extern "C" bool tensil_metal_fuse_residual() {
     return on;
 }
 
-// A kernel of gemvExtraShader built like decode_gemv_wide4, only under TENSIL_DECODE_GEMV=wide4.
-static id<MTLComputePipelineState> wideKernel(id<MTLDevice> device, NSString *name) {
-    if (!std::getenv("TENSIL_DECODE_GEMV") || decodeGemvInvalid()) return nil;
-    auto options = [MTLCompileOptions new];
-    if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
-    else options.fastMathEnabled = NO;
-    return gemvExtra(device, options, name);
-}
-
-static id<MTLComputePipelineState> wideGemv(id<MTLDevice> device) {
-    static const id<MTLComputePipelineState> wide = wideKernel(device, @"decode_gemv_wide4");
-    return wide;
-}
-
 // TENSIL_DECODE_FUSE_QKV=1 ends a one-token K or V wide4 GEMV in its post_qkv when the graph proved
 // the projection has no other reader. It needs TENSIL_DECODE_GEMV=wide4; without it, or with any
 // value other than 1, every stage run fails.
 static bool fuseQkvInvalid() {
     static const bool invalid = [] {
         const char *v = std::getenv("TENSIL_DECODE_FUSE_QKV");
-        if (!v || (!strcmp(v,"1") && std::getenv("TENSIL_DECODE_GEMV"))) return false;
+        if (!v || (!strcmp(v,"1") && decodeGemv() == DecodeGemv::Wide)) return false;
         NSLog(@"invalid TENSIL_DECODE_FUSE_QKV=%s: expected 1, which needs TENSIL_DECODE_GEMV=wide4", v);
         return true;
     }();
@@ -1116,15 +1099,12 @@ static bool prefillGemmInvalid() {
     return invalid;
 }
 
-static id<MTLComputePipelineState> fusedQkvGemv(id<MTLDevice> device) {
-    static const id<MTLComputePipelineState> qkv = wideKernel(device, @"decode_gemv_qkv");
-    return qkv;
-}
-
 struct Fp16x2;
 static const Fp16x2 *fp16x2();
 
-extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols, bool gemvMiss) {
+extern "C" void tensil_metal_gemv_failed() { ++decodeGemvFailures; }
+
+extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsigned format, unsigned inputs, unsigned width, unsigned minRows, unsigned maxRows, bool fused, void *shared, size_t weightOffset, bool bf16Inputs, unsigned *oneCols, unsigned gemvMiss, bool *gemvFailed) {
     @autoreleasepool {
         if (tileBands() == ~0u) return nullptr;
         auto device = sharedDevice();
@@ -1208,14 +1188,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             if (singleDown) count(1);
         }
         id<MTLComputePipelineState> mlpP512 = nil;
-        id<MTLComputePipelineState> decode = nil;
         id<MTLComputePipelineState> expand16 = nil;
-        id<MTLComputePipelineState> gemv = nil, gemvResidual = nil, gemvWide = nil;
+        id<MTLComputePipelineState> gemv = nil, gemvResidual = nil, gemvWide = nil, gemvQkv = nil;
         id<MTLComputePipelineState> gate32 = nil, banded = nil;
         unsigned narrowCols = 32;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         if (@available(macOS 14.0, *)) {
-            const bool tiledBf16 = bf16 && !fused && !scales && !nvTable && !bits && tile && apple7;
+            const bool rawBf16 = bf16 && !fused && !scales && !nvTable && !bits;
+            const bool tiledBf16 = rawBf16 && tile && apple7;
             if (tiledBf16 && inputs == 1536 && width == 8960 && minRows <= 32 && maxRows >= 32 &&
                 isGpu(device, @"Apple M1", @"applegpu_g13g")) {
                 static auto pipeline = [&]() -> id<MTLComputePipelineState> {
@@ -1284,58 +1264,40 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                 if (!pipeline) return nullptr;
                 banded = pipeline;
             }
-            const bool maxBf16 = tiledBf16 &&
-                isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
-            const bool m5MaxBf16 = tiledBf16 && isGpu(device, @"Apple M5 Max", @"applegpu_g17s");
-            const bool anyBf16 = tensil_metal_capability() ? bf16 && !fused && !scales && !nvTable && !bits :
-                maxBf16 || m5MaxBf16 || (tiledBf16 && wideGemv(device));
-            if (anyBf16 && !gemvMiss && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
-                static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
-                    NSError *error = nil;
-                    auto lib = [device newLibraryWithSource:gemvShader options:options error:&error];
-                    auto fn = [lib newFunctionWithName:@"decode_gemv"];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-                    if (!p) {
-                        NSLog(@"decode_gemv unavailable: %@", error.localizedDescription ?: @"missing function or pipeline");
-                        return nil;
+            const bool m1Max = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
+            const bool wide = decodeGemv() == DecodeGemv::Wide;
+            const bool anyBf16 = rawBf16 && (tensil_metal_capability() || (apple7 &&
+                (m1Max || isGpu(device, @"Apple M5 Max", @"applegpu_g17s") || wide || decodeGemv() == DecodeGemv::Tile)));
+            if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
+                // Tile has a different reduction order. Only an explicit request can select it here.
+                if (decodeGemv() == DecodeGemv::Tile) {
+                    if (!tile) return nullptr;
+                    singleDown = nil;
+                } else {
+                    const bool qkv = wide && fuseQkv() && width == 256;
+                    const bool residual = !wide && tensil_metal_fuse_residual();
+                    if (wide) {
+                        static auto p = gemvMiss == 7 ? nil : gemvKernel(device, options, @"decode_gemv_wide4");
+                        if (weightOffset % 16 == 0) gemvWide = p;
+                    } else {
+                        static auto p = gemvMiss == 5 ? nil : gemvKernel(device, options, @"decode_gemv");
+                        gemv = p;
                     }
-                    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
-                        NSLog(@"decode_gemv unavailable: execution width %lu, maximum threads %lu",
-                              (unsigned long)p.threadExecutionWidth, (unsigned long)p.maxTotalThreadsPerThreadgroup);
-                        return nil;
+                    if (residual) {
+                        static auto p = gemvMiss == 6 ? nil : gemvKernel(device, options, @"decode_gemv_residual");
+                        gemvResidual = p;
                     }
-                    count(1);
-                    return p;
-                }();
-                gemv = pipeline;
-                if (gemv) {
-                    static const id<MTLComputePipelineState> residual =
-                        tensil_metal_fuse_residual() ? gemvExtra(device, options, @"decode_gemv_residual") : nil;
-                    gemvResidual = residual;
-                    if (weightOffset % 16 == 0) gemvWide = wideGemv(device);
+                    if (qkv) {
+                        static auto p = gemvMiss == 8 ? nil : gemvKernel(device, options, @"decode_gemv_qkv");
+                        gemvQkv = p;
+                    }
+                    if ((!gemv && !gemvWide) || (residual && !gemvResidual) || (qkv && !gemvQkv)) {
+                        *gemvFailed = true;
+                        return nullptr;
+                    }
                 }
             }
-            if (!gemv && maxBf16 && minRows <= 1 && inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) {
-                static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
-                    NSError *error = nil;
-                    auto library = [device newLibraryWithSource:decodeShader options:options error:&error];
-                    auto fn = [library newFunctionWithName:@"decode_mma"];
-                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
-                    if (!candidate) {
-                        NSLog(@"decode_mma unavailable: %@", error.localizedDescription ?: @"missing function or pipeline");
-                        return nil;
-                    }
-                    if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 128) {
-                        NSLog(@"decode_mma unavailable: execution width %lu, maximum threads %lu",
-                              (unsigned long)candidate.threadExecutionWidth, (unsigned long)candidate.maxTotalThreadsPerThreadgroup);
-                        return nil;
-                    }
-                    count(1);
-                    return candidate;
-                }();
-                decode = pipeline;
-            }
-            if ((maxBf16 || (tiledBf16 && m1Prefill(device, "mlp"))) &&
+            if (tiledBf16 && (m1Max || m1Prefill(device, "mlp")) &&
                 ((minRows <= 32 && maxRows >= 32) || (minRows <= 512 && maxRows >= 512)) &&
                 ((inputs == 1536 && width == 8960) || (inputs == 8960 && width == 1536))) {
                 static id<MTLComputePipelineState> pipeline = [&]() -> id<MTLComputePipelineState> {
@@ -1388,9 +1350,9 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         const Bf16Gemm *gemm = bf16Inputs && bf16 && !fused && !scales && maxRows >= 32 && inputs%16 == 0 &&
             uint64_t(maxRows)*std::max(inputs,width) <= UINT32_MAX && uint64_t(inputs)*width <= UINT32_MAX ? bf16Gemm(device) : nullptr;
         if (gemm && width%gemm->cols) gemm = nullptr;
-        return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, decode, expand16, gateUpPrefill, gemv, gate32, gemm,
+        return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
-                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, nil,
+                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, gemvQkv,
                                 project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded,
                                 nil, nil, 0, nil};
     }
@@ -1508,8 +1470,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         !(n == 512 && plan->groups == 8960 && plan->width == 1536 && m2MlpDownTile());
     bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
-    bool decode = plan->decode && n == 1 && !partial && !r;
-    bool gemv = plan->gemv && n == 1 && !partial && (!r || (fusedResidual && plan->gemvResidual));
+    bool decode = (plan->gemv || plan->gemvWide) && n == 1;
+    bool gemv = decode && !partial && (!r || fusedResidual);
     // mlpP512 is chosen before narrow, so at 32 rows mlp_k64 displaces gate_p32_tile32 when both are prepared.
     bool narrow = tiled && n == 32 && !partial && !joinedWidth && !r && plan->gate32;
     bool banded = tiled && n > 32 && !partial && !joinedWidth && plan->banded;
@@ -1519,9 +1481,11 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (narrow && !expansion && !mlpP512)
         ++qkvTileRuns;
     const bool widened = gemv && plan->gemvWide;
-    if (decode && !gemv) ++decodeMmaRuns;
+    if (widened) ++decodeWideRuns;
+    else if (gemv && !r) ++decodeGemvRuns;
+    else if (decode && !gemv) ++decodeBypassRuns;
     const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
-    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : decode ? plan->decode : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? plan->tile : vector ? plan->vec : plan->project;
+    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? plan->tile : vector ? plan->vec : plan->project;
     [enc setComputePipelineState:pipeline];
 #ifdef TENSIL_METAL_TEST_HOOKS
     tileDispatch = pipeline == plan->tile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
@@ -1542,8 +1506,6 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     if (gemv) {
         unsigned groups = width >= 4096 ? 8 : 4;
         [enc dispatchThreadgroups:MTLSizeMake(width/(4*groups),1,1) threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
-    } else if (decode) {
-        [enc dispatchThreadgroups:MTLSizeMake(width/32,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     } else if (down) {
         [enc dispatchThreadgroups:MTLSizeMake(plan->width,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     } else if (expansion) {
@@ -2553,9 +2515,9 @@ extern "C" bool tensil_metal_install_mx_one(ResidualPlan *plan, const char *sour
     }
 }
 
-// Whether an unfused one-row run dispatches singleDown; gemv and decode come first.
+// Whether an unfused one-row run dispatches singleDown; gemv comes first.
 extern "C" bool tensil_metal_runs_single_down(const ResidualPlan *plan) {
-    return plan->singleDown && !plan->gemv && !plan->decode;
+    return plan->singleDown && !plan->gemv && !plan->gemvWide;
 }
 
 extern "C" bool tensil_metal_install_dense_one(ResidualPlan *plan, const char *source) {
@@ -2586,7 +2548,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_m1_max(void) 
 
 // The plan's generated-kernel slots, 0 for each it lacks: the project_tile variants of its tile and narrow
 // pipelines, 1 for mlp_k64, expand16, gate_up_prefill and the decode GEMVs, then project's variant, vec's
-// (16 + its columns), for expansion its inputs, 1 for decode_mma, and the tile variant with the band width
+// (16 + its columns), for expansion its inputs, and the tile variant with the band width
 // starting at bit 13. tensil_metal_install_dense_one installs singleDown's generated kernel.
 extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *kernels) {
     kernels[0] = plan->tileVariant;
@@ -2597,18 +2559,17 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
     kernels[5] = plan->gemv != nil;
     kernels[6] = plan->gemvResidual != nil;
     kernels[7] = plan->gemvWide != nil;
-    kernels[8] = plan->gemvWide && fusedQkvGemv(plan->weights.device);
+    kernels[8] = plan->gemvQkv != nil;
     kernels[9] = plan->projectVariant;
     kernels[10] = plan->vec ? 16 + plan->vecCols : 0;
     kernels[11] = plan->expansion ? plan->groups : 0;
-    kernels[12] = plan->decode != nil;
-    kernels[13] = plan->banded ? plan->tileVariant | (tileBands() << 13) : 0;
+    kernels[12] = plan->banded ? plan->tileVariant | (tileBands() << 13) : 0;
 }
 
-// Slot 14 keeps the stock tile for rows outside the M2 measurements.
+// Slot 13 keeps the stock tile for rows outside the M2 measurements.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
 #ifdef TENSIL_METAL_TEST_HOOKS
-    if (slot == 14 && failM2Install) return false;
+    if (slot == 13 && failM2Install) return false;
 #endif
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot >= 9 && slot <= 10 ? 32 : 128))
@@ -2618,7 +2579,7 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->decode, &plan->banded, &plan->m2Tile};
+                                                     &plan->banded, &plan->m2Tile};
     *slots[slot] = p;
     return true;
 }
@@ -4142,7 +4103,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             if (!cb) return false;
             count(2);
         }
-        if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
+        if (barrierMode() == Barriers::Invalid || decodeGemv() == DecodeGemv::Invalid || splitInvalid() || fuseResidualInvalid() ||
             oneCommandBufferInvalid() || fuseQkvInvalid() || m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
             prefillGemmInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
@@ -4473,8 +4434,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 q.n == 1 && q.src == slots[stages[i].dst] && q.dst != slots[stages[i].src] && q.append) {
                 const auto *plan = static_cast<const ResidualPlan *>(stages[i].plan);
                 auto x = slots[stages[i].src];
-                auto pipeline = plan->gemvQkv ?: fusedQkvGemv(ws.queue.device);
-                if (pipeline && plan->gemvWide && plan->groups == 1536 && plan->width == q.width) {
+                auto pipeline = plan->gemvQkv;
+                if (pipeline && plan->width == q.width) {
                     h.use({x, q.b, q.rot}, {q.dst});
                     [enc setComputePipelineState:pipeline];
                     [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:q.b offset:0 atIndex:1];
@@ -4490,7 +4451,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
             }
             if (stages[i].kind == 1 && stages[i].param && sizes[i].rows == 1 &&
-                static_cast<const ResidualPlan *>(stages[i].plan)->gemvResidual) {
+                tensil_metal_fuse_residual() && (static_cast<const ResidualPlan *>(stages[i].plan)->gemvResidual ||
+                                                static_cast<const ResidualPlan *>(stages[i].plan)->gemvWide)) {
                 const auto &add = stages[i+1];
                 auto x = slots[stages[i].src], out = slots[add.dst];
                 auto residual = stages[i].param == 1 ? slots[add.src] : slots[static_cast<const PointPlan *>(add.plan)->spec.b];
