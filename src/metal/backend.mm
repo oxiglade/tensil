@@ -3136,7 +3136,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
 
 #ifdef TENSIL_METAL_TEST_HOOKS
 static bool testPoints(bool stock, unsigned points = 3) {
-    if (pointCount != points) return false;
+    if (pointCount != points || points > std::size(pointPipelines)) return false;
     @autoreleasepool {
         auto point = (__bridge void *)rowPipeline(0);
         for (unsigned i = 0; i < points; ++i) if ((pointPipelines[i] == point) != stock) return false;
@@ -3163,11 +3163,8 @@ extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
             (!views || (viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock));
     }
 }
-extern "C" bool tensil_metal_test_split_points(bool stock, void *view) {
-    return viewCount == 2 && viewPipeline == view && testPoints(stock);
-}
-extern "C" bool tensil_metal_test_scheduler(bool stock, void *view) {
-    return viewCount == 6 && viewPipeline == view && testPoints(stock, 10) &&
+extern "C" bool tensil_metal_test_views_points(bool stock, void *view, unsigned views, unsigned points) {
+    return viewCount == views && viewPipeline == view && testPoints(stock, points) &&
         !scanCount && !matmulCount && !convCount && !embeddingCount && !concatCount;
 }
 extern "C" bool tensil_metal_test_timestep(bool stock) {
