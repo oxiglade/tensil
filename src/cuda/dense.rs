@@ -332,11 +332,11 @@ pub(super) enum Kernel {
     Q4,
     #[cfg(tensil_sm75_fast)]
     G4,
-    #[cfg(tensil_sm75_fast)]
+    #[cfg(tensil_p32_down)]
     Split,
     #[cfg(tensil_sm75_fast)]
     Score128,
-    #[cfg(tensil_sm75_fast)]
+    #[cfg(tensil_p32_down)]
     Merge,
 }
 
@@ -354,11 +354,11 @@ impl Kernel {
             Kernel::Q4 => super::p32_dense::ENTRY,
             #[cfg(tensil_sm75_fast)]
             Kernel::G4 => c"gated32_g4",
-            #[cfg(tensil_sm75_fast)]
+            #[cfg(tensil_p32_down)]
             Kernel::Split => super::p32_down::SPLIT,
             #[cfg(tensil_sm75_fast)]
             Kernel::Score128 => c"score128",
-            #[cfg(tensil_sm75_fast)]
+            #[cfg(tensil_p32_down)]
             Kernel::Merge => super::p32_down::MERGE,
         }
     }
@@ -424,7 +424,7 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
         Kernel::Q4 => return super::p32_dense::source(),
         #[cfg(tensil_sm75_fast)]
         Kernel::G4 => return super::p32_gated::g4_source(),
-        #[cfg(tensil_sm75_fast)]
+        #[cfg(tensil_p32_down)]
         Kernel::Split | Kernel::Merge => return super::p32_down::source(kernel == Kernel::Split),
         #[cfg(tensil_sm75_fast)]
         Kernel::Score128 => return super::strided::score_source(),
@@ -456,9 +456,9 @@ pub(super) fn stock() -> bool {
 pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
     #[cfg(test)]
     SELECTED.with_borrow_mut(|entries| entries.push(kernel));
-    #[cfg(tensil_sm75_fast)]
+    #[cfg(tensil_p32_down)]
     const COUNT: usize = Kernel::Merge as usize + 1;
-    #[cfg(not(tensil_sm75_fast))]
+    #[cfg(not(tensil_p32_down))]
     const COUNT: usize = Kernel::DecodeK as usize + 1;
     static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; COUNT] =
         [const { Mutex::new((Weak::new(), 0)) }; COUNT];
@@ -507,18 +507,23 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
     let tiled = &[Prefill, DecodeK, Prefill32x64, Prefill16][..];
     let up = tiled;
     let down = (&[1, 32, 48][..], tiled);
+    #[cfg(tensil_p32_down)]
+    let capability = super::Context::retain()?.capability()?;
     #[cfg(tensil_sm75_fast)]
-    let (up, down) = if super::Context::retain()?.fast()? {
+    let up = if super::sm75_fast(capability) {
+        &[Prefill, Decode1536, Prefill32x64, Prefill16][..]
+    } else {
+        up
+    };
+    #[cfg(tensil_p32_down)]
+    let down = if super::split_down(capability) {
         // P32 down rounds eight partial sums. sm75_tests checks that order separately.
         (
-            &[Prefill, Decode1536, Prefill32x64, Prefill16][..],
-            (
-                &[1, 48, 64][..],
-                &[Split, Merge, Prefill, DecodeK, Prefill32x64, Prefill16][..],
-            ),
+            &[1, 48, 64][..],
+            &[Split, Merge, Prefill, DecodeK, Prefill32x64, Prefill16][..],
         )
     } else {
-        (up, down)
+        down
     };
     for (inputs, outputs, rows, kernels) in [
         (
@@ -579,9 +584,9 @@ fn dense_lowers_with_the_launch_shared_memory() -> Result<()> {
         (Kernel::Q4, 0),
         #[cfg(tensil_sm75_fast)]
         (Kernel::G4, 21504),
-        #[cfg(tensil_sm75_fast)]
+        #[cfg(tensil_p32_down)]
         (Kernel::Split, 13312),
-        #[cfg(tensil_sm75_fast)]
+        #[cfg(tensil_p32_down)]
         (Kernel::Merge, 0),
         #[cfg(tensil_sm75_fast)]
         (Kernel::Score128, 16640),

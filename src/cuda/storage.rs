@@ -93,7 +93,7 @@ const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 pub(crate) struct Workspace {
     pub(super) context: Context,
     pub(super) stream: Handle,
-    #[cfg(tensil_sm75_fast)]
+    #[cfg(tensil_p32_down)]
     pub(super) partials: Option<Allocation>,
     pub(super) fast: bool,
     blas: std::cell::OnceCell<Option<blas::Blas>>,
@@ -123,7 +123,7 @@ impl Workspace {
             context,
             stream,
             fast,
-            #[cfg(tensil_sm75_fast)]
+            #[cfg(tensil_p32_down)]
             partials: None,
             index_status: None,
             blas: Default::default(),

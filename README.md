@@ -256,7 +256,9 @@ For prepared rank-two Metal tensors, one live row can join two 1,536 → 8,960 B
 
 The optional backend loads `libcuda.so.1` when first needed and the driver compiles embedded `sm_61` PTX. It uses CUDA device ordinal 0. Projection and materialization buffers use the same device storage and reserved host staging. Host fills invalidate the device copy.
 
-`cuda-sm75-fast` is off by default. It takes effect only with `cuda` and `cubecl` on compute capability 7.5. NVRTC compiles the specialized projections and attention scores during preparation. The 32-row BF16 down projection uses 1.5 MiB of workspace for eight FP32 partial sums per output, added in ascending slice order. It does not need cuBLAS. The matching 512-row projection, gated and attention routes require cuBLAS 12 and return a device error if it is unavailable. A larger row capacity alone does not require the library.
+`cuda-sm61-split` and `cuda-sm75-fast` are off by default and require both `cuda` and `cubecl`. NVRTC compiles the kernels during preparation. On compute capability 6.1 and 7.5 respectively, they enable the 32-row BF16 down projection from 8,960 to 1,536 columns without a fused residual. It uses 1.5 MiB of workspace for eight FP32 partial sums per output, added in ascending slice order. This changes rounding and does not need cuBLAS.
+
+Only `cuda-sm75-fast` on compute capability 7.5 enables the other specialized projections and attention scores. The matching 512-row projection, gated and attention routes require cuBLAS 12 and return a device error if it is unavailable. A larger row capacity alone does not require the library.
 
 With the experimental `cubecl` feature added to `metal` or `cuda`, a fixed-width FP32 pointwise add compiles the width and broadcast strides into the kernel during plan preparation. CubeCL's compiler reads its process-wide runtime configuration while lowering the Rust kernel. Tensil still owns the buffers, pipeline or module, and launch; it does not create a CubeCL device client. Runs bind the current buffers and row count. A width that varies between calls uses the generic pointwise kernel.
 
