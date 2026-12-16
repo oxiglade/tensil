@@ -3949,8 +3949,8 @@ unsafe extern "C" {
 #[test]
 fn generated_diffusion_matmuls_match_stock() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
-    fn check<const N: usize, const R: usize>(
-        inputs: [&Input<4>; N],
+    fn check<const N: usize, const D: usize, const R: usize>(
+        inputs: [&Input<D>; N],
         y: Tensor<R>,
         dots: u32,
         views: u32,
@@ -4006,6 +4006,18 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         Ok(())
     }
     let batch = Dim::dynamic(1..=2)?;
+    let tokens = 6 * 10;
+    let q = Input::new((batch, tokens, 64))?;
+    let k = Input::new((batch, tokens, 64))?;
+    let v = Input::new((batch, tokens, 64))?;
+    let p = Input::new((batch, tokens, tokens))?;
+    let scores = Tensor::input(&q).matmul(&Tensor::input(&k).swap_axes(1, 2)?)?;
+    let values = Tensor::input(&v);
+    check([&q, &k], scores.clone(), 1, 0)?;
+    check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
+    let context = (&scores * 0.125).softmax(2)?.matmul(&values)?;
+    check([&q, &k, &v], context, 2, 0)?;
+
     for (heads, queries, keys, dim) in [
         (8, 15, 77, 40),
         (8, 13, 77, 80),
