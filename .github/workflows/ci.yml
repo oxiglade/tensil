@@ -90,7 +90,7 @@ jobs:
           grep -Fx 'test metal::generated_diffusion_timestep_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_decoder_input_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_shortcut_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
-          grep -Fx 'test metal::generated_diffusion_downsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
+          grep -Fx 'test metal::generated_diffusion_padded_conv_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_upsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           for t in fp16x2_sites_are_unsupported_without_pipelines fp16x2_non_sites_prepare_without_pipelines limbs_are_unsupported_without_pipelines limbs_non_sites_prepare_without_pipelines; do
             grep -Fx "test metal::m5_optins::$t ... ok" "$RUNNER_TEMP/m5-optins.log"
