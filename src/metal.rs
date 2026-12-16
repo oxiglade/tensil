@@ -3933,8 +3933,12 @@ unsafe extern "C" {
     fn tensil_metal_test_layer_norm(stock: bool) -> bool;
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
-    fn tensil_metal_test_split_points(stock: bool, view: *mut c_void) -> bool;
-    fn tensil_metal_test_scheduler(stock: bool, view: *mut c_void) -> bool;
+    fn tensil_metal_test_views_points(
+        stock: bool,
+        view: *mut c_void,
+        views: u32,
+        points: u32,
+    ) -> bool;
     fn tensil_metal_test_timestep(stock: bool) -> bool;
     fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
 }
@@ -4428,7 +4432,7 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
                         out.bind(&mut y),
                     ],
                 )?;
-                assert!(unsafe { tensil_metal_test_split_points(stock, view) });
+                assert!(unsafe { tensil_metal_test_views_points(stock, view, 2, 3) });
                 for dst in [&a, &b, &g, &y] {
                     assert_eq!(dst.shape(), Some([n, 15, width]));
                 }
@@ -4489,7 +4493,7 @@ fn generated_diffusion_guidance_matches_stock() -> Result<()> {
                     out.bind(&mut y),
                 ],
             )?;
-            assert!(unsafe { tensil_metal_test_split_points(stock, view) });
+            assert!(unsafe { tensil_metal_test_views_points(stock, view, 2, 3) });
             for dst in [&a, &b, &y] {
                 assert_eq!(dst.shape(), Some([1, 4, h, w]));
             }
@@ -4500,6 +4504,64 @@ fn generated_diffusion_guidance_matches_stock() -> Result<()> {
                 assert_eq!(a[i].to_bits(), u.to_bits());
                 assert_eq!(b[i].to_bits(), c.to_bits());
                 assert_eq!(y[i].to_bits(), (u + (c - u) * 3.5).to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_layout_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let batch = Dim::dynamic(1..=2)?;
+    let hand = unsafe { tensil_metal_view_pipeline() };
+    let generated = ViewPlan::new(4)?.pipeline.as_ptr();
+    assert_ne!(hand, generated);
+    for (c, h, w) in [(32, 6, 10), (320, 64, 64)] {
+        let plane = h * w;
+        let spatial = Input::new((batch, c, h, w))?;
+        let residual = Input::new((batch, plane, c))?;
+        let mut x = spatial.reserve(device)?;
+        let mut r = residual.reserve(device)?;
+        let tokens = Tensor::input(&spatial).move_axis(1, 3)?.flatten(1..=2)?;
+        let image = tokens
+            .add(&Tensor::input(&residual))?
+            .unflatten(1, [h, w])?
+            .move_axis(3, 1)?;
+        for view in [hand, generated] {
+            let stock = view == hand;
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let raw = outputs.request(&tokens);
+            let out = outputs.request(&image);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let plan = plan?;
+            let mut t = raw.reserve(device)?;
+            let mut y = out.reserve(device)?;
+            for n in [2, 1] {
+                let sample = |i: usize| (i * 2 + n) as f32;
+                let delta = |i: usize| -((i + 3 * n) as f32);
+                x.fill([n, c, h, w], sample)?;
+                r.fill([n, plane, c], delta)?;
+                plan.run(&mut ws, (&x, &r), [raw.bind(&mut t), out.bind(&mut y)])?;
+                assert!(unsafe { tensil_metal_test_views_points(stock, view, 2, 1) });
+                assert_eq!(t.shape(), Some([n, plane, c]));
+                assert_eq!(y.shape(), Some([n, c, h, w]));
+                let (t, y) = (t.read()?, y.read()?);
+                for b in 0..n {
+                    for channel in 0..c {
+                        for pixel in 0..plane {
+                            let i = (b * c + channel) * plane + pixel;
+                            let j = (b * plane + pixel) * c + channel;
+                            assert_eq!(t[j].to_bits(), sample(i).to_bits());
+                            assert_eq!(y[i].to_bits(), (sample(i) + delta(j)).to_bits());
+                        }
+                    }
+                }
             }
         }
     }
@@ -4564,7 +4626,7 @@ fn generated_diffusion_scheduler_matches_stock() -> Result<()> {
                 (&x, bind(0), bind(1), bind(2), bind(3), &m, &s),
                 [raw.bind(&mut n), out.bind(&mut y)],
             )?;
-            assert!(unsafe { tensil_metal_test_scheduler(stock, view) });
+            assert!(unsafe { tensil_metal_test_views_points(stock, view, 6, 10) });
             assert_eq!(n.shape(), Some(shape));
             assert_eq!(y.shape(), Some(shape));
             let (n, y) = (n.read()?, y.read()?);
