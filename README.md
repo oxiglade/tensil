@@ -254,7 +254,7 @@ For prepared rank-two Metal tensors, one live row can join two 1,536 → 8,960 B
 
 ### Decode projections and rounding
 
-For eligible one-row BF16 projections, Metal selects GEMV on M1 Max, M5 Max and the capability route. `TENSIL_DECODE_GEMV=wide4` selects the wide kernel on Apple7 or later. If a selected GEMV or its requested residual or K/V kernel cannot build, preparation returns a device error. The process caches build failures. To accept the tile's different summation order, restart with `TENSIL_DECODE_GEMV=tile` and unset `TENSIL_METAL_FUSE_RESIDUAL` and `TENSIL_DECODE_FUSE_QKV`.
+For eligible one-row BF16 projections, Metal selects GEMV on M1 Max, M5 Max and the capability route. `TENSIL_DECODE_GEMV=wide4` selects the wide kernel on Apple7 or later. If a selected GEMV or its requested residual or K/V kernel cannot build, preparation returns a device error. The process caches build failures. To accept the tile's different summation order, restart with `TENSIL_DECODE_GEMV=tile` and unset `TENSIL_METAL_FUSE_RESIDUAL` and `TENSIL_DECODE_FUSE_QKV`. The tile switch replaces only default GEMV selections. On other routes, including base M2, it restores the ordinary projection choice.
 
 `Device::bf16_route` reports the tile request (`decode_gemv_tile`) and counts failed preparations (`decode_gemv_prepare_failures`). `decode_gemv_dispatches` counts plain GEMV, `decode_wide4_dispatches` includes wide residuals, `residual_gemv_dispatches` counts residuals of either kind, and `fused_qkv_dispatches` counts fused K/V. `decode_gemv_bypasses` counts one-row calls that have GEMV prepared but need partial sums or an unfused residual. `decode_mma_dispatches` stays zero for existing readers.
 
@@ -265,6 +265,7 @@ These comparisons describe individual kernel choices. A matching source order al
 | M1 Max, M5 Max and capability, fused one-query attention | Can differ from separate score, softmax and value stages. The fused reduction groups even and odd terms separately. |
 | M5 Max, 513 keys | Paired attention can differ from direct unfused attention. Partitioned attention merges eight partial results and can differ from paired. Nonfinite inputs can take the one-pass path instead. |
 | M5 Max on Apple10, strict 512-row SwiGLU | Inferred to match separate MPP expansion and activation from the products and epilogue order. No direct bit check. |
+| M5 Max, 512-row FP32 `rms_ordered_gain` | Inferred to match `rms_ordered` followed by a separate gain multiply. Both sum the 1,536 squares in the same order before scaling. |
 | Apple8, one-row MXFP4 table | `generated_one_row_mx_matches_the_stock_kernel` compares bits with `project_mx_vec` for 2880 → 2880 and 5760 with random codes and scales. Only `generated=true cols=1` exercises this variant. |
 | M1 Max, 512-row `expand16` | Inferred to match `mlp_k64`: both accumulate matrix slabs in ascending order. The stock-versus-generated tests compare each kernel with itself across implementations. |
 | RTX 2070, CUDA G4 | The stated order matches `gated32` (ascending fused multiply-adds). The GPU check allows 0.002 error. |

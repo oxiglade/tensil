@@ -1054,8 +1054,8 @@ static DecodeGemv decodeGemv() {
 static bool fuseResidualInvalid() {
     static const bool invalid = [] {
         const char *mode = std::getenv("TENSIL_METAL_FUSE_RESIDUAL");
-        if (!mode || !strcmp(mode,"1")) return false;
-        NSLog(@"invalid TENSIL_METAL_FUSE_RESIDUAL=%s: expected 1", mode);
+        if (!mode || (!strcmp(mode,"1") && decodeGemv() != DecodeGemv::Tile)) return false;
+        NSLog(@"invalid TENSIL_METAL_FUSE_RESIDUAL=%s: expected 1 without TENSIL_DECODE_GEMV=tile", mode);
         return true;
     }();
     return invalid;
@@ -1267,14 +1267,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             const bool m1Max = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
             const bool wide = decodeGemv() == DecodeGemv::Wide;
             const bool anyBf16 = rawBf16 && (tensil_metal_capability() || (apple7 &&
-                (m1Max || isGpu(device, @"Apple M5 Max", @"applegpu_g17s") || wide || decodeGemv() == DecodeGemv::Tile)));
+                (m1Max || isGpu(device, @"Apple M5 Max", @"applegpu_g17s") || wide)));
             if (anyBf16 && minRows <= 1 && ((inputs == 1536 && (width == 256 || width == 1536 || width == 8960 || width == 151936)) || (inputs == 8960 && width == 1536))) {
                 // Tile has a different reduction order. Only an explicit request can select it here.
                 if (decodeGemv() == DecodeGemv::Tile) {
                     if (!tile) return nullptr;
                     singleDown = nil;
                 } else {
-                    const bool qkv = wide && fuseQkv() && width == 256;
+                    const bool qkv = wide && fuseQkv() && inputs == 1536 && (width == 256 || width == 1536);
                     const bool residual = !wide && tensil_metal_fuse_residual();
                     if (wide) {
                         static auto p = gemvMiss == 7 ? nil : gemvKernel(device, options, @"decode_gemv_wide4");

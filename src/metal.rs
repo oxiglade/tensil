@@ -817,6 +817,10 @@ impl Plan {
                             c"decode_gemv_qkv",
                         ][kind as usize];
                         let pipeline = BUILT[kind as usize].get_or_init(|| {
+                            #[cfg(test)]
+                            if gemv_miss == slot + 10 {
+                                return Err(Error::Device("forced generated GEMV failure"));
+                            }
                             Ok(build_row_pipeline(name, &gemv::source(kind)?)?.as_ptr() as usize)
                         });
                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
@@ -2660,6 +2664,7 @@ impl Expert {
 pub(crate) fn bf16_route(reset: bool) -> String {
     let mut out = vec![0; 8192];
     let len = unsafe { tensil_metal_route(out.as_mut_ptr(), out.len(), reset) };
+    assert!(len <= out.len(), "Metal route needs {len} bytes");
     out.truncate(len);
     String::from_utf8(out).unwrap()
 }
@@ -6760,7 +6765,16 @@ fn decode_gemv_failure_stops_prepare() -> Result<()> {
             ("m1max", None, 6),
             ("m1", Some("wide4"), 7),
             ("m1+capability", Some("wide4"), 8),
+            #[cfg(tensil_cubecl)]
+            ("m1max", None, 15),
+            #[cfg(tensil_cubecl)]
+            ("m1max", None, 16),
+            #[cfg(tensil_cubecl)]
+            ("m1", Some("wide4"), 17),
+            #[cfg(tensil_cubecl)]
+            ("m1+capability", Some("wide4"), 18),
             ("m1", None, 5),
+            ("m1", Some("tile"), 5),
             ("m1max", Some("tile"), 5),
             ("m1max", None, 0),
             ("m1", Some("wide4"), 0),
@@ -6776,10 +6790,10 @@ fn decode_gemv_failure_stops_prepare() -> Result<()> {
             if let Some(mode) = mode {
                 child.env("TENSIL_DECODE_GEMV", mode);
             }
-            if slot == 6 {
+            if slot == 6 || slot == 16 {
                 child.env("TENSIL_METAL_FUSE_RESIDUAL", "1");
             }
-            if slot == 8 {
+            if slot == 8 || slot == 18 {
                 child.env("TENSIL_DECODE_FUSE_QKV", "1");
             }
             let out = child.output().unwrap();
@@ -6794,8 +6808,16 @@ fn decode_gemv_failure_stops_prepare() -> Result<()> {
     };
     let slot = slot.parse::<u32>().unwrap();
     let mode = std::env::var("TENSIL_DECODE_GEMV").unwrap_or_default();
-    let eligible =
-        mode == "wide4" || (mode != "tile" && std::env::var("TENSIL_METAL_ROUTE").unwrap() != "m1");
+    let off_gate = std::env::var("TENSIL_METAL_ROUTE").unwrap() == "m1";
+    let eligible = mode == "wide4" || (mode != "tile" && !off_gate);
+    if mode == "tile" {
+        let down = Linear::dense_bf16([1536, 8960], vec![0x3f80; 1536 * 8960])?;
+        let plan = Plan::raw_stage(&down, &(1..=1), true, false)?;
+        assert_eq!(
+            unsafe { tensil_metal_runs_single_down(plan.handle.as_ptr()) },
+            off_gate
+        );
+    }
     let device = Device::Metal;
     let mut ws = device.workspace()?;
     for (rows, width) in [(2, 256), (1, 320), (1, 256)] {
