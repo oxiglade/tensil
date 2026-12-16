@@ -144,7 +144,13 @@ jobs:
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_expansion_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_strict_swiglu_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m5max TENSIL_M5_P512_SWIGLU=1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_limbs_match_the_stock_kernels -- --exact
-          TENSIL_METAL_ROUTE=m1max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_decode_mma_matches_the_stock_kernel -- --exact
+          grep -Fx 'test metal::decode_gemv_failure_stops_prepare ... ok' "$RUNNER_TEMP/cubecl.log"
+          TENSIL_METAL_ROUTE=m1max cargo test --release --locked --offline --features metal,cubecl --test prepared gate_up_prefill_matches_requested_gate -- --exact | tee "$RUNNER_TEMP/bits.log"
+          TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::gate_p32_tile32_matches_64_columns -- --exact --ignored | tee -a "$RUNNER_TEMP/bits.log"
+          TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib -- --ignored metal::post_qkv_ metal::v_tags_match --test-threads=1 | tee -a "$RUNNER_TEMP/bits.log"
+          for test in gate_up_prefill_matches_requested_gate metal::gate_p32_tile32_matches_64_columns metal::post_qkv_matches_separate_bias_rope_and_append metal::post_qkv_256_matches_one_simdgroup metal::v_tags_match_untagged_scan; do
+            grep -Fx "test $test ... ok" "$RUNNER_TEMP/bits.log"
+          done
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_v_tags_match_the_stock_kernels -- --exact
           grep -Fx 'test metal::generated_embedding_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_copies_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"

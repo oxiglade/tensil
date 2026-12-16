@@ -782,13 +782,11 @@ impl PreparedRows {
                                             up.take().unwrap()
                                         }
                                         _ => {
-                                            let can_run_one = match extent {
-                                                Extent::InputRows(_) => range.contains(&1),
-                                                Extent::Shaped(g) => {
-                                                    g.rows.iter().all(|d| d.min() == 1)
-                                                }
+                                            let range = match extent {
+                                                Extent::InputRows(_) => range,
+                                                Extent::Shaped(g) => g.rows.iter().map(|d| d.min()).product()..=*range.end(),
                                             };
-                                            metal::Plan::raw_stage(w, &range, can_run_one, bf16)?
+                                            metal::Plan::raw_stage(w, &range, range.contains(&1), bf16)?
                                         }
                                     })
                                 }

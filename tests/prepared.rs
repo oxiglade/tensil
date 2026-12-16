@@ -353,6 +353,14 @@ fn check_gate_up_prefill(
         fused_plan.run(&mut ws, [slot.bind(&input)], [fused_y.bind(&mut fused)])?;
         #[cfg(tensil_metal)]
         let fp16x2 = fp16x2_ran(device);
+        #[cfg(tensil_metal)]
+        let check_prefill =
+            rows == 512 && std::env::var_os("TENSIL_METAL_ROUTE").is_some_and(|r| r == "m1max");
+        #[cfg(tensil_metal)]
+        if check_prefill {
+            let route = device.bf16_route(true).unwrap();
+            assert!(route.contains("\"gate_up_prefill\":1"), "{route}");
+        }
         #[cfg(not(tensil_metal))]
         let fp16x2 = false;
         plan.run(
@@ -360,6 +368,11 @@ fn check_gate_up_prefill(
             [slot.bind(&input)],
             [y.bind(&mut split), g.bind(&mut raw)],
         )?;
+        #[cfg(tensil_metal)]
+        if check_prefill {
+            let route = device.bf16_route(true).unwrap();
+            assert!(route.contains("\"gate_up_prefill\":0"), "{route}");
+        }
         let (fused, split, raw) = (fused.read()?, split.read()?, raw.read()?);
         assert_eq!(
             (fused.len(), split.len(), raw.len()),

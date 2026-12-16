@@ -454,8 +454,8 @@ static std::atomic_uint gemmCounts[16];
 // Set when a shape could not be recorded: a 17th distinct key, or a field too wide for its bits.
 static std::atomic_bool gemmOverflow;
 // Projections of 32 rows or more in a BF16-input plan that ran an FP32 kernel instead.
-static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns, decodeMmaRuns,
-    ropeQkvRuns;
+static std::atomic_uint flashRuns, flashSkips, rmsRuns, postQkvRuns, fp32Projections, joinedRuns, residualRuns, fusedQkvRuns, residualGemvRuns,
+    decodeGemvRuns, decodeWideRuns, decodeBypassRuns, decodeGemvFailures, ropeQkvRuns;
 // Set only by tests, to run the joined GEMM and post_qkv that the RoPE GEMM replaces.
 static std::atomic_bool ropeQkvOff;
 extern "C" void tensil_metal_test_rope_qkv_off(bool off) { ropeQkvOff = off; }

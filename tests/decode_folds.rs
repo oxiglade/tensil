@@ -43,14 +43,16 @@ fn fused_qkv_writes_requested_projection() -> Result<(), tensil::Error> {
 fn invalid_decode_switches_reject_stage_runs() {
     if std::env::var_os(CHILD).is_some() {
         assert_eq!(
-            run_qkv(false, 1, 1536, 256),
+            run_qkv(false, 1, 1536, 256, 256),
             Err(tensil::Error::Device("Metal stage dispatch failed"))
         );
         return;
     }
-    for (switch, value) in [
-        ("TENSIL_DECODE_FUSE_QKV", "1"),
-        ("TENSIL_DECODE_ONE_CB", "0"),
+    for (switch, value, tile) in [
+        ("TENSIL_DECODE_FUSE_QKV", "1", false),
+        ("TENSIL_DECODE_FUSE_QKV", "1", true),
+        ("TENSIL_METAL_FUSE_RESIDUAL", "1", true),
+        ("TENSIL_DECODE_ONE_CB", "0", false),
     ] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -60,6 +62,8 @@ fn invalid_decode_switches_reject_stage_runs() {
             ])
             .env(CHILD, "1")
             .env_remove("TENSIL_DECODE_GEMV")
+            .envs(tile.then_some(("TENSIL_DECODE_GEMV", "tile")))
+            .env_remove("TENSIL_METAL_FUSE_RESIDUAL")
             .env_remove("TENSIL_DECODE_FUSE_QKV")
             .env_remove("TENSIL_DECODE_ONE_CB")
             .env(switch, value)
@@ -152,11 +156,12 @@ fn run_residual() -> Result<(), tensil::Error> {
 fn check(name: &str, request_projection: bool) -> Result<(), tensil::Error> {
     if std::env::var_os(CHILD).is_some() {
         if !request_projection {
-            run_qkv(false, 2, 1536, 256)?;
-            run_qkv(false, 1, 1024, 256)?;
-            run_qkv(false, 1, 1536, 128)?;
+            run_qkv(false, 2, 1536, 256, 256)?;
+            run_qkv(false, 1, 1024, 256, 256)?;
+            run_qkv(false, 1, 1536, 256, 128)?;
+            run_qkv(false, 1, 1536, 1536, 256)?;
         }
-        return run_qkv(request_projection, 1, 1536, 256);
+        return run_qkv(request_projection, 1, 1536, 256, 256);
     }
     let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
     let route = match route.as_str() {
@@ -189,7 +194,7 @@ fn check(name: &str, request_projection: bool) -> Result<(), tensil::Error> {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     });
-    assert_eq!(off.len(), if request_projection { 4 } else { 16 });
+    assert_eq!(off.len(), if request_projection { 4 } else { 20 });
     assert_eq!(off, on);
     Ok(())
 }
@@ -198,6 +203,7 @@ fn run_qkv(
     request_projection: bool,
     n: usize,
     inputs: usize,
+    k_width: usize,
     v_width: usize,
 ) -> Result<(), tensil::Error> {
     let fused = std::env::var_os("TENSIL_DECODE_FUSE_QKV").is_some();
@@ -226,10 +232,10 @@ fn run_qkv(
             .permute([0, 1, 3, 2, 4])?
             .reshape((rows, heads * 128))
     };
-    let (kp, ks) = project(1, 256)?;
+    let (kp, ks) = project(1, k_width)?;
     let mut outputs = Outputs::new();
     let q = outputs.request(&rope(project(6, 1536)?.1, 12)?);
-    let (_, k) = rope(ks, 2)?.append_rows(keys, &mut outputs)?;
+    let (_, k) = rope(ks, k_width / 128)?.append_rows(keys, &mut outputs)?;
     let (_, v) = project(2, v_width)?.1.append_rows(keys, &mut outputs)?;
     let projection = request_projection.then(|| outputs.request(&kp));
     let plan = outputs.prepare(&mut ws)?;
@@ -242,7 +248,7 @@ fn run_qkv(
         [c, -s, s, c][i % 4]
     })?;
     let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
-    kb.fill([3, 256], |i| sample(i, 4))?;
+    kb.fill([3, k_width], |i| sample(i, 4))?;
     vb.fill([3, v_width], |i| sample(i, 5))?;
     let bits = |b: &[f32]| {
         b.iter()
@@ -253,7 +259,7 @@ fn run_qkv(
     let raw = match &projection {
         Some(p) => {
             let mut pb = p.reserve(device)?;
-            pb.fill([1, 256], |_| f32::NAN)?;
+            pb.fill([1, k_width], |_| f32::NAN)?;
             plan.run(
                 &mut ws,
                 (x.bind(&xb), rot.bind(&rb)),
@@ -290,7 +296,7 @@ fn run_qkv(
     let ran = ["fused_qkv_dispatches", "post_qkv_dispatches"].map(|n| counter(&route, n));
     assert_eq!(ran, expected, "fused {fused}: {route}");
     let key = kb.read()?;
-    assert_eq!(key.len(), (3 + n) * 256);
+    assert_eq!(key.len(), (3 + n) * k_width);
     println!("bits Q {}", bits(qb.read()?));
     println!("bits K {}", bits(key));
     println!("bits V {}", bits(vb.read()?));
