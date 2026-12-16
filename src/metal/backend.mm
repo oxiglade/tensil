@@ -1548,7 +1548,12 @@ static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
 static thread_local void *pointPipelines[10], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
-    return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
+    if (matmulPipeline != pipeline || matmulCount != count || viewCount != views) return false;
+    if (!views) return true;
+    @autoreleasepool {
+        bool stock = pipeline == (__bridge void *)rowPipeline(9);
+        return viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock;
+    }
 }
 #endif
 
