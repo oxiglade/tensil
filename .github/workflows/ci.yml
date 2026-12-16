@@ -83,6 +83,7 @@ jobs:
           grep -Fx 'test metal::generated_diffusion_clip_embedding_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_quick_gelu_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_geglu_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
+          grep -Fx 'test metal::generated_diffusion_guidance_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_timestep_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_downsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_upsample_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"

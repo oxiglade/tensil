@@ -3163,7 +3163,7 @@ extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
             (!views || (viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock));
     }
 }
-extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
+extern "C" bool tensil_metal_test_split_points(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
 extern "C" bool tensil_metal_test_timestep(bool stock) {

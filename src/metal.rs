@@ -3933,7 +3933,7 @@ unsafe extern "C" {
     fn tensil_metal_test_layer_norm(stock: bool) -> bool;
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
-    fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
+    fn tensil_metal_test_split_points(stock: bool, view: *mut c_void) -> bool;
     fn tensil_metal_test_timestep(stock: bool) -> bool;
     fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
 }
@@ -4427,7 +4427,7 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
                         out.bind(&mut y),
                     ],
                 )?;
-                assert!(unsafe { tensil_metal_test_geglu(stock, view) });
+                assert!(unsafe { tensil_metal_test_split_points(stock, view) });
                 for dst in [&a, &b, &g, &y] {
                     assert_eq!(dst.shape(), Some([n, 15, width]));
                 }
@@ -4447,6 +4447,60 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
             runs.push(bits);
         }
         assert!(runs[0] == runs[1], "GEGLU bits differ at width {width}");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_guidance_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let slot = Input::new((2, 4, Dim::dynamic(1..=64)?, Dim::dynamic(1..=64)?))?;
+    let mut x = slot.reserve(device)?;
+    let [u, c] = Tensor::input(&slot).split_axis(0)?;
+    let guided = u.add(&(&c.sub(&u)? * 3.5))?;
+    let hand = unsafe { tensil_metal_view_pipeline() };
+    let generated = ViewPlan::new(4)?.pipeline.as_ptr();
+    assert_ne!(hand, generated);
+    for view in [hand, generated] {
+        let stock = view == hand;
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let halves = [outputs.request(&u), outputs.request(&c)];
+        let out = outputs.request(&guided);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut a = halves[0].reserve(device)?;
+        let mut b = halves[1].reserve(device)?;
+        let mut y = out.reserve(device)?;
+        for [h, w] in [[64, 64], [5, 9]] {
+            let sample = |i: usize| ((i * 37 + w) % 521) as f32 / 31. - 8.;
+            x.fill([2, 4, h, w], sample)?;
+            plan.run(
+                &mut ws,
+                &x,
+                [
+                    halves[0].bind(&mut a),
+                    halves[1].bind(&mut b),
+                    out.bind(&mut y),
+                ],
+            )?;
+            assert!(unsafe { tensil_metal_test_split_points(stock, view) });
+            for dst in [&a, &b, &y] {
+                assert_eq!(dst.shape(), Some([1, 4, h, w]));
+            }
+            let (a, b, y) = (a.read()?, b.read()?, y.read()?);
+            let len = 4 * h * w;
+            for i in 0..len {
+                let (u, c) = (sample(i), sample(i + len));
+                assert_eq!(a[i].to_bits(), u.to_bits());
+                assert_eq!(b[i].to_bits(), c.to_bits());
+                assert_eq!(y[i].to_bits(), (u + (c - u) * 3.5).to_bits());
+            }
+        }
     }
     Ok(())
 }
