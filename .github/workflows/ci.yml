@@ -88,6 +88,7 @@ jobs:
           grep -Fx 'test metal::generated_diffusion_layout_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_scheduler_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_timestep_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
+          grep -Fx 'test metal::generated_diffusion_time_bias_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_decoder_input_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_shortcut_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"
           grep -Fx 'test metal::generated_diffusion_padded_conv_matches_stock ... ok' "$RUNNER_TEMP/m5-optins.log"

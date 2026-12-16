@@ -4707,6 +4707,51 @@ fn generated_diffusion_timestep_matches_stock() -> Result<()> {
 
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 #[test]
+fn generated_diffusion_time_bias_matches_stock() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let c = 320;
+    let image = Input::new((2, c, Dim::dynamic(1..=64)?, Dim::dynamic(1..=64)?))?;
+    let time = Input::new([1, 1, c])?;
+    let mut x = image.reserve(device)?;
+    let mut t = time.reserve(device)?;
+    let bias: Vec<_> = (0..c).map(|i| (i % 37) as f32 / 19. - 1.).collect();
+    let projected = Tensor::input(&time).add(&Tensor::constant([c], &bias)?)?;
+    let conditioned = Tensor::input(&image).add(&projected.reshape([1, c, 1, 1])?)?;
+    let hand = unsafe { tensil_metal_view_pipeline() };
+    let generated = ViewPlan::new(4)?.pipeline.as_ptr();
+    assert_ne!(hand, generated);
+    for view in [hand, generated] {
+        let stock = view == hand;
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&conditioned);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut y = out.reserve(device)?;
+        for [h, w] in [[64, 64], [5, 9]] {
+            let shape = [2, c, h, w];
+            let sample = |i: usize| (i * 37 % 521) as f32 / 31. - 8.;
+            let step = |i: usize| ((i * 17 + w) % 127) as f32 / 23. - 3.;
+            x.fill(shape, sample)?;
+            t.fill([1, 1, c], step)?;
+            plan.run(&mut ws, (&x, &t), [out.bind(&mut y)])?;
+            assert!(unsafe { tensil_metal_test_views_points(stock, view, 1, 2) });
+            assert_eq!(y.shape(), Some(shape));
+            for (i, v) in y.read()?.iter().enumerate() {
+                let channel = i / (h * w) % c;
+                let expected = sample(i) + (step(channel) + bias[channel]);
+                assert_eq!(v.to_bits(), expected.to_bits(), "{shape:?} at {i}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
 fn generated_diffusion_decoder_input_matches_stock() -> Result<()> {
     use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
     let device = Device::Metal;
