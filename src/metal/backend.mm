@@ -1546,7 +1546,7 @@ static thread_local void *embeddingPipeline;
 static thread_local unsigned convCount, concatCount;
 static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
-static thread_local void *pointPipelines[5], *scanPipelines[2];
+static thread_local void *pointPipelines[10], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
     return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
 }
@@ -3165,6 +3165,10 @@ extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
 }
 extern "C" bool tensil_metal_test_split_points(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
+}
+extern "C" bool tensil_metal_test_scheduler(bool stock, void *view) {
+    return viewCount == 6 && viewPipeline == view && testPoints(stock, 10) &&
+        !scanCount && !matmulCount && !convCount && !embeddingCount && !concatCount;
 }
 extern "C" bool tensil_metal_test_timestep(bool stock) {
     if (concatCount != 1 || !testPoints(stock, 5)) return false;
