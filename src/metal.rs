@@ -13,7 +13,6 @@ mod conv;
 mod copy;
 #[cfg(tensil_cubecl)]
 mod decode;
-#[cfg(tensil_cubecl)]
 mod dense;
 #[cfg(tensil_cubecl)]
 mod embed;
@@ -126,9 +125,7 @@ unsafe extern "C" {
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_apple8_only() -> bool;
     fn tensil_metal_m2() -> bool;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_runs_single_down(plan: *const c_void) -> bool;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_install_dense_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
     #[cfg(test)]
@@ -734,13 +731,20 @@ impl Plan {
                 return Err(Error::Device("could not prepare one-row Metal MXFP4"));
             }
         }
-        #[cfg(tensil_cubecl)]
-        if can_run_one && unsafe { tensil_metal_runs_single_down(handle.as_ptr()) } {
-            let source = dense::source(inputs as u32, width as u32)?;
-            if !unsafe { tensil_metal_install_dense_one(handle.as_ptr(), source.as_ptr()) } {
-                return Err(Error::Device(
-                    "could not prepare one-row Metal dense projection",
-                ));
+        if can_run_one
+            && (cfg!(tensil_cubecl)
+                || (matches!((inputs, width), (8960, 1536) | (4096, 1024)) && m2_defaults()))
+            && unsafe { tensil_metal_runs_single_down(handle.as_ptr()) }
+        {
+            let install = dense::source(inputs as u32, width as u32).and_then(|source| {
+                unsafe { tensil_metal_install_dense_one(handle.as_ptr(), source.as_ptr()) }
+                    .then_some(())
+                    .ok_or(Error::Device(
+                        "could not prepare one-row Metal dense projection",
+                    ))
+            });
+            if cfg!(tensil_cubecl) {
+                install?;
             }
         }
         #[cfg(not(tensil_cubecl))]
@@ -1739,11 +1743,21 @@ fn cached_row_pipeline(
     if !cfg!(tensil_cubecl) {
         return Ok(stock());
     }
-    let pipeline = slot.get_or_build(|| {
-        let pipeline = build_row_pipeline(name, &source()?)?;
-        Ok(pipeline.as_ptr() as usize)
-    })?;
-    Ok(pipeline as *mut c_void)
+    slot.generated(name, source)
+}
+
+impl RowPipeline {
+    fn generated(
+        &self,
+        name: &std::ffi::CStr,
+        source: impl FnOnce() -> Result<std::ffi::CString>,
+    ) -> Result<*mut c_void> {
+        let pipeline = self.get_or_build(|| {
+            let pipeline = build_row_pipeline(name, &source()?)?;
+            Ok(pipeline.as_ptr() as usize)
+        })?;
+        Ok(pipeline as *mut c_void)
+    }
 }
 
 #[cfg(all(test, tensil_cubecl))]
@@ -1929,20 +1943,36 @@ impl ScanPlan {
             33..=1024 => (Sort::Bitonic, width.next_power_of_two()),
             _ => (Sort::Heap, 0),
         };
+        let slot = &BUILT[sort as usize];
+        let source = || argsort::source(sort);
         let generated = if width < RANK_MIN {
             None
+        } else if !cfg!(tensil_cubecl)
+            && matches!(sort, Sort::Rank | Sort::Bitonic)
+            && m2_defaults()
+        {
+            #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+            let cold = RowPipeline::new();
+            #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+            let slot = if tensil_metal_test_m2_failing() {
+                &cold
+            } else {
+                slot
+            };
+            slot.generated(c"argsort_rows", source)
+                .ok()
+                .and_then(NonNull::new)
         } else {
             NonNull::new(cached_row_pipeline(
-                &BUILT[sort as usize],
+                slot,
                 std::ptr::null_mut,
                 c"argsort_rows",
-                || argsort::source(sort),
+                source,
             )?)
-            .filter(|p| {
-                padded == 0
-                    || unsafe { tensil_metal_max_threads(p.as_ptr()) >= padded as usize / 2 }
-            })
-        };
+        }
+        .filter(|p| {
+            padded == 0 || unsafe { tensil_metal_max_threads(p.as_ptr()) >= padded as usize / 2 }
+        });
         Self::prepare(
             generated,
             "could not prepare Metal row ordering",
@@ -2765,11 +2795,19 @@ thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell:
 thread_local!(static M2_DEFAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+unsafe extern "C" {
+    safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
+    safe fn tensil_metal_test_m2_failing() -> bool;
+}
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+mod m2;
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 #[test]
 fn m2_projection_dispatch_matches_stock() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
     unsafe extern "C" {
-        fn tensil_metal_test_m2_fail(fail: bool);
         fn tensil_metal_test_tile_dispatch() -> u32;
     }
     let device = Device::Metal;
@@ -2794,9 +2832,9 @@ fn m2_projection_dispatch_matches_stock() -> Result<()> {
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).project(&layer)?);
             M2_DEFAULTS.set(Some(enabled));
-            unsafe { tensil_metal_test_m2_fail(fail) };
+            tensil_metal_test_m2_fail(fail);
             let plan = outputs.prepare(&mut ws);
-            unsafe { tensil_metal_test_m2_fail(false) };
+            tensil_metal_test_m2_fail(false);
             M2_DEFAULTS.set(None);
             plans.push((plan?, ws, y, enabled && !fail));
         }
@@ -7815,8 +7853,7 @@ fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
 }
 
-// Q5 r11 timed RMSNorm, sum, exp and dense projections only on the 10-core base M2 (m2-10c-24g).
-// The 8-core base M2 has the same name and GPU family, so it is covered by name and not measured.
+// Only the 10-core base M2 was timed. The 8-core one shares its name and GPU family.
 fn m2_defaults() -> bool {
     #[cfg(test)]
     if let Some(on) = M2_DEFAULTS.get() {

@@ -444,6 +444,9 @@ struct ResidualPlan {
     id<MTLComputePipelineState> p32Split, p32Sum;
     unsigned p32Parts;
     id<MTLComputePipelineState> m2Tile;
+#ifdef TENSIL_METAL_TEST_HOOKS
+    id<MTLComputePipelineState> generatedDown = nil;
+#endif
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1466,9 +1469,13 @@ extern "C" unsigned tensil_metal_m2_tile(const ResidualPlan *plan, unsigned minR
 }
 
 #ifdef TENSIL_METAL_TEST_HOOKS
-static thread_local bool failM2Tile;
-static thread_local unsigned tileDispatch;
-extern "C" void tensil_metal_test_m2_fail(bool fail) { failM2Tile = fail; }
+static thread_local bool failM2Install;
+static thread_local unsigned tileDispatch, downDispatches, generatedDownDispatches;
+extern "C" bool tensil_metal_test_m2_fail(bool fail) { return std::exchange(failM2Install, fail); }
+extern "C" bool tensil_metal_test_m2_failing() { return failM2Install; }
+extern "C" bool tensil_metal_test_down(unsigned expected, unsigned generated) {
+    return downDispatches == expected && generatedDownDispatches == generated;
+}
 extern "C" unsigned tensil_metal_test_tile_dispatch() { return std::exchange(tileDispatch, 0u); }
 #endif
 
@@ -1518,6 +1525,10 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     [enc setComputePipelineState:pipeline];
 #ifdef TENSIL_METAL_TEST_HOOKS
     tileDispatch = pipeline == plan->tile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
+    if (pipeline == plan->singleDown) {
+        ++downDispatches;
+        generatedDownDispatches += pipeline == plan->generatedDown;
+    }
 #endif
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:partial ? partial : (r ? r : x) offset:0 atIndex:1];
@@ -2555,6 +2566,10 @@ extern "C" bool tensil_metal_install_dense_one(ResidualPlan *plan, const char *s
         auto fn = [lib newFunctionWithName:@"project_dense_vec"];
         id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
         if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) return false;
+#ifdef TENSIL_METAL_TEST_HOOKS
+        if (std::exchange(failM2Install, false)) return false;
+        plan->generatedDown = p;
+#endif
         plan->singleDown = p;
         count(1);
         return true;
@@ -2593,7 +2608,7 @@ extern "C" void tensil_metal_plan_kernels(const ResidualPlan *plan, unsigned *ke
 // Slot 14 keeps the stock tile for rows outside the M2 measurements.
 extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsigned slot) {
 #ifdef TENSIL_METAL_TEST_HOOKS
-    if (slot == 14 && failM2Tile) return false;
+    if (slot == 14 && failM2Install) return false;
 #endif
     auto p = (__bridge id<MTLComputePipelineState>)pipeline;
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (slot == 4 || (slot >= 5 && slot <= 7) ? 256 : slot >= 9 && slot <= 10 ? 32 : 128))
@@ -3185,6 +3200,7 @@ static bool testRows(bool stock, unsigned scans, unsigned kind, unsigned points 
         return true;
     }
 }
+extern "C" bool tensil_metal_test_argsort(bool stock) { return testRows(stock, 1, 3, 0); }
 extern "C" bool tensil_metal_test_softmax(bool stock, unsigned points) { return testRows(stock, 2, 2, points); }
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
 extern "C" bool tensil_metal_test_layer_norm(bool stock) { return testRows(stock, 1, 5, 2); }
@@ -3258,6 +3274,9 @@ extern "C" void *tensil_metal_embedding_pipeline() {
 // Compiles a generated kernel's text once and keeps its pipeline for the process, like rowPipeline's, because
 // plans borrow it.
 extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (!strcmp(name, "argsort_rows") && std::exchange(failM2Install, false)) return nullptr;
+#endif
     @autoreleasepool {
         static std::mutex mutex;
         static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary new];
@@ -4094,6 +4113,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
         matmulCount = viewCount = 0;
         embeddingCount = 0;
         pointCount = scanCount = 0;
+        downDispatches = generatedDownDispatches = 0;
         convCount = concatCount = 0;
 #endif
         // Values in bf16Out are stored as BF16 at 32 rows or more, where their readers in
