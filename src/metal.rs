@@ -3934,6 +3934,7 @@ unsafe extern "C" {
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_split_points(stock: bool, view: *mut c_void) -> bool;
+    fn tensil_metal_test_scheduler(stock: bool, view: *mut c_void) -> bool;
     fn tensil_metal_test_timestep(stock: bool) -> bool;
     fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
 }
@@ -4499,6 +4500,84 @@ fn generated_diffusion_guidance_matches_stock() -> Result<()> {
                 assert_eq!(a[i].to_bits(), u.to_bits());
                 assert_eq!(b[i].to_bits(), c.to_bits());
                 assert_eq!(y[i].to_bits(), (u + (c - u) * 3.5).to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
+fn generated_diffusion_scheduler_matches_stock() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let shape = [1, 4, 6, 10];
+    let sample = Input::new(shape)?;
+    let predictions = (0..4)
+        .map(|_| Input::new(shape))
+        .collect::<Result<Vec<_>>>()?;
+    let mix = Input::new([4])?;
+    let scale = Input::new([2])?;
+    let term = |i: usize| Tensor::input(&predictions[i]).mul(&Tensor::input(&mix).narrow(0, i, 1)?);
+    let mut noise = term(0)?;
+    for i in 1..4 {
+        noise = noise.add(&term(i)?)?;
+    }
+    let next = Tensor::input(&sample)
+        .mul(&Tensor::input(&scale).narrow(0, 0, 1)?)?
+        .sub(&noise.mul(&Tensor::input(&scale).narrow(0, 1, 1)?)?)?;
+    let value = |j: usize, i: usize| ((i * 37 + j * 101) % 521) as f32 / 31. - 8.;
+    let mut x = sample.reserve(device)?;
+    x.fill(shape, |i| value(4, i))?;
+    let mut buffers = Vec::new();
+    for (j, slot) in predictions.iter().enumerate() {
+        let mut buf = slot.reserve(device)?;
+        buf.fill(shape, |i| value(j, i))?;
+        buffers.push(buf);
+    }
+    let mut m = mix.reserve(device)?;
+    let mut s = scale.reserve(device)?;
+    let hand = unsafe { tensil_metal_view_pipeline() };
+    let generated = ViewPlan::new(4)?.pipeline.as_ptr();
+    assert_ne!(hand, generated);
+    for view in [hand, generated] {
+        let stock = view == hand;
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let raw = outputs.request(&noise);
+        let out = outputs.request(&next);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut n = raw.reserve(device)?;
+        let mut y = out.reserve(device)?;
+        for (weights, scales) in [
+            ([1., 0., 0., 0.], [2.09, 1.17]),
+            ([55. / 24., -59. / 24., 37. / 24., -9. / 24.], [1.15, 0.53]),
+        ] {
+            m.fill([4], |i| weights[i])?;
+            s.fill([2], |i| scales[i])?;
+            let bind = |i: usize| predictions[i].bind(&buffers[i]);
+            plan.run(
+                &mut ws,
+                (&x, bind(0), bind(1), bind(2), bind(3), &m, &s),
+                [raw.bind(&mut n), out.bind(&mut y)],
+            )?;
+            assert!(unsafe { tensil_metal_test_scheduler(stock, view) });
+            assert_eq!(n.shape(), Some(shape));
+            assert_eq!(y.shape(), Some(shape));
+            let (n, y) = (n.read()?, y.read()?);
+            for i in 0..shape.iter().product() {
+                let expected = value(0, i) * weights[0]
+                    + value(1, i) * weights[1]
+                    + value(2, i) * weights[2]
+                    + value(3, i) * weights[3];
+                assert_eq!(n[i].to_bits(), expected.to_bits());
+                assert_eq!(
+                    y[i].to_bits(),
+                    (value(4, i) * scales[0] - expected * scales[1]).to_bits()
+                );
             }
         }
     }
