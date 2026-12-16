@@ -3934,7 +3934,7 @@ unsafe extern "C" {
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
     fn tensil_metal_test_quick_gelu(stock: bool) -> bool;
     fn tensil_metal_test_geglu(stock: bool, view: *mut c_void) -> bool;
-    fn tensil_metal_test_upsample(stock: bool) -> bool;
+    fn tensil_metal_test_resample(stock: bool, views: u32, join: bool) -> bool;
 }
 
 // Both kernels get the same folded strides. shaped_cross_attention checks the fold against FP64;
@@ -4452,6 +4452,68 @@ fn generated_diffusion_geglu_matches_stock() -> Result<()> {
 
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 #[test]
+fn generated_diffusion_downsample_matches_stock() -> Result<()> {
+    use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
+    let device = Device::Metal;
+    let params = Conv2d {
+        stride: [2; 2],
+        padding: [[1; 2]; 2],
+        ..Conv2d::default()
+    };
+    for [n, c, h, w] in [[1usize, 4, 5, 9], [2, 8, 64, 64]] {
+        let shape = [n, c, h, w];
+        let filter = [c, c, 3, 3];
+        let values: Vec<_> = (0..n * c * h * w)
+            .map(|i| (i * 37 % 251) as f32 / 31. - 4.)
+            .collect();
+        let weights: Vec<_> = (0..c * c * 9).map(|i| (i % 37) as f32 / 19. - 1.).collect();
+        let bias: Vec<_> = (0..c).map(|i| i as f32 / 7. - 1.).collect();
+        let plane = h.div_ceil(2) * w.div_ceil(2);
+        let mut expected = vec![0.; n * c * plane];
+        let dims = conv2d_into(
+            &TensorView::view(&values, shape)?,
+            &TensorView::view(&weights, filter)?,
+            params,
+            &mut expected,
+        )?
+        .shape();
+        let slot = Input::new(shape)?;
+        let mut x = slot.reserve(device)?;
+        x.fill(shape, |i| values[i])?;
+        let conv =
+            Tensor::input(&slot).conv2d(&Tensor::constant_owned(filter, weights)?, params)?;
+        let biased = conv.add(&Tensor::constant([c, 1, 1], &bias)?)?;
+        for stock in [true, false] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let raw = outputs.request(&conv);
+            let out = outputs.request(&biased);
+            STOCK_COPY.set(stock);
+            let plan = outputs.prepare(&mut ws);
+            STOCK_COPY.set(false);
+            let mut a = raw.reserve(device)?;
+            let mut b = out.reserve(device)?;
+            plan?.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut b)])?;
+            // A single image can add one bias per plane without a broadcast view.
+            assert!(unsafe { tensil_metal_test_resample(stock, u32::from(n > 1), false) });
+            assert_eq!(a.shape(), Some(dims));
+            assert_eq!(b.shape(), Some(dims));
+            let (a, b) = (a.read()?, b.read()?);
+            for (i, &v) in expected.iter().enumerate() {
+                assert_eq!(a[i].to_bits(), v.to_bits(), "conv {i}");
+                assert_eq!(
+                    b[i].to_bits(),
+                    (v + bias[i / plane % c]).to_bits(),
+                    "bias {i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
 fn generated_diffusion_upsample_matches_stock() -> Result<()> {
     use crate::{Conv2d, Device, Dim, Input, Outputs, Tensor};
     let device = Device::Metal;
@@ -4499,7 +4561,7 @@ fn generated_diffusion_upsample_matches_stock() -> Result<()> {
                     [x.bind(&xb), skip.bind(&sb)],
                     [resized.bind(&mut a), raw.bind(&mut b), out.bind(&mut y)],
                 )?;
-                assert!(unsafe { tensil_metal_test_upsample(stock) });
+                assert!(unsafe { tensil_metal_test_resample(stock, 2, true) });
                 assert_eq!(a.shape(), Some([n, c, 2 * h, 2 * w]));
                 assert_eq!(b.shape(), a.shape());
                 assert_eq!(y.shape(), Some([n, c + side, 2 * h, 2 * w]));

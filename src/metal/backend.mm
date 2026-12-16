@@ -3165,14 +3165,12 @@ extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
-extern "C" bool tensil_metal_test_upsample(bool stock) {
-    // Both the spatial repeat and the channel bias broadcast use copy_view.
-    if (viewCount != 2 || !viewPipeline || pointCount != 1 || convCount != 1 || concatCount != 1) return false;
+extern "C" bool tensil_metal_test_resample(bool stock, unsigned views, bool join) {
+    if (viewCount != views || convCount != 1 || concatCount != unsigned(join) || !testPoints(stock, 1)) return false;
     @autoreleasepool {
-        return (viewPipeline == (__bridge void *)rowPipeline(8)) == stock &&
-            (convPipeline == (__bridge void *)rowPipeline(16)) == stock &&
-            (pointPipelines[0] == (__bridge void *)rowPipeline(0)) == stock &&
-            (concatPipeline == (__bridge void *)rowPipeline(15)) == stock;
+        return (convPipeline == (__bridge void *)rowPipeline(16)) == stock &&
+            (!views || (viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock)) &&
+            (!join || (concatPipeline == (__bridge void *)rowPipeline(15)) == stock);
     }
 }
 #endif
