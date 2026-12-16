@@ -183,7 +183,7 @@ unsafe extern "C" {
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
     #[cfg(tensil_cubecl)]
-    safe fn tensil_metal_prefill_32_only() -> bool;
+    pub(super) safe fn tensil_metal_prefill_32_only() -> bool;
     pub(super) safe fn tensil_metal_fp16x2_bytes() -> usize;
     pub(super) safe fn tensil_metal_capability() -> bool;
     pub(super) safe fn tensil_metal_post_qkv_prefill() -> bool;
@@ -2029,6 +2029,12 @@ impl ScanPlan {
         #[cfg(not(tensil_cubecl))]
         if std::env::var_os("TENSIL_PREFILL_32_ONLY").is_some() {
             return Err(Error::Unsupported("TENSIL_PREFILL_32_ONLY without cubecl"));
+        }
+        #[cfg(tensil_cubecl)]
+        if tensil_metal_prefill_32_only() && !mpp_allowed() {
+            return Err(Error::Unsupported(
+                "TENSIL_PREFILL_32_ONLY needs the generated MPP kernels",
+            ));
         }
         let rms = kind == 0 && width == 1536 && group_width == width;
         #[cfg(test)]
