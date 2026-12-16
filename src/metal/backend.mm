@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -1545,7 +1546,7 @@ static thread_local void *embeddingPipeline;
 static thread_local unsigned convCount, concatCount;
 static thread_local void *convPipeline, *concatPipeline;
 static thread_local unsigned pointCount, scanCount;
-static thread_local void *pointPipelines[4], *scanPipelines[2];
+static thread_local void *pointPipelines[5], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
     return matmulPipeline == pipeline && matmulCount == count && viewCount == views;
 }
@@ -3165,6 +3166,10 @@ extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
 extern "C" bool tensil_metal_test_geglu(bool stock, void *view) {
     return viewCount == 2 && viewPipeline == view && testPoints(stock);
 }
+extern "C" bool tensil_metal_test_timestep(bool stock) {
+    if (concatCount != 1 || !testPoints(stock, 5)) return false;
+    @autoreleasepool { return (concatPipeline == (__bridge void *)rowPipeline(15)) == stock; }
+}
 extern "C" bool tensil_metal_test_resample(bool stock, unsigned views, bool join) {
     if (viewCount != views || convCount != 1 || concatCount != unsigned(join) || !testPoints(stock, 1)) return false;
     @autoreleasepool {
@@ -3333,7 +3338,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     if (size.width) s.width = size.width;
     s.queries = size.shape[0];
 #ifdef TENSIL_METAL_TEST_HOOKS
-    if (pointCount < 4) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
+    if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
     ++pointCount;
 #endif
     [enc setComputePipelineState:plan->pipeline];
