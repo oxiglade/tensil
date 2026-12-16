@@ -3971,10 +3971,10 @@ unsafe extern "C" {
 fn generated_diffusion_matmuls_match_stock() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
     fn sample(batch: usize, input: u32, i: usize) -> f32 {
-        if i % 11 == 0 {
+        let h = (i as u32 ^ (input * 1013 + batch as u32)).wrapping_mul(0x9e3779b1);
+        if h.is_multiple_of(11) {
             return -0.;
         }
-        let h = (i as u32 ^ (input * 1013 + batch as u32)).wrapping_mul(0x9e3779b1);
         (h >> 8) as f32 / 8388608. - 1.
     }
     fn check<const N: usize, const D: usize, const R: usize>(
@@ -4042,6 +4042,7 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         (8, 15, 77, 40),
         (8, 13, 77, 80),
         (8, 14, 14, 160),
+        (8, 13, 77, 128),
         (8, 13, 1, 128),
         (3, 5, 7, 11),
     ] {
