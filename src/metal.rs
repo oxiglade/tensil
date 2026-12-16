@@ -695,6 +695,14 @@ impl Plan {
         bf16_inputs: bool,
         can_run_one: bool,
     ) -> Result<Self> {
+        #[cfg(not(tensil_cubecl))]
+        if std::env::var_os("TENSIL_DECODE_GEMV")
+            .is_some_and(|v| v == "wide4-small" || v == "wide4-mixed")
+        {
+            return Err(Error::Unsupported(
+                "TENSIL_DECODE_GEMV=wide4-small or wide4-mixed without cubecl",
+            ));
+        }
         let (inputs, width) = layer.widths();
         let weights = storage
             .is_none()
