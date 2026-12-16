@@ -7,13 +7,42 @@ static MATMUL_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 pub(crate) struct MatmulPlan {
     pub(super) allow_blas: bool,
     kernel: Arc<BatchKernel>,
+    #[cfg(tensil_sm75_fast)]
+    score: Option<(Arc<BatchKernel>, u32)>,
+}
+
+#[cfg(tensil_sm75_fast)]
+fn scores(s: &RunSize) -> bool {
+    s.rank == 4
+        && s.shape[..3] == [2, 6, 1]
+        && s.shape[3] != 0
+        && s.width == 128
+        && s.strides[..4] == [768, 128, 1536, 1]
+        && s.rhs_strides[..4] == [128, 0, 1, 256]
+}
+
+fn p512(s: &RunSize) -> bool {
+    s.rank == 4
+        && s.shape[..3] == [2, 6, 512]
+        && matches!(
+            (s.shape[3], s.width, &s.strides[..4], &s.rhs_strides[..4]),
+            (512, 128, [768, 128, 1536, 1], [128, 0, 1, 256])
+                | (128, 512, [1572864, 262144, 512, 1], [128, 0, 256, 1])
+        )
 }
 
 impl MatmulPlan {
     pub(crate) fn new(allow_blas: bool) -> Result<Self> {
+        let kernel = Self::kernel()?;
         Ok(Self {
             allow_blas,
-            kernel: Self::kernel()?,
+            #[cfg(tensil_sm75_fast)]
+            score: if !strided::stock() && kernel.context.fast()? {
+                Some(dense::load(dense::Kernel::Score128)?)
+            } else {
+                None
+            },
+            kernel,
         })
     }
 
@@ -68,26 +97,34 @@ impl MatmulPlan {
         }
         let rhs_ptr = rhs.ptr + u64::from(rhs_offset) * size_of::<f32>() as u64;
         if self.allow_blas && rank == 4 && shape[2] == 512 {
-            if let Some(b) = ws.blas() {
+            if let Some(b) = ws.blas_for(p512(size))? {
                 if b.attention(lhs.ptr, rhs_ptr, output.ptr, size)? {
                     return Ok(());
                 }
             }
         }
+        let launch = (self.kernel.function, count.div_ceil(128), 0);
+        #[cfg(tensil_sm75_fast)]
+        let launch = match &self.score {
+            Some((kernel, shared)) if scores(size) => {
+                (kernel.function, size.shape[3].div_ceil(32) * 6, *shared)
+            }
+            _ => launch,
+        };
         let mut buffers = [lhs.ptr, rhs_ptr, output.ptr];
         let [lhs, rhs, output] = buffers.each_mut().map(|p| ptr::from_mut(p).cast());
         let mut params = [lhs, rhs, output, ptr::from_ref(size).cast_mut().cast()];
         check(
             unsafe {
                 (ws.context.api.launch)(
-                    self.kernel.function,
-                    count.div_ceil(128),
+                    launch.0,
+                    launch.1,
                     1,
                     1,
                     128,
                     1,
                     1,
-                    0,
+                    launch.2,
                     ws.stream,
                     params.as_mut_ptr(),
                     null_mut(),
@@ -96,4 +133,46 @@ impl MatmulPlan {
             "cuLaunchKernel matmul",
         )
     }
+}
+
+#[cfg(all(test, tensil_sm75_fast))]
+#[test]
+fn attention_layouts() {
+    let mut s = RunSize {
+        rank: 4,
+        width: 128,
+        ..Default::default()
+    };
+    s.strides[..4].copy_from_slice(&[768, 128, 1536, 1]);
+    s.rhs_strides[..4].copy_from_slice(&[128, 0, 1, 256]);
+    for n in [0, 1, 31, 32, 33, 513] {
+        s.shape[..4].copy_from_slice(&[2, 6, 1, n]);
+        assert_eq!(scores(&s), n != 0);
+        assert!(!p512(&s));
+    }
+    for rank in [3, 5] {
+        assert!(!scores(&RunSize { rank, ..s }));
+    }
+    assert!(!scores(&RunSize { width: 127, ..s }));
+    for i in 0..3 {
+        let mut bad = s;
+        bad.shape[i] += 1;
+        assert!(!scores(&bad));
+    }
+    for i in 0..4 {
+        let mut bad = s;
+        bad.strides[i] += 1;
+        assert!(!scores(&bad));
+        bad = s;
+        bad.rhs_strides[i] += 1;
+        assert!(!scores(&bad));
+    }
+    s.shape[2..4].copy_from_slice(&[512, 512]);
+    assert!(p512(&s));
+    s.width = 512;
+    s.shape[3] = 128;
+    assert!(!p512(&s));
+    s.strides[..4].copy_from_slice(&[1572864, 262144, 512, 1]);
+    s.rhs_strides[..4].copy_from_slice(&[128, 0, 256, 1]);
+    assert!(p512(&s));
 }

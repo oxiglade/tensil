@@ -1642,6 +1642,39 @@ const GPU: Device = Device::Cuda;
 #[cfg(tensil_metal)]
 const GPU: Device = Device::Metal;
 
+// Integration tests load the production DecodeK arm. Keep both modules alive in both preparation orders.
+#[cfg(tensil_cuda)]
+#[test]
+#[ignore = "requires CUDA"]
+fn decode_plans_keep_their_own_width() -> Result<(), Error> {
+    let prepare = |k| {
+        let layer = Linear::dense_bf16(
+            [3, k],
+            (0..3 * k)
+                .map(|i| if i % k == k - 1 - i / k { 0x3f80 } else { 0 })
+                .collect(),
+        )?;
+        Projection::new(GPU, &layer, 1..=32, k)
+    };
+    for widths in [[1536, 1538], [1538, 1536]] {
+        let mut plans = [prepare(widths[0])?, prepare(widths[1])?];
+        for rows in [1, 32, 1] {
+            for (p, k) in plans.iter_mut().zip(widths) {
+                let result = p.run(rows, |i, row| {
+                    for (j, v) in row.iter_mut().enumerate() {
+                        *v = (i * k + j + 1) as f32;
+                    }
+                })?;
+                assert_eq!(result.len(), rows * 3);
+                for (i, &value) in result.iter().enumerate() {
+                    assert_eq!(value, ((i / 3 + 1) * k - i % 3) as f32);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(tensil_cuda, tensil_metal))]
 fn check_gpu_rounding(layer: &Linear, inputs: usize) -> Result<(), Error> {
     let run = |device: Device| -> Result<Vec<u32>, Error> {

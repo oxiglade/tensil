@@ -9,6 +9,7 @@ publish = false
 [features]
 metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
 cuda = []
+cuda-sm75-fast = []
 cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]

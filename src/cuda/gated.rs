@@ -4,6 +4,8 @@ pub(crate) struct Gated {
     gate: Plan,
     up: Plan,
     pair: (Arc<BatchKernel>, u32),
+    #[cfg(tensil_sm75_fast)]
+    g4: Option<(Arc<BatchKernel>, u32)>,
     act: (Arc<BatchKernel>, u32),
 }
 
@@ -44,6 +46,12 @@ impl Gated {
         Ok(Self {
             gate: Plan::new(g, false)?,
             up: Plan::new(u, false)?,
+            #[cfg(tensil_sm75_fast)]
+            g4: if !stock && pair.0.context.fast()? {
+                Some(dense::load(dense::Kernel::G4)?)
+            } else {
+                None
+            },
             pair,
             act,
         })
@@ -74,6 +82,23 @@ impl Gated {
             return Err(Error::Invalid("CUDA gated projection exceeds allocation"));
         }
         if rows == 32 {
+            let (pair, threads) = (&self.pair, 256);
+            #[cfg(tensil_sm75_fast)]
+            let (pair, threads) = match &self.g4 {
+                Some(g4)
+                    if p32_gated::g4_supports(
+                        rows as usize,
+                        self.gate.inputs,
+                        self.gate.outputs,
+                        src.ptr,
+                        self.gate.weights.0.ptr,
+                        self.up.weights.0.ptr,
+                    ) =>
+                {
+                    (g4, 128)
+                }
+                _ => (pair, threads),
+            };
             let mut params = [
                 &raw const src.ptr as Handle,
                 &raw const self.gate.weights.0.ptr as Handle,
@@ -83,14 +108,14 @@ impl Gated {
             return check(
                 unsafe {
                     (ws.context.api.launch)(
-                        self.pair.0.function,
+                        pair.0.function,
                         140,
                         1,
                         1,
-                        256,
+                        threads,
                         1,
                         1,
-                        self.pair.1,
+                        pair.1,
                         ws.stream,
                         params.as_mut_ptr(),
                         null_mut(),
@@ -105,7 +130,7 @@ impl Gated {
             .filter(|[g, _]| g.bytes >= bytes)
             .ok_or(Error::Invalid("CUDA gated scratch not reserved"))?;
         if rows == 512 {
-            if let Some(b) = ws.blas() {
+            if let Some(b) = ws.blas_for(true)? {
                 return b.gated_long(
                     ws,
                     src.ptr,

@@ -266,6 +266,59 @@ fn decode_k(
     }
 }
 
+// Every lane processes exactly three pairs, so both shuffle trees have full warps.
+#[cfg(tensil_sm75_fast)]
+#[cube(no_debug_symbols)]
+#[allow(clippy::too_many_arguments)]
+fn decode1536(
+    w: &[Vector<u16, Const<2>>],
+    x: &[Vector<f32, Const<2>>],
+    r: &[f32],
+    y: &mut [f32],
+    _k: u32,
+    _c: u32,
+    _count: u32,
+    f: u32,
+) {
+    let mut warps = Shared::<[f32]>::new_slice(8usize);
+    let tid = UNIT_POS_X;
+    let row = CUBE_POS_X;
+    let base = u64::cast_from(row) * 768;
+    let mut sum = 0.0f32;
+    #[unroll]
+    for j in 0..3u32 {
+        let i = tid + 256 * j;
+        let wp = w[(base + u64::cast_from(i)) as usize];
+        let xp = x[i as usize];
+        sum = fma(bf16(wp.extract(0usize)), xp.extract(0usize), sum);
+        sum = fma(bf16(wp.extract(1usize)), xp.extract(1usize), sum);
+    }
+    #[unroll]
+    for s in 0..5u32 {
+        sum += plane_shuffle_down(sum, 16u32 >> s);
+    }
+    if tid & 31u32 == 0 {
+        warps[(tid / 32) as usize] = sum;
+    }
+    sync_cube();
+    if tid < 32 {
+        sum = 0.0f32;
+        if tid < 8 {
+            sum = warps[tid as usize];
+        }
+        #[unroll]
+        for s in 0..3u32 {
+            sum += plane_shuffle_down(sum, 4u32 >> s);
+        }
+        if tid == 0 {
+            if f & 1 != 0 {
+                sum = f32::max(sum + r[row as usize], 0.0f32);
+            }
+            y[row as usize] = sum;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kernel {
     Prefill,
@@ -273,6 +326,18 @@ pub(super) enum Kernel {
     Prefill16,
     Prefill32x64,
     DecodeK,
+    #[cfg(tensil_sm75_fast)]
+    Decode1536,
+    #[cfg(tensil_sm75_fast)]
+    Q4,
+    #[cfg(tensil_sm75_fast)]
+    G4,
+    #[cfg(tensil_sm75_fast)]
+    Split,
+    #[cfg(tensil_sm75_fast)]
+    Score128,
+    #[cfg(tensil_sm75_fast)]
+    Merge,
 }
 
 impl Kernel {
@@ -283,6 +348,18 @@ impl Kernel {
             Kernel::Prefill16 => c"dense_prefill16",
             Kernel::Prefill32x64 => c"prefill32x64",
             Kernel::DecodeK => c"dense_decode_k",
+            #[cfg(tensil_sm75_fast)]
+            Kernel::Decode1536 => c"decode1536",
+            #[cfg(tensil_sm75_fast)]
+            Kernel::Q4 => super::p32_dense::ENTRY,
+            #[cfg(tensil_sm75_fast)]
+            Kernel::G4 => c"gated32_g4",
+            #[cfg(tensil_sm75_fast)]
+            Kernel::Split => super::p32_down::SPLIT,
+            #[cfg(tensil_sm75_fast)]
+            Kernel::Score128 => c"score128",
+            #[cfg(tensil_sm75_fast)]
+            Kernel::Merge => super::p32_down::MERGE,
         }
     }
 }
@@ -292,7 +369,13 @@ impl Kernel {
 pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
     let b = KernelBuilder::new(
         KernelSettings::new(
-            CubeDim::new_1d(if kernel == Kernel::DecodeK { 256 } else { 128 }).into(),
+            CubeDim::new_1d(match kernel {
+                Kernel::DecodeK => 256,
+                #[cfg(tensil_sm75_fast)]
+                Kernel::Decode1536 => 256,
+                _ => 128,
+            })
+            .into(),
             ExecutionMode::Unchecked,
             AddressType::U64,
         )
@@ -335,6 +418,16 @@ pub(super) fn source(kernel: Kernel) -> Result<(CString, u32)> {
         Kernel::Prefill16 => kernel!(u16, f32, prefill16),
         Kernel::Prefill32x64 => kernel!(u16, f32, tile32),
         Kernel::DecodeK => kernel!(Vector<u16, Const<2>>, Vector<f32, Const<2>>, decode_k),
+        #[cfg(tensil_sm75_fast)]
+        Kernel::Decode1536 => kernel!(Vector<u16, Const<2>>, Vector<f32, Const<2>>, decode1536),
+        #[cfg(tensil_sm75_fast)]
+        Kernel::Q4 => return super::p32_dense::source(),
+        #[cfg(tensil_sm75_fast)]
+        Kernel::G4 => return super::p32_gated::g4_source(),
+        #[cfg(tensil_sm75_fast)]
+        Kernel::Split | Kernel::Merge => return super::p32_down::source(kernel == Kernel::Split),
+        #[cfg(tensil_sm75_fast)]
+        Kernel::Score128 => return super::strided::score_source(),
     }
     let lowered = CppCompiler::<Cuda>::default()
         .compile(b.build(), &Default::default())
@@ -363,8 +456,12 @@ pub(super) fn stock() -> bool {
 pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
     #[cfg(test)]
     SELECTED.with_borrow_mut(|entries| entries.push(kernel));
-    static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; 5] =
-        [const { Mutex::new((Weak::new(), 0)) }; 5];
+    #[cfg(tensil_sm75_fast)]
+    const COUNT: usize = Kernel::Merge as usize + 1;
+    #[cfg(not(tensil_sm75_fast))]
+    const COUNT: usize = Kernel::DecodeK as usize + 1;
+    static CACHE: [Mutex<(Weak<BatchKernel>, u32)>; COUNT] =
+        [const { Mutex::new((Weak::new(), 0)) }; COUNT];
     let mut cached = CACHE[kernel as usize].lock().unwrap();
     if let Some(loaded) = cached.0.upgrade() {
         return Ok((loaded, cached.1));
@@ -377,7 +474,16 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
         (super::nvrtc::load(&text, kernel.entry())?, shared)
     };
     #[cfg(test)]
-    assert_ne!(shared, 0, "stock {kernel:?} in generated parity arm");
+    if matches!(
+        kernel,
+        Kernel::DecodeK
+            | Kernel::Prefill
+            | Kernel::Decode
+            | Kernel::Prefill16
+            | Kernel::Prefill32x64
+    ) {
+        assert_ne!(shared, 0, "stock {kernel:?} in generated parity arm");
+    }
     *cached = (Arc::downgrade(&loaded), shared);
     Ok((loaded, shared))
 }
@@ -399,6 +505,21 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
         h => (h as f32 - 14.) * 0.173 + (i % 97) as f32 * 1e-3,
     };
     let tiled = &[Prefill, DecodeK, Prefill32x64, Prefill16][..];
+    let up = tiled;
+    let down = (&[1, 32, 48][..], tiled);
+    #[cfg(tensil_sm75_fast)]
+    let (up, down) = if super::Context::retain()?.fast()? {
+        // P32 down rounds eight partial sums. sm75_tests checks that order separately.
+        (
+            &[Prefill, Decode1536, Prefill32x64, Prefill16][..],
+            (
+                &[1, 48, 64][..],
+                &[Split, Merge, Prefill, DecodeK, Prefill32x64, Prefill16][..],
+            ),
+        )
+    } else {
+        (up, down)
+    };
     for (inputs, outputs, rows, kernels) in [
         (
             96,
@@ -407,8 +528,8 @@ fn generated_dense_matches_the_stock_kernel() -> Result<()> {
             &[Prefill, DecodeK, Prefill16][..],
         ),
         (97, 37, &[1, 7, 16, 33][..], &[Prefill, Decode]),
-        (1536, 8960, &[1, 64][..], tiled),
-        (8960, 1536, &[1, 32, 48][..], tiled),
+        (1536, 8960, &[1, 64][..], up),
+        (8960, 1536, down.0, down.1),
     ] {
         let data = (0..outputs * inputs)
             .map(|i| (value(i, outputs).to_bits() >> 16) as u16)
@@ -452,6 +573,18 @@ fn dense_lowers_with_the_launch_shared_memory() -> Result<()> {
         (Kernel::Prefill16, 4224),
         (Kernel::Prefill32x64, 6272),
         (Kernel::DecodeK, 1056),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::Decode1536, 32),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::Q4, 0),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::G4, 21504),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::Split, 13312),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::Merge, 0),
+        #[cfg(tensil_sm75_fast)]
+        (Kernel::Score128, 16640),
     ] {
         assert_eq!(source(kernel)?.1, bytes, "{kernel:?}");
     }

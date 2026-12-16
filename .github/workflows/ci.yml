@@ -39,6 +39,7 @@ jobs:
           check_docs
           check_docs --all-features
       - run: cargo test --locked --offline --release --all-features
+      - run: cargo test --locked --offline --release --features cuda,cubecl --lib --test prepared
       - name: Check that a debug build lowers the same kernel text
         run: cargo test --locked --offline --all-features --lib lowers_to_the_checked_in_source
       - run: cargo check --locked --offline --manifest-path experiments/expert-mlp/Cargo.toml
