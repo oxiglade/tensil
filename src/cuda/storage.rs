@@ -93,6 +93,9 @@ const COPY_PTX: &CStr = ptx(concat!(include_str!("copy.ptx"), "\0"));
 pub(crate) struct Workspace {
     pub(super) context: Context,
     pub(super) stream: Handle,
+    #[cfg(tensil_sm75_fast)]
+    pub(super) partials: Option<Allocation>,
+    pub(super) fast: bool,
     blas: std::cell::OnceCell<Option<blas::Blas>>,
     pub(super) gated: std::cell::RefCell<Option<[Allocation; 2]>>,
     pub(super) index_status: Option<IndexStatus>,
@@ -109,6 +112,7 @@ unsafe impl Send for Workspace {}
 impl Workspace {
     pub(crate) fn new() -> Result<Self> {
         let context = Context::retain()?;
+        let fast = cfg!(tensil_sm75_fast) && sm75_fast(context.capability()?);
         let _current = context.push()?;
         let mut stream = null_mut();
         check(
@@ -118,6 +122,9 @@ impl Workspace {
         Ok(Self {
             context,
             stream,
+            fast,
+            #[cfg(tensil_sm75_fast)]
+            partials: None,
             index_status: None,
             blas: Default::default(),
             gated: Default::default(),
@@ -127,7 +134,7 @@ impl Workspace {
     pub(super) fn reserve_blas(&mut self, bytes: usize) -> Result<()> {
         if self.blas.get().is_none() {
             let _current = self.context.push()?;
-            let value = if self.context.is_sm61()? {
+            let value = if self.fast || self.context.is_sm61()? {
                 blas::Blas::open(self.stream)?
             } else {
                 None
@@ -141,6 +148,18 @@ impl Workspace {
     }
     pub(super) fn blas(&self) -> Option<&blas::Blas> {
         self.blas.get().and_then(Option::as_ref)
+    }
+
+    pub(super) fn blas_for(&self, matched: bool) -> Result<Option<&blas::Blas>> {
+        if !self.fast {
+            return Ok(self.blas());
+        }
+        if !matched {
+            return Ok(None);
+        }
+        self.blas()
+            .map(Some)
+            .ok_or(Error::Device("sm_75 P512 requires cuBLAS 12"))
     }
 
     pub(crate) fn reserve_index_status(&mut self) -> Result<()> {

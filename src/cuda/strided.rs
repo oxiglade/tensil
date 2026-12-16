@@ -65,6 +65,39 @@ fn matmul(lhs: &[f32], rhs: &[f32], out: &mut [f32], s: RunSize) {
     }
 }
 
+#[cfg(tensil_sm75_fast)]
+#[cube(no_debug_symbols)]
+fn score128(q: &[f32], k: &[f32], out: &mut [f32], s: RunSize) {
+    let t = UNIT_POS_X;
+    let n = s.shape[3usize];
+    let first = CUBE_POS_X / 6 * 32;
+    let pair = CUBE_POS_X % 6;
+    let query = pair * 2 + t / 64;
+    // Two padding columns put the even and odd lanes in different banks.
+    let mut keys = Shared::<[f32]>::new_slice(32 * 130usize);
+    let mut j = 0u32;
+    while j < 32 && first + j < n {
+        let offset = u64::cast_from(first + j) * 256 + u64::cast_from(pair / 3 * 128 + t);
+        keys[(j * 130 + t) as usize] = k[offset as usize];
+        j += 1;
+    }
+    sync_cube();
+    let key = t / 2 % 32;
+    let parity = t % 2;
+    let mut sum = 0.0f32;
+    if first + key < n {
+        #[unroll]
+        for i in 0..64u32 {
+            let col = i * 2 + parity;
+            sum += q[(query * 128 + col) as usize] * keys[(key * 130 + col) as usize];
+        }
+    }
+    let odd = plane_shuffle_down(sum, 1u32);
+    if parity == 0 && first + key < n {
+        out[(query * n + first + key) as usize] = sum + odd;
+    }
+}
+
 // The stock `view_copy`: gathers one element of 1, 2 or 4 bytes per thread through the view's strides.
 #[allow(clippy::too_many_arguments)]
 #[cube(no_debug_symbols)]
@@ -328,6 +361,22 @@ fn lower(b: KernelBuilder, what: &'static str) -> Result<CString> {
 }
 
 // Stock's four parameters (lhs, rhs, output, size).
+#[cfg(tensil_sm75_fast)]
+pub(super) fn score_source() -> Result<(CString, u32)> {
+    let b = builder("score128");
+    let s = &b.scope;
+    let lhs = slice!(s, f32, s.global(0, None, f32::__expand_as_type(s)));
+    let rhs = slice!(s, f32, s.global(1, None, f32::__expand_as_type(s)));
+    let mut out = slice!(s, f32, s.global(2, None, f32::__expand_as_type(s)));
+    score128::expand(s, &lhs, &rhs, &mut out, size_arg(s));
+    let lowered = CppCompiler::<Cuda>::default()
+        .compile(b.build(), &Default::default())
+        .map_err(|_| Error::Device("could not lower CUDA score128"))?;
+    let text =
+        CString::new(lowered.source).map_err(|_| Error::Invalid("invalid CUDA score128 source"))?;
+    Ok((text, lowered.shared_memory_size as u32))
+}
+
 fn matmul_source() -> Result<CString> {
     let b = builder("matmul");
     let s = &b.scope;

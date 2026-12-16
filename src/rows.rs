@@ -963,7 +963,7 @@ impl PreparedRows {
                                 unreachable!()
                             };
                             return Ok((
-                                cuda::BatchStep::Gated(cuda::Gated::new(g, u)?),
+                                cuda::BatchStep::Gated(Box::new(cuda::Gated::new(g, u)?)),
                                 *src,
                                 steps[first + 3].2,
                             ));

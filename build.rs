@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cubecl)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_sm75_fast)");
     let os = env::var("CARGO_CFG_TARGET_OS");
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some()
         && os.as_deref() == Ok("linux")
@@ -22,8 +23,16 @@ fn main() {
         println!("cargo:rustc-cfg=tensil_cuda");
     }
     let metal = env::var_os("CARGO_FEATURE_METAL").is_some() && os.as_deref() == Ok("macos");
-    if (cuda || metal) && env::var_os("CARGO_FEATURE_CUBECL").is_some() {
+    let cubecl = env::var_os("CARGO_FEATURE_CUBECL").is_some();
+    if (cuda || metal) && cubecl {
         println!("cargo:rustc-cfg=tensil_cubecl");
+    }
+    if cuda && env::var_os("CARGO_FEATURE_CUDA_SM75_FAST").is_some() {
+        if cubecl {
+            println!("cargo:rustc-cfg=tensil_sm75_fast");
+        } else {
+            println!("cargo:warning=cuda-sm75-fast is inactive without cubecl");
+        }
     }
     if !metal {
         return;

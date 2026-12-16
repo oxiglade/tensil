@@ -31,6 +31,12 @@ mod matmul;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
+#[cfg(tensil_sm75_fast)]
+mod p32_dense;
+#[cfg(tensil_sm75_fast)]
+mod p32_down;
+#[cfg(tensil_sm75_fast)]
+mod p32_gated;
 #[cfg(tensil_cubecl)]
 mod packed_int;
 #[cfg(tensil_cubecl)]
@@ -39,6 +45,8 @@ mod pointwise;
 #[cfg(tensil_cubecl)]
 mod rms;
 mod scan;
+#[cfg(all(test, tensil_sm75_fast))]
+mod sm75_tests;
 #[cfg(tensil_cubecl)]
 mod softmax;
 mod storage;
@@ -86,6 +94,15 @@ impl Context {
     }
 
     fn is_sm61(&self) -> Result<bool> {
+        Ok(self.capability()? == (6, 1))
+    }
+
+    #[cfg(tensil_sm75_fast)]
+    fn fast(&self) -> Result<bool> {
+        Ok(sm75_fast(self.capability()?))
+    }
+
+    fn capability(&self) -> Result<(i32, i32)> {
         let mut major = 0;
         let mut minor = 0;
         for (p, attr) in [(&mut major, 75), (&mut minor, 76)] {
@@ -94,7 +111,22 @@ impl Context {
                 "cuDeviceGetAttribute",
             )?;
         }
-        Ok((major, minor) == (6, 1))
+        Ok((major, minor))
+    }
+}
+
+fn sm75_fast(capability: (i32, i32)) -> bool {
+    cfg!(tensil_sm75_fast) && capability == (7, 5)
+}
+
+#[test]
+fn fast_requires_cubecl_and_exact_sm75() {
+    assert_eq!(
+        sm75_fast((7, 5)),
+        cfg!(all(tensil_cubecl, feature = "cuda-sm75-fast"))
+    );
+    for cc in [(6, 1), (7, 0), (7, 6), (8, 0)] {
+        assert!(!sm75_fast(cc));
     }
 }
 
@@ -215,6 +247,10 @@ pub(super) struct Plan {
     kernel: Handle,
     prefill: Handle,
     decode: Handle,
+    #[cfg(tensil_sm75_fast)]
+    q4: Option<Arc<BatchKernel>>,
+    #[cfg(tensil_sm75_fast)]
+    down: Option<p32_down::Down>,
     #[cfg(tensil_cubecl)]
     mx_one: Option<Arc<BatchKernel>>,
     parallel_decode: bool,
@@ -238,7 +274,7 @@ unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
 pub(super) enum BatchStep {
-    Gated(Gated),
+    Gated(Box<Gated>),
     Softmax(Arc<BatchKernel>, f32, u32),
     Skip,
     Copy(CopyPlan, u32),
@@ -702,8 +738,18 @@ pub(super) fn run_batch(
 
 impl Plan {
     pub(crate) fn reserve(&self, ws: &mut Workspace, max: usize) -> Result<()> {
+        #[cfg(tensil_sm75_fast)]
+        if self.down.is_some() && self.allow_workspace_gemm && max >= 32 {
+            if ws.partials.is_none() {
+                ws.partials = Some(Allocation::new(p32_down::BYTES)?);
+            }
+            if max < 512 {
+                return Ok(());
+            }
+        }
         if self.allow_workspace_gemm
             && !self.prefill.is_null()
+            && !(ws.fast && self.outputs == 8960)
             && matches!(
                 (self.inputs, self.outputs),
                 (1536, 8960) | (8960, 1536) | (1536, 1536) | (1536, 256)
@@ -731,6 +777,10 @@ impl Plan {
             kernel: null_mut(),
             prefill: null_mut(),
             decode: null_mut(),
+            #[cfg(tensil_sm75_fast)]
+            q4: None,
+            #[cfg(tensil_sm75_fast)]
+            down: None,
             #[cfg(tensil_cubecl)]
             mx_one: None,
             parallel_decode: false,
@@ -779,6 +829,22 @@ impl Plan {
                 Kernel::DecodeK
             } else {
                 Kernel::Decode
+            };
+            #[cfg(tensil_sm75_fast)]
+            let decode = if plan.context.fast()? {
+                if (inputs, outputs) == (1536, 1536) {
+                    plan.q4 = Some(dense::load(Kernel::Q4)?.0);
+                }
+                if (inputs, outputs) == (8960, 1536) {
+                    plan.down = Some(p32_down::Down::load()?);
+                }
+                if inputs == 1536 {
+                    Kernel::Decode1536
+                } else {
+                    decode
+                }
+            } else {
+                decode
             };
             for (i, (handle, kernel)) in [
                 (&mut plan.prefill, Some(Kernel::Prefill)),
@@ -901,7 +967,15 @@ impl Plan {
             )
             && (rows == 512 || (rows == 32 && self.inputs == 8960))
         {
-            if let Some(b) = ws.blas() {
+            #[cfg(tensil_sm75_fast)]
+            if rows == 32 {
+                if let Some(down) = &self.down {
+                    if down.run(ws, x, &self.weights.0, out)? {
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(b) = ws.blas_for(rows == 512 && self.outputs != 8960)? {
                 if b.projection(
                     ws,
                     self.weights.0.ptr,
@@ -914,9 +988,17 @@ impl Plan {
             }
         }
         let api = ws.context.api;
+        #[cfg(tensil_sm75_fast)]
+        let q4 = self.q4.as_ref().filter(|_| {
+            p32_dense::supports(rows, self.inputs, self.outputs, self.weights.0.ptr, x.ptr)
+        });
+        #[cfg(not(tensil_sm75_fast))]
+        let q4: Option<&Arc<BatchKernel>> = None;
         check(
             unsafe {
-                let kernel = if self.prefill.is_null() {
+                let kernel = if let Some(q4) = q4 {
+                    (q4.function, 0)
+                } else if self.prefill.is_null() {
                     (self.kernel, 0)
                 } else if rows == 1 {
                     (self.decode, self.shared[1])
@@ -941,7 +1023,9 @@ impl Plan {
                     } else {
                         (rows.div_ceil(8) * self.outputs.div_ceil(16)) as u32
                     },
-                    if self.parallel_decode && rows == 1 {
+                    if q4.is_some() {
+                        64
+                    } else if self.parallel_decode && rows == 1 {
                         256
                     } else {
                         128

@@ -639,7 +639,7 @@ fn blas_helpers_lower_with_the_stock_shared_memory() -> Result<()> {
 // Both arms request the same cuBLAS algorithm per GEMM, including the default (-1).
 #[cfg(all(test, tensil_cubecl))]
 #[test]
-#[ignore = "requires CUDA and cuBLAS 12 on an sm_61 device"]
+#[ignore = "requires cuBLAS 12 on sm_61 or opt-in sm_75"]
 fn generated_blas_helpers_match_the_stock_kernels() -> Result<()> {
     use generated::{LOWERED, STOCK_BLAS};
     let value = |i: usize, seed: usize| {
@@ -689,16 +689,17 @@ fn generated_blas_helpers_match_the_stock_kernels() -> Result<()> {
         workspaces.push(opened?);
         let ws = workspaces.last().unwrap();
         assert_eq!(LOWERED.get() - before, if stock { 0 } else { 4 });
-        // Off sm_61 the workspace never opens cuBLAS, so the helpers never run and there is nothing to compare.
-        if !ws.context.is_sm61()? {
-            eprintln!("skipped: cuBLAS helpers run only on sm_61");
-            return Ok(());
-        }
-        let blas = ws.blas().expect("cuBLAS 12 on an sm_61 device");
+        let blas = ws.blas_for(true)?.expect("cuBLAS 12 on a supported device");
         let _current = ws.context.push()?;
         let mut bits = Vec::new();
         let scratch = blas.scratch.as_ref().unwrap();
-        for [k, n, m] in [[1536u32, 256, 7], [1536, 256, 512], [64, 96, 512]] {
+        for [k, n, m] in [
+            [1536u32, 256, 7],
+            [1536, 256, 512],
+            [64, 96, 512],
+            [1536, 1536, 512],
+            [8960, 1536, 512],
+        ] {
             let (k, n, m) = (k as usize, n as usize, m as usize);
             let source = words(k * n, 3);
             let want: Vec<u8> = (0..k * n)
@@ -710,7 +711,7 @@ fn generated_blas_helpers_match_the_stock_kernels() -> Result<()> {
             scratch.upload(&[0xa5; 4].repeat(k * n))?;
             let w = upload(bf16(k * n, 3))?;
             let x = upload(f32s(m * k, 5))?;
-            let y = Allocation::new(m * n * 4)?;
+            let y = upload(vec![if stock { 0xa5 } else { 0x5a }; m * n * 4])?;
             assert!(blas.projection(ws, w.ptr, x.ptr, y.ptr, [k as u32, n as u32, m as u32])?);
             ws.drain();
             let mut widened = vec![0; k * n * 4];
