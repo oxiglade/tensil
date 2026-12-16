@@ -4877,11 +4877,12 @@ fn generated_diffusion_shortcut_matches_stock() -> Result<()> {
 fn generated_diffusion_padded_conv_matches_stock() -> Result<()> {
     use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
     let device = Device::Metal;
-    for (shape, channels, stride) in [
-        ([1usize, 4, 5, 9], 4, 2),
-        ([2, 8, 64, 64], 8, 2),
-        ([1, 4, 6, 10], 64, 1),
-        ([1, 32, 12, 20], 3, 1),
+    for (shape, channels, stride, pair) in [
+        ([1usize, 4, 5, 9], 4, 2, false),
+        ([2, 8, 64, 64], 8, 2, false),
+        ([1, 4, 6, 10], 64, 1, false),
+        ([1, 32, 12, 20], 3, 1, false),
+        ([1, 4, 6, 10], 320, 1, true),
     ] {
         let [n, c, h, w] = shape;
         let params = Conv2d {
@@ -4894,12 +4895,12 @@ fn generated_diffusion_padded_conv_matches_stock() -> Result<()> {
             .map(|i| (i * 37 % 251) as f32 / 31. - 4.)
             .collect();
         let weights: Vec<_> = (0..channels * c * 9)
-            .map(|i| (i % 37) as f32 / 19. - 1.)
+            .map(|i| (i * 73 % 331) as f32 / 166. - 1.)
             .collect();
         let bias: Vec<_> = (0..channels).map(|i| i as f32 / 7. - 1.).collect();
         let plane = h.div_ceil(stride) * w.div_ceil(stride);
         let mut expected = vec![0.; n * channels * plane];
-        let dims = conv2d_into(
+        let mut dims = conv2d_into(
             &TensorView::view(&values, shape)?,
             &TensorView::view(&weights, filter)?,
             params,
@@ -4909,8 +4910,13 @@ fn generated_diffusion_padded_conv_matches_stock() -> Result<()> {
         let slot = Input::new(shape)?;
         let mut x = slot.reserve(device)?;
         x.fill(shape, |i| values[i])?;
-        let conv =
-            Tensor::input(&slot).conv2d(&Tensor::constant_owned(filter, weights)?, params)?;
+        let mut input = Tensor::input(&slot);
+        if pair {
+            input = Tensor::concat(&[&input, &input], 0)?;
+            dims[0] *= 2;
+            expected.extend_from_within(..);
+        }
+        let conv = input.conv2d(&Tensor::constant_owned(filter, weights)?, params)?;
         let biased = conv.add(&Tensor::constant([channels, 1, 1], &bias)?)?;
         for stock in [true, false] {
             let mut ws = device.workspace()?;
@@ -4924,16 +4930,16 @@ fn generated_diffusion_padded_conv_matches_stock() -> Result<()> {
             let mut b = out.reserve(device)?;
             plan?.run(&mut ws, &x, [raw.bind(&mut a), out.bind(&mut b)])?;
             // A single image can add one bias per plane without a broadcast view.
-            assert!(unsafe { tensil_metal_test_conv(stock, u32::from(n > 1), 1, false) });
+            assert!(unsafe { tensil_metal_test_conv(stock, u32::from(dims[0] > 1), 1, pair) });
             assert_eq!(a.shape(), Some(dims));
             assert_eq!(b.shape(), Some(dims));
             let (a, b) = (a.read()?, b.read()?);
             for (i, &v) in expected.iter().enumerate() {
-                assert_eq!(a[i].to_bits(), v.to_bits(), "conv {shape:?} at {i}");
+                assert_eq!(a[i].to_bits(), v.to_bits(), "conv {dims:?} at {i}");
                 assert_eq!(
                     b[i].to_bits(),
                     (v + bias[i / plane % channels]).to_bits(),
-                    "bias {shape:?} at {i}"
+                    "bias {dims:?} at {i}"
                 );
             }
         }
