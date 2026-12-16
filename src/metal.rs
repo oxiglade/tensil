@@ -4038,36 +4038,50 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
     let context = (&scores * 0.125).softmax(2)?.matmul(&values)?;
     check([&q, &k, &v], context, 2, 0)?;
 
-    for (heads, queries, keys, dim) in [
-        (8, 15, 77, 40),
-        (8, 13, 77, 80),
-        (8, 14, 14, 160),
-        (8, 13, 77, 128),
-        (8, 13, 1, 128),
-        (3, 5, 7, 11),
+    for (heads, queries, keys, dim, causal) in [
+        (8, 15, 77, 40, false),
+        (8, 13, 77, 80, false),
+        (8, 14, 14, 160, false),
+        (8, 13, 77, 128, false),
+        (8, 13, 1, 128, false),
+        (3, 5, 7, 11, false),
+        (12, 77, 77, 64, true),
     ] {
         let q = Input::new((batch, queries, heads, dim))?;
         let k = Input::new((batch, keys, heads, dim))?;
         let v = Input::new((batch, keys, heads, dim))?;
         let p = Input::new((batch, heads, queries, keys))?;
-        let scores = Tensor::input(&q)
-            .swap_axes(1, 2)?
-            .matmul(&Tensor::input(&k).move_axis(1, 3)?)?;
+        let query = Tensor::input(&q).swap_axes(1, 2)?;
+        let key = Tensor::input(&k).move_axis(1, 3)?;
+        let scores = query.matmul(&key)?;
         let values = Tensor::input(&v).swap_axes(1, 2)?;
         check([&q, &k], scores.clone(), 1, 0)?;
         check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
-        let probs = (&scores * (dim as f32).sqrt().recip()).softmax(3)?;
+        let scale = (dim as f32).sqrt().recip();
+        let logits = if causal {
+            (&query * scale).matmul(&key)?.mask_causal()?
+        } else {
+            &scores * scale
+        };
+        let probs = logits.softmax(3)?;
         let context =
             probs
                 .matmul(&values)?
                 .swap_axes(1, 2)?
                 .reshape((batch, queries, heads * dim))?;
-        for (n, bits) in check([&q, &k, &v], context, 2, 1)? {
+        let views = if causal { 2 } else { 1 };
+        for (n, bits) in check([&q, &k, &v], context, 2, views)? {
             assert_eq!(bits.len(), n * queries * heads * dim);
             let at = |input, i| f64::from(sample(n, input, i));
             let mut weights = vec![0.; keys];
             for (row, output) in bits.chunks_exact(dim).enumerate() {
                 let first = row / (heads * queries) * keys * heads + row % heads;
+                let visible = if causal {
+                    row / heads % queries + 1
+                } else {
+                    keys
+                };
+                let weights = &mut weights[..visible];
                 for (j, weight) in weights.iter_mut().enumerate() {
                     let dot: f64 = (0..dim)
                         .map(|d| at(0, row * dim + d) * at(1, (first + j * heads) * dim + d))

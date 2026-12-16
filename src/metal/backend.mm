@@ -1539,7 +1539,7 @@ struct PointSpec {
 struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16], rhsOffset; };
 
 #ifdef TENSIL_METAL_TEST_HOOKS
-static thread_local unsigned matmulCount, viewCount;
+static thread_local unsigned matmulCount, viewCount, viewsBeforeMatmul;
 static thread_local void *matmulPipeline, *viewPipeline;
 static thread_local unsigned embeddingCount;
 static thread_local void *embeddingPipeline;
@@ -1550,6 +1550,7 @@ static thread_local void *pointPipelines[10], *scanPipelines[2];
 extern "C" bool tensil_metal_test_matmuls(void *pipeline, unsigned count, unsigned views) {
     if (matmulPipeline != pipeline || matmulCount != count || viewCount != views) return false;
     if (!views) return true;
+    if (viewsBeforeMatmul + 1 != views) return false;
     @autoreleasepool {
         bool stock = pipeline == (__bridge void *)rowPipeline(9);
         return viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock;
@@ -4631,8 +4632,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (stage.kind == 7) {
                     void *bound = (__bridge void *)pipeline;
-                    if (!matmulCount) matmulPipeline = bound;
-                    if (viewCount || matmulPipeline != bound) matmulPipeline = nullptr;
+                    if (!matmulCount) {
+                        matmulPipeline = bound;
+                        viewsBeforeMatmul = viewCount;
+                    }
+                    if (viewCount != viewsBeforeMatmul || matmulPipeline != bound) matmulPipeline = nullptr;
                     ++matmulCount;
                 }
 #endif
