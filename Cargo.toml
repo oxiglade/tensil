@@ -9,6 +9,7 @@ publish = false
 [features]
 metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
 cuda = []
+cuda-sm61-split = []
 cuda-sm75-fast = []
 cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
 

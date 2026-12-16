@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cuda)");
     println!("cargo:rustc-check-cfg=cfg(tensil_cubecl)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_p32_down)");
     println!("cargo:rustc-check-cfg=cfg(tensil_sm75_fast)");
     let os = env::var("CARGO_CFG_TARGET_OS");
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some()
@@ -27,12 +28,19 @@ fn main() {
     if (cuda || metal) && cubecl {
         println!("cargo:rustc-cfg=tensil_cubecl");
     }
-    if cuda && env::var_os("CARGO_FEATURE_CUDA_SM75_FAST").is_some() {
-        if cubecl {
-            println!("cargo:rustc-cfg=tensil_sm75_fast");
-        } else {
-            println!("cargo:warning=cuda-sm75-fast is inactive without cubecl");
-        }
+    let sm61 = cuda && env::var_os("CARGO_FEATURE_CUDA_SM61_SPLIT").is_some();
+    let sm75 = cuda && env::var_os("CARGO_FEATURE_CUDA_SM75_FAST").is_some();
+    if cubecl && (sm61 || sm75) {
+        println!("cargo:rustc-cfg=tensil_p32_down");
+    }
+    if cubecl && sm75 {
+        println!("cargo:rustc-cfg=tensil_sm75_fast");
+    }
+    if !cubecl && sm61 {
+        println!("cargo:warning=cuda-sm61-split is inactive without cubecl");
+    }
+    if !cubecl && sm75 {
+        println!("cargo:warning=cuda-sm75-fast is inactive without cubecl");
     }
     if !metal {
         return;

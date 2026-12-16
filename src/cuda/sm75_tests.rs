@@ -1,5 +1,5 @@
 use super::*;
-use crate::rows::{bytes, RunSize};
+use crate::rows::bytes;
 
 pub(super) fn sample(i: usize) -> f32 {
     let mut bits = (i as u32).wrapping_mul(2654435761);
@@ -100,6 +100,7 @@ fn decode_and_score_fixtures_distinguish_reordering() {
     assert_ne!((sum(0) + sum(1)).to_bits(), serial.to_bits());
 }
 
+#[cfg(tensil_sm75_fast)]
 #[test]
 #[ignore = "requires sm75 and NVRTC without cuBLAS"]
 fn missing_blas_only_blocks_matched_calls() -> Result<()> {
@@ -139,16 +140,21 @@ fn missing_blas_only_blocks_matched_calls() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda-sm61-split")]
 #[test]
-#[ignore = "requires sm75 and NVRTC"]
-fn projections_and_gated() -> Result<()> {
+#[ignore = "requires sm61 and NVRTC"]
+fn sm61_split_down() -> Result<()> {
     let mut ws = Workspace::new()?;
-    assert!(ws.context.fast()?);
+    assert!(ws.context.is_sm61()?);
     let _current = ws.context.push()?;
-    for (k, n) in [(1536, 256), (1536, 8960), (1536, 1536), (8960, 1536)] {
+    projections(&mut ws, &[(8960, 1536)])
+}
+
+fn projections(ws: &mut Workspace, shapes: &[(usize, usize)]) -> Result<()> {
+    for &(k, n) in shapes {
         let (layer, w) = weights(k, n, 37)?;
         let plan = Plan::new(&layer, false)?;
-        plan.reserve(&mut ws, 32)?;
+        plan.reserve(ws, 32)?;
         for (m, residual) in [(1, false), (1, true), (32, false), (32, true)] {
             if m == 32 && n != 1536 {
                 continue;
@@ -161,7 +167,7 @@ fn projections_and_gated() -> Result<()> {
                 p.upload(bytes(&vec![f32::NAN; p.bytes / 4]))?;
             }
             unsafe {
-                plan.enqueue(&ws, &input, residual.then_some(&r), &mut out, m)?;
+                plan.enqueue(ws, &input, residual.then_some(&r), &mut out, m)?;
             }
             ws.drain();
             let mut refs = Vec::new();
@@ -206,6 +212,20 @@ fn projections_and_gated() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(tensil_sm75_fast)]
+#[test]
+#[ignore = "requires sm75 and NVRTC"]
+fn projections_and_gated() -> Result<()> {
+    let mut ws = Workspace::new()?;
+    assert!(ws.context.fast()?);
+    let _current = ws.context.push()?;
+    projections(
+        &mut ws,
+        &[(1536, 256), (1536, 8960), (1536, 1536), (8960, 1536)],
+    )?;
     let (gate, g) = weights(1536, 8960, 19)?;
     let (up, u) = weights(1536, 8960, 71)?;
     let plan = Gated::new(&gate, &up)?;
@@ -227,9 +247,11 @@ fn projections_and_gated() -> Result<()> {
     check_output(&out, 32 * 8960, |i| (None, refs[i]))
 }
 
+#[cfg(tensil_sm75_fast)]
 #[test]
 #[ignore = "requires sm75 and NVRTC"]
 fn score_tails_and_offsets() -> Result<()> {
+    use crate::rows::RunSize;
     let ws = Workspace::new()?;
     assert!(ws.context.fast()?);
     let _current = ws.context.push()?;
