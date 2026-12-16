@@ -3948,8 +3948,7 @@ fn generated_views_match_the_stock_kernels() -> Result<()> {
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 unsafe extern "C" {
     fn tensil_metal_test_matmuls(pipeline: *mut c_void, count: u32, views: u32) -> bool;
-    fn tensil_metal_test_softmax(stock: bool) -> bool;
-    fn tensil_metal_test_causal_softmax(stock: bool) -> bool;
+    fn tensil_metal_test_softmax(stock: bool, points: u32) -> bool;
     fn tensil_metal_test_group_norm(stock: bool) -> bool;
     fn tensil_metal_test_layer_norm(stock: bool) -> bool;
     fn tensil_metal_test_clip_embedding(stock: bool, views: u32) -> bool;
@@ -3982,6 +3981,7 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         y: Tensor<R>,
         dots: u32,
         views: u32,
+        points: u32,
     ) -> Result<Vec<(usize, Vec<u32>)>> {
         let device = Device::Metal;
         let mut buffers = inputs
@@ -4011,6 +4011,9 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                 let args: [_; N] = std::array::from_fn(|i| inputs[i].bind(&buffers[i]));
                 plan.run(&mut ws, args, [out.bind(&mut dst)])?;
                 assert!(unsafe { tensil_metal_test_matmuls(pipeline, dots, views) });
+                if dots == 2 {
+                    assert!(unsafe { tensil_metal_test_softmax(pipeline == hand, points) });
+                }
                 let mut shape = y.dims().map(Dim::max);
                 shape[0] = batch;
                 assert_eq!(dst.shape(), Some(shape));
@@ -4033,10 +4036,10 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
     let p = Input::new((batch, tokens, tokens))?;
     let scores = Tensor::input(&q).matmul(&Tensor::input(&k).swap_axes(1, 2)?)?;
     let values = Tensor::input(&v);
-    check([&q, &k], scores.clone(), 1, 0)?;
-    check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
+    check([&q, &k], scores.clone(), 1, 0, 0)?;
+    check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0, 0)?;
     let context = (&scores * 0.125).softmax(2)?.matmul(&values)?;
-    check([&q, &k, &v], context, 2, 0)?;
+    check([&q, &k, &v], context, 2, 0, 4)?;
 
     for (heads, queries, keys, dim, causal) in [
         (8, 15, 77, 40, false),
@@ -4055,8 +4058,8 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
         let key = Tensor::input(&k).move_axis(1, 3)?;
         let scores = query.matmul(&key)?;
         let values = Tensor::input(&v).swap_axes(1, 2)?;
-        check([&q, &k], scores.clone(), 1, 0)?;
-        check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0)?;
+        check([&q, &k], scores.clone(), 1, 0, 0)?;
+        check([&p, &v], Tensor::input(&p).matmul(&values)?, 1, 0, 0)?;
         let scale = (dim as f32).sqrt().recip();
         let logits = if causal {
             (&query * scale).matmul(&key)?.mask_causal()?
@@ -4069,8 +4072,8 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                 .matmul(&values)?
                 .swap_axes(1, 2)?
                 .reshape((batch, queries, heads * dim))?;
-        let views = if causal { 2 } else { 1 };
-        for (n, bits) in check([&q, &k, &v], context, 2, views)? {
+        let (views, points) = if causal { (2, 5) } else { (1, 4) };
+        for (n, bits) in check([&q, &k, &v], context, 2, views, points)? {
             assert_eq!(bits.len(), n * queries * heads * dim);
             let at = |input, i| f64::from(sample(n, input, i));
             let mut weights = vec![0.; keys];
@@ -4152,7 +4155,7 @@ fn generated_diffusion_softmax_matches_stock() -> Result<()> {
                 [x.bind(&logits)],
                 [prob.bind(&mut a), dot.bind(&mut b)],
             )?;
-            assert!(unsafe { tensil_metal_test_softmax(stock) });
+            assert!(unsafe { tensil_metal_test_softmax(stock, 3) });
             assert!(unsafe { tensil_metal_test_matmuls(pipeline, 1, 0) });
             let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             let probabilities = a.read()?;
@@ -4200,7 +4203,7 @@ fn generated_diffusion_causal_softmax_matches_stock() -> Result<()> {
             [slot.bind(&logits)],
             [raw.bind(&mut a), prob.bind(&mut b)],
         )?;
-        assert!(unsafe { tensil_metal_test_causal_softmax(stock) });
+        assert!(unsafe { tensil_metal_test_softmax(stock, 4) });
         let probabilities = b.read()?;
         for (i, &value) in a.read()?.iter().enumerate() {
             let visible = i % tokens <= i / tokens % tokens;
