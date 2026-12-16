@@ -3970,12 +3970,19 @@ unsafe extern "C" {
 #[test]
 fn generated_diffusion_matmuls_match_stock() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    fn sample(batch: usize, input: u32, i: usize) -> f32 {
+        if i % 11 == 0 {
+            return -0.;
+        }
+        let h = (i as u32 ^ (input * 1013 + batch as u32)).wrapping_mul(0x9e3779b1);
+        (h >> 8) as f32 / 8388608. - 1.
+    }
     fn check<const N: usize, const D: usize, const R: usize>(
         inputs: [&Input<D>; N],
         y: Tensor<R>,
         dots: u32,
         views: u32,
-    ) -> Result<()> {
+    ) -> Result<Vec<(usize, Vec<u32>)>> {
         let device = Device::Metal;
         let mut buffers = inputs
             .iter()
@@ -3999,15 +4006,7 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                 for (j, buf) in buffers.iter_mut().enumerate() {
                     let mut shape = inputs[j].dims().map(Dim::max);
                     shape[0] = batch;
-                    buf.fill(shape, |i| {
-                        if i % 11 == 0 {
-                            -0.
-                        } else {
-                            let h = (i as u32 ^ (j as u32 * 1013 + batch as u32))
-                                .wrapping_mul(0x9e3779b1);
-                            (h >> 8) as f32 / 8388608. - 1.
-                        }
-                    })?;
+                    buf.fill(shape, |i| sample(batch, j as u32, i))?;
                 }
                 let args: [_; N] = std::array::from_fn(|i| inputs[i].bind(&buffers[i]));
                 plan.run(&mut ws, args, [out.bind(&mut dst)])?;
@@ -4019,12 +4018,12 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                 if batch == 2 {
                     assert_ne!(bits[..bits.len() / 2], bits[bits.len() / 2..]);
                 }
-                got.push(bits);
+                got.push((batch, bits));
             }
             runs.push(got);
         }
         assert!(runs[0] == runs[1], "matmul bits differ for {:?}", y.dims());
-        Ok(())
+        Ok(runs.pop().unwrap())
     }
     let batch = Dim::dynamic(1..=2)?;
     let tokens = 6 * 10;
@@ -4062,7 +4061,32 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
                 .matmul(&values)?
                 .swap_axes(1, 2)?
                 .reshape((batch, queries, heads * dim))?;
-        check([&q, &k, &v], context, 2, 1)?;
+        for (n, bits) in check([&q, &k, &v], context, 2, 1)? {
+            assert_eq!(bits.len(), n * queries * heads * dim);
+            let at = |input, i| f64::from(sample(n, input, i));
+            let mut weights = vec![0.; keys];
+            for (row, output) in bits.chunks_exact(dim).enumerate() {
+                let first = row / (heads * queries) * keys * heads + row % heads;
+                for (j, weight) in weights.iter_mut().enumerate() {
+                    let dot: f64 = (0..dim)
+                        .map(|d| at(0, row * dim + d) * at(1, (first + j * heads) * dim + d))
+                        .sum();
+                    *weight = (dot / (dim as f64).sqrt()).exp();
+                }
+                let sum = weights.iter().sum::<f64>();
+                for (d, &v) in output.iter().enumerate() {
+                    let weighted: f64 = weights
+                        .iter()
+                        .enumerate()
+                        .map(|(j, w)| w * at(2, (first + j * heads) * dim + d))
+                        .sum();
+                    assert!(
+                        (f64::from(f32::from_bits(v)) - weighted / sum).abs() < 2e-6,
+                        "width {dim}, batch {n}, row {row}, channel {d}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
