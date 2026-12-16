@@ -4752,6 +4752,71 @@ fn generated_diffusion_decoder_input_matches_stock() -> Result<()> {
 
 #[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
 #[test]
+fn generated_diffusion_shortcut_matches_stock() -> Result<()> {
+    use crate::{Conv2d, Device, Input, Outputs, Tensor};
+    let device = Device::Metal;
+    let shape = [1, 64, 12, 20];
+    let target = [1, 32, 12, 20];
+    let plane = shape[2] * shape[3];
+    let weights: Vec<_> = (0..32 * 64)
+        .map(|i| (i * 37 % 251) as f32 / 127. - 1.)
+        .collect();
+    let bias: Vec<_> = (0..32).map(|i| i as f32 / 17. - 1.).collect();
+    let input = Input::new(shape)?;
+    let residual = Input::new(target)?;
+    let mut x = input.reserve(device)?;
+    let mut r = residual.reserve(device)?;
+    let shortcut = Tensor::input(&input)
+        .conv2d(
+            &Tensor::constant([32, 64, 1, 1], &weights)?,
+            Conv2d::default(),
+        )?
+        .add(&Tensor::constant([32, 1, 1], &bias)?)?;
+    let block = shortcut.add(&Tensor::input(&residual))?;
+    for stock in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let raw = outputs.request(&shortcut);
+        let out = outputs.request(&block);
+        STOCK_COPY.set(stock);
+        let plan = outputs.prepare(&mut ws);
+        STOCK_COPY.set(false);
+        let plan = plan?;
+        let mut a = raw.reserve(device)?;
+        let mut y = out.reserve(device)?;
+        for seed in [0, 113] {
+            let sample = |i: usize| ((i * 19 + seed) % 521) as f32 / 73. - 3.;
+            let delta = |i: usize| ((i * 13 + seed) % 127) as f32 / 31. - 2.;
+            x.fill(shape, sample)?;
+            r.fill(target, delta)?;
+            plan.run(&mut ws, (&x, &r), [raw.bind(&mut a), out.bind(&mut y)])?;
+            assert!(unsafe { tensil_metal_test_conv(stock, 0, 2, false) });
+            assert_eq!(a.shape(), Some(target));
+            assert_eq!(y.shape(), Some(target));
+            let (a, y) = (a.read()?, y.read()?);
+            for (o, row) in weights.chunks_exact(64).enumerate() {
+                for p in 0..plane {
+                    let mut sum = 0.;
+                    for (c, &w) in row.iter().enumerate() {
+                        sum += sample(c * plane + p) * w;
+                    }
+                    let i = o * plane + p;
+                    let projected = sum + bias[o];
+                    assert_eq!(a[i].to_bits(), projected.to_bits(), "shortcut {i}");
+                    assert_eq!(
+                        y[i].to_bits(),
+                        (projected + delta(i)).to_bits(),
+                        "block {i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+#[test]
 fn generated_diffusion_downsample_matches_stock() -> Result<()> {
     use crate::{conv2d_into, Conv2d, Device, Input, Outputs, Tensor, TensorView};
     let device = Device::Metal;
