@@ -3744,6 +3744,10 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
             let (x, y, z) = (Tensor::input(&a), Tensor::input(&b), Tensor::input(&c));
             let y2 = outputs.request(&Tensor::concat(&[&x, &y], 1)?);
             let y3 = outputs.request(&Tensor::concat(&[&y, &z, &x], 1)?);
+            let batch = outputs.request(&Tensor::concat(
+                &[&z.swap_axes(0, 1)?, &x.swap_axes(0, 1)?],
+                0,
+            )?);
             let (_, history) =
                 Tensor::input(&f).append_rows(Dim::dynamic(1..=80)?, &mut outputs)?;
             let plan = outputs.prepare(&mut ws);
@@ -3753,10 +3757,11 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
                 (a.reserve(device)?, b.reserve(device)?, c.reserve(device)?);
             let mut fb = f.reserve(device)?;
             let (mut o2, mut o3) = (y2.reserve(device)?, y3.reserve(device)?);
+            let mut joined = batch.reserve(device)?;
             let mut h = history.reserve(device)?;
             let mut got = Vec::new();
             for (n, salt) in [(40, 1u32), (1, 7), (39, 3)] {
-                let bits = |i: usize, k: u32| (i as u32 ^ salt).wrapping_mul(2654435761 ^ k);
+                let bits = |i: usize, k: u32| (i as u32 ^ salt).wrapping_mul(2654435761 ^ (k << 1));
                 ab.fill([n, 3], |i| value(bits(i, 1)))?;
                 bb.fill([n, 17], |i| value(bits(i, 2)))?;
                 cb.fill([n, 6], |i| value(bits(i, 3)))?;
@@ -3764,9 +3769,25 @@ fn generated_copies_match_the_stock_kernels() -> Result<()> {
                 plan.run(
                     &mut ws,
                     (a.bind(&ab), b.bind(&bb), c.bind(&cb), f.bind(&fb)),
-                    [y2.bind(&mut o2), y3.bind(&mut o3), history.bind(&mut h)],
+                    [
+                        y2.bind(&mut o2),
+                        y3.bind(&mut o3),
+                        batch.bind(&mut joined),
+                        history.bind(&mut h),
+                    ],
                 )?;
                 let keys = |v: &[T]| v.iter().map(&key).collect::<Vec<_>>();
+                assert_eq!(joined.shape(), Some([9, n]));
+                for (j, row) in joined.read()?.chunks_exact(n).enumerate() {
+                    for (i, v) in row.iter().enumerate() {
+                        let expected = if j < 6 {
+                            bits(i * 6 + j, 3)
+                        } else {
+                            bits(i * 3 + j - 6, 1)
+                        };
+                        assert_eq!(key(v), key(&value(expected)));
+                    }
+                }
                 got.push((keys(o2.read()?), keys(o3.read()?)));
             }
             let h: Vec<u32> = h.read()?.iter().map(|v| v.to_bits()).collect();
