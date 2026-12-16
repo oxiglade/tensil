@@ -3171,8 +3171,9 @@ extern "C" bool tensil_metal_test_timestep(bool stock) {
     if (concatCount != 1 || !testPoints(stock, 5)) return false;
     @autoreleasepool { return (concatPipeline == (__bridge void *)rowPipeline(15)) == stock; }
 }
-extern "C" bool tensil_metal_test_resample(bool stock, unsigned views, bool join) {
-    if (viewCount != views || convCount != 1 || concatCount != unsigned(join) || !testPoints(stock, 1)) return false;
+extern "C" bool tensil_metal_test_conv(bool stock, unsigned views, unsigned points, bool join) {
+    if (viewCount != views || convCount != 1 || concatCount != unsigned(join) || !testPoints(stock, points) ||
+        scanCount || matmulCount || embeddingCount) return false;
     @autoreleasepool {
         return (convPipeline == (__bridge void *)rowPipeline(16)) == stock &&
             (!views || (viewPipeline && (viewPipeline == (__bridge void *)rowPipeline(8)) == stock)) &&
