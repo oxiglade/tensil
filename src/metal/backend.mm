@@ -346,6 +346,33 @@ static bool m1Prefill(id<MTLDevice> device, const char *part) {
          (!strcmp(part, "mlp") && !strcmp(mode, "mlp") && isGpu(device, @"Apple M2", @"applegpu_g14g")));
 }
 
+// TENSIL_M2_MLP_DOWN=tile, with TENSIL_M1_PREFILL=mlp on an Apple M2 (or TENSIL_METAL_ROUTE=m1), keeps mlp's
+// expand16 gate and up and fused gate_up_prefill at 512 rows but runs the 512-row down projection on the stock route
+// instead of mlp_k64. Any other value, or the switch without mlp on such a GPU, makes every run fail.
+static bool m2MlpDownInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_M2_MLP_DOWN");
+        if (!mode) return false;
+        if (strcmp(mode, "tile")) {
+            NSLog(@"invalid TENSIL_M2_MLP_DOWN=%s: expected tile", mode);
+            return true;
+        }
+        const char *prefill = std::getenv("TENSIL_M1_PREFILL");
+        if (!prefill || strcmp(prefill, "mlp") || m1PrefillInvalid() ||
+            !(forcedRoute() == Route::M1 || isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g"))) {
+            NSLog(@"TENSIL_M2_MLP_DOWN=tile needs TENSIL_M1_PREFILL=mlp on an Apple M2 or TENSIL_METAL_ROUTE=m1");
+            return true;
+        }
+        return false;
+    }();
+    return invalid;
+}
+
+static bool m2MlpDownTile() {
+    static const bool on = std::getenv("TENSIL_M2_MLP_DOWN") && !m2MlpDownInvalid();
+    return on;
+}
+
 // TENSIL_POST_QKV=prefill runs the fused Q/K/V bias, RoPE, view and append kernel on 32- and 512-row prefill on
 // any Apple7 GPU, as M5 Max does, and on one-row decode on capability routes and on M5 Max under
 // TENSIL_M5_P512_SWIGLU=1; every output keeps its summation order. Any other value makes every run fail.
@@ -1470,7 +1497,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
          projectionRows(plan->groups,plan->width,n,n)) &&
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
-    bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512;
+    bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512 &&
+        !(n == 512 && plan->groups == 8960 && plan->width == 1536 && m2MlpDownTile());
     bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
     bool decode = plan->decode && n == 1 && !partial && !r;
@@ -4095,7 +4123,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             count(2);
         }
         if (barrierMode() == Barriers::Invalid || decodeGemvInvalid() || splitInvalid() || fuseResidualInvalid() ||
-            oneCommandBufferInvalid() || fuseQkvInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
             prefillGemmInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
@@ -4735,7 +4763,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -4752,7 +4780,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
+        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
