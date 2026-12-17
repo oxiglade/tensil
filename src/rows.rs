@@ -760,7 +760,16 @@ impl PreparedRows {
                                 Stage::Matmul(rhs) => {
                                     metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
                                 }
-                                Stage::Conv2d(spec, rhs) => metal::Stage::conv2d(*spec, *rhs)?,
+                                Stage::Conv2d(spec, rhs) => {
+                                    let batch = match extent {
+                                        Extent::Shaped(g) => match &*g.out {
+                                            [n, ..] if !n.is_dynamic() => Some(n.max()),
+                                            _ => None,
+                                        },
+                                        Extent::InputRows(_) => None,
+                                    };
+                                    metal::Stage::conv2d(*spec, *rhs, batch)?
+                                }
                                 Stage::Embedding(w, _) => metal::Stage::embedding(w)?,
                                 Stage::RelativeBias => metal::Stage::RelativeBias,
                                 Stage::View(bytes) => {

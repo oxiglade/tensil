@@ -1901,11 +1901,40 @@ impl Stage {
         ))
     }
 
-    pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
-        static BUILT: RowPipeline = RowPipeline::new();
-        let stock = || unsafe { tensil_metal_conv2d_pipeline() };
-        let pipeline = NonNull::new(cached_row_pipeline(&BUILT, stock, c"conv2d", conv::source)?)
-            .ok_or(Error::Device("could not prepare Metal conv2d"))?;
+    // `batch` is the batch of a conv whose batch is fixed.
+    pub(super) fn conv2d(
+        spec: crate::conv::ConvSpec,
+        rhs: u32,
+        batch: Option<usize>,
+    ) -> Result<Self> {
+        let row = M2_CONV
+            .iter()
+            .find(|&&(n, input, filter, output, groups, step, pad, _)| {
+                batch == Some(n)
+                    && (spec.input, spec.filter, spec.output, spec.groups)
+                        == (input, filter, output, groups)
+                    && (spec.stride, spec.padding, spec.dilation) == ([step; 2], [pad; 2], [1; 2])
+            });
+        let mode = if cfg!(tensil_cubecl) {
+            None
+        } else {
+            m2_conv()?
+        };
+        let generated = match mode {
+            Some(true) if row.is_some() && m2_defaults() => {
+                Some(build_row_pipeline(c"conv2d", &conv::source(&spec)?)?)
+            }
+            Some(_) => None,
+            None => {
+                let won = row.is_some_and(|row| row.7) && m2_10_core();
+                qualified_row(c"conv2d", || conv::source(&spec), won)?
+            }
+        };
+        let pipeline = match generated {
+            Some(pipeline) => pipeline,
+            None => NonNull::new(unsafe { tensil_metal_conv2d_pipeline() })
+                .ok_or(Error::Device("could not prepare Metal conv2d"))?,
+        };
         #[cfg(all(test, tensil_cubecl))]
         CONV_PIPELINE.set(Some(pipeline));
         Ok(Self::Conv2d(ConvPlan { pipeline, spec }, rhs))
@@ -4251,13 +4280,17 @@ thread_local!(static CONV_PIPELINE: std::cell::Cell<Option<NonNull<c_void>>> = c
 #[test]
 fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
     use crate::{Conv2d, Device, Input, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let x = Input::new([2, 6, 7, 9])?;
-    let w = Input::new([4, 3, 3, 2])?;
     let mut xb = x.reserve(device)?;
-    let mut wb = w.reserve(device)?;
-    xb.fill([2, 6, 7, 9], |i| (i % 37) as f32 / 7. - 2.)?;
-    wb.fill([4, 3, 3, 2], |i| (i % 17) as f32 / 3. - 3.)?;
+    xb.fill([2, 6, 7, 9], |i| {
+        match (i / (6 * 7 * 9), i / 9 % 7, i % 9) {
+            (1, 0 | 6, 0 | 8) => f32::NAN,
+            (1, 0 | 6, 4) | (1, 3, 0 | 8) => f32::INFINITY,
+            _ => (i % 37) as f32 / 7. - 2.,
+        }
+    })?;
     let mut ws = device.workspace()?;
     let wide = 1usize << 32;
     let base = Conv2d {
@@ -4266,7 +4299,12 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
         dilation: [2, 1],
         groups: 2,
     };
-    for params in [
+    let border = Conv2d {
+        padding: [[3; 2]; 2],
+        groups: 2,
+        ..Conv2d::default()
+    };
+    for (params, kh, kw) in [
         base,
         Conv2d {
             padding: [[wide + 2; 2], [1, 0]],
@@ -4279,7 +4317,27 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
             padding: [[wide + 1; 2], [wide; 2]],
             ..base
         },
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|params| [(params, 3, 2), (params, 3, 3)])
+    .chain([(border, 2, 3), (border, 3, 3)])
+    // 25 taps take the unrolled arm and 26 the loop.
+    .chain([(5, 5), (2, 13)].map(|(kh, kw)| {
+        let taps = Conv2d {
+            padding: [[2; 2], [3; 2]],
+            ..border
+        };
+        (taps, kh, kw)
+    })) {
+        let filter = [4, 3, kh, kw];
+        let w = Input::new(filter)?;
+        let mut wb = w.reserve(device)?;
+        let is_border = params.padding == border.padding;
+        wb.fill(filter, |i| match (is_border, i) {
+            (true, 0) => f32::NAN,
+            (true, 1) => f32::INFINITY,
+            _ => (i % 17) as f32 / 3. - 3.,
+        })?;
         let y = Tensor::input(&x).conv2d(&Tensor::input(&w), params)?;
         let mut run = |stock| -> Result<Vec<u32>> {
             let mut outputs = Outputs::new();
@@ -4298,7 +4356,11 @@ fn generated_conv2d_matches_the_stock_kernel() -> Result<()> {
             plan.run(&mut ws, [x.bind(&xb), w.bind(&wb)], [out.bind(&mut dst)])?;
             Ok(dst.read()?.iter().map(|v| v.to_bits()).collect())
         };
-        assert_eq!(run(true)?, run(false)?);
+        let generated = run(false)?;
+        assert_eq!(generated, run(true)?);
+        if is_border {
+            assert_eq!(generated[generated.len() / 2], 0.0f32.to_bits());
+        }
     }
     Ok(())
 }
@@ -8410,6 +8472,90 @@ pub(crate) fn set_m2(on: Option<bool>) {
     M2_CORES.set(on.map(|_| 10));
 }
 
+// The conv2d specs raced on the 10-core base M2: fixed batch, input [C, H, W], filter [O, C/groups, Kh, Kw], output
+// [Oh, Ow], groups, then stride and padding on both axes, dilation 1, and whether the generated kernel won. The one
+// neutral spec, T1 seed 27, is generated only under TENSIL_M2_CONV=generated.
+static M2_CONV: [(usize, [u32; 3], [u32; 4], [u32; 2], u32, u64, u64, bool); 50] = [
+    (2, [4, 6, 10], [32, 4, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [32, 6, 10], [32, 32, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [64, 6, 10], [64, 64, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [96, 6, 10], [32, 96, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [64, 6, 10], [32, 64, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [32, 6, 10], [4, 32, 3, 3], [6, 10], 1, 1, 1, true),
+    (2, [32, 6, 10], [32, 32, 3, 3], [3, 5], 1, 2, 1, true),
+    (2, [96, 6, 10], [32, 96, 1, 1], [6, 10], 1, 1, 0, true),
+    (2, [64, 6, 10], [32, 64, 1, 1], [6, 10], 1, 1, 0, true),
+    (2, [32, 3, 5], [64, 32, 3, 3], [3, 5], 1, 1, 1, true),
+    (2, [64, 3, 5], [64, 64, 3, 3], [3, 5], 1, 1, 1, true),
+    (2, [128, 3, 5], [64, 128, 3, 3], [3, 5], 1, 1, 1, true),
+    (2, [96, 3, 5], [64, 96, 3, 3], [3, 5], 1, 1, 1, true),
+    (2, [32, 3, 5], [64, 32, 1, 1], [3, 5], 1, 1, 0, true),
+    (2, [64, 3, 5], [64, 64, 1, 1], [3, 5], 1, 1, 0, true),
+    (2, [128, 3, 5], [64, 128, 1, 1], [3, 5], 1, 1, 0, true),
+    (2, [96, 3, 5], [64, 96, 1, 1], [3, 5], 1, 1, 0, true),
+    (1, [4, 6, 10], [64, 4, 3, 3], [6, 10], 1, 1, 1, true),
+    (1, [64, 6, 10], [64, 64, 3, 3], [6, 10], 1, 1, 1, true),
+    (1, [64, 12, 20], [64, 64, 3, 3], [12, 20], 1, 1, 1, true),
+    (1, [64, 12, 20], [32, 64, 3, 3], [12, 20], 1, 1, 1, true),
+    (1, [32, 12, 20], [32, 32, 3, 3], [12, 20], 1, 1, 1, true),
+    (1, [32, 12, 20], [3, 32, 3, 3], [12, 20], 1, 1, 1, true),
+    (1, [64, 12, 20], [32, 64, 1, 1], [12, 20], 1, 1, 0, true),
+    (1, [6, 1, 4], [6, 1, 1, 4], [1, 1], 6, 1, 0, false),
+    (2, [4, 64, 64], [32, 4, 3, 3], [64, 64], 1, 1, 1, true),
+    (2, [32, 64, 64], [32, 32, 3, 3], [64, 64], 1, 1, 1, true),
+    (2, [32, 64, 64], [32, 32, 3, 3], [32, 32], 1, 2, 1, true),
+    (2, [32, 32, 32], [64, 32, 3, 3], [32, 32], 1, 1, 1, true),
+    (2, [64, 32, 32], [64, 64, 3, 3], [32, 32], 1, 1, 1, true),
+    (2, [32, 32, 32], [64, 32, 1, 1], [32, 32], 1, 1, 0, true),
+    (2, [64, 32, 32], [64, 64, 1, 1], [32, 32], 1, 1, 0, true),
+    (2, [128, 32, 32], [64, 128, 3, 3], [32, 32], 1, 1, 1, true),
+    (2, [128, 32, 32], [64, 128, 1, 1], [32, 32], 1, 1, 0, true),
+    (2, [96, 32, 32], [64, 96, 3, 3], [32, 32], 1, 1, 1, true),
+    (2, [96, 32, 32], [64, 96, 1, 1], [32, 32], 1, 1, 0, true),
+    (2, [64, 64, 64], [64, 64, 3, 3], [64, 64], 1, 1, 1, true),
+    (2, [96, 64, 64], [32, 96, 3, 3], [64, 64], 1, 1, 1, true),
+    (2, [96, 64, 64], [32, 96, 1, 1], [64, 64], 1, 1, 0, true),
+    (2, [64, 64, 64], [32, 64, 3, 3], [64, 64], 1, 1, 1, true),
+    (2, [64, 64, 64], [32, 64, 1, 1], [64, 64], 1, 1, 0, true),
+    (2, [32, 64, 64], [4, 32, 3, 3], [64, 64], 1, 1, 1, true),
+    (1, [4, 64, 64], [4, 4, 1, 1], [64, 64], 1, 1, 0, true),
+    (1, [4, 64, 64], [64, 4, 3, 3], [64, 64], 1, 1, 1, true),
+    (1, [64, 64, 64], [64, 64, 3, 3], [64, 64], 1, 1, 1, true),
+    (1, [64, 128, 128], [64, 64, 3, 3], [128, 128], 1, 1, 1, true),
+    (1, [64, 128, 128], [32, 64, 3, 3], [128, 128], 1, 1, 1, true),
+    (1, [32, 128, 128], [32, 32, 3, 3], [128, 128], 1, 1, 1, true),
+    (1, [64, 128, 128], [32, 64, 1, 1], [128, 128], 1, 1, 0, true),
+    (1, [32, 128, 128], [3, 32, 3, 3], [128, 128], 1, 1, 1, true),
+];
+
+// TENSIL_M2_CONV=generated takes the generated conv2d for every spec in M2_CONV on the base M2, the 8-core part
+// included by the caller's choice, and fails preparation when Metal can't build it. TENSIL_M2_CONV=stock keeps the
+// hand-written conv2d. Unset, the 10-core base M2 takes the specs that won and keeps stock when it can't build them.
+fn m2_conv() -> Result<Option<bool>> {
+    #[cfg(test)]
+    if let Some(mode) = CONV_MODE.get() {
+        return Ok(mode);
+    }
+    static SET: OnceLock<Option<Option<bool>>> = OnceLock::new();
+    let mode = SET.get_or_init(|| {
+        std::env::var_os("TENSIL_M2_CONV").map(|v| match v.to_str() {
+            Some("generated") => Some(true),
+            Some("stock") => Some(false),
+            _ => None,
+        })
+    });
+    match mode {
+        Some(None) => Err(Error::Unsupported(
+            "TENSIL_M2_CONV: expected generated or stock",
+        )),
+        Some(mode) => Ok(*mode),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+thread_local!(static CONV_MODE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
+
 fn measured_m2(base: bool, cores: u32) -> bool {
     base && cores == 10
 }
@@ -8438,6 +8584,264 @@ fn m2_10_core_requires_the_measured_gpu() {
     }
     M2_CORES.set(None);
     M2_DEFAULTS.set(None);
+}
+
+// Plain Metal: unset, conv2d takes its generated twin only for the fixed-batch specs in M2_CONV that won, and only on
+// the 10-core base M2; a failed source or install there keeps stock and counts one fallback. TENSIL_M2_CONV=stock
+// keeps stock; generated takes all 50 listed specs on any base M2 and fails preparation when it can't build them.
+// cubecl generates every conv2d and fails preparation. Inputs carry 24-bit significands, so the sums round and the
+// twin must still give the stock bits.
+#[cfg(all(test, tensil_metal_test_hooks))]
+#[test]
+fn conv2d_default_takes_only_the_measured_specs() -> Result<()> {
+    use crate::{Conv2d, Device, Dim, Input, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe extern "C" {
+        safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
+    }
+    // T1's conv grid: seed, batch, channels, height, width, outputs, kh, kw, stride, groups. Seeds 17, 25 and 26
+    // were not raced; 27 came out neutral.
+    const CELLS: [[usize; 10]; 53] = [
+        [0, 2, 4, 6, 10, 32, 3, 3, 1, 1],
+        [1, 2, 32, 6, 10, 32, 3, 3, 1, 1],
+        [2, 2, 64, 6, 10, 64, 3, 3, 1, 1],
+        [3, 2, 96, 6, 10, 32, 3, 3, 1, 1],
+        [4, 2, 64, 6, 10, 32, 3, 3, 1, 1],
+        [5, 2, 32, 6, 10, 4, 3, 3, 1, 1],
+        [6, 2, 32, 6, 10, 32, 3, 3, 2, 1],
+        [7, 2, 96, 6, 10, 32, 1, 1, 1, 1],
+        [8, 2, 64, 6, 10, 32, 1, 1, 1, 1],
+        [9, 2, 32, 3, 5, 64, 3, 3, 1, 1],
+        [10, 2, 64, 3, 5, 64, 3, 3, 1, 1],
+        [11, 2, 128, 3, 5, 64, 3, 3, 1, 1],
+        [12, 2, 96, 3, 5, 64, 3, 3, 1, 1],
+        [13, 2, 32, 3, 5, 64, 1, 1, 1, 1],
+        [14, 2, 64, 3, 5, 64, 1, 1, 1, 1],
+        [15, 2, 128, 3, 5, 64, 1, 1, 1, 1],
+        [16, 2, 96, 3, 5, 64, 1, 1, 1, 1],
+        [17, 1, 4, 6, 10, 4, 1, 1, 1, 1],
+        [18, 1, 4, 6, 10, 64, 3, 3, 1, 1],
+        [19, 1, 64, 6, 10, 64, 3, 3, 1, 1],
+        [20, 1, 64, 12, 20, 64, 3, 3, 1, 1],
+        [21, 1, 64, 12, 20, 32, 3, 3, 1, 1],
+        [22, 1, 32, 12, 20, 32, 3, 3, 1, 1],
+        [23, 1, 32, 12, 20, 3, 3, 3, 1, 1],
+        [24, 1, 64, 12, 20, 32, 1, 1, 1, 1],
+        [25, 1, 6, 1, 8, 6, 1, 4, 1, 6],
+        [26, 1, 6, 1, 5, 6, 1, 4, 1, 6],
+        [27, 1, 6, 1, 4, 6, 1, 4, 1, 6],
+        [28, 2, 4, 64, 64, 32, 3, 3, 1, 1],
+        [29, 2, 32, 64, 64, 32, 3, 3, 1, 1],
+        [30, 2, 32, 64, 64, 32, 3, 3, 2, 1],
+        [31, 2, 32, 32, 32, 64, 3, 3, 1, 1],
+        [32, 2, 64, 32, 32, 64, 3, 3, 1, 1],
+        [33, 2, 32, 32, 32, 64, 1, 1, 1, 1],
+        [34, 2, 64, 32, 32, 64, 1, 1, 1, 1],
+        [35, 2, 128, 32, 32, 64, 3, 3, 1, 1],
+        [36, 2, 128, 32, 32, 64, 1, 1, 1, 1],
+        [37, 2, 96, 32, 32, 64, 3, 3, 1, 1],
+        [38, 2, 96, 32, 32, 64, 1, 1, 1, 1],
+        [39, 2, 64, 64, 64, 64, 3, 3, 1, 1],
+        [40, 2, 96, 64, 64, 32, 3, 3, 1, 1],
+        [41, 2, 96, 64, 64, 32, 1, 1, 1, 1],
+        [42, 2, 64, 64, 64, 32, 3, 3, 1, 1],
+        [43, 2, 64, 64, 64, 32, 1, 1, 1, 1],
+        [44, 2, 32, 64, 64, 4, 3, 3, 1, 1],
+        [45, 1, 4, 64, 64, 4, 1, 1, 1, 1],
+        [46, 1, 4, 64, 64, 64, 3, 3, 1, 1],
+        [47, 1, 64, 64, 64, 64, 3, 3, 1, 1],
+        [48, 1, 64, 128, 128, 64, 3, 3, 1, 1],
+        [49, 1, 64, 128, 128, 32, 3, 3, 1, 1],
+        [50, 1, 32, 128, 128, 32, 3, 3, 1, 1],
+        [51, 1, 64, 128, 128, 32, 1, 1, 1, 1],
+        [52, 1, 32, 128, 128, 3, 3, 3, 1, 1],
+    ];
+    fn sample(i: usize, seed: usize) -> f32 {
+        let mut x = (i as u32) ^ (seed as u32 * 65537);
+        x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);
+        x = (x ^ (x >> 15)).wrapping_mul(0x846ca68b);
+        (x >> 8) as f32 / 8388608. - 1.
+    }
+    // Prepares and runs one cell as the base M2 with `cores`, or off it with None, under `mode`. Returns the conv2d
+    // dispatch counts, the fallbacks counted while preparing, and the bits.
+    let run = |[seed, n, c, h, w, o, kh, kw, s, g]: [usize; 10],
+               batch: Option<usize>,
+               dynamic: bool,
+               cores: Option<u32>,
+               mode: Option<bool>|
+     -> Result<(String, usize, Vec<u32>)> {
+        let n = batch.unwrap_or(n);
+        let pad = if g == 1 { kh / 2 } else { 0 };
+        let dim = if dynamic {
+            Dim::dynamic(1..=n + 1)?
+        } else {
+            n.into()
+        };
+        let x = Input::new((dim, c, h, w))?;
+        let wt = Input::new([o, c / g, kh, kw])?;
+        let params = Conv2d {
+            stride: [s; 2],
+            padding: [[pad; 2]; 2],
+            dilation: [1; 2],
+            groups: g,
+        };
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).conv2d(&Tensor::input(&wt), params)?);
+        let device = Device::Metal;
+        let mut ws = device.workspace()?;
+        // Fallback counts outlive a route reset, so take the difference.
+        let fallbacks = || {
+            let route = bf16_route(true);
+            let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+            let count = map
+                .split_once('}')
+                .unwrap()
+                .0
+                .split(',')
+                .find_map(|e| e.strip_prefix("\"conv2d\":"));
+            count.map_or(0usize, |n| n.parse().unwrap())
+        };
+        let before = fallbacks();
+        M2_DEFAULTS.set(Some(cores.is_some()));
+        M2_CORES.set(cores);
+        CONV_MODE.set(Some(mode));
+        let plan = outputs.prepare(&mut ws);
+        CONV_MODE.set(None);
+        set_m2(None);
+        let plan = plan?;
+        let fallbacks = fallbacks() - before;
+        let mut xb = x.reserve(device)?;
+        xb.fill([n, c, h, w], |i| sample(i, 2 * seed + 1))?;
+        let mut wb = wt.reserve(device)?;
+        wb.fill([o, c / g, kh, kw], |i| sample(i, 2 * seed + 2))?;
+        let mut yb = y.reserve(device)?;
+        plan.run(&mut ws, [x.bind(&xb), wt.bind(&wb)], [y.bind(&mut yb)])?;
+        let route = bf16_route(true);
+        let key = "\"kernel:conv2d\":[";
+        let at = route.find(key).expect(&route) + key.len();
+        let counts = route[at..at + route[at..].find(']').unwrap()].to_string();
+        Ok((
+            counts,
+            fallbacks,
+            yb.read()?.iter().map(|v| v.to_bits()).collect(),
+        ))
+    };
+    let stock = |bits: &Vec<u32>| ("1,0".to_string(), 0, bits.clone());
+    for cell in CELLS {
+        let seed = cell[0];
+        let raced = ![17, 25, 26].contains(&seed);
+        let won = raced && seed != 27;
+        if cfg!(tensil_cubecl) {
+            for mode in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    run(cell, None, false, Some(8), mode)?.0,
+                    "0,1",
+                    "seed {seed}"
+                );
+            }
+            assert!(!tensil_metal_test_m2_fail(true));
+            assert!(
+                run(cell, None, false, Some(10), None).is_err(),
+                "seed {seed}"
+            );
+            assert!(!tensil_metal_test_m2_fail(false));
+            continue;
+        }
+        let bits = run(cell, None, false, None, None)?.2;
+        let generated = ("0,1".to_string(), 0, bits.clone());
+        assert_eq!(
+            run(cell, None, false, Some(10), None)?,
+            if won { generated.clone() } else { stock(&bits) },
+            "seed {seed}"
+        );
+        assert_eq!(
+            run(cell, None, false, Some(10), Some(false))?,
+            stock(&bits),
+            "seed {seed} stock"
+        );
+        for cores in [10, 8] {
+            let explicit = run(cell, None, false, Some(cores), Some(true))?;
+            assert_eq!(
+                explicit,
+                if raced {
+                    generated.clone()
+                } else {
+                    stock(&bits)
+                },
+                "seed {seed} generated {cores}"
+            );
+        }
+        assert_eq!(
+            run(cell, None, false, None, Some(true))?,
+            stock(&bits),
+            "seed {seed} generated off M2"
+        );
+        for cores in [8, 0, 12] {
+            assert_eq!(
+                run(cell, None, false, Some(cores), None)?,
+                stock(&bits),
+                "seed {seed} {cores} cores"
+            );
+        }
+        // Plans that cannot take the twin never lower it, so a forced source failure stays unused.
+        let mut cases = vec![
+            (None, true, Some(10), bits.clone()),
+            (None, false, Some(8), bits.clone()),
+        ];
+        for b in [cell[1] - 1, cell[1] + 1] {
+            // Seeds 2 and 19, and 39 and 47, are one spec at two batches, so each is the other's neighbour.
+            if b > 0 && !CELLS.iter().any(|o| o[1] == b && o[2..] == cell[2..]) {
+                cases.push((
+                    Some(b),
+                    false,
+                    Some(10),
+                    run(cell, Some(b), false, None, None)?.2,
+                ));
+            }
+        }
+        for (batch, dynamic, cores, bits) in cases {
+            FAIL_SOURCE.set(Some(c"conv2d"));
+            let got = run(cell, batch, dynamic, cores, None)?;
+            assert_eq!(
+                FAIL_SOURCE.replace(None),
+                Some(c"conv2d"),
+                "seed {seed} batch {batch:?} dynamic {dynamic}"
+            );
+            assert_eq!(
+                got,
+                stock(&bits),
+                "seed {seed} batch {batch:?} dynamic {dynamic}"
+            );
+        }
+        if won {
+            FAIL_SOURCE.set(Some(c"conv2d"));
+            let got = run(cell, None, false, Some(10), None)?;
+            assert!(FAIL_SOURCE.get().is_none());
+            assert_eq!(got, ("1,0".into(), 1, bits.clone()), "seed {seed} source");
+            assert!(!tensil_metal_test_m2_fail(true));
+            let got = run(cell, None, false, Some(10), None)?;
+            assert!(
+                !tensil_metal_test_m2_fail(false),
+                "seed {seed} install hook unused"
+            );
+            assert_eq!(got, ("1,0".into(), 1, bits.clone()), "seed {seed} install");
+            assert_eq!(
+                run(cell, None, false, Some(10), None)?,
+                generated,
+                "seed {seed} after"
+            );
+        }
+        if raced {
+            assert!(!tensil_metal_test_m2_fail(true));
+            assert!(
+                run(cell, None, false, Some(10), Some(true)).is_err(),
+                "seed {seed} explicit install"
+            );
+            assert!(!tensil_metal_test_m2_fail(false));
+            bf16_route(true);
+        }
+    }
+    Ok(())
 }
 
 // The stock kernel needs Apple7, so on a GPU without it this compares the generic route with
