@@ -1146,6 +1146,25 @@ fn build_row_pipeline(name: &std::ffi::CStr, source: &std::ffi::CStr) -> Result<
 thread_local!(static FAIL_SOURCE: std::cell::Cell<Option<&'static std::ffi::CStr>> = const { std::cell::Cell::new(None) });
 
 #[cfg(test)]
+fn fail_source<T>(name: &'static std::ffi::CStr, prepare: impl FnOnce() -> T) -> T {
+    let count = || {
+        let route = bf16_route(false);
+        let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+        let (map, _) = map.split_once('}').unwrap();
+        let key = format!("\"{}\":", name.to_str().unwrap());
+        map.split(',')
+            .find_map(|entry| entry.strip_prefix(&key))
+            .map_or(0, |n| n.parse::<usize>().unwrap())
+    };
+    let before = count();
+    FAIL_SOURCE.set(Some(name));
+    let plan = prepare();
+    assert!(FAIL_SOURCE.get().is_none());
+    assert_eq!(count(), before + 1, "{name:?}");
+    plan
+}
+
+#[cfg(test)]
 unsafe extern "C" {
     safe fn tensil_metal_apple7() -> bool;
 }
@@ -1186,6 +1205,7 @@ fn qualified_row(
         return generated_row(name, source);
     }
     let Some(source) = optional_source(name, source())? else {
+        unsafe { tensil_metal_note_fallback(name.as_ptr()) };
         return Ok(None);
     };
     let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
@@ -2273,6 +2293,7 @@ impl ScanPlan {
                 let Some(source) =
                     optional_source(c"rms_single", norm::source(true, false, false))?
                 else {
+                    unsafe { tensil_metal_note_fallback(c"rms_single".as_ptr()) };
                     return Ok(plan);
                 };
                 source
@@ -3382,15 +3403,16 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             } else {
                 normed
             });
-            if fail {
-                FAIL_SOURCE.set(Some(if n == 1 && tensil_metal_apple7() {
+            let plan = if fail {
+                let name = if n == 1 && tensil_metal_apple7() {
                     c"rms_single"
                 } else {
                     c"normalize_rows"
-                }));
-            }
-            let plan = outputs.prepare(&mut ws);
-            assert!(FAIL_SOURCE.get().is_none());
+                };
+                fail_source(name, || outputs.prepare(&mut ws))
+            } else {
+                outputs.prepare(&mut ws)
+            };
             STOCK_RMS.set(false);
             set_m2(None);
             LANES_RMS.set(None);
@@ -8510,14 +8532,15 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
         }
         let mut results = Vec::new();
         for (generated, fail) in [(false, false), (true, false), (true, true)] {
-            if fail {
+            let prepare = || Plan::raw_stage(&layer, &(1..=1), generated, false);
+            let mut plan = if fail {
                 if cfg!(tensil_cubecl) || !tensil_metal_apple7() {
                     continue;
                 }
-                FAIL_SOURCE.set(Some(c"project_mx_vec"));
-            }
-            let mut plan = Plan::raw_stage(&layer, &(1..=1), generated, false)?;
-            assert!(FAIL_SOURCE.get().is_none());
+                fail_source(c"project_mx_vec", prepare)?
+            } else {
+                prepare()?
+            };
             let mut cols = 0;
             let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
             // The generated shader replaces the stock one-row kernel, which needs Apple7.
