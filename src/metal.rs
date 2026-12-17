@@ -2063,16 +2063,26 @@ impl ViewPlan {
     }
 }
 
-pub(super) struct MatmulPlan(NonNull<c_void>);
+// The pipeline, and whether it is matmul_tiled, which dispatches one thread per output block.
+pub(super) struct MatmulPlan(NonNull<c_void>, bool);
 
 impl MatmulPlan {
-    pub(super) fn new() -> Result<Self> {
+    // `fixed` gives the sizes of a matmul that has the same sizes on every run.
+    pub(super) fn new(fixed: Option<&crate::rows::RunSize>) -> Result<Self> {
+        let stock_only = cfg!(tensil_cubecl) || m2_matmul_stock()?;
+        if !stock_only && fixed.is_some_and(measured_matmul) {
+            if let Some(pipeline) =
+                qualified_row(c"matmul_tiled", || view::source(5), m2_10_core())?
+            {
+                return Ok(Self(pipeline, true));
+            }
+        }
         static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_matmul_pipeline() };
         NonNull::new(cached_row_pipeline(&BUILT, stock, c"matmul_dense", || {
             view::source(0)
         })?)
-        .map(Self)
+        .map(|pipeline| Self(pipeline, false))
         .ok_or(Error::Device("could not prepare Metal matmul"))
     }
 }
@@ -2606,7 +2616,7 @@ impl Batch {
                     Stage::Index(plan) => (plan.0, 4, 0),
                     Stage::Indexed(plan) => (plan.0, 5, 0),
                     Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
-                    Stage::Matmul(plan, rhs) => (plan.0, 7, *rhs),
+                    Stage::Matmul(plan, rhs) => (plan.0, if plan.1 { 13 } else { 7 }, *rhs),
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
@@ -4494,7 +4504,7 @@ fn generated_diffusion_matmuls_match_stock() -> Result<()> {
             .map(|x| x.reserve(device))
             .collect::<Result<Vec<_>>>()?;
         let hand = unsafe { tensil_metal_matmul_pipeline() };
-        let generated = MatmulPlan::new()?.0.as_ptr();
+        let generated = MatmulPlan::new(None)?.0.as_ptr();
         assert_ne!(hand, generated);
         let mut runs = Vec::new();
         for pipeline in [hand, generated] {
@@ -4641,7 +4651,7 @@ fn generated_diffusion_softmax_matches_stock() -> Result<()> {
             .collect();
         let y = p.matmul(&Tensor::constant_owned([keys, dim], values)?)?;
         let hand = unsafe { tensil_metal_matmul_pipeline() };
-        let generated = MatmulPlan::new()?.0.as_ptr();
+        let generated = MatmulPlan::new(None)?.0.as_ptr();
         assert_ne!(hand, generated);
         let mut runs = Vec::new();
         for pipeline in [hand, generated] {
@@ -8556,6 +8566,49 @@ fn m2_conv() -> Result<Option<bool>> {
 #[cfg(test)]
 thread_local!(static CONV_MODE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
 
+// The matmul layouts whose matmul_tiled won bundle 2 r1 on the 10-core base M2: shape, contraction width, then the
+// lhs and rhs strides in elements, as experiments/diffusion's attention folds them. The 64×64 latent's U-Net self
+// QKᵀ, then the VAE's QKᵀ and PV.
+static M2_MATMUL: [(&[u32], u32, &[u32], &[u32]); 3] = [
+    (
+        &[2, 8, 1024, 1024],
+        8,
+        &[65536, 8, 64, 1],
+        &[65536, 8, 1, 64],
+    ),
+    (&[1, 4096, 4096], 64, &[262144, 64, 1], &[262144, 1, 64]),
+    (&[1, 4096, 64], 4096, &[16777216, 4096, 1], &[262144, 64, 1]),
+];
+
+fn measured_matmul(s: &crate::rows::RunSize) -> bool {
+    let r = s.rank as usize;
+    M2_MATMUL.iter().any(|&(shape, width, lhs, rhs)| {
+        shape.len() == r
+            && s.shape[..r] == *shape
+            && s.width == width
+            && s.strides[..r] == *lhs
+            && s.rhs_strides[..r] == *rhs
+    })
+}
+
+// Unset, the 10-core base M2 takes matmul_tiled for the layouts in M2_MATMUL and keeps stock when it can't build it.
+// TENSIL_M2_MATMUL=stock keeps the stock matmul_dense.
+fn m2_matmul_stock() -> Result<bool> {
+    #[cfg(test)]
+    if let Some(stock) = MATMUL_STOCK.get() {
+        return Ok(stock);
+    }
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M2_MATMUL").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_MATMUL: expected stock")),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+thread_local!(static MATMUL_STOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
 fn measured_m2(base: bool, cores: u32) -> bool {
     base && cores == 10
 }
@@ -8584,6 +8637,365 @@ fn m2_10_core_requires_the_measured_gpu() {
     }
     M2_CORES.set(None);
     M2_DEFAULTS.set(None);
+}
+
+// Plain Metal: unset, matmul_tiled runs only the three M2_MATMUL layouts, only on the 10-core base M2, with the
+// stock bits; a failed source or install keeps stock and counts one fallback. TENSIL_M2_MATMUL=stock keeps stock.
+// The bundle 2 cells carry their r1 inputs and reference.c's FNV-1a; every neighbour must stay stock. cubecl keeps
+// the generated matmul_dense.
+#[cfg(all(test, tensil_metal_test_hooks))]
+#[test]
+fn matmul_tiled_takes_only_the_measured_layouts() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    unsafe extern "C" {
+        safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    fn sample(i: usize, seed: usize) -> f32 {
+        let mut x = (i as u32) ^ (seed as u32 * 65537);
+        x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);
+        x = (x ^ (x >> 15)).wrapping_mul(0x846ca68b);
+        (x >> 8) as f32 / 8388608. - 1.
+    }
+    const TILED: &str = r#"{"kernel:matmul_tiled":[0,1]}"#;
+    const STOCK: &str = r#"{"kernel:matmul_dense":[1,0]}"#;
+    // Prepares and runs `y` once as the base M2 with `cores`, or off it with None. Returns the implementations, the
+    // matmul_tiled fallbacks counted while preparing, and the FNV-1a of the bits.
+    fn run<const R: usize>(
+        (a, b, y): &(Input<R>, Input<R>, Tensor<R>),
+        seed: usize,
+        cores: Option<u32>,
+        stock: bool,
+    ) -> Result<(String, usize, u64)> {
+        let device = Device::Metal;
+        let fallbacks = || {
+            let route = bf16_route(true);
+            let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+            let count = map.split_once('}').unwrap().0.split(',');
+            count
+                .filter_map(|e| e.strip_prefix("\"matmul_tiled\":"))
+                .map(|n| n.parse::<usize>().unwrap())
+                .sum::<usize>()
+        };
+        let before = fallbacks();
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(y);
+        M2_DEFAULTS.set(Some(cores.is_some()));
+        M2_CORES.set(cores);
+        MATMUL_STOCK.set(Some(stock));
+        let plan = outputs.prepare(&mut ws);
+        MATMUL_STOCK.set(None);
+        set_m2(None);
+        let plan = plan?;
+        let fallbacks = fallbacks() - before;
+        let (mut ab, mut bb, mut dst) =
+            (a.reserve(device)?, b.reserve(device)?, out.reserve(device)?);
+        ab.fill(a.dims().map(Dim::max), |i| sample(i, seed))?;
+        bb.fill(b.dims().map(Dim::max), |i| sample(i, seed + 1))?;
+        plan.run(&mut ws, [a.bind(&ab), b.bind(&bb)], [out.bind(&mut dst)])?;
+        let route = bf16_route(true);
+        let (_, kernels) = route.split_once("\"implementations\":").unwrap();
+        let kernels = kernels[..=kernels.find('}').unwrap()].to_string();
+        let hash = dst.read()?.iter().fold(0xcbf29ce484222325u64, |h, v| {
+            (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3)
+        });
+        Ok((kernels, fallbacks, hash))
+    }
+    // `fnv` is reference.c's for a bundle 2 cell, which also gets every core count and both forced failures.
+    fn check<const R: usize>(
+        name: &str,
+        case: Result<(Input<R>, Input<R>, Tensor<R>)>,
+        seed: usize,
+        tiled: bool,
+        fnv: Option<u64>,
+    ) -> Result<()> {
+        let case = case?;
+        let (kernels, fallbacks, bits) = run(&case, seed, Some(10), true)?;
+        if cfg!(tensil_cubecl) {
+            assert_eq!(kernels, r#"{"kernel:matmul_dense":[0,1]}"#, "{name}");
+            assert_eq!(run(&case, seed, Some(10), false)?.0, kernels, "{name}");
+            return Ok(());
+        }
+        assert_eq!((kernels.as_str(), fallbacks), (STOCK, 0), "{name} stock");
+        if let Some(fnv) = fnv {
+            assert_eq!(bits, fnv, "{name} reference");
+        }
+        let auto = |cores| run(&case, seed, cores, false);
+        let want = |k: &str, f| (k.to_string(), f, bits);
+        assert_eq!(
+            auto(Some(10))?,
+            want(if tiled { TILED } else { STOCK }, 0),
+            "{name}"
+        );
+        if fnv.is_some() {
+            for cores in [Some(8), Some(0), Some(12), None] {
+                assert_eq!(auto(cores)?, want(STOCK, 0), "{name} {cores:?} cores");
+            }
+        }
+        FAIL_SOURCE.set(Some(c"matmul_tiled"));
+        let got = auto(Some(10))?;
+        assert_eq!(
+            FAIL_SOURCE.replace(None).is_none(),
+            tiled,
+            "{name} source hook"
+        );
+        assert_eq!(got, want(STOCK, usize::from(tiled)), "{name} source");
+        if tiled {
+            assert!(!tensil_metal_test_m2_fail(true));
+            let got = auto(Some(10))?;
+            assert!(
+                !tensil_metal_test_m2_fail(false),
+                "{name} install hook unused"
+            );
+            assert_eq!(got, want(STOCK, 1), "{name} install");
+            assert_eq!(auto(Some(10))?, want(TILED, 0), "{name} after");
+        }
+        Ok(())
+    }
+    // experiments/diffusion's attention: Q·Kᵀ and P·V for the U-Net, with [n, tokens, heads, width] projections,
+    // and for the VAE, with [n, tokens, channels] ones.
+    let unet_scores = |n: Dim, h: usize, q: usize, k: usize, d: usize| -> Result<_> {
+        let (a, b) = (Input::new((n, q, h, d))?, Input::new((n, k, h, d))?);
+        let y = Tensor::input(&a)
+            .swap_axes(1, 2)?
+            .matmul(&Tensor::input(&b).move_axis(1, 3)?)?;
+        Ok((a, b, y))
+    };
+    let unet_values = |n: Dim, h: usize, q: usize, k: usize, d: usize| -> Result<_> {
+        let (a, b) = (Input::new((n, h, q, k))?, Input::new((n, k, h, d))?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b).swap_axes(1, 2)?)?;
+        Ok((a, b, y))
+    };
+    let vae_scores = |n: Dim, t: usize, c: usize| -> Result<_> {
+        let (a, b) = (Input::new((n, t, c))?, Input::new((n, t, c))?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b).swap_axes(1, 2)?)?;
+        Ok((a, b, y))
+    };
+    let vae_values = |n: Dim, t: usize, c: usize| -> Result<_> {
+        let (a, b) = (Input::new((n, t, t))?, Input::new((n, t, c))?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b))?;
+        Ok((a, b, y))
+    };
+    let fixed = |n: usize| Dim::from(n);
+    let dynamic = |n: usize| Dim::dynamic(1..=n).unwrap();
+    // Bundle 2 r1's cells in order, seeds 2c+1 and 2c+2. Only 6, 10 and 11 are in M2_MATMUL; 7 and 9 share an output shape.
+    let fnv: [u64; 12] = [
+        0xd86ac7bf9233cfd9,
+        0x7559cccd56cff40a,
+        0x22fe40b3b34626ba,
+        0x193dae9800f69372,
+        0x574dc9a57fdf0e3e,
+        0xf2b2fceb66f1a8d0,
+        0x4ba892500ae4ead5,
+        0x9c2dc55e6015a01b,
+        0x937fc7f65e78acf0,
+        0xfc13924cb6bdbf8e,
+        0xcd515de7bad4f7a1,
+        0xe82d59cf247d10d6,
+    ];
+    for (cell, (q, k)) in [
+        (0, (15, 15)),
+        (2, (15, 7)),
+        (6, (1024, 1024)),
+        (8, (1024, 7)),
+    ] {
+        let s = 2 * cell + 1;
+        check(
+            &format!("cell {cell}"),
+            unet_scores(fixed(2), 8, q, k, 8),
+            s,
+            cell == 6,
+            Some(fnv[cell]),
+        )?;
+        let s = 2 * cell + 3;
+        check(
+            &format!("cell {}", cell + 1),
+            unet_values(fixed(2), 8, q, k, 8),
+            s,
+            false,
+            Some(fnv[cell + 1]),
+        )?;
+    }
+    for (cell, t) in [(4, 60), (10, 4096)] {
+        check(
+            &format!("cell {cell}"),
+            vae_scores(fixed(1), t, 64),
+            2 * cell + 1,
+            t == 4096,
+            Some(fnv[cell]),
+        )?;
+        let s = 2 * cell + 3;
+        check(
+            &format!("cell {}", cell + 1),
+            vae_values(fixed(1), t, 64),
+            s,
+            t == 4096,
+            Some(fnv[cell + 1]),
+        )?;
+    }
+    // Neighbours of the table layouts and of cell 9.
+    let unet = [("scores", true), ("values", false)];
+    for (kind, scores) in unet {
+        let case = |n, h, q, k, d| {
+            if scores {
+                unet_scores(n, h, q, k, d)
+            } else {
+                unet_values(n, h, q, k, d)
+            }
+        };
+        let k = if scores { 1024 } else { 7 };
+        check(
+            &format!("unet {kind} dynamic"),
+            case(dynamic(2), 8, 1024, k, 8),
+            1,
+            false,
+            None,
+        )?;
+        for n in [1, 3] {
+            check(
+                &format!("unet {kind} batch {n}"),
+                case(fixed(n), 8, 1024, k, 8),
+                1,
+                false,
+                None,
+            )?;
+        }
+        check(
+            &format!("unet {kind} 4 heads"),
+            case(fixed(2), 4, 1024, k, 16),
+            1,
+            false,
+            None,
+        )?;
+        for q in [1023, 1025] {
+            let k = if scores { q } else { 7 };
+            check(
+                &format!("unet {kind} {q} queries"),
+                case(fixed(2), 8, q, k, 8),
+                1,
+                false,
+                None,
+            )?;
+        }
+    }
+    for k in [6, 8] {
+        check(
+            &format!("unet values {k} keys"),
+            unet_values(fixed(2), 8, 1024, k, 8),
+            1,
+            false,
+            None,
+        )?;
+    }
+    let contiguous = |l: [usize; 4], r: [usize; 4]| -> Result<_> {
+        let (a, b) = (Input::new(l)?, Input::new(r)?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b))?;
+        Ok((a, b, y))
+    };
+    check(
+        "unet scores contiguous",
+        contiguous([2, 8, 1024, 8], [2, 8, 8, 1024]),
+        1,
+        false,
+        None,
+    )?;
+    check(
+        "unet values contiguous",
+        contiguous([2, 8, 1024, 7], [2, 8, 7, 8]),
+        1,
+        false,
+        None,
+    )?;
+    let broadcast_scores = || -> Result<_> {
+        let (a, b) = (Input::new([2, 1024, 8, 8])?, Input::new([1, 1024, 8, 8])?);
+        let y = Tensor::input(&a)
+            .swap_axes(1, 2)?
+            .matmul(&Tensor::input(&b).move_axis(1, 3)?)?;
+        Ok((a, b, y))
+    };
+    check("unet scores broadcast", broadcast_scores(), 1, false, None)?;
+    let broadcast_values = || -> Result<_> {
+        let (a, b) = (Input::new([2, 8, 1024, 7])?, Input::new([1, 7, 8, 8])?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b).swap_axes(1, 2)?)?;
+        Ok((a, b, y))
+    };
+    check("unet values broadcast", broadcast_values(), 1, false, None)?;
+    for (kind, scores) in [("scores", true), ("values", false)] {
+        let case = |n, t, c| {
+            if scores {
+                vae_scores(n, t, c)
+            } else {
+                vae_values(n, t, c)
+            }
+        };
+        check(
+            &format!("vae {kind} dynamic"),
+            case(dynamic(1), 4096, 64),
+            1,
+            false,
+            None,
+        )?;
+        check(
+            &format!("vae {kind} batch 2"),
+            case(fixed(2), 4096, 64),
+            1,
+            false,
+            None,
+        )?;
+        for t in [4095, 4097] {
+            check(
+                &format!("vae {kind} {t} tokens"),
+                case(fixed(1), t, 64),
+                1,
+                false,
+                None,
+            )?;
+        }
+        for c in [63, 65] {
+            check(
+                &format!("vae {kind} {c} channels"),
+                case(fixed(1), 4096, c),
+                1,
+                false,
+                None,
+            )?;
+        }
+    }
+    let vae_scores_contiguous = || -> Result<_> {
+        let (a, b) = (Input::new([1, 4096, 64])?, Input::new([1, 64, 4096])?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b))?;
+        Ok((a, b, y))
+    };
+    check(
+        "vae scores contiguous",
+        vae_scores_contiguous(),
+        1,
+        false,
+        None,
+    )?;
+    let vae_values_transposed = || -> Result<_> {
+        let (a, b) = (Input::new([1, 4096, 4096])?, Input::new([1, 4096, 64])?);
+        let y = Tensor::input(&a)
+            .swap_axes(1, 2)?
+            .matmul(&Tensor::input(&b))?;
+        Ok((a, b, y))
+    };
+    check(
+        "vae values transposed",
+        vae_values_transposed(),
+        1,
+        false,
+        None,
+    )?;
+    // The same sizes as cell 11's, with V the last of two batches.
+    let vae_values_tail = || -> Result<_> {
+        let (a, b) = (Input::new([1, 4096, 4096])?, Input::new([2, 4096, 64])?);
+        let y = Tensor::input(&a).matmul(&Tensor::input(&b).tail(0, 1)?)?;
+        Ok((a, b, y))
+    };
+    check("vae values tail", vae_values_tail(), 1, false, None)?;
+    Ok(())
 }
 
 // Plain Metal: unset, conv2d takes its generated twin only for the fixed-batch specs in M2_CONV that won, and only on
