@@ -823,6 +823,32 @@ impl Plan {
                 }
             }
         }
+        // One-row Q, K, V, O and the head on the 10-core base M2 run Kh's generated tile (slot 15), which won B8 and
+        // gives the stock bits. A failed install keeps the stock tile and counts one fallback.
+        #[cfg(not(tensil_cubecl))]
+        if rows.contains(&1)
+            && matches!((inputs, width), (1536, 1536) | (1536, 256) | (1536, 151936))
+            && !m2_decode_tile_stock()?
+            && m2_10_core()
+        {
+            let mut variants = [0u32; 13];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if variants[0] == 0x840 {
+                #[cfg(test)]
+                let pipeline = if KH_INSTALL_FAIL.get() {
+                    Ok(None)
+                } else {
+                    bf16_tile()
+                };
+                #[cfg(not(test))]
+                let pipeline = bf16_tile();
+                if !matches!(pipeline, Ok(Some(p))
+                    if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), 15) })
+                {
+                    unsafe { tensil_metal_note_fallback(c"project_tile".as_ptr()) };
+                }
+            }
+        }
         #[cfg(tensil_cubecl)]
         {
             let mut variants = [0u32; 13];
@@ -8644,6 +8670,29 @@ fn m2_matmul_stock() -> Result<bool> {
         None => Ok(false),
     }
 }
+
+// TENSIL_M2_DECODE_TILE=stock keeps the stock tile for one-row Q, K, V, O and the head; any other value fails their
+// preparation.
+#[cfg(not(tensil_cubecl))]
+fn m2_decode_tile_stock() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    let env =
+        || *SET.get_or_init(|| std::env::var_os("TENSIL_M2_DECODE_TILE").map(|v| v == "stock"));
+    #[cfg(test)]
+    let set = DECODE_TILE.get().unwrap_or_else(env);
+    #[cfg(not(test))]
+    let set = env();
+    match set {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_DECODE_TILE: expected stock")),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+// Stands in for TENSIL_M2_DECODE_TILE as m2_decode_tile_stock reads it: Some(None) unset, Some(Some(true)) stock,
+// Some(Some(false)) any other value.
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(pub(crate) static DECODE_TILE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
 
 #[cfg(test)]
 thread_local!(static MATMUL_STOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
