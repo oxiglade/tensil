@@ -253,10 +253,10 @@ fn rms_runs(gained: bool) -> Result<usize> {
     ))
 }
 
-// 32 rows of causal attention over two KV heads of 128 as one plan; its attn_f32 dispatches.
-fn attn_runs() -> Result<usize> {
+fn attention_route(n: usize, cached: usize) -> Result<String> {
     let device = Device::Metal;
-    let (rows, keys) = (Dim::dynamic(1..=32)?, Dim::dynamic(1..=96)?);
+    let rows = Dim::dynamic(1..=32)?;
+    let keys = Dim::dynamic(1..=513.max(cached + n))?;
     let (q, k, v) = (
         Input::new((rows, 1536))?,
         Input::new((rows, 256))?,
@@ -281,19 +281,51 @@ fn attn_runs() -> Result<usize> {
     let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
     let (mut kcb, mut vcb, mut out) =
         (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
-    qb.fill([32, 1536], |i| sample(i + 21))?;
-    kb.fill([32, 256], |i| sample(i + 17))?;
-    vb.fill([32, 256], |i| sample(i + 93))?;
+    qb.fill([n, 1536], |i| sample(i + 21))?;
+    kb.fill([n, 256], |i| sample(i + 17))?;
+    vb.fill([n, 256], |i| sample(i + 93))?;
+    if cached > 0 {
+        kcb.fill([cached, 256], |i| sample(i + 3))?;
+        vcb.fill([cached, 256], |i| sample(i + 5))?;
+    }
     device.bf16_route(true);
     plan.run(
         &mut ws,
         [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
         [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut out)],
     )?;
-    Ok(count(
-        &device.bf16_route(true).unwrap(),
-        "attn_f32_dispatches",
-    ))
+    Ok(device.bf16_route(true).unwrap())
+}
+
+#[test]
+#[ignore = "requires TENSIL_METAL_ROUTE=m1 and a cold decode pipeline"]
+fn ordered_decode_counts_fallback() -> Result<()> {
+    set_m2(Some(true));
+    let first = super::fail_source(c"decode_attention", || attention_route(1, 512))?;
+    let second = attention_route(1, 512)?;
+    set_m2(None);
+    assert_eq!(count(&first, "unsplit"), 0);
+    assert_eq!(count(&second, "unsplit"), 0);
+    let fallbacks = map(&second, "implementation_fallbacks");
+    assert_eq!(count(fallbacks, "decode_attention"), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires TENSIL_METAL_ROUTE=m1"]
+fn ordered_decode_only_at_513_keys() -> Result<()> {
+    set_m2(Some(true));
+    for keys in [33, 512, 513, 514] {
+        let r = attention_route(1, keys - 1)?;
+        assert_eq!(
+            count(&r, "unsplit"),
+            usize::from(keys == 513),
+            "{keys}: {r}"
+        );
+        assert_eq!(r.contains("\"kernel:decode_attention\":[0,1]"), keys == 513);
+    }
+    set_m2(None);
+    Ok(())
 }
 
 pub(super) fn route() -> String {
@@ -349,7 +381,7 @@ fn physical_prefill_defaults() -> Result<()> {
         "{}",
         route()
     );
-    assert_eq!(attn_runs()?, 1, "{}", route());
+    assert_eq!(count(&attention_route(32, 0)?, "attn_f32_dispatches"), 1);
     let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
     let mut ws = device.workspace()?;
     let mut outputs = Outputs::new();
@@ -378,7 +410,7 @@ fn physical_prefill_check_fails() -> Result<()> {
     std::env::remove_var("TENSIL_METAL_TEST_PREFILL_FAIL");
     assert!(route().contains("\"m2_prefill\":\"stock\""), "{}", route());
     assert_eq!(rms_runs(false)?, 0, "{}", route());
-    assert_eq!(attn_runs()?, 0, "{}", route());
+    assert_eq!(count(&attention_route(32, 0)?, "attn_f32_dispatches"), 0);
     assert!(!tensil_metal_m2_prefill());
     assert!(route().contains("\"m2_prefill\":\"stock\""), "{}", route());
     Ok(())

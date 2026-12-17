@@ -540,6 +540,7 @@ pub(super) fn source(mode: u32) -> Result<CString> {
 }
 
 // The split-decode kernels by index: decode_split_partial, decode_split_combine, decode_vector.
+#[cfg(tensil_cubecl)]
 pub(super) fn split_source(kernel: u32) -> Result<CString> {
     let (name, threads) = match kernel {
         0 => ("decode_split_partial", 128),

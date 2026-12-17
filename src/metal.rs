@@ -10,7 +10,6 @@ mod attn_f32;
 mod bank;
 mod conv;
 mod copy;
-#[cfg(tensil_cubecl)]
 mod decode;
 mod dense;
 #[cfg(tensil_cubecl)]
@@ -1315,8 +1314,26 @@ fn split_pipelines() -> Result<Option<NonNull<c_void>>> {
 }
 
 // The fused decode attention: under `cubecl` generated from the route's mode, built once for the process.
-fn decode_pipeline() -> Result<Option<NonNull<c_void>>> {
+fn decode_pipeline(bf16: bool) -> Result<Option<NonNull<c_void>>> {
     let stock = NonNull::new(unsafe { tensil_metal_decode_attention(std::ptr::null()) });
+    if !cfg!(tensil_cubecl)
+        && !bf16
+        && stock.is_none()
+        && !tensil_metal_capability()
+        && !tensil_metal_decode_split()
+        && tensil_metal_m2_prefill()
+    {
+        static ORDERED: OnceLock<Option<usize>> = OnceLock::new();
+        let pipeline = ORDERED.get_or_init(|| {
+            let source = optional_source(c"decode_attention", decode::source(1)).ok()??;
+            NonNull::new(unsafe { tensil_metal_decode_attention(source.as_ptr()) })
+                .map(|p| p.as_ptr() as usize)
+        });
+        if pipeline.is_none() {
+            unsafe { tensil_metal_note_fallback(c"decode_attention".as_ptr()) };
+        }
+        return Ok(pipeline.and_then(|p| NonNull::new(p as *mut c_void)));
+    }
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
     #[cfg(all(not(test), tensil_cubecl))]
@@ -2589,7 +2606,7 @@ impl Batch {
             flash_f32_pipeline()?
         };
         let decode_attention = if prefill.iter().any(|p| p.heads == 2 && p.groups == 6) {
-            decode_pipeline()?
+            decode_pipeline(bf16.is_some())?
         } else {
             None
         };

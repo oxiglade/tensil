@@ -278,7 +278,7 @@ extern "C" void *tensil_metal_decode_attention(const char *generated) {
                 // keeps the unfused stages for A/B runs.
                 const auto route = tensil_metal_decode_mode();
                 const bool m1 = isGpu(device, @"Apple M1 Max", @"applegpu_g13s");
-                if (tensil_metal_m5_max() ? route == D513Attention::Direct : !m1 && !tensil_metal_capability()) return nil;
+                if (tensil_metal_m5_max() ? route == D513Attention::Direct : !m1 && !tensil_metal_capability() && !(generated && tensil_metal_m2_prefill())) return nil;
                 const bool partition = route == D513Attention::Partitioned;
                 auto options = rowMathOptions();
                 if (partition) options.preprocessorMacros = @{@"TENSIL_D513_PARTITIONED": @1};
@@ -464,7 +464,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
                           uint32_t out, id<MTLBuffer> tags=nil, NSArray<id<MTLComputePipelineState>> *generated=nil) {
     const bool decode = queries == 1 && keys <= 513 && p.heads == 2 && p.groups == 6;
     const bool m5Decode = decode && single && tensil_metal_m5_max();
-    if (m5Decode && keys != 513 && !tensil_metal_capability()) return false;
+    if (decode && single && keys != 513 && !tensil_metal_capability() && (m5Decode || tensil_metal_m2_prefill())) return false;
     const bool partition = m5Decode && d513Attention() == D513Attention::Partitioned;
     if (decode) pipeline = single;
     const uint32_t padded = (keys+7)&~7u;
