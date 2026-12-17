@@ -70,16 +70,19 @@ fn gemv(
         }
     }
     let mut sums = Array::<f32>::new(4usize);
-    if comptime![quartet] {
+    // One pass over x for all four rows, four inputs and four of each row's weights per load, as the stock
+    // decode_gemv and decode_gemv_residual are written; quartets take two quads per lane per step.
+    if comptime![quartet || kind < 2] {
+        let quads = comptime![if quartet { 2u32 } else { 1u32 }];
         #[unroll]
         for r in 0..4usize {
             sums[r] = 0.0;
         }
         let stride = k / 4;
-        let mut block = lane * 2;
+        let mut block = lane * quads;
         while block < stride {
             #[unroll]
-            for q in 0..2u32 {
+            for q in 0..quads {
                 let input = x4[(block + q) as usize];
                 #[unroll]
                 for r in 0..4usize {
@@ -90,7 +93,7 @@ fn gemv(
                     }
                 }
             }
-            block += 64;
+            block += 32 * quads;
         }
         #[unroll]
         for r in 0..4usize {
@@ -99,12 +102,7 @@ fn gemv(
     } else {
         #[unroll]
         for r in 0..4usize {
-            let dot = if comptime![kind < 2] {
-                row_dot(x, w, rows[r], k, lane, 4u32)
-            } else {
-                row_dot(x, w, rows[r], k, lane, 8u32)
-            };
-            sums[r] = plane_sum(dot);
+            sums[r] = plane_sum(row_dot(x, w, rows[r], k, lane, 8u32));
         }
     }
     if lane == 0 {
@@ -185,7 +183,7 @@ pub(super) fn source(kind: u32, quartet: bool) -> Result<CString> {
             scope.global($slot, None, <$ty>::__expand_as_type(scope))
         };
     }
-    let (x, w, x4, w4) = if quartet {
+    let (x, w, x4, w4) = if quartet || kind < 2 {
         let (gx, gw) = (global!(Quad, 0), global!(Bf16x4, 2));
         let (x, w) = (view!(f32, gx), view!(u32, gw));
         (x, w, view!(Quad, gx), view!(Bf16x4, gw))
