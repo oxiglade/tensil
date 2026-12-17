@@ -750,11 +750,13 @@ impl Plan {
         // The one-column text has qualified only on the M2 family (Apple8); elsewhere it needs `cubecl`.
         // Without `cubecl`, a failed install keeps the stock kernel this build used before.
         if can_run_one && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0) {
-            let source = mx::source(inputs as u32 / 32, width as u32, cols)?;
-            if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) }
-                && cfg!(tensil_cubecl)
-            {
-                return Err(Error::Device("could not prepare one-row Metal MXFP4"));
+            let source = mx::source(inputs as u32 / 32, width as u32, cols);
+            if let Some(source) = optional_source(c"project_mx_vec", source)? {
+                if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) }
+                    && cfg!(tensil_cubecl)
+                {
+                    return Err(Error::Device("could not prepare one-row Metal MXFP4"));
+                }
             }
         }
         if can_run_one
@@ -1121,15 +1123,52 @@ fn build_row_pipeline(name: &std::ffi::CStr, source: &std::ffi::CStr) -> Result<
     NonNull::new(pipeline).ok_or(Error::Device("could not prepare a generated Metal kernel"))
 }
 
+#[cfg(test)]
+thread_local!(static FAIL_SOURCE: std::cell::Cell<Option<&'static std::ffi::CStr>> = const { std::cell::Cell::new(None) });
+
+#[cfg(test)]
+unsafe extern "C" {
+    safe fn tensil_metal_apple7() -> bool;
+}
+
+fn optional_source(
+    name: &'static std::ffi::CStr,
+    source: Result<std::ffi::CString>,
+) -> Result<Option<std::ffi::CString>> {
+    #[cfg(test)]
+    let source = if FAIL_SOURCE.get() == Some(name) {
+        FAIL_SOURCE.set(None);
+        Err(Error::Device("forced Metal source failure"))
+    } else {
+        source
+    };
+    if cfg!(tensil_cubecl) {
+        return Ok(Some(source?));
+    }
+    Ok(source
+        .inspect_err(|err| {
+            use std::io::Write;
+            static LOGGED: Mutex<Vec<&'static std::ffi::CStr>> = Mutex::new(Vec::new());
+            let mut logged = LOGGED.lock().unwrap();
+            if !logged.contains(&name) {
+                logged.push(name);
+                let _ = writeln!(std::io::stderr(), "Metal {name:?}: {err}; using stock");
+            }
+        })
+        .ok())
+}
+
 fn qualified_row(
-    name: &std::ffi::CStr,
+    name: &'static std::ffi::CStr,
     source: impl FnOnce() -> Result<std::ffi::CString>,
     m2: bool,
 ) -> Result<Option<NonNull<c_void>>> {
     if cfg!(tensil_cubecl) || !m2 || !m2_defaults() {
         return generated_row(name, source);
     }
-    let source = source()?;
+    let Some(source) = optional_source(name, source())? else {
+        return Ok(None);
+    };
     let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
     Ok(NonNull::new(pipeline))
 }
@@ -2083,7 +2122,12 @@ impl ScanPlan {
                 #[cfg(tensil_cubecl)]
                 norm::staged_source()?
             } else {
-                norm::source(true, false, false)?
+                let Some(source) =
+                    optional_source(c"rms_single", norm::source(true, false, false))?
+                else {
+                    return Ok(plan);
+                };
+                source
             };
             // A failed base M2 default keeps the stock pipeline.
             if !unsafe { tensil_metal_install_rms_single(handle, source.as_ptr()) }
@@ -3094,7 +3138,10 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             }
         })?;
         let mut bits = Vec::new();
-        for stock in [true, false] {
+        for (stock, fail) in [(true, false), (false, false), (false, true)] {
+            if fail && (cfg!(tensil_cubecl) || std::env::var_os("TENSIL_DECODE_RMS").is_some()) {
+                continue;
+            }
             STOCK_RMS.set(stock);
             M2_DEFAULTS.set(Some(!stock));
             let mut ws = device.workspace()?;
@@ -3105,7 +3152,15 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             } else {
                 normed
             });
+            if fail {
+                FAIL_SOURCE.set(Some(if n == 1 && tensil_metal_apple7() {
+                    c"rms_single"
+                } else {
+                    c"normalize_rows"
+                }));
+            }
             let plan = outputs.prepare(&mut ws);
+            assert!(FAIL_SOURCE.get().is_none());
             STOCK_RMS.set(false);
             M2_DEFAULTS.set(None);
             let plan = plan?;
@@ -3121,7 +3176,7 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
                 let kept = !cfg!(tensil_cubecl) && if n > 1 { stock_ordered } else { staged };
                 assert_eq!(
                     runs,
-                    usize::from(!stock && !kept),
+                    usize::from(!stock && !fail && !kept),
                     "{n} rows, eps {eps}, stock {stock}: {route}"
                 );
             }
@@ -3137,6 +3192,9 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             }
             assert_eq!(runs, want, "{n} rows, eps {eps}, stock {stock} route");
             bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            if fail {
+                assert!(bits[0] == bits[2], "{n} rows, eps {eps}: fallback bits");
+            }
         }
         for (r, (a, b)) in bits[0].chunks(1536).zip(bits[1].chunks(1536)).enumerate() {
             let at = a.iter().zip(b).position(|(a, b)| a != b);
@@ -8054,6 +8112,10 @@ fn generated_indexing_matches_the_stock_kernel() -> Result<()> {
 }
 
 fn generated_by_default(cols: u32) -> bool {
+    #[cfg(test)]
+    if FAIL_SOURCE.get() == Some(c"project_mx_vec") {
+        return cols != 0;
+    }
     cols == 1 && unsafe { tensil_metal_apple8_only() }
 }
 
@@ -8072,10 +8134,9 @@ fn m2_defaults() -> bool {
 #[test]
 fn generated_one_row_dense_matches_the_stock_kernel() -> Result<()> {
     unsafe extern "C" {
-        fn tensil_metal_apple7() -> bool;
         fn tensil_metal_m1_max() -> bool;
     }
-    let apple7 = unsafe { tensil_metal_apple7() };
+    let apple7 = tensil_metal_apple7();
     let m1_max = unsafe { tensil_metal_m1_max() };
     let mut ws = Workspace::new()?;
     let mut seed = 0x2545f4914f6cdd1du64;
@@ -8157,16 +8218,25 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
             *v = ((next() % 2001) as f32 - 1000.) / 997.;
         }
         let mut results = Vec::new();
-        for generated in [false, true] {
+        for (generated, fail) in [(false, false), (true, false), (true, true)] {
+            if fail {
+                if cfg!(tensil_cubecl) || !tensil_metal_apple7() {
+                    continue;
+                }
+                FAIL_SOURCE.set(Some(c"project_mx_vec"));
+            }
             let mut plan = Plan::raw_stage(&layer, &(1..=1), generated, false)?;
+            assert!(FAIL_SOURCE.get().is_none());
             let mut cols = 0;
             let installed = unsafe { tensil_metal_mx_route(plan.handle.as_ptr(), &mut cols) };
             // The generated shader replaces the stock one-row kernel, which needs Apple7.
             assert_eq!(
                 installed,
-                generated && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0)
+                generated
+                    && !fail
+                    && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0)
             );
-            if generated {
+            if generated && !fail {
                 // Passing tests capture print!, and a receipt has to show which kernel ran.
                 use std::io::Write;
                 let line =
@@ -8177,8 +8247,12 @@ fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
             plan.run(&mut ws, &x, None, &mut out, 1)?;
             results.push(out.as_slice().to_vec());
         }
-        let same = results[0].iter().zip(&results[1]);
-        assert!(same.clone().all(|(a, b)| a.to_bits() == b.to_bits()));
+        for result in &results[1..] {
+            assert!(results[0]
+                .iter()
+                .zip(result)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
     Ok(())
 }
