@@ -1,40 +1,54 @@
-use crate::{Error, Result};
+use crate::{conv::ConvSpec, Error, Result};
 use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
 use std::ffi::CString;
 
-// ConvSpec packs stride, leading padding and dilation as little-endian u64 pairs after ten shape words.
+// One kernel per prepared ConvSpec: every shape word is a literal, so the divisions, bounds and tap
+// offsets fold, and no parameter is read from memory. Taps keep the stock channel, row, column order.
 #[cube(no_debug_symbols)]
-fn param(s: &[u32], #[comptime] at: usize) -> u64 {
-    u64::cast_from(s[at]) | (u64::cast_from(s[at + 1]) << 32)
-}
-
-#[cube(no_debug_symbols)]
-fn conv2d(x: &[f32], w: &[f32], y: &mut [f32], s: &[u32]) {
+#[allow(clippy::too_many_arguments)]
+fn conv2d(
+    x: &[f32],
+    w: &[f32],
+    y: &mut [f32],
+    #[comptime] input: [u32; 3],
+    #[comptime] filter: [u32; 4],
+    #[comptime] output: [u32; 2],
+    #[comptime] groups: u32,
+    #[comptime] params: [u64; 6],
+    #[comptime] unroll: bool,
+) {
+    let channels = comptime![input[0]];
+    let height = comptime![input[1]];
+    let width = comptime![input[2]];
+    let outputs = comptime![filter[0]];
+    let group_channels = comptime![filter[1]];
+    let kh = comptime![filter[2]];
+    let kw = comptime![filter[3]];
+    let oh = comptime![output[0]];
+    let ow = comptime![output[1]];
+    let stride_h = comptime![params[0]];
+    let stride_w = comptime![params[1]];
+    let pad_h = comptime![params[2]];
+    let pad_w = comptime![params[3]];
+    let dil_h = comptime![params[4]];
+    let dil_w = comptime![params[5]];
     let i = ABSOLUTE_POS_X;
-    let channels = s[0];
-    let height = s[1];
-    let width = s[2];
-    let outputs = s[3];
-    let group_channels = s[4];
-    let kh = s[5];
-    let kw = s[6];
-    let oh = s[7];
-    let ow = s[8];
-    let groups = s[9];
     let plane = i / ow / oh;
     let o = plane % outputs;
-    let c0 = o / (outputs / groups) * group_channels;
-    let top = u64::cast_from(i / ow % oh) * param(s, 10usize);
-    let left = u64::cast_from(i % ow) * param(s, 12usize);
+    let c0 = o / comptime![outputs / groups] * group_channels;
+    let top = u64::cast_from(i / ow % oh) * stride_h;
+    let left = u64::cast_from(i % ow) * stride_w;
     let mut sum = 0.0f32;
     for c in 0..group_channels {
+        #[unroll(unroll)]
         for ky in 0..kh {
-            let h = top + u64::cast_from(ky) * param(s, 18usize) - param(s, 14usize);
-            if h < u64::cast_from(height) {
+            let h = top + u64::cast_from(ky) * dil_h - pad_h;
+            if h < comptime![height as u64] {
+                #[unroll(unroll)]
                 for kx in 0..kw {
-                    let col = left + u64::cast_from(kx) * param(s, 20usize) - param(s, 16usize);
-                    if col < u64::cast_from(width) {
+                    let col = left + u64::cast_from(kx) * dil_w - pad_w;
+                    if col < comptime![width as u64] {
                         let a = ((plane / outputs * channels + c0 + c) * height
                             + u32::cast_from(h))
                             * width
@@ -49,7 +63,7 @@ fn conv2d(x: &[f32], w: &[f32], y: &mut [f32], s: &[u32]) {
     y[i as usize] = sum;
 }
 
-pub(super) fn source() -> Result<CString> {
+pub(super) fn source(spec: &ConvSpec) -> Result<CString> {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -72,12 +86,20 @@ pub(super) fn source() -> Result<CString> {
         };
     }
     let mut y = buffer!(f32, 2);
+    let [sh, sw] = spec.stride;
+    let [ph, pw] = spec.padding;
+    let [dh, dw] = spec.dilation;
     conv2d::expand(
         scope,
         &buffer!(f32, 0),
         &buffer!(f32, 1),
         &mut y,
-        &buffer!(u32, 3),
+        spec.input,
+        spec.filter,
+        spec.output,
+        spec.groups,
+        [sh, sw, ph, pw, dh, dw],
+        spec.filter[2] * spec.filter[3] <= 25,
     );
     let kernel = CppCompiler::<Metal>::default()
         .compile(builder.build(), &Default::default())

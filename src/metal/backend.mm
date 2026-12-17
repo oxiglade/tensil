@@ -3395,7 +3395,7 @@ extern "C" void *tensil_metal_embedding_pipeline() {
 extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
 #ifdef TENSIL_METAL_TEST_HOOKS
     if (failOptionalKernels && (!strcmp(name, "gate_up_direct") || !strcmp(name, "post_qkv"))) return nullptr;
-    if (!strcmp(name, "argsort_rows") && std::exchange(failM2Install, false)) return nullptr;
+    if ((!strcmp(name, "argsort_rows") || !strcmp(name, "conv2d")) && std::exchange(failM2Install, false)) return nullptr;
 #endif
     @autoreleasepool {
         static std::mutex mutex;
