@@ -757,9 +757,10 @@ impl PreparedRows {
                         Ok((
                             match s {
                                 Stage::Append(..) => metal::Stage::Append,
-                                Stage::Matmul(rhs) => {
-                                    metal::Stage::Matmul(metal::MatmulPlan::new()?, *rhs)
-                                }
+                                Stage::Matmul(rhs) => metal::Stage::Matmul(
+                                    metal::MatmulPlan::new(fixed_matmul(extent).as_ref())?,
+                                    *rhs,
+                                ),
                                 Stage::Conv2d(spec, rhs) => {
                                     let batch = match extent {
                                         Extent::Shaped(g) => match &*g.out {
@@ -2114,84 +2115,11 @@ impl PreparedRows {
         let sizes =
             ws.2.get_mut(..self.geometry.len())
                 .ok_or(Error::Invalid("workspace has no stage sizes for plan"))?;
-        for (extent, StageRun { size, rhs_offset }) in self.geometry.iter().zip(&mut *sizes) {
-            size.width = 0;
+        for (extent, run) in self.geometry.iter().zip(&mut *sizes) {
+            run.size.width = 0;
             match extent {
-                Extent::Shaped(g) => {
-                    size.rows = count(&g.rows)? as u32;
-                    if !g.width.is_empty() {
-                        size.width = count(&g.width)? as u32;
-                    }
-                    size.rank = 1;
-                    size.shape[0] = size.rows;
-                    size.strides[0] = 1;
-                    if let Some(q) = g.causal_queries {
-                        let queries = resolve(q)? as u32;
-                        if size.width < queries {
-                            return Err(Error::Invalid(
-                                "causal mask needs at least as many keys as queries",
-                            ));
-                        }
-                        size.rank = 2;
-                        size.shape[..2].copy_from_slice(&[queries, size.width]);
-                    } else if let Some(layouts) = &g.layouts {
-                        size.rank = g.out.len() as u32;
-                        for (s, &d) in size.shape.iter_mut().zip(g.out.iter()) {
-                            *s = resolve(d)? as u32;
-                        }
-                        let strides =
-                            |source: &[Dim], axes: &[usize], dst: &mut [u32]| -> Result<()> {
-                                for (s, &i) in dst.iter_mut().zip(axes) {
-                                    *s = if i == usize::MAX {
-                                        0
-                                    } else {
-                                        count(&source[i + 1..])? as u32
-                                    };
-                                }
-                                Ok(())
-                            };
-                        let (source, axes) = match layouts {
-                            Layouts::RelativeBias => {
-                                let q = resolve(g.out[g.out.len() - 2])? as u32;
-                                let k = resolve(g.out[g.out.len() - 1])? as u32;
-                                if k < q {
-                                    return Err(Error::Invalid(
-                                        "relative bias needs at least as many keys as queries",
-                                    ));
-                                }
-                                size.shape[..2].copy_from_slice(&[q, k]);
-                                size.rank = 2;
-                                continue;
-                            }
-                            Layouts::Concat(axis, extents) => {
-                                let inner = count(&g.out[axis + 1..])? as u32;
-                                let widths = extents.map(|n| n * inner);
-                                size.strides[..3].copy_from_slice(&widths);
-                                size.width = widths.iter().sum();
-                                continue;
-                            }
-                            Layouts::View(a) => a,
-                            Layouts::Narrow(a, axis, start) => {
-                                let offset = start
-                                    .unwrap_or(resolve(a.0[*axis])? - size.shape[*axis] as usize);
-                                size.width = (offset * count(&a.0[axis + 1..])?) as u32;
-                                a
-                            }
-                            Layouts::Matmul(a, (source, axes), tail) => {
-                                *rhs_offset = match tail {
-                                    Some((dims, len)) => {
-                                        ((resolve(dims[0])? - len) * count(&dims[1..])?) as u32
-                                    }
-                                    None => 0,
-                                };
-                                strides(source, axes, &mut size.rhs_strides)?;
-                                a
-                            }
-                        };
-                        strides(source, axes, &mut size.strides)?;
-                    }
-                }
-                Extent::InputRows(source) => size.rows = rows[*source as usize],
+                Extent::Shaped(g) => size_shaped(g, &resolve, run)?,
+                Extent::InputRows(source) => run.size.rows = rows[*source as usize],
             }
         }
         for &(stage, slot, a) in &self.appends {
@@ -2354,6 +2282,105 @@ pub(crate) fn bytes<T: Element>(values: &[T]) -> &[u8] {
 fn bytes_mut<T: Element>(values: &mut [T]) -> &mut [u8] {
     // Element has no padding and every bit pattern is valid.
     unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), size_of_val(values)) }
+}
+
+// Fills a shaped stage's run sizes from its geometry, with every dimension bound by `resolve`.
+fn size_shaped(
+    g: &Geometry,
+    resolve: &impl Fn(Dim) -> Result<usize>,
+    StageRun { size, rhs_offset }: &mut StageRun,
+) -> Result<()> {
+    let count = |dims: &[Dim]| {
+        dims.iter()
+            .try_fold(1usize, |n, &d| Ok::<_, Error>(n * resolve(d)?))
+    };
+    size.rows = count(&g.rows)? as u32;
+    if !g.width.is_empty() {
+        size.width = count(&g.width)? as u32;
+    }
+    size.rank = 1;
+    size.shape[0] = size.rows;
+    size.strides[0] = 1;
+    if let Some(q) = g.causal_queries {
+        let queries = resolve(q)? as u32;
+        if size.width < queries {
+            return Err(Error::Invalid(
+                "causal mask needs at least as many keys as queries",
+            ));
+        }
+        size.rank = 2;
+        size.shape[..2].copy_from_slice(&[queries, size.width]);
+    } else if let Some(layouts) = &g.layouts {
+        size.rank = g.out.len() as u32;
+        for (s, &d) in size.shape.iter_mut().zip(g.out.iter()) {
+            *s = resolve(d)? as u32;
+        }
+        let strides = |source: &[Dim], axes: &[usize], dst: &mut [u32]| -> Result<()> {
+            for (s, &i) in dst.iter_mut().zip(axes) {
+                *s = if i == usize::MAX {
+                    0
+                } else {
+                    count(&source[i + 1..])? as u32
+                };
+            }
+            Ok(())
+        };
+        let (source, axes) = match layouts {
+            Layouts::RelativeBias => {
+                let q = resolve(g.out[g.out.len() - 2])? as u32;
+                let k = resolve(g.out[g.out.len() - 1])? as u32;
+                if k < q {
+                    return Err(Error::Invalid(
+                        "relative bias needs at least as many keys as queries",
+                    ));
+                }
+                size.shape[..2].copy_from_slice(&[q, k]);
+                size.rank = 2;
+                return Ok(());
+            }
+            Layouts::Concat(axis, extents) => {
+                let inner = count(&g.out[axis + 1..])? as u32;
+                let widths = extents.map(|n| n * inner);
+                size.strides[..3].copy_from_slice(&widths);
+                size.width = widths.iter().sum();
+                return Ok(());
+            }
+            Layouts::View(a) => a,
+            Layouts::Narrow(a, axis, start) => {
+                let offset = start.unwrap_or(resolve(a.0[*axis])? - size.shape[*axis] as usize);
+                size.width = (offset * count(&a.0[axis + 1..])?) as u32;
+                a
+            }
+            Layouts::Matmul(a, (source, axes), tail) => {
+                *rhs_offset = match tail {
+                    Some((dims, len)) => ((resolve(dims[0])? - len) * count(&dims[1..])?) as u32,
+                    None => 0,
+                };
+                strides(source, axes, &mut size.rhs_strides)?;
+                a
+            }
+        };
+        strides(source, axes, &mut size.strides)?;
+    }
+    Ok(())
+}
+
+// The sizes of a matmul whose dimensions are all fixed and whose right side has no tail, which every run shares.
+#[cfg(tensil_metal)]
+fn fixed_matmul(extent: &Extent<Arc<Geometry>>) -> Option<RunSize> {
+    let Extent::Shaped(g) = extent else {
+        return None;
+    };
+    if !matches!(g.layouts, Some(Layouts::Matmul(_, _, None))) {
+        return None;
+    }
+    let fixed = |d: Dim| {
+        (!d.is_dynamic())
+            .then(|| d.max())
+            .ok_or(Error::Invalid("dynamic matmul"))
+    };
+    let mut run = StageRun::default();
+    size_shaped(g, &fixed, &mut run).ok().map(|()| run.size)
 }
 
 fn run_scalar(

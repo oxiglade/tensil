@@ -3395,7 +3395,8 @@ extern "C" void *tensil_metal_embedding_pipeline() {
 extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
 #ifdef TENSIL_METAL_TEST_HOOKS
     if (failOptionalKernels && (!strcmp(name, "gate_up_direct") || !strcmp(name, "post_qkv"))) return nullptr;
-    if ((!strcmp(name, "argsort_rows") || !strcmp(name, "conv2d")) && std::exchange(failM2Install, false)) return nullptr;
+    if ((!strcmp(name, "argsort_rows") || !strcmp(name, "conv2d") || !strcmp(name, "matmul_tiled")) &&
+        std::exchange(failM2Install, false)) return nullptr;
 #endif
     @autoreleasepool {
         static std::mutex mutex;
@@ -4731,7 +4732,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             id<MTLBuffer> gain = gainPair ? slots[static_cast<const PointPlan *>(stages[i+1].plan)->spec.b] : nil;
             id<MTLBuffer> gainOut = gainPair ? slots[stages[i+1].dst] : nil;
             if (stage.kind == 0 || stage.kind == 1 || stage.kind == 6 || stage.kind == 8 || stage.kind == 12) h.use({src}, {dst});
-            else if (stage.kind == 7) h.use({src, slots[stage.param]}, {dst});
+            else if (stage.kind == 7 || stage.kind == 13) h.use({src, slots[stage.param]}, {dst});
             else if (stage.kind == 2) {
                 const auto &spec = static_cast<const PointPlan *>(stage.plan)->spec;
                 h.use({src, spec.b == UINT32_MAX ? src : slots[spec.b], spec.c == UINT32_MAX ? src : slots[spec.c]}, {dst});
@@ -4811,15 +4812,21 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     [enc dispatchThreads:MTLSizeMake(rows / size.width * width,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
                     offset += width;
                 }
-            } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12) {
+            } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12 || stage.kind == 13) {
                 auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
                 bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
                 [enc setBytes:&size length:sizeof(size) atIndex:2];
                 if (stage.kind == 6) [enc setBytes:&stage.param length:sizeof(stage.param) atIndex:3];
-                else if (stage.kind == 7) [enc setBuffer:slots[stage.param] offset:size_t(size.rhsOffset)*sizeof(float) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+                else if (stage.kind == 7 || stage.kind == 13) [enc setBuffer:slots[stage.param] offset:size_t(size.rhsOffset)*sizeof(float) atIndex:3];
+                size_t threads = rows;
+                if (stage.kind == 13) {
+                    // matmul_tiled: one thread per 4×4 block of the last two axes (view.rs TILE).
+                    size_t m = size.shape[size.rank-2], n = size.shape[size.rank-1];
+                    threads = m && n ? rows / (m*n) * ((m+3)/4) * ((n+3)/4) : 0;
+                }
+                [enc dispatchThreads:MTLSizeMake(threads,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
 #ifdef TENSIL_METAL_TEST_HOOKS
                 if (stage.kind == 6) {
                     void *bound = (__bridge void *)pipeline;
@@ -4827,7 +4834,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     if (viewPipeline != bound) viewPipeline = nullptr;
                     ++viewCount;
                 }
-                if (stage.kind == 7) {
+                if (stage.kind == 7 || stage.kind == 13) {
                     void *bound = (__bridge void *)pipeline;
                     if (!matmulCount) {
                         matmulPipeline = bound;
