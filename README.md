@@ -297,6 +297,8 @@ On the 10-core base M2, `matmul_dense` also defaults to `matmul_tiled`, a genera
 
 On the 10-core base M2, plain `metal` uses a generated tile for joined one-row gate and up projections with 1536 FP32 inputs and 2 × 8960 outputs from BF16 weights. This also runs on the last row of the final layer during prefill. `TENSIL_M2_PREFILL=stock` or a failed tile installation keeps the hand-written tile, which gives the same bits.
 
+On that same default route, plain `metal` fuses FP32 causal attention for one query at exactly 513 keys, with 12 query heads and two key/value heads of width 128. The generated kernel preserves the order of the dot products and softmax sum. Other key counts keep the unfused stages. If the kernel fails to build, Metal caches the failure, uses the unfused stages and counts each fallback under `decode_attention` in `implementation_fallbacks`.
+
 On CUDA with `cubecl`, preparing any plan that uses a generated kernel needs NVRTC (`libnvrtc.so.12` or `libnvrtc.so`) with `compute_61` support and its matching `libnvrtc-builtins`. A missing or incompatible compiler fails preparation; there is no fallback to the hand-written kernels. Install that NVRTC, or build without `cubecl` to use the hand-written kernels. NVRTC compile failures print the compiler log to stderr when it fits in 8 KiB. The driver must also be able to load the PTX that compiler emits.
 
 CUDA keeps the packed codes and scales on the device and decodes weights during the dot product. For signed INT4 it loads each byte once, accumulating the low nibble before the high nibble and skipping the padding on odd-width rows. An NVFP4 plan also stores a 512-byte table of block scales multiplied by the tensor scale. Neither path expands the matrix into FP32 weights.

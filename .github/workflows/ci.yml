@@ -109,6 +109,9 @@ jobs:
           TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2::dispatch_matches_stock -- --ignored --exact | tee "$RUNNER_TEMP/m2-defaults.log"
           grep -Fx 'test metal::m2::dispatch_matches_stock ... ok' "$RUNNER_TEMP/m2-defaults.log"
           TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2::kh_gate_up_matches_hand_written -- --exact | grep -Fx 'test metal::m2::kh_gate_up_matches_hand_written ... ok'
+          for test in ordered_decode_counts_fallback ordered_decode_only_at_513_keys; do
+            TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib "metal::m2::$test" -- --ignored --exact | grep -Fx "test metal::m2::$test ... ok"
+          done
           grep -Fx 'test metal::dense::lowers_to_the_checked_in_source ... ok' "$RUNNER_TEMP/cubecl.log"
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_one_row_dense_matches_the_stock_kernel -- --exact
           cargo test --release --locked --offline --features metal --test decode_split
