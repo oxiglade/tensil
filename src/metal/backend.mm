@@ -531,6 +531,8 @@ struct ResidualPlan {
 #endif
     // The base M2's generated prefill or joined gate/up tile.
     id<MTLComputePipelineState> khTile = nil;
+    // The 10-core base M2's generated tile for one-row Q, K, V, O and the head; joined gate and up keep khTile.
+    id<MTLComputePipelineState> oneTile = nil;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1610,10 +1612,10 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (decode && !gemv) ++decodeBypassRuns;
     const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
     const bool kh = plan->khTile && (plan->width == 8960 ? joinedWidth == 17920 : (n == 32 || n == 512));
-    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? (kh ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
+    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? (n == 1 && !joinedWidth && plan->oneTile ? plan->oneTile : kh ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
     bindPipeline(enc, pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
-    tileDispatch = pipeline == plan->tile || pipeline == plan->khTile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
+    tileDispatch = pipeline == plan->tile || pipeline == plan->khTile || pipeline == plan->oneTile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
     if (pipeline == plan->singleDown) {
         ++downDispatches;
         generatedDownDispatches += pipeline == plan->generatedDown;
@@ -2712,13 +2714,13 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
         return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
-    if (slot == 0 || slot == 13 || slot == 14) identifyTile(p, plan->tileVariant);
+    if (slot == 0 || slot >= 13) identifyTile(p, plan->tileVariant);
     if (slot == 1) identifyTile(p, plan->narrowCols | 1u << 11);
     if (slot == 12) identifyTile(p, plan->tileVariant | (tileBands() << 13));
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->banded, &plan->m2Tile, &plan->khTile};
+                                                     &plan->banded, &plan->m2Tile, &plan->khTile, &plan->oneTile};
     *slots[slot] = p;
     return true;
 }

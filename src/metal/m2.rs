@@ -1,6 +1,6 @@
 use super::{
     set_m2, tensil_metal_gpu_cores, tensil_metal_m2, tensil_metal_m2_prefill,
-    tensil_metal_test_m2_fail, KH_INSTALL_FAIL,
+    tensil_metal_test_m2_fail, DECODE_TILE, KH_INSTALL_FAIL,
 };
 use crate::{Device, Dim, Input, Linear, Outputs, Result, RowInput, RowProgram, Tensor};
 
@@ -458,7 +458,8 @@ fn bf16_weights(rows: usize, cols: usize, seed: usize) -> Result<Linear> {
 // Kh's projections at its live shapes, BF16 weights and FP32 rows. At 32 and 512 rows the prefill default's
 // generated kernel matches the hand-written one that a failed install leaves, bit for bit, each with its whole
 // implementations map; only the failed install records a fallback; and the default off runs nothing generated.
-// At 1 and 33 rows, which Kh didn't race, the default runs what a failed install leaves.
+// At 33 rows, which Kh didn't race, and at 1 row outside B8's one-row shapes, the default runs what a failed install
+// leaves.
 #[test]
 fn kh_projections_match_hand_written() -> Result<()> {
     if !kh_route("kh_projections_match_hand_written") {
@@ -503,7 +504,7 @@ fn kh_projections_match_hand_written() -> Result<()> {
                 runs.push((map(&route, "implementations").to_owned(), bits));
             }
             let at = format!("{inputs} -> {width} at {rows} rows");
-            if rows == 1 || rows == 33 {
+            if rows == 33 || (rows == 1 && !matches!((inputs, width), (1536, 1536) | (1536, 256))) {
                 assert!(runs[0] == runs[1], "{at}: {} and {}", runs[0].0, runs[1].0);
                 continue;
             }
@@ -518,6 +519,169 @@ fn kh_projections_match_hand_written() -> Result<()> {
             };
             assert_eq!(runs[2].0, off, "{at}, default off");
         }
+    }
+    Ok(())
+}
+
+// B8's one-row shapes with BF16 weights, one row as decode runs them and the last row of a prefill as the final
+// layer's O and the head take it. On the 10-core base M2 the default runs the generated tile and gives the bits of
+// the stock tile that a failed install, TENSIL_M2_DECODE_TILE=stock and other GPUs keep; only the failed install
+// counts a fallback. At 32 rows the default runs what it runs under stock.
+#[test]
+fn decode_tile_matches_hand_written() -> Result<()> {
+    if !kh_route("decode_tile_matches_hand_written") {
+        return Ok(());
+    }
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    for (inputs, width) in [(1536, 1536), (1536, 256), (1536, 151936)] {
+        let layer = bf16_weights(width, inputs, width)?;
+        for last in [false, true] {
+            let x = Input::new((Dim::dynamic(1..=32)?, inputs))?;
+            let mut plans = Vec::new();
+            for (stock, m2, fail) in [
+                (None, true, false),
+                (None, true, true),
+                (Some(true), true, false),
+                (None, false, false),
+            ] {
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let input = Tensor::input(&x);
+                let input = if last { input.tail(0, 1)? } else { input };
+                let y = outputs.request(&input.project(&layer)?);
+                let before = map(&route(), "implementation_fallbacks").to_owned();
+                set_m2(Some(m2));
+                DECODE_TILE.set(Some(stock));
+                KH_INSTALL_FAIL.set(fail);
+                let plan = outputs.prepare(&mut ws);
+                KH_INSTALL_FAIL.set(false);
+                DECODE_TILE.set(None);
+                set_m2(None);
+                assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
+                plans.push((plan?, ws, y));
+            }
+            let mut xb = x.reserve(device)?;
+            for rows in [1, 32] {
+                let scale = |i: usize| if i.is_multiple_of(97) { 64. } else { 1. };
+                xb.fill([rows, inputs], |i| sample(i * 7 + rows) * scale(i))?;
+                let mut runs = Vec::new();
+                for (plan, ws, y) in &mut plans {
+                    let mut yb = y.reserve(device)?;
+                    device.bf16_route(true);
+                    plan.run(ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                    let route = route();
+                    assert_eq!(count(&route, "missing_implementation"), 0, "{route}");
+                    let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
+                    runs.push((map(&route, "implementations").to_owned(), bits));
+                }
+                let at = format!("{inputs} -> {width} at {rows} rows, last row only {last}");
+                if rows == 32 && !last {
+                    assert!(runs[0] == runs[2], "{at}: {} and {}", runs[0].0, runs[2].0);
+                    continue;
+                }
+                // A prefill's last row is copied out before its projection.
+                let copy = if last {
+                    r#""kernel:copy_view":[1,0],"#
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    runs[0].0,
+                    format!(r#"{{{copy}"kernel:project_tile:840":[0,1]}}"#),
+                    "{at}"
+                );
+                for run in &runs[1..] {
+                    assert_eq!(
+                        run.0,
+                        format!(r#"{{{copy}"kernel:project_tile:840":[1,0]}}"#),
+                        "{at}"
+                    );
+                    assert!(run.1 == runs[0].1, "{at}: bits");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// One-row neighbours of B8's shapes keep what they ran under TENSIL_M2_DECODE_TILE=stock, and so does a 151936-wide
+// plan fixed at 32 rows, which neither reads the setting nor builds the tile: a failed install there counts nothing.
+#[test]
+fn decode_tile_leaves_neighbors() -> Result<()> {
+    if !kh_route("decode_tile_leaves_neighbors") {
+        return Ok(());
+    }
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    for (rows, inputs, width) in [
+        (1, 1536, 512),
+        (1, 1536, 8960),
+        (1, 8960, 1536),
+        (1, 1024, 1536),
+        (32, 1536, 151936),
+    ] {
+        let layer = bf16_weights(width, inputs, width)?;
+        let x = Input::new((Dim::dynamic(1..=rows)?, inputs))?;
+        let x = if rows == 32 {
+            Input::new([32, inputs])?
+        } else {
+            x
+        };
+        let mut xb = x.reserve(device)?;
+        xb.fill([rows, inputs], |i| sample(i * 3 + width))?;
+        let mut runs = Vec::new();
+        for (stock, fail) in [
+            (None, true),
+            (Some(Some(true)), false),
+            (Some(Some(false)), false),
+        ] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&x).project(&layer)?);
+            let before = map(&route(), "implementation_fallbacks").to_owned();
+            set_m2(Some(true));
+            DECODE_TILE.set(stock);
+            KH_INSTALL_FAIL.set(fail && rows == 32);
+            let plan = outputs.prepare(&mut ws);
+            KH_INSTALL_FAIL.set(false);
+            DECODE_TILE.set(None);
+            set_m2(None);
+            let at = format!("{inputs} -> {width} at {rows} rows");
+            assert_eq!(map(&route(), "implementation_fallbacks"), before, "{at}");
+            let mut yb = y.reserve(device)?;
+            device.bf16_route(true);
+            plan?.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+            let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
+            runs.push((map(&route(), "implementations").to_owned(), bits));
+        }
+        let at = format!("{inputs} -> {width} at {rows} rows");
+        assert!(
+            runs.iter().all(|r| *r == runs[1]),
+            "{at}: {} and {}",
+            runs[0].0,
+            runs[1].0
+        );
+    }
+    Ok(())
+}
+
+// Any TENSIL_M2_DECODE_TILE value but stock fails preparing B8's shapes, on the base M2 and off it.
+#[test]
+fn decode_tile_rejects_other_values() -> Result<()> {
+    let x = Input::new((Dim::dynamic(1..=32)?, 1536))?;
+    for m2 in [true, false] {
+        let mut outputs = Outputs::new();
+        let _y = outputs.request(&Tensor::input(&x).project(&bf16_weights(256, 1536, 3)?)?);
+        let mut ws = Device::Metal.workspace()?;
+        set_m2(Some(m2));
+        DECODE_TILE.set(Some(Some(false)));
+        let plan = outputs.prepare(&mut ws);
+        DECODE_TILE.set(None);
+        set_m2(None);
+        assert!(
+            matches!(plan, Err(crate::Error::Unsupported(m)) if m.contains("TENSIL_M2_DECODE_TILE"))
+        );
     }
     Ok(())
 }
