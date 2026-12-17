@@ -180,7 +180,7 @@ extern "C" void *tensil_metal_prefill_pipeline() {
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:prefillSource options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];
-            auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            auto pso = makePipeline(device, fn, &error, false, @"scan");
             if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) return nil;
             count(1);
             return pso;
@@ -209,7 +209,7 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
                 NSError *error = nil;
                 auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
                 auto fn = [lib newFunctionWithName:@"prefill8"];
-                auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                auto pso = makePipeline(device, fn, &error, true, @"scan");
                 if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128 ||
                     pso.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                     NSLog(@"generated prefill8 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
@@ -237,7 +237,7 @@ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *at
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:attention] options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];
-            auto a = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            auto a = makePipeline(device, fn, &error, true, @"vtags");
             if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
                 a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                 NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
@@ -439,7 +439,7 @@ kernel void DECODE_KERNEL(device const float *q [[buffer(0)]], device const floa
                 NSError *error = nil;
                 auto lib = [device newLibraryWithSource:source options:options error:&error];
                 auto fn = [lib newFunctionWithName:(partition ? @"decode_attention_partitioned" : @"decode_attention")];
-                auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                auto pso = makePipeline(device, fn, &error, generated != nullptr);
                 if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < (partition ? 256u : 128u)) {
                     NSLog(@"decode_attention unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                     return nil;
@@ -488,7 +488,7 @@ static bool encodePrefill(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     const size_t counts[] = {size_t(queries)*qw, size_t(keys)*kw, size_t(keys)*kw, size_t(queries)*qw};
     for (unsigned i=0; i<4; ++i)
         if (buffers[i].length/sizeof(float) < counts[i]) return false;
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     for (unsigned i=0; i<4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
     if (tags) [enc setBuffer:tags offset:0 atIndex:5];
     [enc setBytes:&shape length:sizeof(shape) atIndex:4];
@@ -649,9 +649,9 @@ static const SplitPipelines *splitPipelines() {
                                             options:rowMathOptions() error:&error];
             auto partial = [lib newFunctionWithName:@"decode_split_partial"], combine = [lib newFunctionWithName:@"decode_split_combine"];
             auto vector = splitVector() ? [lib newFunctionWithName:@"decode_vector"] : nil;
-            SplitPipelines p{partial ? [device newComputePipelineStateWithFunction:partial error:&error] : nil,
-                             combine ? [device newComputePipelineStateWithFunction:combine error:&error] : nil,
-                             vector ? [device newComputePipelineStateWithFunction:vector error:&error] : nil};
+            SplitPipelines p{makePipeline(device, partial, &error, false),
+                             makePipeline(device, combine, &error, false),
+                             makePipeline(device, vector, &error, false)};
             if (p.partial.threadExecutionWidth != 32 || p.partial.maxTotalThreadsPerThreadgroup < 128 ||
                 p.combine.maxTotalThreadsPerThreadgroup < 128 ||
                 (splitVector() && (p.vector.threadExecutionWidth != 32 || p.vector.maxTotalThreadsPerThreadgroup < 1024))) {
@@ -714,7 +714,7 @@ extern "C" const void *tensil_metal_split_generated(const char *const *sources) 
                 auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&error];
                 auto names = @[@"decode_split_partial", @"decode_split_combine", @"decode_vector"];
                 auto fn = [lib newFunctionWithName:names[i]];
-                made[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                made[i] = makePipeline(device, fn, &error, true);
                 if (made[i].threadExecutionWidth != 32 || made[i].maxTotalThreadsPerThreadgroup < (i == 2 ? 1024u : 128u)) {
                     NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
                     return nullptr;
@@ -761,7 +761,7 @@ static bool encodeDecodeSplit(id<MTLComputeCommandEncoder> enc, const SplitShape
         k.length/4 < size_t(s.keys)*s.kvWidth || v.length/4 < size_t(s.keys)*s.kvWidth) return false;
     if (s.splits == 1) {
         ++vectorRuns;
-        [enc setComputePipelineState:pipes->vector];
+        bindPipeline(enc, pipes->vector);
         [enc setBuffer:q offset:0 atIndex:0]; [enc setBuffer:k offset:0 atIndex:1];
         [enc setBuffer:v offset:0 atIndex:2]; [enc setBuffer:y offset:0 atIndex:5];
         [enc setBytes:&s length:sizeof(s) atIndex:4];
@@ -769,13 +769,13 @@ static bool encodeDecodeSplit(id<MTLComputeCommandEncoder> enc, const SplitShape
         return true;
     }
     ++splitRuns;
-    [enc setComputePipelineState:pipes->partial];
+    bindPipeline(enc, pipes->partial);
     [enc setBuffer:q offset:0 atIndex:0]; [enc setBuffer:k offset:0 atIndex:1];
     [enc setBuffer:v offset:0 atIndex:2]; [enc setBuffer:scratch offset:0 atIndex:3];
     [enc setBytes:&s length:sizeof(s) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(heads,s.splits,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:pipes->combine];
+    bindPipeline(enc, pipes->combine);
     [enc setBuffer:y offset:0 atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(heads,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     return true;

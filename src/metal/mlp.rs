@@ -217,6 +217,7 @@ fn add_bias(y: &mut [f32], bias: &[f32], d: &[u32], partial: &[f32]) {
 
 // The expert steps by index: `activate`, then `add_bias`. Float contraction stays as Metal compiles the
 // stock text.
+#[cfg(tensil_cubecl)]
 pub(super) fn steps_source(kernel: u32) -> Result<CString> {
     let name = match kernel {
         0 => "activate",

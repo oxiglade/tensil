@@ -206,7 +206,7 @@ struct FlashShape { uint32_t queries, keys, qHeads, kvHeads, qStride, kvStride; 
 
 static void dispatchBf16Attention(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline,
                                   id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> y, const FlashShape &s) {
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     [enc setBuffer:q offset:0 atIndex:0];
     [enc setBuffer:k offset:0 atIndex:1];
     [enc setBuffer:v offset:0 atIndex:2];
@@ -280,7 +280,7 @@ static bool checkBf16Rms(id<MTLComputePipelineState> pipeline, id<MTLComputePipe
     auto cb = [[device newCommandQueue] commandBuffer];
     auto enc = [cb computeCommandEncoder];
     for (auto [p, out] : {std::pair{pipeline, dst}, std::pair{narrow, half}}) {
-        [enc setComputePipelineState:p];
+        bindPipeline(enc, p);
         [enc setBuffer:src offset:0 atIndex:0];
         [enc setBuffer:out offset:0 atIndex:1];
         [enc setBytes:dims length:sizeof(dims) atIndex:2];
@@ -321,7 +321,7 @@ extern "C" const Bf16Stages *tensil_metal_bf16_stages() {
             NSString *names[] = {@"flash_bf16", @"rms_gain_bf16", @"flash_bf16_out", @"rms_gain_bf16_out"};
             for (unsigned i = 0; i < 4; ++i) {
                 auto fn = [lib newFunctionWithName:names[i]];
-                p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                p[i] = makePipeline(device, fn, &error, false);
                 if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < 128) {
                     NSLog(@"BF16 %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
                     return nullptr;
@@ -362,7 +362,7 @@ extern "C" const Bf16Stages *tensil_metal_bf16_stages_generated(const char *cons
                 NSError *error = nil;
                 auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
                 auto fn = [lib newFunctionWithName:names[i]];
-                p[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                p[i] = makePipeline(device, fn, &error, true);
                 if (!p[i] || p[i].threadExecutionWidth != 32 || p[i].maxTotalThreadsPerThreadgroup < (i % 2 ? 32u : 128u)) {
                     NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
                     return nullptr;
@@ -442,7 +442,7 @@ static id<MTLComputePipelineState> flashF32Pipeline() {
         NSError *error = nil;
         auto lib = [device newLibraryWithSource:bf16AttentionShader options:options error:&error];
         auto fn = [lib newFunctionWithName:@"flash_f32"];
-        auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        auto pso = makePipeline(device, fn, &error, false);
         if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
             NSLog(@"flash_f32 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
             return nil;
@@ -466,7 +466,7 @@ extern "C" void *tensil_metal_flash_f32(const char *source) {
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
             auto fn = [lib newFunctionWithName:@"flash_f32"];
-            auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            auto pso = makePipeline(device, fn, &error, true);
             if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) {
                 NSLog(@"generated flash_f32 unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
                 return nil;
@@ -516,7 +516,7 @@ extern "C" bool tensil_metal_check_attn_f32(void *pipeline) {
         const uint32_t s[] = {Q, K, H, 1, K - Q, bits, 0, 0};
         auto cb = [[device newCommandQueue] commandBuffer];
         auto enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:p];
+        bindPipeline(enc, p);
         id<MTLBuffer> buffers[] = {q, k, v, y};
         for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
         [enc setBytes:s length:sizeof(s) atIndex:4];
@@ -559,12 +559,25 @@ static bool encodeAttnF32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     const size_t counts[] = {size_t(queries)*heads*128, size_t(keys)*p.heads*128, size_t(keys)*p.heads*128, size_t(queries)*heads*128};
     for (unsigned i = 0; i < 4; ++i)
         if (buffers[i].length/sizeof(float) < counts[i]) return false;
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     for (unsigned i = 0; i < 4; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
     [enc setBytes:s length:sizeof(s) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(heads,queries/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     ++attnF32Runs;
     return true;
+}
+
+// Cached pipelines outlive a route reset, so their prepare failures must too.
+static std::mutex fallbackLock;
+static NSMutableDictionary<NSString *, NSNumber *> *implementationFallbacks;
+
+extern "C" void tensil_metal_note_fallback(const char *entry) {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(fallbackLock);
+        if (!implementationFallbacks) implementationFallbacks = [NSMutableDictionary dictionary];
+        NSString *name = @(entry);
+        implementationFallbacks[name] = @(implementationFallbacks[name].unsignedLongLongValue + 1);
+    }
 }
 
 // JSON receipt of the BF16 route since the last reset; returns its length, writing at most cap bytes.
@@ -630,6 +643,7 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"gpu_cores": cores ? @(cores) : NSNull.null,
             @"gpu_families": families,
             @"metal4": metal4,
+            @"m2_prefill": @[@"off", @"pending", @"stock", @"default"][MIN(tensil_metal_m2_prefill_state(), 3u)],
             @"gemm_path": path ? @(path) : NSNull.null,
             @"self_checks": @{@"gemm_simdgroup": checkNames[gemmChecks[0].load()], @"gemm_mpp": checkNames[gemmChecks[1].load()],
                               @"flash_bf16": checkNames[attentionCheck.load()], @"rms_gain_bf16": checkNames[rmsCheck.load()],
@@ -685,6 +699,24 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
             @"bf16_scratch_writes": @(reset ? scratchWrites.exchange(0) : scratchWrites.load()),
             @"bf16_scratch_reads": @(reset ? scratchReads.exchange(0) : scratchReads.load()),
         } mutableCopy];
+        {
+            std::lock_guard<std::mutex> lock(fallbackLock);
+            route[@"implementation_fallbacks"] = [implementationFallbacks copy] ?: @{};
+        }
+        NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+        {
+            std::lock_guard lock(implementationLock);
+            for (NSString *key in implementations) {
+                auto pair = implementations[key];
+                auto read = [reset](TensilDispatchCount *counter) {
+                    return reset ? counter->runs.exchange(0) : counter->runs.load();
+                };
+                auto stock = read(pair[0]), generated = read(pair[1]);
+                if (stock || generated) counts[[@"kernel:" stringByAppendingString:key]] = @[@(stock), @(generated)];
+            }
+        }
+        route[@"implementations"] = counts;
+        route[@"missing_implementation"] = @(missingImplementation.load());
         // Only under the switch, so receipts without it keep their fields.
         if (tileBands()) {
             route[@"tile_bands"] = @(tileBands());
@@ -725,7 +757,7 @@ static bool encodeBf16Rms(id<MTLComputeCommandEncoder> enc, const Bf16Stages &b,
     if (!plan->norm || plan->dims[2] != 0 || plan->dims[1] != width || width%4 || gain == dst ||
         src.length < size_t(rows)*width*4 || dst.length < size_t(rows)*width*4 || gain.length < width*4) return false;
     ++rmsRuns;
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)(narrow ? b.rmsOut : b.rms)];
+    bindPipeline(enc, (__bridge id<MTLComputePipelineState>)(narrow ? b.rmsOut : b.rms));
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];

@@ -496,9 +496,9 @@ static void encodeBf16Gemm(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, 
                            id<MTLBuffer> w, size_t gate, size_t up, id<MTLBuffer> y, unsigned n, unsigned k, unsigned width,
                            id<MTLBuffer> residual = nil, bool xb = false) {
     const bool split = splitBf16Gemm(g, n, k);
-    [enc setComputePipelineState:xb ? g.bf16X[residual ? 2 : 0][split]
+    bindPipeline(enc, xb ? g.bf16X[residual ? 2 : 0][split]
                                  : residual ? (split ? g.splitResidual : g.residual)
-                                            : split ? (fused ? g.splitSwiglu : g.splitPlain) : (fused ? g.swiglu : g.plain)];
+                                            : split ? (fused ? g.splitSwiglu : g.splitPlain) : (fused ? g.swiglu : g.plain));
     if (residual) [enc setBuffer:residual offset:0 atIndex:11];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:w offset:gate atIndex:2];
@@ -554,7 +554,7 @@ static bool encodeBf16SplitK(id<MTLComputeCommandEncoder> enc, const ResidualPla
     const unsigned len = n*width;
     const auto &g = *plan.bf16Gemm;
     if (!parts || !scratch || size_t(parts)*len*sizeof(float) > scratch.length) return false;
-    [enc setComputePipelineState:plan.splitkPartial];
+    bindPipeline(enc, plan.splitkPartial);
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:plan.weights offset:plan.weightOffset atIndex:2];
     [enc setBuffer:scratch offset:0 atIndex:3];
@@ -563,7 +563,7 @@ static bool encodeBf16SplitK(id<MTLComputeCommandEncoder> enc, const ResidualPla
     [enc dispatchThreadgroups:MTLSizeMake(width/(g.cols/2),(n+g.rows/2-1)/(g.rows/2),parts)
         threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:plan.splitkSum];
+    bindPipeline(enc, plan.splitkSum);
     [enc setBuffer:scratch offset:0 atIndex:0];
     [enc setBuffer:residual offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
@@ -581,7 +581,7 @@ static void encodeBf16Multi(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g,
                             unsigned n, unsigned k, bool xb = false) {
     const bool split = splitBf16Gemm(g, n, k);
     const unsigned rows = split ? g.rows/2 : g.rows, cols = split ? g.cols/2 : g.cols;
-    [enc setComputePipelineState:xb ? g.bf16X[1][split] : split ? g.splitMulti : g.multi];
+    bindPipeline(enc, xb ? g.bf16X[1][split] : split ? g.splitMulti : g.multi);
     [enc setBuffer:x offset:0 atIndex:0];
     const unsigned wSlots[] = {2, 6, 7}, ySlots[] = {3, 8, 9};
     for (unsigned i = 0; i < 3; ++i) {
@@ -605,7 +605,7 @@ static bool checkCopy4(id<MTLComputePipelineState> copy) {
     std::memset(b.contents, 0xff, 4096);
     auto cb = [[device newCommandQueue] commandBuffer];
     auto enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:copy];
+    bindPipeline(enc, copy);
     [enc setBuffer:a offset:0 atIndex:0];
     [enc setBuffer:b offset:0 atIndex:3];
     [enc dispatchThreads:MTLSizeMake(256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
@@ -703,7 +703,7 @@ static bool checkBf16Gemm(const Bf16Gemm &g, bool f32 = false) {
 static void encodeBf16Rope(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g, id<MTLBuffer> x, const Bf16Part (&p)[3],
                            id<MTLBuffer> const (&bias)[3], id<MTLBuffer> rot, unsigned n, unsigned k) {
     const bool split = splitBf16Gemm(g, n, k);
-    [enc setComputePipelineState:g.rope[split]];
+    bindPipeline(enc, g.rope[split]);
     [enc setBuffer:x offset:0 atIndex:0];
     const unsigned wSlots[] = {2, 6, 7}, ySlots[] = {3, 8, 9};
     for (unsigned i = 0; i < 3; ++i) {
@@ -810,7 +810,7 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
         auto text = sources ? [NSString stringWithUTF8String:sources[variant]] : bf16GemmShader;
         auto lib = [device newLibraryWithSource:text options:options error:&error];
         auto fn = [lib newFunctionWithName:@"gemm_bf16"];
-        auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        auto p = makePipeline(device, fn, &error, sources != nullptr, [NSString stringWithFormat:@"%s:%u", g.path, variant]);
         if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
             NSLog(@"BF16 GEMM %s unavailable: %@", g.path, error.localizedDescription ?: @"incompatible pipeline");
             return {};
@@ -823,7 +823,7 @@ static Bf16Gemm makeBf16Gemm(id<MTLDevice> device, bool nax, const char *const *
         else *slot[kind][split] = p;
         if (!variant && sources) g.copy = copy;
         else if (!variant) {
-            g.copy = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"copy4"] error:&error];
+            g.copy = makePipeline(device, [lib newFunctionWithName:@"copy4"], &error, false);
             if (!g.copy) return {};
             count(1);
         }
@@ -871,7 +871,7 @@ static bool encodeBf16SwiGlu(id<MTLComputeCommandEncoder> enc, const Bf16Gemm &g
     noteGemm(g, true, n, k, width);
     encodeBf16Gemm(enc, g, true, x, w, gate, up, spare, n, k, width, nil, xb);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:g.copy];
+    bindPipeline(enc, g.copy);
     [enc setBuffer:spare offset:0 atIndex:0];
     [enc setBuffer:out offset:0 atIndex:3];
     [enc dispatchThreads:MTLSizeMake(bytes/16,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];

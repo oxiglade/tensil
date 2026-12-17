@@ -794,22 +794,34 @@ impl PreparedRows {
                                     metal::Stage::Indexed(metal::BankPlan::new(w, *s)?)
                                 }
                                 Stage::Point(p) => {
-                                    #[cfg(tensil_cubecl)]
-                                    let source = extent
-                                        .specializes_binary(p)
-                                        .then(|| {
-                                            crate::broadcast_binary::source(
-                                                p.spec(),
-                                                crate::broadcast_binary::Target::Metal,
-                                            )
-                                        })
-                                        .transpose()?;
-                                    #[cfg(not(tensil_cubecl))]
-                                    let source = None;
+                                    let last = match extent {
+                                        Extent::Shaped(g) => g.out.last().copied(),
+                                        Extent::InputRows(_) => None,
+                                    };
+                                    let e3 = metal::elementwise_rows()
+                                        && matches!(p.op, Op::Binary(Binary::Add | Binary::Mul))
+                                        && last.is_some_and(|d| !d.is_dynamic() && [256, 1536, 8960].contains(&d.max()));
+                                    let source = if (cfg!(tensil_cubecl) || e3)
+                                        && extent.specializes_binary(p)
+                                    {
+                                        Some(crate::broadcast_binary::source(
+                                            p.spec(),
+                                            crate::broadcast_binary::Target::Metal,
+                                        )?)
+                                    } else {
+                                        None
+                                    };
                                     // Tensor unary stages flatten the grid, so PointSpec.width is 1.
                                     let m2_exp = matches!(p.op, Op::Unary(Unary::Exp))
-                                        && matches!(extent, Extent::Shaped(g) if g.out.last() == Some(&1536.into()));
-                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source, m2_exp)?)
+                                        && last == Some(1536.into());
+                                    let e1 = metal::elementwise_rows()
+                                        && matches!(
+                                            p.op,
+                                            Op::Scale(_) | Op::MaskCausal | Op::Unary(Unary::Exp)
+                                                | Op::Binary(Binary::Sub | Binary::Div)
+                                        )
+                                        && last.is_some_and(|d| d.is_dynamic() && d.max() <= 513);
+                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source, m2_exp, e1)?)
                                 }
                                 Stage::Scan {
                                     width,
@@ -826,7 +838,15 @@ impl PreparedRows {
                                     let m2_sum = *w == 4096
                                         && matches!(op, Reduction::Float(crate::Reduce::Sum))
                                         && !matches!(extent, Extent::Shaped(g) if g.width.iter().any(|d| d.is_dynamic()));
-                                    metal::Stage::Scan(metal::ScanPlan::reduce(*w as u32, op.opcode(), m2_sum)?)
+                                    let keys = matches!(extent, Extent::Shaped(g) if !g.width.is_empty() && g.width.iter().all(|d| d.is_dynamic() && d.max() <= 513));
+                                    let e1 = metal::elementwise_rows()
+                                        && match op {
+                                            Reduction::Float(crate::Reduce::Maximum) => keys || *w == 151936,
+                                            Reduction::Float(crate::Reduce::Sum) => keys,
+                                            Reduction::ArgMax => *w == 151936,
+                                            _ => false,
+                                        };
+                                    metal::Stage::Scan(metal::ScanPlan::reduce(*w as u32, op.opcode(), m2_sum, e1)?)
                                 }
                                 Stage::Argsort(w, desc) => {
                                     metal::Stage::Scan(metal::ScanPlan::argsort(*w as u32, *desc)?)
@@ -1194,6 +1214,346 @@ fn prepared_broadcast_add_matches_generic() -> Result<()> {
                 _ => unreachable!(),
             }
         }
+    }
+    Ok(())
+}
+
+// One test arm: stock, or the generated E1 and E3 kernels. Plain `metal` reaches them only through
+// `elementwise_rows`, so that arm also turns the base-M2 defaults off.
+#[cfg(all(test, tensil_metal))]
+fn route_arm<T>(stock: bool, prepare: impl FnOnce() -> T) -> T {
+    use crate::metal::{ELEMENTWISE_ROWS, M2_DEFAULTS};
+    #[cfg(tensil_cubecl)]
+    crate::metal::STOCK_COPY.set(stock);
+    ELEMENTWISE_ROWS.set(Some(!stock));
+    M2_DEFAULTS.set(Some(false));
+    let out = prepare();
+    #[cfg(tensil_cubecl)]
+    crate::metal::STOCK_COPY.set(false);
+    ELEMENTWISE_ROWS.set(None);
+    M2_DEFAULTS.set(None);
+    out
+}
+
+// Whether this thread's last run dispatched `points` point stages and `scans` row reductions, all stock or
+// all generated. The witness map counts every thread's dispatches, so tests running alongside would leak
+// into it; these test-hook records are per thread. Without TENSIL_METAL_TEST_HOOKS=1 they check nothing.
+#[cfg(all(test, tensil_metal))]
+fn dispatched(stock: bool, points: u32, scans: u32) -> bool {
+    #[cfg(tensil_metal_test_hooks)]
+    {
+        unsafe extern "C" {
+            fn tensil_metal_test_point(stock: bool) -> bool;
+            fn tensil_metal_test_softmax(stock: bool, points: u32) -> bool;
+        }
+        match scans {
+            0 => unsafe { points == 1 && tensil_metal_test_point(stock) },
+            _ => unsafe { scans == 2 && tensil_metal_test_softmax(stock, points) },
+        }
+    }
+    #[cfg(not(tensil_metal_test_hooks))]
+    {
+        let _ = (stock, points, scans);
+        true
+    }
+}
+
+// The Qwen2.5-1.5B decode and prefill adds and gain products that stay plain row stages: bias and gain
+// broadcast over 256 or 1536 columns, residual adds and the SwiGLU product over whole rows. Stock and
+// generated run the same fixed-width plan and must match each other and a host reference bit for bit; a NaN
+// only has to stay a NaN. The M2 and M5 flush subnormal FP32 add operands and sums and newer GPUs keep
+// them, so the add reference takes either, the same way on every element; both kernels round multiplies
+// exactly. Rows sit either side of the 32- and 512-row fused routes.
+#[cfg(all(test, tensil_metal))]
+#[test]
+fn generated_model_adds_match_stock_and_ieee() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    let _counters = crate::metal::COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let mut flushes = None;
+    #[rustfmt::skip]
+    let special = [
+        f32::NAN, 0., -0., f32::INFINITY, f32::NEG_INFINITY, 1e-40, -3e-41, f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE, 3e38, -3e38, f32::from_bits(0x001e75a0), f32::from_bits(0x4024c066),
+        f32::from_bits(0x3f800001), f32::from_bits(0x33800000), -f32::from_bits(0x33800001),
+    ];
+    let value = |i: usize, salt: usize| {
+        let h = (i ^ salt.wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
+        if h.is_multiple_of(7) {
+            special[(h >> 8) % special.len()]
+        } else {
+            ((h >> 8) as u32 % 4_000_000) as f32 / 1_000_000. - 2.
+        }
+    };
+    for (name, width, broadcast) in [
+        ("add", 256, true),
+        ("add", 1536, true),
+        ("add", 1536, false),
+        ("multiply", 1536, true),
+        ("multiply", 8960, false),
+    ] {
+        let rows = Dim::dynamic(1..=512)?;
+        let x = Input::new((rows, width))?;
+        let b = if broadcast {
+            Input::new((1, width))?
+        } else {
+            Input::new((rows, width))?
+        };
+        let (x_t, b_t) = (Tensor::input(&x), Tensor::input(&b));
+        let result = if name == "add" {
+            x_t.add(&b_t)?
+        } else {
+            x_t.mul(&b_t)?
+        };
+        let mut plans = Vec::new();
+        for stock in [true, false] {
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&result);
+            let plan = route_arm(stock, || outputs.with_scratch_limit(0).prepare(&mut ws))?;
+            let Batch::Metal(batch) = &plan.backend else {
+                unreachable!()
+            };
+            assert_eq!(
+                batch.single_point_generated(),
+                Some(!stock),
+                "{name} {width}"
+            );
+            plans.push((plan, y, stock));
+        }
+        let (mut a, mut rhs) = (x.reserve(device)?, b.reserve(device)?);
+        for n in [1, 7, 31, 32, 33, 511, 512] {
+            let b_rows = if broadcast { 1 } else { n };
+            a.fill([n, width], |i| value(i, n))?;
+            rhs.fill([b_rows, width], |i| value(i, n + 1000))?;
+            let (xs, bs) = (a.read()?.to_vec(), rhs.read()?.to_vec());
+            let mut bits = Vec::new();
+            for (plan, y, stock) in &plans {
+                let mut out = y.reserve(device)?;
+                plan.run(&mut ws, [x.bind(&a), b.bind(&rhs)], [y.bind(&mut out)])?;
+                let route = dispatched(*stock, 1, 0);
+                assert!(route, "{name} {width} {n} rows: stock {stock} route");
+                bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            assert_eq!(bits[0].len(), n * width);
+            let at = bits[0].iter().zip(&bits[1]).position(|(s, g)| s != g);
+            assert_eq!(
+                at, None,
+                "{name} {width} {n} rows: stock and generated differ"
+            );
+            for (i, (&s, &x)) in bits[0].iter().zip(&xs).enumerate() {
+                let r = bs[if broadcast { i % width } else { i }];
+                let ftz = |v: f32| {
+                    if v.is_subnormal() {
+                        0f32.copysign(v)
+                    } else {
+                        v
+                    }
+                };
+                let (ieee, flushed) = if name == "add" {
+                    (x + r, ftz(ftz(x) + ftz(r)))
+                } else {
+                    (x * r, x * r)
+                };
+                let want = if ieee.to_bits() == flushed.to_bits()
+                    || !*flushes.get_or_insert(s == flushed.to_bits())
+                {
+                    ieee
+                } else {
+                    flushed
+                };
+                let got = f32::from_bits(s);
+                assert!(
+                    want.to_bits() == s || want.is_nan() && got.is_nan(),
+                    "{name} {width} {n} rows, element {i}: {x:e} and {r:e} gave {got:e}, want {want:e}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Qwen2.5-1.5B decode attention's softmax over 2×6 heads and dynamic keys, as the model builds it, at the
+// 33- and 513-key decode widths and either side of them, and the token head's max and argmax over the
+// 151936-word vocabulary. Stock and generated must match bit for bit. Control rows hold a power-of-two
+// count of tied maxima among scores whose exponentials underflow to zero, so every run must give exactly
+// 1/k and +0. Realistic rows only print how far Metal sits from Scalar. The head must match host extrema
+// exactly: max propagates NaN and keeps the last tie, argmax the lowest index.
+#[cfg(all(test, tensil_metal))]
+#[test]
+fn generated_decode_softmax_and_head_match_stock_and_scalar() -> Result<()> {
+    use crate::{Device, Input, Outputs, Tensor};
+    type Fill = fn(usize) -> f32;
+    let _counters = crate::metal::COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    fn value(i: usize, salt: usize) -> f32 {
+        let h = (i ^ salt.wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
+        match h % 29 {
+            0 => -0.,
+            1 => 1e-40,
+            2 => -87.4,
+            3 => 88.7,
+            _ => ((h >> 8) as u32 % 4_000_000) as f32 / 250_000. - 8.,
+        }
+    }
+    // Row r ties 2^(r % 4) keys, capped at the largest power of two in n, at 3.5 + r; 7 is prime to every
+    // n here, so j * 7 % n spreads them. The rest sit at -4000 or -inf.
+    let ties = |r: usize, n: usize| (1usize << (r % 4)).min(1 << n.ilog2());
+    let control = |i: usize, n: usize| {
+        let (r, j) = (i / n, i % n);
+        match (j * 7 % n < ties(r, n), j % 5) {
+            (true, _) => 3.5 + r as f32,
+            (false, 0) => f32::NEG_INFINITY,
+            (false, _) => -4000.,
+        }
+    };
+    let keys = Dim::dynamic(1..=513)?;
+    let x = Input::new((2, 6, 1, keys))?;
+    let scores = &Tensor::input(&x) * (128f32).sqrt().recip();
+    let probabilities = scores.mask_causal()?.softmax(3)?;
+    let runs = [
+        (Device::Scalar, false),
+        (Device::Metal, true),
+        (Device::Metal, false),
+    ];
+    for n in [1, 32, 33, 34, 512, 513] {
+        for exact in [false, true] {
+            let mut bits = Vec::new();
+            for (device, stock) in runs {
+                let mut ws = device.workspace()?;
+                let mut outputs = Outputs::new();
+                let y = outputs.request(&probabilities);
+                let plan = if device == Device::Metal {
+                    route_arm(stock, || outputs.prepare(&mut ws))?
+                } else {
+                    outputs.prepare(&mut ws)?
+                };
+                let mut input = x.reserve(device)?;
+                input.fill([2, 6, 1, n], |i| {
+                    if exact {
+                        control(i, n)
+                    } else {
+                        value(i, n)
+                    }
+                })?;
+                let mut out = y.reserve(device)?;
+                plan.run(&mut ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                if device == Device::Metal {
+                    let route = dispatched(stock, 5, 2);
+                    assert!(route, "softmax over {n} keys: stock {stock} route");
+                }
+                bits.push(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            assert_eq!(bits[0].len(), 12 * n);
+            let at = bits[1].iter().zip(&bits[2]).position(|(a, b)| a != b);
+            assert_eq!(at, None, "softmax over {n} keys: stock against generated");
+            if exact {
+                let want: Vec<u32> = (0..12 * n)
+                    .map(|i| {
+                        let (r, j) = (i / n, i % n);
+                        let p = if j * 7 % n < ties(r, n) {
+                            1. / ties(r, n) as f32
+                        } else {
+                            0.
+                        };
+                        p.to_bits()
+                    })
+                    .collect();
+                for (run, got) in bits.iter().enumerate() {
+                    let at = got.iter().zip(&want).position(|(a, b)| a != b);
+                    assert_eq!(at, None, "control softmax over {n} keys, run {run}");
+                }
+            } else {
+                let differ = bits[0].iter().zip(&bits[1]).filter(|(a, b)| a != b).count();
+                let ulps = bits[0]
+                    .iter()
+                    .zip(&bits[1])
+                    .map(|(&a, &b)| (a as i64 - b as i64).abs())
+                    .max();
+                eprintln!(
+                    "softmax over {n} keys: {differ} of {} from Scalar, max {ulps:?} ulp",
+                    12 * n
+                );
+            }
+        }
+    }
+    const VOCAB: usize = 151936;
+    let logits = Input::new((1, VOCAB))?;
+    let t = Tensor::input(&logits);
+    let (best, choice) = (t.max(1)?, t.argmax(1)?);
+    let cases: [(&str, Fill); 4] = [
+        ("spread", |i| value(i, 7)),
+        ("late tie", |i| {
+            if i == 3 || i == VOCAB - 2 {
+                40.
+            } else {
+                value(i, 8)
+            }
+        }),
+        ("signed zero tie", |i| {
+            if i < 9 {
+                0f32.copysign(if i % 2 == 0 { -1. } else { 1. })
+            } else {
+                -1. - i as f32
+            }
+        }),
+        ("NaN", |i| {
+            if i == 100_000 || i == 140_001 {
+                f32::NAN
+            } else {
+                value(i, 9)
+            }
+        }),
+    ];
+    for (name, fill) in cases {
+        let host: Vec<f32> = (0..VOCAB).map(fill).collect();
+        let want_max = host.iter().copied().reduce(|a, b| {
+            if a.is_nan() || !b.is_nan() && a > b {
+                a
+            } else {
+                b
+            }
+        });
+        let want_arg = host.iter().position(|v| v.is_nan()).unwrap_or_else(|| {
+            let top = host.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            host.iter().position(|&v| v == top).unwrap()
+        }) as u32;
+        let mut got = Vec::new();
+        for (device, stock) in runs {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let (m, a) = (outputs.request(&best), outputs.request(&choice));
+            let plan = if device == Device::Metal {
+                route_arm(stock, || outputs.prepare(&mut ws))?
+            } else {
+                outputs.prepare(&mut ws)?
+            };
+            let mut input = logits.reserve(device)?;
+            input.fill([1, VOCAB], fill)?;
+            let (mut mo, mut ao) = (m.reserve(device)?, a.reserve(device)?);
+            plan.run(
+                &mut ws,
+                [logits.bind(&input)],
+                [m.bind(&mut mo), a.bind(&mut ao)],
+            )?;
+            if device == Device::Metal {
+                let route = dispatched(stock, 0, 2);
+                assert!(route, "{name}: stock {stock} route");
+            }
+            got.push((mo.read()?[0].to_bits(), ao.read()?[0]));
+        }
+        for (run, &(m, a)) in got.iter().enumerate() {
+            assert_eq!(a, want_arg, "{name}: argmax, run {run}");
+            assert!(
+                m == want_max.unwrap().to_bits()
+                    || want_max.unwrap().is_nan() && f32::from_bits(m).is_nan(),
+                "{name}: max, run {run}"
+            );
+        }
+        assert_eq!(got[1], got[2], "{name}: stock and generated");
     }
     Ok(())
 }

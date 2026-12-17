@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 mod argsort;
-#[cfg(tensil_cubecl)]
 mod attn_f32;
 mod bank;
 mod conv;
@@ -27,7 +26,6 @@ mod gemm;
 #[cfg(tensil_cubecl)]
 mod gemv;
 mod index;
-#[cfg(tensil_cubecl)]
 mod mlp;
 #[cfg(tensil_cubecl)]
 mod mpp;
@@ -40,7 +38,6 @@ mod point;
 mod prefill;
 #[cfg(tensil_cubecl)]
 mod project;
-#[cfg(tensil_cubecl)]
 mod qkv;
 mod reduce;
 mod scan;
@@ -208,6 +205,7 @@ unsafe extern "C" {
     fn tensil_metal_fp16x2_generated(sources: *const *const std::ffi::c_char) -> *const c_void;
     safe fn tensil_metal_post_qkv_any() -> *mut c_void;
     fn tensil_metal_route(out: *mut u8, cap: usize, reset: bool) -> usize;
+    fn tensil_metal_note_fallback(entry: *const std::ffi::c_char);
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
@@ -240,7 +238,6 @@ unsafe extern "C" {
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(not(tensil_cubecl))]
     fn tensil_metal_m2_tile(plan: *const c_void, min: u32, max: u32) -> u32;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_plan_kernels(plan: *const c_void, kernels: *mut u32);
     fn tensil_metal_use_kernel(plan: *mut c_void, pipeline: *mut c_void, slot: u32) -> bool;
     #[cfg(tensil_cubecl)]
@@ -267,7 +264,6 @@ unsafe extern "C" {
     ) -> bool;
     fn tensil_metal_p32_bytes(plan: *const c_void) -> usize;
     fn tensil_metal_use_gemm(plan: *mut c_void, gemm: *const c_void);
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_check_attn_f32(pipeline: *mut c_void) -> bool;
     fn tensil_metal_point_drop(plan: *mut c_void);
     fn tensil_metal_scan_prepare(
@@ -293,6 +289,7 @@ unsafe extern "C" {
         generated: *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_rms_kernels(plan: *const c_void) -> RmsKernels;
+    fn tensil_metal_use_rms_ordered(plan: *mut c_void, pipeline: *mut c_void) -> bool;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_install_rms_ordered(
         plan: *mut c_void,
@@ -752,12 +749,15 @@ impl Plan {
         // Without `cubecl`, a failed install keeps the stock kernel this build used before.
         if can_run_one && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0) {
             let source = mx::source(inputs as u32 / 32, width as u32, cols);
-            if let Some(source) = optional_source(c"project_mx_vec", source)? {
-                if !unsafe { tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr()) }
-                    && cfg!(tensil_cubecl)
-                {
+            let installed =
+                optional_source(c"project_mx_vec", source)?.is_some_and(|source| unsafe {
+                    tensil_metal_install_mx_one(handle.as_ptr(), source.as_ptr())
+                });
+            if !installed {
+                if cfg!(tensil_cubecl) {
                     return Err(Error::Device("could not prepare one-row Metal MXFP4"));
                 }
+                unsafe { tensil_metal_note_fallback(c"project_mx_vec".as_ptr()) };
             }
         }
         if can_run_one
@@ -774,6 +774,8 @@ impl Plan {
             });
             if cfg!(tensil_cubecl) {
                 install?;
+            } else if install.is_err() {
+                unsafe { tensil_metal_note_fallback(c"project_dense_vec".as_ptr()) };
             }
         }
         #[cfg(not(tensil_cubecl))]
@@ -784,7 +786,41 @@ impl Plan {
             if let Some(pipeline) =
                 qualified_row(c"project_tile", || tile::source(variant), variant != 0)?
             {
-                unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), 13) };
+                if !unsafe { tensil_metal_use_kernel(handle.as_ptr(), pipeline.as_ptr(), 13) } {
+                    unsafe { tensil_metal_note_fallback(c"project_tile".as_ptr()) };
+                }
+            }
+        }
+        // The base M2's prefill default runs the generated kernels Kh raced: project_tile at Kh's tiled
+        // shapes at 32 and 512 rows (slot 14, so decode keeps the stock tile), mlp_k64, expand16 and
+        // gate_up_prefill. One that fails to build or install leaves its hand-written twin, which gives the
+        // same bits.
+        #[cfg(not(tensil_cubecl))]
+        if tensil_metal_m2_prefill() {
+            let mut variants = [0u32; 13];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            let kh_tile = matches!((inputs, width), (1536, 1536) | (1536, 256) | (8960, 1536));
+            for slot in [0, 2, 3, 4] {
+                let (entry, pipeline) = match (slot, variants[slot as usize]) {
+                    (_, 0) => continue,
+                    (0, 0x840) if kh_tile => (c"project_tile", bf16_tile()),
+                    (0, _) => continue,
+                    (2, _) => (c"mlp_k64", mlp_tile(false)),
+                    (3, _) => (c"expand16", mlp_tile(true)),
+                    _ => (c"gate_up_prefill", gate_up_prefill()),
+                };
+                #[cfg(test)]
+                let pipeline = if KH_INSTALL_FAIL.get() {
+                    Ok(None)
+                } else {
+                    pipeline
+                };
+                let slot = if slot == 0 { 14 } else { slot };
+                let installed = matches!(pipeline, Ok(Some(p))
+                    if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), slot) });
+                if !installed {
+                    unsafe { tensil_metal_note_fallback(entry.as_ptr()) };
+                }
             }
         }
         #[cfg(tensil_cubecl)]
@@ -794,27 +830,9 @@ impl Plan {
             for (slot, variant) in (0..).zip(variants) {
                 let pipeline = match (slot, variant) {
                     (_, 0) => continue,
-                    (0 | 1 | 12, 0x840) => {
-                        static BUILT: RowPipeline = RowPipeline::new();
-                        NonNull::new(cached_row_pipeline(
-                            &BUILT,
-                            std::ptr::null_mut,
-                            c"project_tile",
-                            || tile::source(variant),
-                        )?)
-                    }
+                    (0 | 1 | 12, 0x840) => bf16_tile()?,
                     (0 | 1 | 12, _) => generated_row(c"project_tile", || tile::source(variant))?,
-                    (2 | 3, _) => {
-                        static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
-                        let wide = slot == 3;
-                        let name = if wide { c"expand16" } else { c"mlp_k64" };
-                        NonNull::new(cached_row_pipeline(
-                            &BUILT[wide as usize],
-                            std::ptr::null_mut,
-                            name,
-                            || mlp::source(wide),
-                        )?)
-                    }
+                    (2 | 3, _) => mlp_tile(slot == 3)?,
                     (4, _) => gate_up_prefill()?,
                     (5..=8, _) => {
                         #[cfg(test)]
@@ -1171,6 +1189,9 @@ fn qualified_row(
         return Ok(None);
     };
     let pipeline = unsafe { tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) };
+    if pipeline.is_null() {
+        unsafe { tensil_metal_note_fallback(name.as_ptr()) };
+    }
     Ok(NonNull::new(pipeline))
 }
 
@@ -1426,14 +1447,83 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
 }
 
 // TENSIL_PREFILL_RMS=lanes runs multi-row 1536-wide RMSNorm with each row summed as the one-row
-// rms_single sums it, so a prefill row normalises bit for bit as decode does; it needs `cubecl`.
-#[cfg(tensil_cubecl)]
-fn lanes_rms() -> bool {
+// rms_single sums it, so a prefill row normalises bit for bit as decode does; without `cubecl` only the base
+// M2 has it. Unset, the base M2's prefill default decides.
+pub(crate) fn lanes_rms() -> bool {
     #[cfg(test)]
     if let Some(lanes) = LANES_RMS.get() {
         return lanes;
     }
-    std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes")
+    match std::env::var_os("TENSIL_PREFILL_RMS") {
+        Some(v) => v == "lanes",
+        None => m2_prefill().is_some(),
+    }
+}
+
+// The base M2's prefill default changes rounding in two places, lanes RMSNorm (with and without gain) and
+// attn_f32, so one check per process builds all three kernels before any plan uses them and turns the whole
+// default on or off: a failure is logged once and keeps today's route for post_qkv and the MLP kernels too.
+// A kernel that fails later fails its prepare.
+// TENSIL_M2_PREFILL=stock keeps today's route for every part of this default, here and in backend.mm.
+// Returns attn_f32 when the default is on.
+fn m2_prefill() -> Option<NonNull<c_void>> {
+    if !m2_prefill_wanted() {
+        return None;
+    }
+    let attn = *M2_PREFILL.get_or_init(|| {
+        let chosen = (|| {
+            #[cfg(tensil_metal_test_hooks)]
+            if std::env::var_os("TENSIL_METAL_TEST_PREFILL_FAIL").is_some() {
+                return None;
+            }
+            lanes_pipeline().ok()?;
+            lanes_gain_pipeline().ok()?;
+            Some(attn_f32_pipeline().ok()?.as_ptr() as usize)
+        })();
+        if chosen.is_none() {
+            eprintln!("tensil: the base M2 prefill default is unavailable; using the stock route");
+        }
+        chosen
+    });
+    attn.and_then(|p| NonNull::new(p as *mut c_void))
+}
+
+static M2_PREFILL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+// The 10-core base M2 without TENSIL_M2_PREFILL.
+fn m2_prefill_wanted() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    m2_10_core() && !*SET.get_or_init(|| std::env::var_os("TENSIL_M2_PREFILL").is_some())
+}
+
+// The default after its check, read by backend.mm for post_qkv and the MLP route.
+#[no_mangle]
+pub(crate) extern "C" fn tensil_metal_m2_prefill() -> bool {
+    m2_prefill().is_some()
+}
+
+// For the route record: 0 off this GPU or under TENSIL_M2_PREFILL, 1 not yet chosen, 2 today's route after a
+// failed check, 3 the default.
+#[no_mangle]
+extern "C" fn tensil_metal_m2_prefill_state() -> u32 {
+    if !m2_prefill_wanted() {
+        return 0;
+    }
+    match M2_PREFILL.get() {
+        None => 1,
+        Some(None) => 2,
+        Some(Some(_)) => 3,
+    }
+}
+
+fn lanes_pipeline() -> Result<*mut c_void> {
+    static BUILT: RowPipeline = RowPipeline::new();
+    BUILT.generated(c"rms_lanes", || norm::source(false, false, true))
+}
+
+fn lanes_gain_pipeline() -> Result<*mut c_void> {
+    static BUILT: RowPipeline = RowPipeline::new();
+    BUILT.generated(c"rms_lanes_gain", || norm::source(false, true, true))
 }
 
 // TENSIL_FP32_GEMM=mma runs FP32 projections of 32 rows or more with BF16 weights through the generated
@@ -1497,14 +1587,21 @@ fn f32_splitk() -> Result<Option<(NonNull<c_void>, NonNull<c_void>)>> {
 // attn_f32 kernel, which sums in another order than prefill8, including the 512-row site the M5 Max route
 // would otherwise run through V tags. Every FP32 plan with fused prefill attention reads it when it prepares,
 // even one whose queries never reach 32, and any other value fails that prepare; without `cubecl` it is
-// ignored. A kernel that fails its check fails every later prepare without building again.
-#[cfg(tensil_cubecl)]
+// ignored except on the base M2. With TENSIL_FP32_ATTN and TENSIL_PREFILL_ATTN unset, the base M2's prefill
+// default decides.
 fn attn_f32() -> Result<Option<NonNull<c_void>>> {
     match std::env::var_os("TENSIL_FP32_ATTN") {
-        None => return Ok(None),
+        None if std::env::var_os("TENSIL_PREFILL_ATTN").is_some() => return Ok(None),
+        None => return Ok(m2_prefill()),
+        _ if !cfg!(tensil_cubecl) && !m2_defaults() => return Ok(None),
         Some(v) if v == "simd" => {}
         Some(_) => return Err(Error::Invalid("invalid TENSIL_FP32_ATTN: expected simd")),
     }
+    attn_f32_pipeline().map(Some)
+}
+
+// A kernel that fails its check fails every later prepare without building again.
+fn attn_f32_pipeline() -> Result<NonNull<c_void>> {
     static BUILT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let pipeline = *BUILT.get_or_init(|| {
         let Ok(source) = attn_f32::source() else {
@@ -1518,7 +1615,6 @@ fn attn_f32() -> Result<Option<NonNull<c_void>>> {
         }
     });
     NonNull::new(pipeline as *mut c_void)
-        .map(Some)
         .ok_or(Error::Device("could not prepare the FP32 Metal attention"))
 }
 
@@ -1558,7 +1654,8 @@ fn generated_gemm() -> Result<Option<NonNull<c_void>>> {
 }
 
 // The generated kernel takes stock's place wherever a route has it. Should it fail to compile, the plan runs
-// the bias, RoPE and append as separate stages, as on routes without it.
+// the bias, RoPE and append as separate stages, as on routes without it; the base M2's default keeps stock,
+// its bit twin.
 pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
     #[cfg(all(test, tensil_cubecl))]
     if QKV_REFERENCE.get() == Some(QkvReference::Separate) {
@@ -1573,15 +1670,20 @@ pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
     let generated = QKV_REFERENCE.get() != Some(QkvReference::Stock);
     #[cfg(all(not(test), tensil_cubecl))]
     let generated = true;
-    #[cfg(tensil_cubecl)]
+    #[cfg(not(tensil_cubecl))]
+    let generated = tensil_metal_m2_prefill();
     if generated && !stock.is_null() {
         static BUILT: RowPipeline = RowPipeline::new();
         return BUILT
-            .get_or_build(|| {
-                let pipeline = build_row_pipeline(c"post_qkv", &qkv::source()?)?;
-                Ok(pipeline.as_ptr() as usize)
-            })
-            .unwrap_or(0) as *mut c_void;
+            .generated(c"post_qkv", qkv::source)
+            .unwrap_or_else(|_| {
+                unsafe { tensil_metal_note_fallback(c"post_qkv".as_ptr()) };
+                if cfg!(tensil_cubecl) {
+                    std::ptr::null_mut()
+                } else {
+                    stock
+                }
+            });
     }
     stock
 }
@@ -1660,12 +1762,34 @@ impl Stage {
     }
 }
 
-#[cfg(tensil_cubecl)]
+fn bf16_tile() -> Result<Option<NonNull<c_void>>> {
+    static BUILT: RowPipeline = RowPipeline::new();
+    cached_twin(&BUILT, c"project_tile", || tile::source(0x840))
+}
+
+fn mlp_tile(wide: bool) -> Result<Option<NonNull<c_void>>> {
+    static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
+    let name = if wide { c"expand16" } else { c"mlp_k64" };
+    cached_twin(&BUILT[wide as usize], name, || mlp::source(wide))
+}
+
 fn gate_up_prefill() -> Result<Option<NonNull<c_void>>> {
     static BUILT: RowPipeline = RowPipeline::new();
-    cached_row_pipeline(&BUILT, std::ptr::null_mut, c"gate_up_prefill", || {
-        gate::source(true)
-    })
+    cached_twin(&BUILT, c"gate_up_prefill", || gate::source(true))
+}
+
+// A generated kernel with a hand-written bit twin, built once per process in plain builds too, where
+// cached_row_pipeline would hand back the stock pipeline. Callers decide where it is eligible.
+fn cached_twin(
+    slot: &RowPipeline,
+    name: &std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+) -> Result<Option<NonNull<c_void>>> {
+    if cfg!(tensil_cubecl) {
+        cached_row_pipeline(slot, std::ptr::null_mut, name, source)
+    } else {
+        slot.generated(name, source)
+    }
     .map(NonNull::new)
 }
 
@@ -1674,7 +1798,9 @@ impl GateUp {
         static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_gate_up_pipeline() };
         let pipeline =
-            cached_row_pipeline(&BUILT, stock, c"gate_up_direct", || gate::source(false)).ok()?;
+            cached_row_pipeline(&BUILT, stock, c"gate_up_direct", || gate::source(false))
+                .inspect_err(|_| unsafe { tensil_metal_note_fallback(c"gate_up_direct".as_ptr()) })
+                .ok()?;
         NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
@@ -1909,13 +2035,18 @@ impl PointPlan {
         spec: crate::pointwise::PointSpec,
         source: Option<std::ffi::CString>,
         m2_exp: bool,
+        e1: bool,
     ) -> Result<Self> {
         #[cfg(all(test, tensil_cubecl))]
         let source = source.filter(|_| !STOCK_COPY.get());
-        let generated = if source.is_none() {
-            qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?
-        } else {
-            None
+        static E1: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
+        let e1 = [0, 43, 44, 65, 67]
+            .iter()
+            .position(|&op| e1 && op == spec.op);
+        let generated = match (&source, e1) {
+            (Some(_), _) => None,
+            (None, Some(slot)) => cached_twin(&E1[slot], c"pointwise", || point::source(spec.op))?,
+            (None, None) => qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?,
         };
         let plan = NonNull::new(unsafe {
             tensil_metal_point_prepare(
@@ -2003,8 +2134,12 @@ impl ScanPlan {
         )
     }
 
-    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool) -> Result<Self> {
-        let generated = qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)?;
+    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool, e1: bool) -> Result<Self> {
+        static E1: [RowPipeline; 14] = [const { RowPipeline::new() }; 14];
+        let generated = match E1.get(op as usize).filter(|_| e1) {
+            Some(slot) => cached_twin(slot, c"reduce_rows", || reduce::source(op))?,
+            None => qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)?,
+        };
         Self::prepare(
             generated,
             "could not prepare Metal row reduction",
@@ -2022,12 +2157,10 @@ impl ScanPlan {
         };
         let slot = &BUILT[sort as usize];
         let source = || argsort::source(sort);
+        let default = !cfg!(tensil_cubecl) && (RANK_MIN..=1024).contains(&width) && m2_defaults();
         let generated = if width < RANK_MIN {
             None
-        } else if !cfg!(tensil_cubecl)
-            && matches!(sort, Sort::Rank | Sort::Bitonic)
-            && m2_defaults()
-        {
+        } else if default {
             #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
             let cold = RowPipeline::new();
             #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
@@ -2046,10 +2179,14 @@ impl ScanPlan {
                 c"argsort_rows",
                 source,
             )?)
-        }
-        .filter(|p| {
+        };
+        let requested = default || generated.is_some();
+        let generated = generated.filter(|p| {
             padded == 0 || unsafe { tensil_metal_max_threads(p.as_ptr()) >= padded as usize / 2 }
         });
+        if requested && generated.is_none() {
+            unsafe { tensil_metal_note_fallback(c"argsort_rows".as_ptr()) };
+        }
         Self::prepare(
             generated,
             "could not prepare Metal row ordering",
@@ -2061,7 +2198,7 @@ impl ScanPlan {
 
     pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
         #[cfg(not(tensil_cubecl))]
-        if std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes") {
+        if std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes") && !m2_defaults() {
             return Err(Error::Unsupported(
                 "TENSIL_PREFILL_RMS=lanes without cubecl",
             ));
@@ -2098,8 +2235,10 @@ impl ScanPlan {
         }
         let handle = plan.0.as_ptr();
         let kernels = unsafe { tensil_metal_rms_kernels(handle) };
+        let lanes = lanes_rms() && (kernels.ordered || m2_defaults());
+        // TENSIL_PREFILL_32_ONLY keeps rms_ordered and runs lanes at 32 rows only.
         #[cfg(tensil_cubecl)]
-        if kernels.ordered {
+        let lanes = if kernels.ordered {
             let install = |lanes| {
                 let name = if lanes { c"rms_lanes" } else { c"rms_ordered" };
                 let source = norm::source(false, false, lanes)?;
@@ -2110,11 +2249,19 @@ impl ScanPlan {
                 }
                 Ok(())
             };
-            let lanes = lanes_rms();
-            if lanes && tensil_metal_prefill_32_only() {
+            let only32 = lanes && tensil_metal_prefill_32_only();
+            if !lanes || only32 {
                 install(false)?;
             }
-            install(lanes)?;
+            if only32 {
+                install(true)?;
+            }
+            lanes && !only32
+        } else {
+            lanes
+        };
+        if lanes && !unsafe { tensil_metal_use_rms_ordered(handle, lanes_pipeline()?) } {
+            return Err(Error::Device("could not prepare Metal RMSNorm"));
         }
         if kernels.single {
             let source = if kernels.staged {
@@ -2131,10 +2278,11 @@ impl ScanPlan {
                 source
             };
             // A failed base M2 default keeps the stock pipeline.
-            if !unsafe { tensil_metal_install_rms_single(handle, source.as_ptr()) }
-                && cfg!(tensil_cubecl)
-            {
-                return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
+            if !unsafe { tensil_metal_install_rms_single(handle, source.as_ptr()) } {
+                if cfg!(tensil_cubecl) {
+                    return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
+                }
+                unsafe { tensil_metal_note_fallback(c"rms_single".as_ptr()) };
             }
         }
         Ok(plan)
@@ -2313,7 +2461,7 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
-    #[cfg(all(test, tensil_cubecl))]
+    #[cfg(test)]
     pub(crate) fn single_point_generated(&self) -> Option<bool> {
         unsafe extern "C" {
             fn tensil_metal_point_generated(plan: *const c_void) -> bool;
@@ -2344,14 +2492,11 @@ impl Batch {
         splitk_bytes: usize,
     ) -> Result<Self> {
         let bf16 = if bf16 { bf16_stages()? } else { None };
-        #[cfg(tensil_cubecl)]
         let attn_f32 = if prefill.is_empty() || bf16.is_some() {
             None
         } else {
             attn_f32()?
         };
-        #[cfg(not(tensil_cubecl))]
-        let attn_f32 = None;
         let prefill_pipeline = if prefill.is_empty() {
             None
         } else {
@@ -2474,6 +2619,13 @@ impl Batch {
         }
         let rms_gain_pipeline = if rms_gain.is_empty() || bf16.is_some() {
             None
+        } else if lanes_rms()
+            && !(cfg!(tensil_cubecl) && std::env::var_os("TENSIL_PREFILL_RMS").is_some())
+        {
+            Some(
+                NonNull::new(lanes_gain_pipeline()?)
+                    .ok_or(Error::Device("could not prepare Metal RMSNorm with gain"))?,
+            )
         } else {
             let stock = NonNull::new(tensil_metal_rms_gain_pipeline());
             #[cfg(all(test, tensil_cubecl))]
@@ -2741,7 +2893,7 @@ impl Expert {
 }
 
 pub(crate) fn bf16_route(reset: bool) -> String {
-    let mut out = vec![0; 8192];
+    let mut out = vec![0; 32768];
     let len = unsafe { tensil_metal_route(out.as_mut_ptr(), out.len(), reset) };
     assert!(len <= out.len(), "Metal route needs {len} bytes");
     out.truncate(len);
@@ -2893,12 +3045,16 @@ impl Drop for Attention {
 
 // Held by tests that read the process-wide dispatch counters, which `bf16_route(true)` resets.
 #[cfg(test)]
-static COUNTERS: Mutex<()> = Mutex::new(());
+pub(crate) static COUNTERS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
-thread_local!(static M2_DEFAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+thread_local!(pub(crate) static M2_DEFAULTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+// Makes the plain Kh install loop treat every generated kernel as failed to build.
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(pub(crate) static KH_INSTALL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 unsafe extern "C" {
@@ -2909,15 +3065,59 @@ unsafe extern "C" {
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 mod m2;
 
+#[cfg(all(test, tensil_metal_test_hooks, tensil_cubecl))]
+#[test]
+#[ignore = "requires a fresh process with cold pipeline caches"]
+fn optional_kernel_fallbacks() -> Result<()> {
+    unsafe extern "C" {
+        safe fn tensil_metal_test_optional_fail(fail: bool);
+    }
+    assert!(!tensil_metal_post_qkv_any().is_null());
+    tensil_metal_test_optional_fail(true);
+    ScanPlan::argsort(7, false)?;
+    assert!(bf16_route(true).contains("\"implementation_fallbacks\":{}"));
+    assert!(GateUp::new(0, 1).is_none());
+    assert!(post_qkv_pipeline(true).is_null());
+    ScanPlan::argsort(33, false)?;
+    tensil_metal_test_optional_fail(false);
+    assert!(GateUp::new(0, 1).is_some());
+    assert!(!post_qkv_pipeline(true).is_null());
+    ScanPlan::argsort(33, false)?;
+    for reset in [true, false] {
+        let route = bf16_route(reset);
+        assert!(
+            route.contains(
+                r#""implementation_fallbacks":{"argsort_rows":1,"gate_up_direct":1,"post_qkv":1}"#
+            ),
+            "{route}"
+        );
+    }
+    Ok(())
+}
+
+// Needs Apple7 and a GPU that passes the base M2 prefill check.
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 #[test]
 fn m2_projection_dispatch_matches_stock() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     unsafe extern "C" {
         fn tensil_metal_test_tile_dispatch() -> u32;
     }
+    // Without Apple7 there is no tile to install or fail. Written past libtest's capture so the skip shows.
+    if !tensil_metal_apple7() {
+        use std::io::Write;
+        let line = b"test m2_projection_dispatch_matches_stock: skipped without Apple7\n";
+        std::io::stdout().write_all(line).unwrap();
+        return Ok(());
+    }
     let device = Device::Metal;
     let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 1536.;
+    let fallbacks = || {
+        let route = device.bf16_route(true).unwrap();
+        let (_, counts) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+        counts.split_once('}').unwrap().0.to_owned()
+    };
     let x = Input::new((Dim::dynamic(1..=513)?, 1536))?;
     let mut input = x.reserve(device)?;
     for width in [1536, 8960] {
@@ -2937,20 +3137,41 @@ fn m2_projection_dispatch_matches_stock() -> Result<()> {
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).project(&layer)?);
-            M2_DEFAULTS.set(Some(enabled));
+            let before = fallbacks();
+            set_m2(Some(enabled));
             tensil_metal_test_m2_fail(fail);
             let plan = outputs.prepare(&mut ws);
+            let prefill = tensil_metal_m2_prefill();
             tensil_metal_test_m2_fail(false);
-            M2_DEFAULTS.set(None);
-            plans.push((plan?, ws, y, enabled && !fail));
+            set_m2(None);
+            assert!(
+                !enabled || prefill,
+                "the base M2 prefill check failed on this GPU"
+            );
+            assert_eq!(fallbacks() != before, fail, "{width}");
+            plans.push((plan?, ws, y, enabled && !fail, prefill));
         }
         for n in [1, 31, 32, 33, 511, 512, 513] {
             input.fill([n, 1536], |i| sample(i + i / 1536))?;
             let mut stock = Vec::new();
             let mut stock_route = 0;
-            for (plan, ws, y, installed) in &mut plans {
+            for (plan, ws, y, installed, prefill) in &mut plans {
                 let mut out = y.reserve(device)?;
+                device.bf16_route(true);
                 plan.run(ws, [x.bind(&input)], [y.bind(&mut out)])?;
+                // The prefill default runs the 1536 → 8960 call on mlp_k64 at 32 rows and expand16 at 512.
+                let mlp = *prefill && width == 8960 && (n == 32 || n == 512);
+                if mlp {
+                    let kernel = if n == 32 { "mlp_k64" } else { "expand16" };
+                    let route = m2::route();
+                    assert_eq!(m2::mlp(&route, kernel), 1, "{route}");
+                    assert!(
+                        route.contains(&format!(
+                            "\"implementations\":{{\"kernel:{kernel}\":[0,1]}}"
+                        )) && route.contains("\"missing_implementation\":0"),
+                        "{route}"
+                    );
+                }
                 let route = unsafe { tensil_metal_test_tile_dispatch() };
                 let bits = out.read()?.iter().map(|v| v.to_bits());
                 if stock.is_empty() {
@@ -2961,7 +3182,13 @@ fn m2_projection_dispatch_matches_stock() -> Result<()> {
                     let generated = *installed && (n == 512 || (width == 1536 && n == 32));
                     assert_eq!(
                         route,
-                        if generated { 2 } else { stock_route },
+                        if mlp {
+                            0
+                        } else if generated {
+                            2
+                        } else {
+                            stock_route
+                        },
                         "{n}x{width}"
                     );
                     assert!(bits.eq(stock.iter().copied()), "{n}x{width}");
@@ -2978,6 +3205,7 @@ thread_local!(static M2_ROW_INSTALLED: std::cell::Cell<bool> = const { std::cell
 #[cfg(all(test, not(tensil_cubecl)))]
 #[test]
 fn generated_sum_and_exp_match_the_stock_kernels() -> Result<()> {
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Dim, Input, Outputs, RowInput, RowProgram, Tensor};
     let device = Device::Metal;
     for (op, width, eligible) in [
@@ -3006,9 +3234,9 @@ fn generated_sum_and_exp_match_the_stock_kernels() -> Result<()> {
             let mut outputs = Outputs::new();
             let y = outputs.request(&result);
             M2_ROW_INSTALLED.set(false);
-            M2_DEFAULTS.set(Some(enabled));
+            set_m2(Some(enabled));
             let plan = outputs.prepare(&mut ws);
-            M2_DEFAULTS.set(None);
+            set_m2(None);
             plans.push((plan?, ws, y));
             assert_eq!(
                 M2_ROW_INSTALLED.get(),
@@ -3055,9 +3283,9 @@ fn generated_sum_and_exp_match_the_stock_kernels() -> Result<()> {
     for enabled in [false, true] {
         let mut ws = device.workspace()?;
         M2_ROW_INSTALLED.set(false);
-        M2_DEFAULTS.set(Some(enabled));
+        set_m2(Some(enabled));
         let plan = sum.prepare(&mut ws, usize::MAX);
-        M2_DEFAULTS.set(None);
+        set_m2(None);
         let mut out = device.reserve_io(1)?;
         plan?.run_into(&mut ws, &input, &mut out)?;
         assert_eq!(M2_ROW_INSTALLED.get(), enabled);
@@ -3075,8 +3303,7 @@ fn generated_sum_and_exp_match_the_stock_kernels() -> Result<()> {
 #[test]
 fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
-    // TENSIL_PREFILL_RMS=lanes replaces rms_ordered; rms_lanes_matches_rms_single covers it.
-    #[cfg(tensil_cubecl)]
+    // Lanes, by switch or default, replaces rms_ordered; rms_lanes_matches_rms_single covers it.
     if lanes_rms() {
         return Ok(());
     }
@@ -3144,7 +3371,9 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
                 continue;
             }
             STOCK_RMS.set(stock);
-            M2_DEFAULTS.set(Some(!stock));
+            set_m2(Some(!stock));
+            // #265's defaults only, without the prefill default's lanes RMSNorm.
+            LANES_RMS.set(Some(false));
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let normed = Tensor::input(&x).rms_norm(1, eps)?;
@@ -3163,7 +3392,8 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
             let plan = outputs.prepare(&mut ws);
             assert!(FAIL_SOURCE.get().is_none());
             STOCK_RMS.set(false);
-            M2_DEFAULTS.set(None);
+            set_m2(None);
+            LANES_RMS.set(None);
             let plan = plan?;
             let mut out = y.reserve(device)?;
             device.bf16_route(true);
@@ -3213,13 +3443,13 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
     let mut plans = Vec::new();
     for stock in [true, false] {
         STOCK_RMS.set(stock);
-        M2_DEFAULTS.set(Some(!stock));
+        set_m2(Some(!stock));
         let mut ws = device.workspace()?;
         let mut outputs = Outputs::new();
         let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
         let plan = outputs.prepare(&mut ws);
         STOCK_RMS.set(false);
-        M2_DEFAULTS.set(None);
+        set_m2(None);
         plans.push((plan?, ws, y));
     }
     let mut seed = 0x9e3779b97f4a7c15u64;
@@ -3246,11 +3476,15 @@ fn generated_rms_matches_the_stock_kernel() -> Result<()> {
 // Under TENSIL_PREFILL_RMS=lanes, every row of a multi-row 1536-wide RMSNorm, with and without gain,
 // against the one-row rms_single of that row alone, bit for bit, on the generated_rms rows. Run it on a
 // route with Apple7 families, such as TENSIL_METAL_ROUTE=m1.
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 #[test]
 fn rms_lanes_matches_rms_single() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
     if !lanes_rms() {
+        use std::io::Write;
+        std::io::stdout()
+            .write_all(b"test metal::rms_lanes_matches_rms_single: skipped without lanes\n")
+            .unwrap();
         return Ok(());
     }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3313,7 +3547,7 @@ fn rms_lanes_matches_rms_single() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 thread_local!(static LANES_RMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
 // Plans prepared without and with TENSIL_PREFILL_RMS=lanes, alternating in one process, each keep their
@@ -3900,7 +4134,7 @@ fn rope_qkv_guards_roots_and_side_inputs() -> Result<()> {
 }
 
 #[cfg(all(test, tensil_cubecl))]
-thread_local!(static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(pub(crate) static STOCK_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[cfg(test)]
 thread_local!(static GEMV_MISS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
@@ -6847,6 +7081,7 @@ fn generated_mpp_failures_stop_preparation() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn decode_gemv_failure_stops_prepare() -> Result<()> {
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
     const CHILD: &str = "TENSIL_TEST_GEMV_SLOT";
     let Ok(slot) = std::env::var(CHILD) else {
@@ -7199,7 +7434,7 @@ fn generated_mlp_tiles_match_the_stock_kernels() -> Result<()> {
 #[test]
 fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
     // attn_f32 takes the 512-row prefill site this test counts.
-    if std::env::var_os("TENSIL_FP32_ATTN").is_some() {
+    if std::env::var_os("TENSIL_FP32_ATTN").is_some() || attn_f32()?.is_some() {
         use std::io::Write;
         std::io::stdout()
             .write_all(b"test metal::generated_prefill_matches_the_stock_kernel: skipped under TENSIL_FP32_ATTN\n")
@@ -8120,17 +8355,38 @@ fn generated_by_default(cols: u32) -> bool {
     cols == 1 && unsafe { tensil_metal_apple8_only() }
 }
 
+// The generated E1 and E3 row kernels at the Qwen2.5-1.5B sites they qualified at; a model gate turns
+// them on.
+pub(crate) fn elementwise_rows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ELEMENTWISE_ROWS.get() {
+        return on;
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static ELEMENTWISE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
 // Only the 10-core base M2 was timed. The 8-core one shares its name and GPU family.
 fn m2_defaults() -> bool {
     #[cfg(test)]
     if let Some(on) = M2_DEFAULTS.get() {
         return on;
     }
-    unsafe { tensil_metal_m2() }
+    static M2: OnceLock<bool> = OnceLock::new();
+    *M2.get_or_init(|| unsafe { tensil_metal_m2() })
 }
 
 #[cfg(test)]
 thread_local!(static M2_CORES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
+
+// Forces the base M2 on or off for a test, as the 10-core part when on; None reads the device.
+#[cfg(test)]
+pub(crate) fn set_m2(on: Option<bool>) {
+    M2_DEFAULTS.set(on);
+    M2_CORES.set(on.map(|_| 10));
+}
 
 fn measured_m2(base: bool, cores: u32) -> bool {
     base && cores == 10
@@ -8230,6 +8486,7 @@ fn generated_one_row_dense_matches_the_stock_kernel() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn generated_one_row_mx_matches_the_stock_kernel() -> Result<()> {
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     unsafe extern "C" {
         fn tensil_metal_mx_route(plan: *const c_void, cols: *mut u32) -> bool;
     }
@@ -8399,6 +8656,7 @@ mod m5_optins {
 
     #[test]
     fn fp16x2_runs_or_is_unsupported() -> Result<()> {
+        let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(switch) = child("fp16x2_runs_or_is_unsupported", FP16X2, &[0]) else {
             return Ok(());
         };
@@ -8512,6 +8770,7 @@ mod m5_optins {
 
     #[test]
     fn limbs_run_or_are_unsupported() -> Result<()> {
+        let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(switch) = child("limbs_run_or_are_unsupported", LIMBS, &[0]) else {
             return Ok(());
         };
