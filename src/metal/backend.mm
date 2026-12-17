@@ -4766,11 +4766,11 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);
             } else if (stage.kind == 11) {
-                struct EmbeddingPlan { void *pipeline; const MetalWeights *weights; uint32_t dims[3]; };
+                struct EmbeddingPlan { void *pipeline; const MetalWeights *weights; uint32_t dims[3]; void *m2; };
                 auto p = static_cast<const EmbeddingPlan *>(stage.plan);
-                auto pipeline = (__bridge id<MTLComputePipelineState>)p->pipeline;
+                auto pipeline = (__bridge id<MTLComputePipelineState>)(rows == 1 && p->m2 ? p->m2 : p->pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
-                embeddingPipeline = p->pipeline;
+                embeddingPipeline = (__bridge void *)pipeline;
                 ++embeddingCount;
 #endif
                 bindPipeline(enc, pipeline);

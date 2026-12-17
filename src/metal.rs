@@ -12,7 +12,6 @@ mod conv;
 mod copy;
 mod decode;
 mod dense;
-#[cfg(tensil_cubecl)]
 mod embed;
 #[cfg(tensil_cubecl)]
 mod flash;
@@ -1894,6 +1893,8 @@ pub(super) struct EmbeddingPlan {
     pipeline: NonNull<c_void>,
     weights: NonNull<c_void>,
     dims: [u32; 3],
+    // Run only for one row.
+    m2: *mut c_void,
 }
 
 #[repr(C)]
@@ -1928,6 +1929,14 @@ impl Stage {
             NonNull::new(pipeline).ok_or(Error::Device("could not prepare Metal embedding"))?;
         let weights = w.device_weights()?;
         let (width, vocab) = w.widths();
+        let m2 = if !cfg!(tensil_cubecl)
+            && !m2_embedding_stock()?
+            && (format, width, vocab) == (1, 1536, 151936)
+        {
+            qualified_row(c"embedding", || embed::source(format), m2_10_core())?
+        } else {
+            None
+        };
         let dims = [
             width as u32,
             vocab
@@ -1940,6 +1949,7 @@ impl Stage {
                 pipeline,
                 weights: weights.0,
                 dims,
+                m2: m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             },
             weights,
         ))
@@ -8527,6 +8537,16 @@ pub(crate) fn elementwise_rows() -> bool {
 #[cfg(test)]
 thread_local!(pub(crate) static ELEMENTWISE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
+// TENSIL_M2_EMBEDDING=stock keeps the 10-core M2's hand-written embedding; any other value fails its preparation.
+fn m2_embedding_stock() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M2_EMBEDDING").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_EMBEDDING: expected stock")),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 // Only the 10-core base M2 was timed. The 8-core one shares its name and GPU family.
 fn m2_defaults() -> bool {
     #[cfg(test)]
@@ -8725,6 +8745,119 @@ fn m2_10_core_requires_the_measured_gpu() {
     }
     M2_CORES.set(None);
     M2_DEFAULTS.set(None);
+}
+
+// Plain Metal: the 10-core M2 takes the generated embedding only for one row of the BF16 [151936, 1536] table,
+// with each BF16 weight widened exactly, and the row index error past the vocabulary.
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const CHILD: &str = "TENSIL_TEST_M2_EMBEDDING";
+    let Ok(case) = std::env::var(CHILD) else {
+        for (case, setting) in [
+            ("m2", None),
+            ("source", None),
+            ("stock", Some("stock")),
+            ("bogus", Some("bogus")),
+            ("eight", None),
+            ("other", None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["metal::m2_embedding_takes_only_the_raced_rows", "--exact"])
+                .env(CHILD, case)
+                .env_remove("TENSIL_M2_EMBEDDING");
+            if let Some(setting) = setting {
+                child.env("TENSIL_M2_EMBEDDING", setting);
+            }
+            let out = child.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && log.contains("1 passed"),
+                "{case} {setting:?}: {log}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return Ok(());
+    };
+    M2_DEFAULTS.set(Some(case != "other"));
+    M2_CORES.set(Some(if case == "eight" { 8 } else { 10 }));
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let weight = |i: usize| ((i as u32).wrapping_mul(0x9e37_79b1) >> 16) as u16 & 0xbfff;
+    let ids = Input::new([Dim::dynamic(1..=512)?])?;
+    let fallbacks = || {
+        let route = bf16_route(true);
+        let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+        let map = map.split_once('}').unwrap().0;
+        map.split(',')
+            .find_map(|e| e.strip_prefix("\"embedding\":"))
+            .map_or(0, |n| n.parse::<usize>().unwrap())
+    };
+    // Prepares one plan for a `vocab`-row table and runs it at each row count; `generated` gives the row counts
+    // that must bind the generated kernel.
+    let check = |vocab: usize, runs: &[usize], generated: &[usize], fallback: bool| -> Result<()> {
+        let table = Linear::dense_bf16([vocab, 1536], (0..vocab * 1536).map(weight).collect())?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&Tensor::input(&ids).embedding(&table)?);
+        let mut ws = device.workspace()?;
+        let before = fallbacks();
+        if case == "source" {
+            FAIL_SOURCE.set(Some(c"embedding"));
+        }
+        let plan = outputs.prepare(&mut ws);
+        if case == "bogus" {
+            assert_eq!(
+                plan.err(),
+                Some(Error::Unsupported("TENSIL_M2_EMBEDDING: expected stock"))
+            );
+            return Ok(());
+        }
+        let plan = plan?;
+        assert_eq!(
+            fallbacks() - before,
+            usize::from(fallback),
+            "{vocab} fallback"
+        );
+        let id = |i: usize| (vocab - 1 - i * 7919 % vocab) as u32;
+        for &n in runs {
+            let map = if generated.contains(&n) {
+                "[0,1]"
+            } else {
+                "[1,0]"
+            };
+            let (mut xb, mut dst) = (ids.reserve(device)?, out.reserve(device)?);
+            xb.fill([n], id)?;
+            plan.run(&mut ws, [ids.bind(&xb)], [out.bind(&mut dst)])?;
+            assert!(
+                bf16_route(true).contains(&format!(
+                    r#""implementations":{{"kernel:embedding":{map}}}"#
+                )),
+                "{vocab} {n}"
+            );
+            let want: Vec<u32> = (0..n * 1536)
+                .map(|i| u32::from(weight(id(i / 1536) as usize * 1536 + i % 1536)) << 16)
+                .collect();
+            let got: Vec<u32> = dst.read()?.iter().map(|v| v.to_bits()).collect();
+            assert!(got == want, "{vocab} {n} bits");
+            xb.fill([n], |i| if i + 1 == n { vocab as u32 } else { id(i) })?;
+            let ran = plan.run(&mut ws, [ids.bind(&xb)], [out.bind(&mut dst)]);
+            assert_eq!(
+                ran.err(),
+                Some(crate::rows::CHECKED_INDEX_ERROR),
+                "{vocab} {n}"
+            );
+            bf16_route(true);
+        }
+        Ok(())
+    };
+    let raced: &[usize] = if case == "m2" { &[1] } else { &[] };
+    check(151936, &[1, 2, 32, 512, 1], raced, case == "source")?;
+    if case != "bogus" {
+        check(97, &[1, 32], &[], false)?;
+    }
+    Ok(())
 }
 
 // Plain Metal: unset, matmul_tiled runs only the three M2_MATMUL layouts, only on the 10-core base M2, with the
