@@ -490,8 +490,6 @@ fn kh_projections_match_hand_written() -> Result<()> {
     Ok(())
 }
 
-// Kh's 512-row gate and up with the fused SiLU x up, and at 32 rows its mlp_k64 gate and up: the generated
-// expand16, gate_up_prefill and mlp_k64 against the hand-written ones a failed install leaves, bit for bit.
 #[test]
 fn kh_gate_up_matches_hand_written() -> Result<()> {
     if !kh_route("kh_gate_up_matches_hand_written") {
@@ -518,7 +516,7 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
         plans.push((plan?, ws, y));
     }
     let mut xb = x.reserve(device)?;
-    for rows in [32, 512] {
+    for rows in [1, 32, 512] {
         xb.fill([rows, 1536], |i| sample(i * 5 + rows) * 4.)?;
         let mut runs = Vec::new();
         for (plan, ws, y) in &mut plans {
@@ -530,9 +528,11 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
             let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
             runs.push((map(&route, "implementations").to_owned(), bits));
         }
-        // Gate and up, then SiLU and the multiply as two stock pointwise stages; at 512 rows the default fuses
-        // those into gate_up_prefill after expand16, and off it both projections run the stock tile.
         let (generated, hand) = match rows {
+            1 => (
+                r#"{"kernel:gate_up_direct":[1,0],"kernel:project_tile:840":[0,1]}"#,
+                r#"{"kernel:gate_up_direct":[1,0],"kernel:project_tile:840":[1,0]}"#,
+            ),
             512 => (
                 r#"{"kernel:expand16":[0,2],"kernel:gate_up_prefill":[0,1]}"#,
                 r#"{"kernel:expand16":[2,0],"kernel:gate_up_prefill":[1,0]}"#,
@@ -542,7 +542,9 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
                 r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[2,0]}"#,
             ),
         };
-        let off = if rows == 32 && m1_route() {
+        let off = if rows == 1 {
+            hand
+        } else if rows == 32 && m1_route() {
             r#"{"kernel:gate_p32_tile32":[2,0],"kernel:pointwise":[2,0]}"#
         } else {
             r#"{"kernel:pointwise":[2,0],"kernel:project_tile:840":[2,0]}"#

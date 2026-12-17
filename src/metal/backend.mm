@@ -529,7 +529,7 @@ struct ResidualPlan {
 #ifdef TENSIL_METAL_TEST_HOOKS
     id<MTLComputePipelineState> generatedDown = nil;
 #endif
-    // The base M2 default's generated tile, run only at the 32 and 512 rows Kh raced; other calls keep tile.
+    // The base M2's generated prefill or joined gate/up tile.
     id<MTLComputePipelineState> khTile = nil;
 };
 
@@ -1609,7 +1609,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (gemv && !r) ++decodeGemvRuns;
     else if (decode && !gemv) ++decodeBypassRuns;
     const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
-    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? ((n == 32 || n == 512) && plan->khTile ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
+    const bool kh = plan->khTile && (plan->width == 8960 ? joinedWidth == 17920 : (n == 32 || n == 512));
+    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? (kh ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
     bindPipeline(enc, pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
     tileDispatch = pipeline == plan->tile || pipeline == plan->khTile ? 1 : pipeline == plan->m2Tile ? 2 : 0;

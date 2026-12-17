@@ -791,15 +791,16 @@ impl Plan {
                 }
             }
         }
-        // The base M2's prefill default runs the generated kernels Kh raced: project_tile at Kh's tiled
-        // shapes at 32 and 512 rows (slot 14, so decode keeps the stock tile), mlp_k64, expand16 and
-        // gate_up_prefill. One that fails to build or install leaves its hand-written twin, which gives the
-        // same bits.
+        // Slot 14 keeps the stock tile available for other row counts. Only the gate plan reads
+        // both halves of the joined weights, starting at offset zero.
         #[cfg(not(tensil_cubecl))]
         if tensil_metal_m2_prefill() {
             let mut variants = [0u32; 13];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
-            let kh_tile = matches!((inputs, width), (1536, 1536) | (1536, 256) | (8960, 1536));
+            let kh_tile = matches!((inputs, width), (1536, 1536) | (1536, 256) | (8960, 1536))
+                || ((inputs, width) == (1536, 8960)
+                    && matches!(storage, Some((_, 0)))
+                    && !bf16_inputs);
             for slot in [0, 2, 3, 4] {
                 let (entry, pipeline) = match (slot, variants[slot as usize]) {
                     (_, 0) => continue,
