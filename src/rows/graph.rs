@@ -2,7 +2,7 @@ use super::{
     shape::{Dim, Geometry},
     Error, Input, Result, Stage,
 };
-#[cfg(tensil_cubecl)]
+#[cfg(any(tensil_cubecl, tensil_metal))]
 use super::{Binary, Op, Point};
 use std::{
     cmp::Reverse,
@@ -64,7 +64,7 @@ pub(super) enum Extent<S> {
 }
 
 impl Extent<Arc<Geometry>> {
-    #[cfg(tensil_cubecl)]
+    #[cfg(any(tensil_cubecl, tensil_metal))]
     pub(super) fn specializes_binary(&self, point: &Point) -> bool {
         matches!(
             point.op,
@@ -459,7 +459,19 @@ impl Value {
             }
             let limbs = std::env::var_os("TENSIL_M5_P512_SWIGLU").is_some_and(|v| v == "1");
             let strict = !limbs && crate::metal::tensil_metal_m5_max();
-            let ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some();
+            // Only a plan with a 1536-wide RMSNorm asks, so others never build the base M2's lanes kernels.
+            let ordered = std::env::var_os("TENSIL_PREFILL_RMS").is_some()
+                || (stages.iter().any(|s| {
+                    matches!(
+                        s.0,
+                        Stage::Normalize {
+                            width: 1536,
+                            group: 1536,
+                            kind: crate::Norm::Rms,
+                            ..
+                        }
+                    )
+                }) && crate::metal::lanes_rms());
             if strict || _bf16 || ordered {
                 for (i, pair) in stages.windows(2).enumerate() {
                     let [(
@@ -548,6 +560,12 @@ impl Value {
                             return Err(Error::Device(
                                 "TENSIL_PREFILL_32_ONLY needs the fused post_qkv kernel",
                             ));
+                        }
+                        // The separate stages give other bits than the base M2 default's post_qkv.
+                        if crate::metal::tensil_metal_m2_prefill()
+                            && std::env::var_os("TENSIL_POST_QKV").is_none()
+                        {
+                            return Err(Error::Device("could not prepare the base M2's post_qkv"));
                         }
                         break;
                     }

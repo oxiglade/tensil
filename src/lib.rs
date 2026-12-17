@@ -3,7 +3,7 @@ use std::ops::{RangeInclusive, RangeTo};
 use std::sync::{Arc, Mutex};
 
 mod attention;
-#[cfg(tensil_cubecl)]
+#[cfg(any(tensil_cubecl, tensil_metal))]
 mod broadcast_binary;
 mod conv;
 #[cfg(tensil_cuda)]

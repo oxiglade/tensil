@@ -187,6 +187,7 @@ impl Pending {
 
 #[test]
 fn lookup_defers_for_proven_or_idle_in_range_ids() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Input, Linear, Outputs, Tensor};
     let d = Device::Metal;
     let mut ws = d.workspace()?;
@@ -280,6 +281,7 @@ fn lookup_defers_for_proven_or_idle_in_range_ids() -> Result<()> {
 
 #[test]
 fn failed_submission_poisons_only_the_suffix() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Dim, Input, Outputs, Tensor};
     let d = Device::Metal;
     let mut ws = d.workspace()?;
@@ -341,6 +343,7 @@ fn failed_submission_poisons_only_the_suffix() -> Result<()> {
 
 #[test]
 fn empty_materializations_report_failed_submissions_before_resizing() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Input, Layout, Outputs, Tensor};
     let d = Device::Metal;
     let mut ws = d.workspace()?;
@@ -426,6 +429,7 @@ fn empty_materializations_report_failed_submissions_before_resizing() -> Result<
 
 #[test]
 fn failed_owned_handoff_keeps_consumer_destination() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Input, Outputs, Tensor};
     let d = Device::Metal;
     let a = Input::<1>::new([2])?;
@@ -456,6 +460,7 @@ fn failed_owned_handoff_keeps_consumer_destination() -> Result<()> {
 
 #[test]
 fn synchronous_consumers_drain_open_submissions() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::storage::{Memory, Queue};
     use crate::{Device, Input, Layout, Linear, Outputs, Tensor};
     let d = Device::Metal;
@@ -500,6 +505,7 @@ fn synchronous_consumers_drain_open_submissions() -> Result<()> {
 
 #[test]
 fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Input, Outputs, Tensor};
     let d = Device::Metal;
     let slot = Input::<1>::new([2])?;
@@ -550,6 +556,7 @@ fn dependent_work_crosses_workspaces_and_survives_unwind() -> Result<()> {
 
 #[test]
 fn sixty_fifth_submission_drains_and_dropping_its_input_fences_it() -> Result<()> {
+    let _counters = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{Device, Input, Outputs, Tensor};
     let mut ws = Device::Metal.workspace()?;
     let input = Input::<1>::new([2])?;

@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -16,6 +18,58 @@ static std::atomic_uint resources[4]; // buffers, pipelines, command buffers, en
 extern "C" unsigned tensil_metal_count(unsigned i) { return resources[i].load(); }
 #endif
 static void count(unsigned i) { ++resources[i]; }
+
+@interface TensilDispatchCount : NSObject {
+@public
+    std::atomic_uint64_t runs;
+}
+@end
+@implementation TensilDispatchCount
+@end
+
+static std::mutex implementationLock;
+static NSMutableDictionary<NSString *, NSArray<TensilDispatchCount *> *> *implementations;
+static std::atomic_uint missingImplementation;
+
+static TensilDispatchCount *dispatchCounter(NSString *key, bool generated) {
+    std::lock_guard lock(implementationLock);
+    if (!implementations) implementations = [NSMutableDictionary dictionary];
+    if (!implementations[key]) implementations[key] = @[[TensilDispatchCount new], [TensilDispatchCount new]];
+    return implementations[key][generated];
+}
+
+// Twin kernels have the same function name. Attach the builder's counter to the
+// actual pipeline so shared caches and later slot replacements carry it with them.
+static id<MTLComputePipelineState> makePipeline(id<MTLDevice> device, id<MTLFunction> fn,
+                                               NSError **error, bool generated, NSString *variant = nil) {
+    auto pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:error] : nil;
+    if (!pipeline) return nil;
+    NSString *key = variant ? [NSString stringWithFormat:@"%@:%@", fn.name, variant] : fn.name;
+    objc_setAssociatedObject(pipeline, &implementations, dispatchCounter(key, generated), OBJC_ASSOCIATION_ASSIGN);
+    return pipeline;
+}
+
+static void identifyTile(id<MTLComputePipelineState> tile, unsigned variant) {
+    @autoreleasepool {
+        auto key = [NSString stringWithFormat:@"project_tile:%x", variant];
+        auto expected = dispatchCounter(key, true);
+        id current = objc_getAssociatedObject(tile, &implementations);
+        if (current == dispatchCounter(@"project_tile", true))
+            objc_setAssociatedObject(tile, &implementations, expected, OBJC_ASSOCIATION_ASSIGN);
+        else if (current != expected) ++missingImplementation;
+    }
+}
+
+static void countDispatch(id<MTLComputePipelineState> pipeline) {
+    TensilDispatchCount *counter = objc_getAssociatedObject(pipeline, &implementations);
+    if (counter) counter->runs.fetch_add(1, std::memory_order_relaxed);
+    else ++missingImplementation;
+}
+
+static void bindPipeline(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline) {
+    [enc setComputePipelineState:pipeline];
+    countDispatch(pipeline);
+}
 
 static NSString *const shader = @R"(
 #include <metal_stdlib>
@@ -338,9 +392,38 @@ static bool m1PrefillInvalid() {
     return invalid;
 }
 
+// metal.rs: the base M2's prefill default after its one check, false under TENSIL_M2_PREFILL or after a failed
+// check. It defaults to TENSIL_POST_QKV=prefill and, with TENSIL_M1_PREFILL unset, to mlp's expand16 and fused gate_up
+// at 512 rows with the stock down (TENSIL_M1_PREFILL=mlp with TENSIL_M2_MLP_DOWN=tile), including mlp_k64 at 32 rows.
+#ifdef TENSIL_METAL_BENCH
+// The standalone benchmark links no Rust, so the default reads as off and every part keeps the stock route.
+extern "C" bool tensil_metal_m2_prefill(void) { return false; }
+extern "C" unsigned tensil_metal_m2_prefill_state(void) { return 0; }
+#else
+extern "C" bool tensil_metal_m2_prefill(void);
+extern "C" unsigned tensil_metal_m2_prefill_state(void);
+#endif
+
+static bool m2KhMlp() {
+    static const bool unset = !std::getenv("TENSIL_M1_PREFILL");
+    return unset && tensil_metal_m2_prefill();
+}
+
+// TENSIL_M2_PREFILL=stock keeps today's route on the base M2; any other value makes every run fail.
+static bool m2PrefillInvalid() {
+    static const bool invalid = [] {
+        const char *mode = std::getenv("TENSIL_M2_PREFILL");
+        if (!mode || !strcmp(mode, "stock")) return false;
+        NSLog(@"invalid TENSIL_M2_PREFILL=%s: expected stock", mode);
+        return true;
+    }();
+    return invalid;
+}
+
 static bool m1Prefill(id<MTLDevice> device, const char *part) {
     static const char *mode = std::getenv("TENSIL_M1_PREFILL");
-    return mode && !m1PrefillInvalid() && (!strcmp(mode, part) || !strcmp(mode, "m1max")) &&
+    if (!mode) return !strcmp(part, "mlp") && m2KhMlp();
+    return !m1PrefillInvalid() && (!strcmp(mode, part) || !strcmp(mode, "m1max")) &&
         (isGpu(device, @"Apple M1", @"applegpu_g13g") ||
          (!strcmp(part, "mlp") && !strcmp(mode, "mlp") && isGpu(device, @"Apple M2", @"applegpu_g14g")));
 }
@@ -368,8 +451,8 @@ static bool m2MlpDownInvalid() {
 }
 
 static bool m2MlpDownTile() {
-    static const bool on = std::getenv("TENSIL_M2_MLP_DOWN") && !m2MlpDownInvalid();
-    return on;
+    static const bool set = std::getenv("TENSIL_M2_MLP_DOWN"), on = set && !m2MlpDownInvalid();
+    return set ? on : m2KhMlp();
 }
 
 // TENSIL_POST_QKV=prefill runs the fused Q/K/V bias, RoPE, view and append kernel on 32- and 512-row prefill on
@@ -386,8 +469,8 @@ static bool postQkvInvalid() {
 }
 
 extern "C" bool tensil_metal_post_qkv_prefill() {
-    static const bool on = std::getenv("TENSIL_POST_QKV") && !postQkvInvalid();
-    return on;
+    static const bool set = std::getenv("TENSIL_POST_QKV"), on = set && !postQkvInvalid();
+    return set ? on : tensil_metal_m2_prefill();
 }
 
 static bool hasFamily(id<MTLDevice> device, MTLGPUFamily family) {
@@ -441,9 +524,13 @@ struct ResidualPlan {
     id<MTLComputePipelineState> p32Split, p32Sum;
     unsigned p32Parts;
     id<MTLComputePipelineState> m2Tile;
+    // m2MlpDownTile() as the plan prepared, so its runs keep the MLP route it was built for.
+    bool mlpDownTile;
 #ifdef TENSIL_METAL_TEST_HOOKS
     id<MTLComputePipelineState> generatedDown = nil;
 #endif
+    // The base M2 default's generated tile, run only at the 32 and 512 rows Kh raced; other calls keep tile.
+    id<MTLComputePipelineState> khTile = nil;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -542,7 +629,7 @@ kernel void expand(device float *x [[buffer(0)]], device bfloat *w [[buffer(2)]]
 }
 )" options:opts error:&err];
         auto fn = [lib newFunctionWithName:@"expand"];
-        auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        auto p = makePipeline(device, fn, &err, false);
         if (!p) NSLog(@"Expansion MPP: %@",err);
         else count(1);
         return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128 ? p : nil;
@@ -608,7 +695,7 @@ static bool checkExpand16Layout(id<MTLComputePipelineState> pipeline) {
     auto enc = [cb computeCommandEncoder];
     if (!enc) return false;
     count(3);
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     [enc setBuffer:buffer offset:0 atIndex:0];
     [enc setBuffer:buffer offset:offsetof(Tile, w) atIndex:2];
     [enc setBuffer:buffer offset:offsetof(Tile, y) atIndex:3];
@@ -839,7 +926,7 @@ kernel void mlp_native_fallback(device float *x [[buffer(0)]], device bfloat *w 
         auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
             auto fn = [library newFunctionWithName:name];
             NSError *pipelineError = nil;
-            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
+            auto p = makePipeline(device, fn, &pipelineError, false);
             if (p) count(1);
             if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256) return p;
             if (library) NSLog(@"M5 P512 SwiGLU limbs unavailable: %@: %@", name,
@@ -957,7 +1044,7 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
         auto lib = source ? [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err]
                           : [device newLibraryWithSource:copyShader options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
-        auto pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"strided_copy"] error:&err];
+        auto pipeline = makePipeline(device, [lib newFunctionWithName:@"strided_copy"], &err, source != nullptr);
         if (!pipeline) { NSLog(@"%@", err); return nullptr; }
         count(1);
         auto layout = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -978,7 +1065,7 @@ extern "C" void *tensil_metal_copy_prepare(uint32_t rank, const uint32_t *shape,
 }
 
 static void encodeCopy(id<MTLComputeCommandEncoder> enc, const CopyPlan *plan, id<MTLBuffer> input, id<MTLBuffer> output, uint32_t n) {
-    [enc setComputePipelineState:plan->pipeline];
+    bindPipeline(enc, plan->pipeline);
     [enc setBuffer:input offset:0 atIndex:0];
     [enc setBuffer:output offset:0 atIndex:1];
     [enc setBuffer:plan->layout offset:0 atIndex:2];
@@ -1045,7 +1132,7 @@ static id<MTLComputePipelineState> gemvKernel(id<MTLDevice> device, MTLCompileOp
     auto source = [name isEqualToString:@"decode_gemv"] ? gemvShader : gemvExtraShader;
     auto lib = [device newLibraryWithSource:source options:options error:&error];
     auto fn = [lib newFunctionWithName:name];
-    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    auto p = makePipeline(device, fn, &error, false);
     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 256) {
         NSLog(@"%@ unavailable: %@", name, error.localizedDescription ?: @"incompatible pipeline");
         return nil;
@@ -1171,9 +1258,10 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         auto lib = [device newLibraryWithSource:(tiled ? [shader stringByAppendingString:tileShader] : shader) options:options error:&err];
         if (!lib) { NSLog(@"%@", err); return nullptr; }
         id<MTLComputePipelineState> tile = nil;
+        const unsigned tileVariant = tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11;
         if (tiled) {
             auto fn = [lib newFunctionWithName:@"project_tile"];
-            tile = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            tile = makePipeline(device, fn, &err, false, [NSString stringWithFormat:@"%x", tileVariant]);
             if (!tile) { NSLog(@"%@", err); return nullptr; }
             count(1);
             if (tile.threadExecutionWidth != 32 || tile.maxTotalThreadsPerThreadgroup < 128) tile = nil;
@@ -1181,14 +1269,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         id<MTLComputePipelineState> vec = nil;
         if (vector) {
             auto fn = [lib newFunctionWithName:@"project_mx_vec"];
-            if (fn) vec = [device newComputePipelineStateWithFunction:fn error:&err];
+            if (fn) vec = makePipeline(device, fn, &err, false);
             if (vec) count(1);
             if (vec.threadExecutionWidth != 32 || vec.maxTotalThreadsPerThreadgroup < 32) vec = nil;
         }
         id<MTLComputePipelineState> project = nil;
         if (!vec || (!tile && maxRows>=minTileRows)) {
             auto name = bits ? @"project_int" : scales ? @"project_fp4" : @"project_f32";
-            project = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+            project = makePipeline(device, [lib newFunctionWithName:name], &err, false);
             if (!project) { NSLog(@"%@", err); return nullptr; }
             count(1);
         }
@@ -1206,12 +1294,13 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
         }
         id<MTLComputePipelineState> singleDown = nil;
         if (bf16 && !fused && tile && minRows <= 1 && inputs >= 4096 && inputs/4 >= width && uint64_t(inputs)*width <= INT32_MAX) {
-            singleDown = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"project_dense_vec"] error:&err];
+            singleDown = makePipeline(device, [lib newFunctionWithName:@"project_dense_vec"], &err, false);
             if (singleDown.threadExecutionWidth != 32 || singleDown.maxTotalThreadsPerThreadgroup < 32) singleDown = nil;
             if (singleDown) count(1);
         }
         id<MTLComputePipelineState> mlpP512 = nil;
         id<MTLComputePipelineState> expand16 = nil;
+        bool khSite = false;
         id<MTLComputePipelineState> gemv = nil, gemvResidual = nil, gemvWide = nil, gemvQkv = nil;
         id<MTLComputePipelineState> gate32 = nil, banded = nil;
         unsigned narrowCols = 32;
@@ -1230,7 +1319,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     NSError *error = nil;
                     auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
                     auto fn = [library newFunctionWithName:@"gate_p32_tile32"];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto p = makePipeline(device, fn, &error, false);
                     if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
                         NSLog(@"gate_p32_tile32 unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                         return nil;
@@ -1252,7 +1341,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     NSError *error = nil;
                     auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
                     auto fn = [library newFunctionWithName:@"qkv_p32_tile"];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto p = makePipeline(device, fn, &error, false);
                     if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
                         NSLog(@"qkv_p32_tile unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                         return nil;
@@ -1276,7 +1365,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     NSError *error = nil;
                     auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShader] options:opts error:&error];
                     auto fn = [library newFunctionWithName:@"project_tile_banded"];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto p = makePipeline(device, fn, &error, false);
                     if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) {
                         NSLog(@"project_tile_banded unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                         return nil;
@@ -1327,7 +1416,7 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     NSError *error = nil;
                     auto library = [device newLibraryWithSource:[shader stringByAppendingString:tileShaderGeometry] options:options error:&error];
                     auto fn = [library newFunctionWithName:@"mlp_k64"];
-                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto candidate = makePipeline(device, fn, &error, false);
                     if (!candidate) {
                         NSLog(@"mlp_k64 unavailable: %@", error.localizedDescription ?: @"missing function or pipeline");
                         return nil;
@@ -1341,13 +1430,14 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
                     return candidate;
                 }();
                 mlpP512 = pipeline;
+                khSite = m2KhMlp();
             }
             if (mlpP512 && inputs == 1536 && width == 8960 && minRows <= 512 && maxRows >= 512) {
                 static id<MTLComputePipelineState> wide = [&]() -> id<MTLComputePipelineState> {
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:[shader stringByAppendingString:expand16Shader] options:options error:&error];
                     auto fn = [lib newFunctionWithName:@"expand16"];
-                    auto pso = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto pso = makePipeline(device, fn, &error, false);
                     if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128 ||
                         pso.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                         NSLog(@"expand16 unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
@@ -1369,15 +1459,22 @@ extern "C" ResidualPlan *tensil_metal_prepare(const MetalWeights *storage, unsig
             static auto pipeline = rowPipeline(13);
             if (pipeline.maxTotalThreadsPerThreadgroup >= 256) gateUpPrefill = pipeline;
         }
+        // The base M2's default MLP has no bit twin for mlp_k64, expand16 or gate_up_prefill, so a plan that needs
+        // one it lacks fails rather than run other bits.
+        if (khSite && (!mlpP512 || (inputs == 1536 && width == 8960 && minRows <= 512 && maxRows >= 512 &&
+                                    (!expand16 || !gateUpPrefill)))) {
+            NSLog(@"base M2 prefill MLP unavailable: %u -> %u", inputs, width);
+            return nullptr;
+        }
         *oneCols = vec && minRows == 1 && inputs == 2880 && (width == 5760 || width == 2880) ? vecCols : 0;
         const Bf16Gemm *gemm = bf16Inputs && bf16 && !fused && !scales && maxRows >= 32 && inputs%16 == 0 &&
             uint64_t(maxRows)*std::max(inputs,width) <= UINT32_MAX && uint64_t(inputs)*width <= UINT32_MAX ? bf16Gemm(device) : nullptr;
         if (gemm && width%gemm->cols) gemm = nullptr;
         return new ResidualPlan{project, vec, tile, w, scales, nvTable, groups, width, minTileRows, tileCols, vecCols, expansion, singleDown, weightOffset, mlpP512, expand16, gateUpPrefill, gemv, gate32, gemm,
                                 bf16Inputs && bf16 && !fused && !scales, gemvResidual, gemvWide, narrowCols, nil,
-                                tile ? tileCols | mx << 8 | groupLoad << 9 | fused << 10 | bf16 << 11 : 0, gemvQkv,
+                                tile ? tileVariant : 0, gemvQkv,
                                 project ? (bits ? 8 + bits : nvTable ? 4u : scales ? 3u : bf16 ? 2u : 1u) : 0, nil, nil, fp16x2Site, banded,
-                                nil, nil, 0, nil};
+                                nil, nil, 0, nil, m2MlpDownTile()};
     }
 }
 
@@ -1392,6 +1489,7 @@ extern "C" bool tensil_metal_use_p32_split(ResidualPlan *plan, unsigned parts, v
     auto t = (__bridge id<MTLComputePipelineState>)tile, s = (__bridge id<MTLComputePipelineState>)sum;
     if (t.threadExecutionWidth != 32 || t.maxTotalThreadsPerThreadgroup < 128 || s.maxTotalThreadsPerThreadgroup < 256)
         return false;
+    identifyTile(t, plan->tileVariant | 0x1000);
     plan->p32Split = t;
     plan->p32Sum = s;
     plan->p32Parts = parts;
@@ -1415,11 +1513,11 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     const unsigned dims[] = {rows, k, n, 3};
 
     if (!reuse) {
-        [enc setComputePipelineState:mlp.reset];
+        bindPipeline(enc, mlp.reset);
         [enc setBuffer:ws.limbGuard offset:0 atIndex:0];
         [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:mlp.decompose];
+        bindPipeline(enc, mlp.decompose);
         [enc setBuffer:src offset:0 atIndex:0];
         [enc setBuffer:ws.limbs offset:0 atIndex:1];
         [enc setBytes:dims length:sizeof(dims) atIndex:2];
@@ -1428,7 +1526,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    [enc setComputePipelineState:mlp.multiply];
+    bindPipeline(enc, mlp.multiply);
     [enc setBuffer:ws.limbs offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -1436,7 +1534,7 @@ static void encodeMlpLimbs(id<MTLComputeCommandEncoder> enc, const Workspace &ws
     [enc setBuffer:ws.limbGuard offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(n/128,rows/64,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:mlp.fallback];
+    bindPipeline(enc, mlp.fallback);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:1];
     [enc setBuffer:dst offset:0 atIndex:2];
@@ -1455,6 +1553,8 @@ extern "C" unsigned tensil_metal_m2_tile(const ResidualPlan *plan, unsigned minR
 
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local bool failM2Install;
+static thread_local bool failOptionalKernels;
+extern "C" void tensil_metal_test_optional_fail(bool fail) { failOptionalKernels = fail; }
 static thread_local unsigned tileDispatch, downDispatches, generatedDownDispatches;
 extern "C" bool tensil_metal_test_m2_fail(bool fail) { return std::exchange(failM2Install, fail); }
 extern "C" bool tensil_metal_test_m2_failing() { return failM2Install; }
@@ -1477,7 +1577,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     bool tiled = plan->tile && n>=plan->minTileRows;
     bool vector = plan->vec && n<plan->minTileRows;
     if (vector && plan->one && n == 1 && !r && !partial && !joinedWidth) {
-        [enc setComputePipelineState:plan->one];
+        bindPipeline(enc, plan->one);
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
         [enc setBuffer:out offset:0 atIndex:3];
@@ -1491,7 +1591,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
     bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512 &&
-        !(n == 512 && plan->groups == 8960 && plan->width == 1536 && m2MlpDownTile());
+        !(n == 512 && plan->groups == 8960 && plan->width == 1536 && plan->mlpDownTile);
     bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
     bool decode = (plan->gemv || plan->gemvWide) && n == 1;
@@ -1509,10 +1609,10 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (gemv && !r) ++decodeGemvRuns;
     else if (decode && !gemv) ++decodeBypassRuns;
     const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
-    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? plan->tile : vector ? plan->vec : plan->project;
-    [enc setComputePipelineState:pipeline];
+    auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? ((n == 32 || n == 512) && plan->khTile ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
+    bindPipeline(enc, pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
-    tileDispatch = pipeline == plan->tile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
+    tileDispatch = pipeline == plan->tile || pipeline == plan->khTile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
     if (pipeline == plan->singleDown) {
         ++downDispatches;
         generatedDownDispatches += pipeline == plan->generatedDown;
@@ -2540,7 +2640,7 @@ extern "C" bool tensil_metal_install_mx_one(ResidualPlan *plan, const char *sour
         NSError *err = nil;
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
         auto fn = [lib newFunctionWithName:@"project_mx_vec"];
-        id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        id<MTLComputePipelineState> p = makePipeline(device, fn, &err, true);
         if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) return false;
         plan->one = p;
         count(1);
@@ -2559,7 +2659,7 @@ extern "C" bool tensil_metal_install_dense_one(ResidualPlan *plan, const char *s
         NSError *err = nil;
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
         auto fn = [lib newFunctionWithName:@"project_dense_vec"];
-        id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        id<MTLComputePipelineState> p = makePipeline(device, fn, &err, true);
         if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) return false;
 #ifdef TENSIL_METAL_TEST_HOOKS
         if (std::exchange(failM2Install, false)) return false;
@@ -2611,10 +2711,13 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
         return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
+    if (slot == 0 || slot == 13 || slot == 14) identifyTile(p, plan->tileVariant);
+    if (slot == 1) identifyTile(p, plan->narrowCols | 1u << 11);
+    if (slot == 12) identifyTile(p, plan->tileVariant | (tileBands() << 13));
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->banded, &plan->m2Tile};
+                                                     &plan->banded, &plan->m2Tile, &plan->khTile};
     *slots[slot] = p;
     return true;
 }
@@ -2664,6 +2767,25 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(cons
 // shares the name and is covered without a measurement.
 extern "C" bool tensil_metal_m2(void) {
     return isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g");
+}
+
+extern "C" unsigned tensil_metal_gpu_cores(void) {
+    static const unsigned cores = []() -> unsigned {
+        auto match = IORegistryEntryIDMatching(sharedDevice().registryID);
+        if (!match) return 0;
+        auto service = IOServiceGetMatchingService(MACH_PORT_NULL, match);
+        if (!service) return 0;
+        auto value = IORegistryEntryCreateCFProperty(service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        IOObjectRelease(service);
+        if (!value) return 0;
+        // CFNumber can report a successful integer conversion after truncation or overflow.
+        double count = 0;
+        bool valid = CFGetTypeID(value) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &count);
+        CFRelease(value);
+        return valid && count > 0 && count <= UINT32_MAX && std::trunc(count) == count ? unsigned(count) : 0;
+    }();
+    return cores;
 }
 
 extern "C" bool tensil_metal_apple8_only(void) {
@@ -2743,8 +2865,8 @@ extern "C" const StrictSwiGlu *tensil_metal_strict_swiglu() {
                                             options:options error:&libError];
             auto productFn = [lib newFunctionWithName:@"strict_swiglu"];
             auto copyFn = [lib newFunctionWithName:@"strict_swiglu_copy"];
-            auto product = productFn ? [device newComputePipelineStateWithFunction:productFn error:&productError] : nil;
-            auto copy = copyFn ? [device newComputePipelineStateWithFunction:copyFn error:&copyError] : nil;
+            auto product = makePipeline(device, productFn, &productError, false);
+            auto copy = makePipeline(device, copyFn, &copyError, false);
             const bool productOk = product.threadExecutionWidth == 32 && product.maxTotalThreadsPerThreadgroup >= 128 &&
                 product.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength;
             if (!productOk || copy.maxTotalThreadsPerThreadgroup < 128) {
@@ -2781,7 +2903,7 @@ extern "C" const void *tensil_metal_strict_swiglu_generated(const char *product,
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:text] options:options error:&error];
                     auto fn = [lib newFunctionWithName:name];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto p = makePipeline(device, fn, &error, true);
                     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128 ||
                         p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                         NSLog(@"generated %@ unavailable: %@", name, error.localizedDescription ?: @"incompatible pipeline");
@@ -3037,7 +3159,7 @@ static bool checkFp16x2(const Fp16x2 &p) {
     auto enc = [cb computeCommandEncoder];
     if (!enc) return false;
     count(3);
-    [enc setComputePipelineState:p.project];
+    bindPipeline(enc, p.project);
     [enc setBuffer:buffer offset:offsetof(Tile, x) atIndex:0];
     [enc setBuffer:buffer offset:offsetof(Tile, exps) atIndex:1];
     [enc setBuffer:buffer offset:offsetof(Tile, w) atIndex:2];
@@ -3085,7 +3207,7 @@ static const Fp16x2 *fp16x2() {
             auto pipeline = [&](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
                 auto fn = [lib newFunctionWithName:name];
                 NSError *pipelineError = nil;
-                auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&pipelineError] : nil;
+                auto p = makePipeline(device, fn, &pipelineError, false);
                 if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads ||
                     p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                     if (!failed) failed = name, error = pipelineError;
@@ -3137,7 +3259,7 @@ extern "C" const void *tensil_metal_fp16x2_generated(const char *const *sources)
                     NSError *error = nil;
                     auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:options error:&error];
                     auto fn = [lib newFunctionWithName:names[i]];
-                    auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto p = makePipeline(device, fn, &error, true);
                     if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (i ? 128 : 256) ||
                         p.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                         NSLog(@"generated %@ unavailable: %@", names[i], error.localizedDescription ?: @"incompatible pipeline");
@@ -3172,7 +3294,7 @@ static id<MTLComputePipelineState> rowPipeline(unsigned kind) {
         }
         NSString *const names[] = {@"pointwise", @"scan_rows", @"reduce_rows", @"argsort_rows", @"index_rows", @"normalize_rows", @"unique_rows", @"project_indexed", @"copy_view", @"matmul_dense", @"append_f32", @"rms_single", @"gate_up_direct", @"gate_up_prefill", @"post_qkv", @"concat_part", @"conv2d", @"embedding", @"rms_single_staged"};
         auto fn = [lib newFunctionWithName:names[kind]];
-        pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        pipeline = makePipeline(device, fn, &error, false);
         if (!pipeline) { NSLog(@"%@ unavailable: %@", names[kind], error.localizedDescription ?: @"missing function"); return nil; }
         count(1);
     }
@@ -3201,6 +3323,7 @@ extern "C" bool tensil_metal_test_softmax(bool stock, unsigned points) { return 
 extern "C" bool tensil_metal_test_group_norm(bool stock) { return testRows(stock, 1, 5); }
 extern "C" bool tensil_metal_test_layer_norm(bool stock) { return testRows(stock, 1, 5, 2); }
 extern "C" bool tensil_metal_test_quick_gelu(bool stock) { return testPoints(stock); }
+extern "C" bool tensil_metal_test_point(bool stock) { return !scanCount && testPoints(stock, 1); }
 extern "C" bool tensil_metal_test_clip_embedding(bool stock, unsigned views) {
     if (embeddingCount != 1 || viewCount != views || !testPoints(stock, 1)) return false;
     @autoreleasepool {
@@ -3271,6 +3394,7 @@ extern "C" void *tensil_metal_embedding_pipeline() {
 // plans borrow it.
 extern "C" void *tensil_metal_generated_pipeline(const char *source, const char *name) {
 #ifdef TENSIL_METAL_TEST_HOOKS
+    if (failOptionalKernels && (!strcmp(name, "gate_up_direct") || !strcmp(name, "post_qkv"))) return nullptr;
     if (!strcmp(name, "argsort_rows") && std::exchange(failM2Install, false)) return nullptr;
 #endif
     @autoreleasepool {
@@ -3284,7 +3408,7 @@ extern "C" void *tensil_metal_generated_pipeline(const char *source, const char 
             NSError *err = nil;
             auto lib = [device newLibraryWithSource:text options:rowMathOptions() error:&err];
             auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-            pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            pipeline = makePipeline(device, fn, &err, true);
             if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
             pipelines[text] = pipeline;
             if (!strcmp(name, "decode_gemv_quartet")) quartetPipeline = (__bridge void *)pipeline;
@@ -3320,7 +3444,7 @@ extern "C" void *tensil_metal_mpp_pipeline(const char *source, const char *name)
                 NSError *err = nil;
                 auto lib = [device newLibraryWithSource:text options:options error:&err];
                 auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-                pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                pipeline = makePipeline(device, fn, &err, true);
                 if (!pipeline) { NSLog(@"generated %s unavailable: %@", name, err); return nullptr; }
                 pipelines[text] = pipeline;
                 count(1);
@@ -3350,7 +3474,7 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&error];
             auto fn = [lib newFunctionWithName:@"broadcast_add"];
-            pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            pipeline = makePipeline(device, fn, &error, true);
             if (!pipeline) { NSLog(@"broadcast_add unavailable: %@", error); return nullptr; }
             count(1);
         } else pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(0);
@@ -3393,7 +3517,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
     ++pointCount;
 #endif
-    [enc setComputePipelineState:plan->pipeline];
+    bindPipeline(enc, plan->pipeline);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
@@ -3443,6 +3567,9 @@ extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op, vo
 }
 
 extern "C" size_t tensil_metal_max_threads(void *pipeline) {
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (failOptionalKernels) return 0;
+#endif
     return ((__bridge id<MTLComputePipelineState>)pipeline).maxTotalThreadsPerThreadgroup;
 }
 
@@ -3492,7 +3619,7 @@ extern "C" ScanPlan *tensil_metal_norm_prepare(uint32_t width, uint32_t groupWid
                     options.preprocessorMacros = @{@"TENSIL_ORDERED_RMS": @1};
                     auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
                     auto fn = [lib newFunctionWithName:@"rms_ordered"];
-                    auto candidate = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+                    auto candidate = makePipeline(device, fn, &error, false);
                     if (candidate.threadExecutionWidth != 32 || candidate.maxTotalThreadsPerThreadgroup < 32) {
                         NSLog(@"rms_ordered unavailable: %@", error.localizedDescription ?: @"missing or incompatible pipeline");
                         return nil;
@@ -3515,6 +3642,18 @@ extern "C" RmsKernels tensil_metal_rms_kernels(const ScanPlan *plan) {
     return {plan->single != nil, plan->staged, plan->ordered != nil};
 }
 
+// Installs the generated rms_lanes in place of a plan's multi-row RMSNorm.
+extern "C" bool tensil_metal_use_rms_ordered(ScanPlan *plan, void *pipeline) {
+    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) return false;
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (std::exchange(failM2Install, false)) return false;
+#endif
+    plan->ordered = p;
+    plan->generatedOrdered = true;
+    return true;
+}
+
 extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *source, const char *name) {
     @autoreleasepool {
         static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *built = [NSMutableDictionary new];
@@ -3526,7 +3665,7 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
                 NSError *err = nil;
                 auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
                 auto fn = [lib newFunctionWithName:@(name)];
-                id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+                id<MTLComputePipelineState> p = makePipeline(device, fn, &err, true);
                 if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
                     NSLog(@"generated %s unavailable: %@", name, err);
                     return false;
@@ -3549,7 +3688,7 @@ extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *sour
             NSError *err = nil;
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
             auto fn = [lib newFunctionWithName:name];
-            id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            id<MTLComputePipelineState> p = makePipeline(device, fn, &err, true);
             if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) {
                 NSLog(@"generated %@ unavailable: %@", name, err);
                 return nil;
@@ -3608,7 +3747,7 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     if (plan->norm && dims[2] == 0 && groups == 1 && dims[1] == 1536 &&
         (ordered ? plan->generatedOrdered : parallel ? plan->generatedSingle : plan->generatedPipeline))
         ++rmsGeneratedRuns;
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:dims length:sizeof(dims) atIndex:2];
@@ -3628,7 +3767,7 @@ extern "C" void *tensil_metal_rms_gain_pipeline() {
             NSError *error = nil;
             auto lib = [device newLibraryWithSource:pointShader options:options error:&error];
             auto fn = [lib newFunctionWithName:@"rms_ordered_gain"];
-            auto p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            auto p = makePipeline(device, fn, &error, false);
             if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 32) {
                 NSLog(@"rms_ordered_gain unavailable: %@",error);
                 return nil;
@@ -3645,7 +3784,7 @@ static bool encodeRmsGain(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     constexpr size_t row = 1536*sizeof(float), bytes = 512*row;
     if (!pipeline || !plan->ordered || src == dst || gain == dst || src == gain ||
         src.length < bytes || gain.length < row || dst.length < bytes) return false;
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:plan->dims length:sizeof(plan->dims) atIndex:2];
@@ -3704,7 +3843,7 @@ static void encodeBank(id<MTLComputeCommandEncoder> enc, const BankPlan *plan, i
                        id<MTLBuffer> dst, uint32_t rows, const Slots &slots, id<MTLBuffer> error) {
     const auto &s = plan->spec;
     const uint32_t mx = plan->scales != nil;
-    [enc setComputePipelineState:plan->pipeline];
+    bindPipeline(enc, plan->pipeline);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:slots[s.ids] offset:0 atIndex:2];
@@ -3748,7 +3887,7 @@ static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, c
     encodeProjection(enc, gate, slots[s[0].src], nil, joined, 1, nil, 2*width);
     // The product slot can reuse the projection input; fence its last read first.
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:pipeline];
+    bindPipeline(enc, pipeline);
     [enc setBuffer:joined offset:0 atIndex:0];
     [enc setBuffer:slots[s[3].dst] offset:0 atIndex:1];
     [enc setBytes:&width length:sizeof(width) atIndex:2];
@@ -3785,7 +3924,7 @@ static unsigned encodeStrictSwiGlu(id<MTLComputeCommandEncoder> enc, const Stric
         }
         if (dst == x) return 0;
     }
-    [enc setComputePipelineState:p.product];
+    bindPipeline(enc, p.product);
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:gate->weights offset:gate->weightOffset atIndex:1];
     [enc setBuffer:up->weights offset:up->weightOffset atIndex:2];
@@ -3797,7 +3936,7 @@ static unsigned encodeStrictSwiGlu(id<MTLComputeCommandEncoder> enc, const Stric
             encodeProjection(enc, forward, dst, nil, slots[down->dst], 512);
             return 5;
         }
-        [enc setComputePipelineState:p.copy];
+        bindPipeline(enc, p.copy);
         [enc setBuffer:dst offset:0 atIndex:0];
         [enc setBuffer:out offset:0 atIndex:1];
         [enc dispatchThreads:MTLSizeMake(elements,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
@@ -3817,7 +3956,7 @@ static bool encodeFp16x2Split(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p,
                               unsigned rows, unsigned k) {
     if (!ws.halves || x.length < size_t(rows)*k*sizeof(float)) return false;
     const uint32_t dims[] = {k, rows};
-    [enc setComputePipelineState:p.split];
+    bindPipeline(enc, p.split);
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:ws.halves offset:0 atIndex:1];
     [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:2];
@@ -3844,7 +3983,7 @@ static bool encodeFp16x2SwiGlu(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p
         out == gate->weights || out == up->weights ||
         !encodeFp16x2Split(enc, p, ws, x, rows, 1536)) return false;
     const unsigned dims[] = {rows, 1536, 8960, 0};
-    [enc setComputePipelineState:p.swiglu];
+    bindPipeline(enc, p.swiglu);
     [enc setBuffer:ws.halves offset:0 atIndex:0];
     [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:1];
     [enc setBuffer:gate->weights offset:gate->weightOffset atIndex:2];
@@ -3853,14 +3992,14 @@ static bool encodeFp16x2SwiGlu(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p
     [enc setBytes:dims length:sizeof(dims) atIndex:5];
     [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(8960/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-    [enc setComputePipelineState:p.swigluDefault];
+    bindPipeline(enc, p.swigluDefault);
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:1];
     [enc setBuffer:fp16x2Fallbacks offset:0 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(8960/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     if (dst != out) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:strict.copy];
+        bindPipeline(enc, strict.copy);
         [enc setBuffer:dst offset:0 atIndex:0];
         [enc setBuffer:out offset:0 atIndex:1];
         [enc dispatchThreads:MTLSizeMake(rows*8960,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
@@ -3873,7 +4012,7 @@ static bool encodeFp16x2Down(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, 
     if (!fp16x2Weights(plan, 8960, 1536) || out == x || out.length < size_t(rows)*1536*sizeof(float) ||
         !encodeFp16x2Split(enc, p, ws, x, rows, 8960)) return false;
     const unsigned dims[] = {rows, 8960, 1536, 0};
-    [enc setComputePipelineState:p.project];
+    bindPipeline(enc, p.project);
     [enc setBuffer:ws.halves offset:0 atIndex:0];
     [enc setBuffer:ws.halves offset:fp16x2Planes atIndex:1];
     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -3881,7 +4020,7 @@ static bool encodeFp16x2Down(id<MTLComputeCommandEncoder> enc, const Fp16x2 &p, 
     [enc setBytes:dims length:sizeof(dims) atIndex:4];
     [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(1536/32,rows/32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-    [enc setComputePipelineState:p.projectDefault];
+    bindPipeline(enc, p.projectDefault);
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:ws.halves offset:fp16x2Bad atIndex:1];
     [enc setBuffer:fp16x2Fallbacks offset:0 atIndex:5];
@@ -3947,7 +4086,7 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
     encodeMlpLimbs(enc, ws, *mlp, gate, x, g, false);
     encodeMlpLimbs(enc, ws, *mlp, up, x, u, true);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:mlp->point];
+    bindPipeline(enc, mlp->point);
     [enc setBuffer:g offset:0 atIndex:0];
     [enc setBuffer:u offset:0 atIndex:1];
     [enc setBuffer:out offset:0 atIndex:2];
@@ -3983,8 +4122,8 @@ kernel void post_vtags(device const float *src [[buffer(0)]], device float *dst 
     opt.preprocessorMacros=prefillMacros(@{@"TENSIL_VTAGS":@1,@"TENSIL_SCAN_FOUR":@1});
     auto a=[device newLibraryWithSource:prefillSource options:opt error:nil];
     auto wf=[w newFunctionWithName:@"post_vtags"], af=[a newFunctionWithName:@"prefill8_vtags"];
-    auto wp=wf ? [device newComputePipelineStateWithFunction:wf error:nil] : nil;
-    auto ap=af ? [device newComputePipelineStateWithFunction:af error:nil] : nil;
+    auto wp=makePipeline(device, wf, nil, false);
+    auto ap=makePipeline(device, af, nil, false);
     if (wp.threadExecutionWidth!=32 || wp.maxTotalThreadsPerThreadgroup<256 || ap.threadExecutionWidth!=32 ||
         ap.maxTotalThreadsPerThreadgroup<128 || ap.staticThreadgroupMemoryLength+16384>device.maxThreadgroupMemoryLength) return {};
     count(1); count(1);
@@ -4147,7 +4286,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
             count(2);
         }
         if (barrierMode() == Barriers::Invalid || decodeGemv() == DecodeGemv::Invalid || splitInvalid() || fuseResidualInvalid() ||
-            oneCommandBufferInvalid() || fuseQkvInvalid() || m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
+            oneCommandBufferInvalid() || fuseQkvInvalid() || m2MlpDownInvalid() || m2PrefillInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() ||
             prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         for (size_t i=0; i<len; ++i) {
             if (stages[i].kind == 3 && static_cast<const ScanPlan *>(stages[i].plan)->invalid) return false;
@@ -4222,7 +4361,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 if (!tagged) h.use({src, b, rot}, {dst});
                 else h.opaque();
-                [enc setComputePipelineState:pipeline]; [enc setBuffer:src offset:0 atIndex:0];
+                bindPipeline(enc, pipeline); [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1]; [enc setBuffer:b offset:0 atIndex:2];
                 if (!tagged) {
                     [enc setBuffer:rot offset:0 atIndex:3];
@@ -4362,7 +4501,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 } else if (joinedRan && (i == J.second || i == J.third)) {
                     const bool second = i == J.second;
                     h.opaque();
-                    [enc setComputePipelineState:p[0]->bf16Gemm->copy];
+                    bindPipeline(enc, p[0]->bf16Gemm->copy);
                     [enc setBuffer:buffer offset:second ? 0 : size_t(n)*p[1]->width*sizeof(float) atIndex:0];
                     [enc setBuffer:slots[stages[i].dst] offset:0 atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(size_t(n)*p[second ? 1 : 2]->width/4,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
@@ -4464,7 +4603,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     encodeProjection(enc, gate, x, nil, g, 512);
                     encodeProjection(enc, up, x, nil, u, 512);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    [enc setComputePipelineState:gate->gateUpPrefill];
+                    bindPipeline(enc, gate->gateUpPrefill);
                     [enc setBuffer:g offset:0 atIndex:0]; [enc setBuffer:u offset:0 atIndex:1];
                     [enc setBuffer:slots[s[3].dst] offset:0 atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(512*gate->width,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
@@ -4482,7 +4621,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 auto pipeline = plan->gemvQkv;
                 if (pipeline && plan->width == q.width) {
                     h.use({x, q.b, q.rot}, {q.dst});
-                    [enc setComputePipelineState:pipeline];
+                    bindPipeline(enc, pipeline);
                     [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:q.b offset:0 atIndex:1];
                     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2]; [enc setBuffer:q.dst offset:0 atIndex:3];
                     unsigned dims[] = {1, plan->groups, plan->width, 0};
@@ -4552,7 +4691,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                         }
                     }
                     h.use({x}, {ws.splitk});
-                    [enc setComputePipelineState:plan->p32Split];
+                    bindPipeline(enc, plan->p32Split);
                     [enc setBuffer:x offset:0 atIndex:0];
                     [enc setBuffer:x offset:0 atIndex:1];
                     [enc setBuffer:plan->weights offset:plan->weightOffset atIndex:2];
@@ -4564,7 +4703,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     if (out) h.use({ws.splitk, other}, {y, out});
                     else h.use({ws.splitk}, {y});
                     const unsigned sum[] = {n*width, parts, width, stride}, add = out != nil;
-                    [enc setComputePipelineState:plan->p32Sum];
+                    bindPipeline(enc, plan->p32Sum);
                     [enc setBuffer:ws.splitk offset:0 atIndex:0];
                     [enc setBuffer:other ?: ws.splitk offset:0 atIndex:1];
                     [enc setBuffer:y offset:0 atIndex:3];
@@ -4630,7 +4769,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 embeddingPipeline = p->pipeline;
                 ++embeddingCount;
 #endif
-                [enc setComputePipelineState:pipeline];
+                bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:p->weights->codes offset:0 atIndex:1];
                 [enc setBuffer:dst offset:0 atIndex:2];
@@ -4647,7 +4786,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 convPipeline = (__bridge void *)pipeline;
                 ++convCount;
 #endif
-                [enc setComputePipelineState:pipeline];
+                bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:slots[stage.param] offset:0 atIndex:1];
                 [enc setBuffer:dst offset:0 atIndex:2];
@@ -4665,6 +4804,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 [enc setBuffer:dst offset:0 atIndex:1];
                 uint32_t offset = 0;
                 for (unsigned j = 0; j < 3 && size.strides[j]; ++j) {
+                    countDispatch(pipeline);
                     uint32_t width = size.strides[j], args[] = {width, size.width, offset, stage.param};
                     [enc setBuffer:slots[j ? plan->sides[j-1] : stage.src] offset:0 atIndex:0];
                     [enc setBytes:args length:sizeof(args) atIndex:2];
@@ -4673,7 +4813,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12) {
                 auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
-                [enc setComputePipelineState:pipeline];
+                bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
                 [enc setBytes:&size length:sizeof(size) atIndex:2];
@@ -4701,7 +4841,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 auto plan = static_cast<const IndexPlan *>(stage.plan);
                 auto s = plan->spec;
                 if (s.op == 15) s.width = size.width;
-                [enc setComputePipelineState:plan->pipeline];
+                bindPipeline(enc, plan->pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
                 [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
@@ -4769,8 +4909,8 @@ kernel void add_bias(device float *y [[buffer(0)]], device const float *bias [[b
 }
 )" options:rowMathOptions() error:&err];
             if (!lib) { NSLog(@"%@", err); return nullptr; }
-            activate = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"activate"] error:&err];
-            bias = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add_bias"] error:&err];
+            activate = makePipeline(device, [lib newFunctionWithName:@"activate"], &err, false);
+            bias = makePipeline(device, [lib newFunctionWithName:@"add_bias"], &err, false);
             if (!activate || !bias) { NSLog(@"%@", err); return nullptr; }
             count(1); count(1);
         }
@@ -4793,7 +4933,7 @@ extern "C" void tensil_metal_drop_steps(ExpertSteps *steps) {
 
 extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, void *r, void *out, unsigned n) {
     @autoreleasepool {
-        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
+        if (m2MlpDownInvalid() || m2PrefillInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -4810,7 +4950,7 @@ extern "C" bool tensil_metal_run(ResidualPlan *plan, void *workspace, void *x, v
 
 extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, ExpertSteps *steps, void *workspace, void *scratchZ, void *scratchH, void *input, void *output, unsigned n) {
     @autoreleasepool {
-        if (m2MlpDownInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
+        if (m2MlpDownInvalid() || m2PrefillInvalid() || m1PrefillInvalid() || prefill8Invalid() || prefillAttnInvalid() || qkv32Cols() == ~0u || tileBands() == ~0u || postQkvInvalid() || prefillGemmInvalid() || prefill32OnlyInvalid()) return false;
         if (!drained(*static_cast<Workspace *>(workspace))) return false;
         auto cb = [static_cast<Workspace *>(workspace)->queue commandBuffer];
         if (!cb) return false;
@@ -4823,7 +4963,7 @@ extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, Ex
         encodeProjection(enc, up, (__bridge id<MTLBuffer>)input, nil, z, n);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         unsigned pairs = up->width/2;
-        [enc setComputePipelineState:steps->activate];
+        bindPipeline(enc, steps->activate);
         [enc setBuffer:z offset:0 atIndex:0];
         [enc setBuffer:steps->b1 offset:0 atIndex:1];
         [enc setBuffer:h offset:0 atIndex:2];
@@ -4833,7 +4973,7 @@ extern "C" bool tensil_metal_run_expert(ResidualPlan *up, ResidualPlan *down, Ex
         bool split = down->tile && down->tileCols == 32 && n >= down->minTileRows && n <= 64 && down->width <= pairs;
         encodeProjection(enc, down, h, nil, out, n, split ? z : nil);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:steps->bias];
+        bindPipeline(enc, steps->bias);
         [enc setBuffer:out offset:0 atIndex:0];
         [enc setBuffer:steps->b2 offset:0 atIndex:1];
         unsigned dims[] = {down->width, split ? n*down->width : 0};
@@ -5025,9 +5165,9 @@ extern "C" AttentionPlan *tensil_metal_attention_prepare(unsigned qh, unsigned k
         };
         auto lib = library(0), commitLib = generated ? library(1) : lib;
         if (!lib || !commitLib) { NSLog(@"%@",err); return nullptr; }
-        auto a = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:(shared ? @"attention" : @"attention_online")] error:&err];
+        auto a = makePipeline(device, [lib newFunctionWithName:(shared ? @"attention" : @"attention_online")], &err, generated != nullptr);
         if (!a) { NSLog(@"%@",err); return nullptr; }
-        auto c = [device newComputePipelineStateWithFunction:[commitLib newFunctionWithName:@"commit_kv"] error:&err];
+        auto c = makePipeline(device, [commitLib newFunctionWithName:@"commit_kv"], &err, generated != nullptr);
         if (!c) { NSLog(@"%@",err); return nullptr; }
         if (a.threadExecutionWidth != 32 || a.maxTotalThreadsPerThreadgroup < 128 ||
             c.maxTotalThreadsPerThreadgroup < 128 || shared+a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) return nullptr;
@@ -5072,7 +5212,7 @@ extern "C" bool tensil_metal_attention_run(AttentionPlan *p, unsigned rows, cons
         auto enc = [cb computeCommandEncoder];
         if (!enc) return false;
         count(3);
-        [enc setComputePipelineState:p->attention];
+        bindPipeline(enc, p->attention);
         [enc setBuffer:p->q offset:0 atIndex:0];
         [enc setBuffer:p->k offset:0 atIndex:1];
         [enc setBuffer:p->v offset:0 atIndex:2];
@@ -5085,7 +5225,7 @@ extern "C" bool tensil_metal_attention_run(AttentionPlan *p, unsigned rows, cons
         size_t slices = p->shared ? 1 : (size_t(s.d)+127)/128;
         [enc dispatchThreadgroups:MTLSizeMake(s.qh,rows,slices) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:p->commit];
+        bindPipeline(enc, p->commit);
         [enc setBuffer:p->k offset:0 atIndex:0];
         [enc setBuffer:p->v offset:0 atIndex:1];
         [enc setBuffer:p->cacheK offset:0 atIndex:2];

@@ -584,6 +584,10 @@ impl Projection {
 #[test]
 #[cfg_attr(tensil_cuda, ignore = "requires a physical CUDA device")]
 fn projections_write_only_their_rows() -> Result<()> {
+    #[cfg(tensil_metal)]
+    let _counters = crate::metal::COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use crate::{Linear, MxFp4, NvFp4, PackedInt};
     #[cfg(tensil_cuda)]
     let device = crate::Device::Cuda;
@@ -786,6 +790,11 @@ impl Device {
 
     /// JSON describing the Metal device and the BF16 kernels encoded since the last
     /// reset: GEMM path, shapes and split-K, flash attention, and self-check results.
+    /// `implementations` counts dispatches by bound kernel as `[stock, generated]`,
+    /// including self-checks. Reset after prepare to measure only runs.
+    /// `implementation_fallbacks` counts prepare-time substitutions by requested kernel.
+    /// A nonzero `missing_implementation` means attribution is incomplete. Both error
+    /// counts persist across resets because prepared pipelines can be reused.
     /// Under `TENSIL_M5_PREFILL_GEMM=fp16x2`, `prefill_mlp_dispatches` counts `fp16x2_swiglu`
     /// and `fp16x2_down` in stage runs only, gate/up only in plans whose rows include 512;
     /// `fp16x2_fallbacks` counts calls that kept default bits for a non-finite or near-overflow

@@ -1,9 +1,13 @@
-use super::{tensil_metal_m2, tensil_metal_test_m2_fail, M2_DEFAULTS};
+use super::{
+    set_m2, tensil_metal_gpu_cores, tensil_metal_m2, tensil_metal_m2_prefill,
+    tensil_metal_test_m2_fail, KH_INSTALL_FAIL,
+};
 use crate::{Device, Dim, Input, Linear, Outputs, Result, RowInput, RowProgram, Tensor};
 
 unsafe extern "C" {
     safe fn tensil_metal_test_down(expected: u32, generated: u32) -> bool;
     safe fn tensil_metal_test_argsort(stock: bool) -> bool;
+    safe fn tensil_metal_test_optional_fail(fail: bool);
 }
 
 #[test]
@@ -16,11 +20,62 @@ fn physical_defaults() -> Result<()> {
 #[test]
 #[ignore = "requires TENSIL_METAL_ROUTE=m1 for the stock singleDown kernels"]
 fn dispatch_matches_stock() -> Result<()> {
-    check_defaults(Some(true))
+    check_defaults(Some(true))?;
+    let device = Device::Metal;
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (rows, width, entry) in [
+        (1, 1536, "rms_single"),
+        // The prefill default replaces #265's normalize_rows here.
+        (32, 1536, "rms_lanes"),
+        (32, 1536, "project_tile:40"),
+        (512, 1536, "pointwise"),
+        (64, 4096, "reduce_rows"),
+    ] {
+        let x = Input::new([rows, width])?;
+        let mut xb = x.reserve(device)?;
+        xb.fill([rows, width], |i| (i % 7) as f32)?;
+        let input = Tensor::input(&x);
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&match entry {
+            "pointwise" => input.exp(),
+            "reduce_rows" => input.sum(1)?,
+            "project_tile:40" => {
+                input.project(&Linear::dense([width, width], vec![1.; width * width])?)?
+            }
+            _ => input.rms_norm(1, 1e-5)?,
+        });
+        let mut ws = device.workspace()?;
+        set_m2(Some(true));
+        let plan = outputs.prepare(&mut ws);
+        set_m2(None);
+        let mut yb = y.reserve(device)?;
+        device.bf16_route(true);
+        plan?.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        check_binding(entry, true);
+    }
+    Ok(())
+}
+
+fn check_binding(entry: &str, generated: bool) {
+    let route = Device::Metal.bf16_route(true).unwrap();
+    let pair = if generated { "[0,1]" } else { "[1,0]" };
+    assert!(
+        route.contains(&format!("\"kernel:{entry}\":{pair}")),
+        "{entry}: {route}"
+    );
+    assert!(route.contains("\"missing_implementation\":0"));
+    let reset = Device::Metal.bf16_route(false).unwrap();
+    assert!(reset.contains("\"implementations\":{}"));
 }
 
 fn check_defaults(subject: Option<bool>) -> Result<()> {
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
+    let fallbacks = || {
+        let route = device.bf16_route(true).unwrap();
+        let (_, counts) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+        counts.split_once('}').unwrap().0.to_owned()
+    };
     let modes = |eligible| {
         [(Some(false), false), (subject, false), (subject, true)]
             .into_iter()
@@ -45,16 +100,26 @@ fn check_defaults(subject: Option<bool>) -> Result<()> {
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).project(&layer)?);
-            M2_DEFAULTS.set(enabled);
+            let before = fallbacks();
+            set_m2(enabled);
             tensil_metal_test_m2_fail(fail);
             let plan = outputs.prepare(&mut ws)?;
             assert!(!tensil_metal_test_m2_fail(false));
-            M2_DEFAULTS.set(None);
+            set_m2(None);
+            let after = fallbacks();
+            assert_eq!(before != after, fail);
+            assert_eq!(fallbacks(), after);
+            if fail {
+                assert!(after.contains("\"project_dense_vec\":"));
+            }
             let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
             for n in [1, 2] {
                 xb.fill([n, inputs], |i| sample(i + 7))?;
                 plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
                 let generated = n == 1 && eligible && enabled != Some(false) && !fail;
+                if n == 1 {
+                    check_binding("project_dense_vec", generated);
+                }
                 assert!(
                     tensil_metal_test_down((n == 1).into(), generated.into()),
                     "{n}x{inputs}->{width}, generated={generated}"
@@ -93,14 +158,16 @@ fn check_defaults(subject: Option<bool>) -> Result<()> {
                 let mut ws = device.workspace()?;
                 let mut outputs = Outputs::new();
                 let y = outputs.request(&Tensor::input(&x).argsort(1, desc)?);
-                M2_DEFAULTS.set(enabled);
+                set_m2(enabled);
                 tensil_metal_test_m2_fail(fail);
                 let plan = outputs.prepare(&mut ws)?;
                 assert!(!tensil_metal_test_m2_fail(false));
-                M2_DEFAULTS.set(None);
+                set_m2(None);
                 let mut yb = y.reserve(device)?;
+                device.bf16_route(true);
                 plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
                 let generated = eligible && enabled != Some(false) && !fail;
+                check_binding("argsort_rows", generated);
                 assert!(
                     tensil_metal_test_argsort(!generated),
                     "{width}, generated={generated}"
@@ -125,7 +192,7 @@ fn check_defaults(subject: Option<bool>) -> Result<()> {
             let mut floats = device.reserve_io(3 * width)?;
             let mut ids = device.reserve_io(3 * width)?;
             let mut bits = Vec::new();
-            M2_DEFAULTS.set(enabled);
+            set_m2(enabled);
             for op in [&unique, &row.median()?] {
                 op.prepare(&mut ws, usize::MAX)?
                     .run_into(&mut ws, &x, &mut floats)?;
@@ -136,10 +203,454 @@ fn check_defaults(subject: Option<bool>) -> Result<()> {
                     .run_into(&mut ws, &x, &mut ids)?;
                 bits.extend_from_slice(ids.read()?);
             }
-            M2_DEFAULTS.set(None);
+            set_m2(None);
             runs.push(bits);
         }
         assert_eq!(runs[0], runs[1], "width {width}");
+    }
+    Ok(())
+}
+
+fn count(route: &str, name: &str) -> usize {
+    let key = format!("\"{name}\":");
+    let at = route.find(&key).expect(name) + key.len();
+    let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+    route[at..at + digits].parse().unwrap()
+}
+
+// A kernel's count in the record's prefill_mlp_dispatches.
+pub(super) fn mlp(route: &str, name: &str) -> usize {
+    count(
+        &route[route.find("\"prefill_mlp_dispatches\"").expect(route)..],
+        name,
+    )
+}
+
+fn sample(i: usize) -> f32 {
+    ((i * 2654435761 % 4093) as f32 - 2046.) / 1536.
+}
+
+// 512 rows of 1536-wide RMSNorm, gained or not, as one plan; its rms_ordered dispatches.
+fn rms_runs(gained: bool) -> Result<usize> {
+    let device = Device::Metal;
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let normed = Tensor::input(&x).rms_norm(1, 1e-6)?;
+    let gain = Tensor::constant_owned(
+        [1536],
+        (0..1536).map(|i| 0.5 + (i % 5) as f32 / 4.).collect(),
+    )?;
+    let y = outputs.request(&if gained { (&normed * &gain)? } else { normed });
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut xb, mut yb) = (x.reserve(device)?, y.reserve(device)?);
+    xb.fill([512, 1536], |i| sample(i + 3))?;
+    device.bf16_route(true);
+    plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+    Ok(count(
+        &device.bf16_route(true).unwrap(),
+        "rms_ordered_dispatches",
+    ))
+}
+
+// 32 rows of causal attention over two KV heads of 128 as one plan; its attn_f32 dispatches.
+fn attn_runs() -> Result<usize> {
+    let device = Device::Metal;
+    let (rows, keys) = (Dim::dynamic(1..=32)?, Dim::dynamic(1..=96)?);
+    let (q, k, v) = (
+        Input::new((rows, 1536))?,
+        Input::new((rows, 256))?,
+        Input::new((rows, 256))?,
+    );
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
+    let (vc, vo) = Tensor::input(&v).append_rows(keys, &mut outputs)?;
+    let qt = (&Tensor::input(&q) * 1.)
+        .reshape((rows, 2, 6, 128))?
+        .permute([1, 2, 0, 3])?;
+    let kt = kc.reshape((keys, 2, 1, 128))?.permute([1, 2, 3, 0])?;
+    let vt = vc.reshape((keys, 2, 1, 128))?.permute([1, 2, 0, 3])?;
+    let p = (&qt.matmul(&kt)? * 0.125).mask_causal()?.softmax(3)?;
+    let y = outputs.request(
+        &p.matmul(&vt)?
+            .permute([2, 0, 1, 3])?
+            .reshape((rows, 1536))?,
+    );
+    let plan = outputs.prepare(&mut ws)?;
+    let (mut qb, mut kb, mut vb) = (q.reserve(device)?, k.reserve(device)?, v.reserve(device)?);
+    let (mut kcb, mut vcb, mut out) =
+        (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
+    qb.fill([32, 1536], |i| sample(i + 21))?;
+    kb.fill([32, 256], |i| sample(i + 17))?;
+    vb.fill([32, 256], |i| sample(i + 93))?;
+    device.bf16_route(true);
+    plan.run(
+        &mut ws,
+        [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
+        [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut out)],
+    )?;
+    Ok(count(
+        &device.bf16_route(true).unwrap(),
+        "attn_f32_dispatches",
+    ))
+}
+
+pub(super) fn route() -> String {
+    Device::Metal.bf16_route(false).unwrap()
+}
+
+// The prefill default by dispatch in a fresh process (run it alone with --exact), with TENSIL_M2_PREFILL,
+// the TENSIL_* switches it replaces and TENSIL_METAL_ROUTE unset. The 1536 -> 8960 BF16 projection runs
+// mlp_k64 at 32 rows and expand16 at 512, and neither off the default; after the first
+// prepare the record says the lanes and attention check chose the default; 1536-wide RMSNorm with and without
+// gain runs rms_lanes at 512 rows; 32 rows of causal attention run attn_f32; and a lanes kernel that fails
+// after the check fails its prepare.
+#[test]
+#[ignore = "requires a 10-core base M2 without route overrides or prefill switches"]
+fn physical_prefill_defaults() -> Result<()> {
+    assert!(unsafe { tensil_metal_m2() });
+    assert_eq!(tensil_metal_gpu_cores(), 10);
+    let device = Device::Metal;
+    let layer = Linear::dense_bf16(
+        [8960, 1536],
+        (0..8960 * 1536)
+            .map(|i| ((sample(i) / 16.).to_bits() >> 16) as u16)
+            .collect(),
+    )?;
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut xb = x.reserve(device)?;
+    for (enabled, rows, expand16, k64) in [
+        (None, 32, 0, 1),
+        (None, 512, 1, 0),
+        (Some(false), 32, 0, 0),
+        (Some(false), 512, 0, 0),
+    ] {
+        set_m2(enabled);
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&x).project(&layer)?);
+        let plan = outputs.prepare(&mut ws);
+        set_m2(None);
+        let plan = plan?;
+        let mut yb = y.reserve(device)?;
+        xb.fill([rows, 1536], |i| sample(i + 7))?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+        let r = route();
+        let got = ["expand16", "mlp_k64"].map(|k| mlp(&r, k));
+        assert_eq!(got, [expand16, k64], "{rows} rows, {enabled:?}: {r}");
+    }
+    for gained in [false, true] {
+        assert!(rms_runs(gained)? > 0, "gain {gained}: {}", route());
+    }
+    assert!(
+        route().contains("\"m2_prefill\":\"default\""),
+        "{}",
+        route()
+    );
+    assert_eq!(attn_runs()?, 1, "{}", route());
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let _y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
+    tensil_metal_test_m2_fail(true);
+    let plan = outputs.prepare(&mut ws);
+    assert!(!tensil_metal_test_m2_fail(false));
+    assert!(
+        plan.is_err(),
+        "a lanes kernel failing after the check must fail its prepare"
+    );
+    Ok(())
+}
+
+// A failed lanes and attention check in a fresh process (run it alone with --exact): the first prepare makes
+// the check fail inside its one-time decision, and the record says stock; RMSNorm with and without gain,
+// causal attention, post_qkv and the MLP kernels then keep the stock route, in that prepare and in later ones
+// after the failure is no longer forced.
+#[test]
+#[ignore = "requires a 10-core base M2 without route overrides or prefill switches"]
+fn physical_prefill_check_fails() -> Result<()> {
+    assert!(unsafe { tensil_metal_m2() });
+    assert_eq!(tensil_metal_gpu_cores(), 10);
+    std::env::set_var("TENSIL_METAL_TEST_PREFILL_FAIL", "1");
+    assert_eq!(rms_runs(true)?, 0, "{}", route());
+    std::env::remove_var("TENSIL_METAL_TEST_PREFILL_FAIL");
+    assert!(route().contains("\"m2_prefill\":\"stock\""), "{}", route());
+    assert_eq!(rms_runs(false)?, 0, "{}", route());
+    assert_eq!(attn_runs()?, 0, "{}", route());
+    assert!(!tensil_metal_m2_prefill());
+    assert!(route().contains("\"m2_prefill\":\"stock\""), "{}", route());
+    Ok(())
+}
+
+// The record's implementations or implementation_fallbacks map as JSON text.
+fn map<'a>(route: &'a str, name: &str) -> &'a str {
+    let key = format!("\"{name}\":");
+    let at = route.find(&key).expect(name) + key.len();
+    &route[at..at + route[at..].find('}').unwrap() + 1]
+}
+
+// Kh's kernels need Apple7's route: a base M2 has it, and elsewhere TENSIL_METAL_ROUTE (such as m1 or generic)
+// must supply it.
+fn kh_route(test: &str) -> bool {
+    let on = unsafe { tensil_metal_m2() } || std::env::var_os("TENSIL_METAL_ROUTE").is_some();
+    if !on {
+        // Written past libtest's capture, as rms_lanes_matches_rms_single does, so a skip shows on a pass.
+        use std::io::Write;
+        let line = format!("test {test}: skipped off a base M2 without TENSIL_METAL_ROUTE\n");
+        std::io::stdout().write_all(line.as_bytes()).unwrap();
+    }
+    on
+}
+
+// As backend.mm's routeMode reads it: the last route part wins, and capability and unknown parts are not routes.
+fn m1_route() -> bool {
+    let route = std::env::var("TENSIL_METAL_ROUTE").unwrap_or_default();
+    route
+        .split('+')
+        .filter(|p| ["m5max", "m1max", "m1", "generic"].contains(p))
+        .last()
+        == Some("m1")
+}
+
+fn bf16_weights(rows: usize, cols: usize, seed: usize) -> Result<Linear> {
+    Linear::dense_bf16(
+        [rows, cols],
+        (0..rows * cols)
+            .map(|i| ((sample(i * 3 + seed) / 16.).to_bits() >> 16) as u16)
+            .collect(),
+    )
+}
+
+// Kh's projections at its live shapes, BF16 weights and FP32 rows. At 32 and 512 rows the prefill default's
+// generated kernel matches the hand-written one that a failed install leaves, bit for bit, each with its whole
+// implementations map; only the failed install records a fallback; and the default off runs nothing generated.
+// At 1 and 33 rows, which Kh didn't race, the default runs what a failed install leaves.
+#[test]
+fn kh_projections_match_hand_written() -> Result<()> {
+    if !kh_route("kh_projections_match_hand_written") {
+        return Ok(());
+    }
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    for (inputs, width) in [(1536, 1536), (1536, 256), (8960, 1536), (1536, 8960)] {
+        let layer = bf16_weights(width, inputs, width)?;
+        let x = Input::new((Dim::dynamic(1..=512)?, inputs))?;
+        let mut plans = Vec::new();
+        for (enabled, fail) in [(true, false), (true, true), (false, false)] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&Tensor::input(&x).project(&layer)?);
+            let before = map(&route(), "implementation_fallbacks").to_owned();
+            set_m2(Some(enabled));
+            KH_INSTALL_FAIL.set(fail);
+            let plan = outputs.prepare(&mut ws);
+            KH_INSTALL_FAIL.set(false);
+            set_m2(None);
+            assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
+            plans.push((plan?, ws, y));
+        }
+        let mut xb = x.reserve(device)?;
+        for rows in [1, 32, 33, 512] {
+            let kernel = match (inputs, width, rows) {
+                (1536, 8960, 512) => "expand16",
+                (1536, 8960, _) | (8960, 1536, 32) => "mlp_k64",
+                _ => "project_tile:840",
+            };
+            let scale = |i: usize| if i.is_multiple_of(97) { 64. } else { 1. };
+            xb.fill([rows, inputs], |i| sample(i * 7 + rows) * scale(i))?;
+            let mut runs = Vec::new();
+            for (plan, ws, y) in &mut plans {
+                let mut yb = y.reserve(device)?;
+                device.bf16_route(true);
+                plan.run(ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                let route = route();
+                assert_eq!(count(&route, "missing_implementation"), 0, "{route}");
+                let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
+                runs.push((map(&route, "implementations").to_owned(), bits));
+            }
+            let at = format!("{inputs} -> {width} at {rows} rows");
+            if rows == 1 || rows == 33 {
+                assert!(runs[0] == runs[1], "{at}: {} and {}", runs[0].0, runs[1].0);
+                continue;
+            }
+            assert_eq!(runs[0].0, format!("{{\"kernel:{kernel}\":[0,1]}}"), "{at}");
+            assert_eq!(runs[1].0, format!("{{\"kernel:{kernel}\":[1,0]}}"), "{at}");
+            assert!(runs[0].1 == runs[1].1, "{at}: bits");
+            // Off the default, the M1 route runs its own 32-row gate tile for 1536 -> 8960.
+            let off = if (inputs, width, rows) == (1536, 8960, 32) && m1_route() {
+                r#"{"kernel:gate_p32_tile32":[1,0]}"#
+            } else {
+                r#"{"kernel:project_tile:840":[1,0]}"#
+            };
+            assert_eq!(runs[2].0, off, "{at}, default off");
+        }
+    }
+    Ok(())
+}
+
+// Kh's 512-row gate and up with the fused SiLU x up, and at 32 rows its mlp_k64 gate and up: the generated
+// expand16, gate_up_prefill and mlp_k64 against the hand-written ones a failed install leaves, bit for bit.
+#[test]
+fn kh_gate_up_matches_hand_written() -> Result<()> {
+    if !kh_route("kh_gate_up_matches_hand_written") {
+        return Ok(());
+    }
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let (gate, up) = (bf16_weights(8960, 1536, 5)?, bf16_weights(8960, 1536, 11)?);
+    let x = Input::new((Dim::dynamic(1..=512)?, 1536))?;
+    let input = Tensor::input(&x);
+    let product = (&input.project(&gate)?.silu() * &input.project(&up)?)?;
+    let mut plans = Vec::new();
+    for (enabled, fail) in [(true, false), (true, true), (false, false)] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&product);
+        let before = map(&route(), "implementation_fallbacks").to_owned();
+        set_m2(Some(enabled));
+        KH_INSTALL_FAIL.set(fail);
+        let plan = outputs.prepare(&mut ws);
+        KH_INSTALL_FAIL.set(false);
+        set_m2(None);
+        assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
+        plans.push((plan?, ws, y));
+    }
+    let mut xb = x.reserve(device)?;
+    for rows in [32, 512] {
+        xb.fill([rows, 1536], |i| sample(i * 5 + rows) * 4.)?;
+        let mut runs = Vec::new();
+        for (plan, ws, y) in &mut plans {
+            let mut yb = y.reserve(device)?;
+            device.bf16_route(true);
+            plan.run(ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+            let route = route();
+            assert_eq!(count(&route, "missing_implementation"), 0, "{route}");
+            let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
+            runs.push((map(&route, "implementations").to_owned(), bits));
+        }
+        // Gate and up, then SiLU and the multiply as two stock pointwise stages; at 512 rows the default fuses
+        // those into gate_up_prefill after expand16, and off it both projections run the stock tile.
+        let (generated, hand) = match rows {
+            512 => (
+                r#"{"kernel:expand16":[0,2],"kernel:gate_up_prefill":[0,1]}"#,
+                r#"{"kernel:expand16":[2,0],"kernel:gate_up_prefill":[1,0]}"#,
+            ),
+            _ => (
+                r#"{"kernel:mlp_k64":[0,2],"kernel:pointwise":[2,0]}"#,
+                r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[2,0]}"#,
+            ),
+        };
+        let off = if rows == 32 && m1_route() {
+            r#"{"kernel:gate_p32_tile32":[2,0],"kernel:pointwise":[2,0]}"#
+        } else {
+            r#"{"kernel:pointwise":[2,0],"kernel:project_tile:840":[2,0]}"#
+        };
+        assert_eq!(runs[0].0, generated, "{rows} rows");
+        assert_eq!(runs[1].0, hand, "{rows} rows, failed installs");
+        assert_eq!(runs[2].0, off, "{rows} rows, default off");
+        assert!(runs[0].1 == runs[1].1, "{rows} rows: bits");
+    }
+    Ok(())
+}
+
+// Kh's Q, K and V at its live shapes (1536 -> 1536 and 1536 -> 256 BF16 projections, bias, RoPE over 12 and 2
+// heads of 128, and the K and V appends) at 32 and 512 rows: a plan whose generated post_qkv failed to build
+// keeps the hand-written one and records the fallback, and gives the generated plan's bits.
+#[test]
+#[ignore = "requires a fresh process with cold pipeline caches"]
+fn kh_post_qkv_falls_back_to_its_twin() -> Result<()> {
+    if !kh_route("kh_post_qkv_falls_back_to_its_twin") {
+        return Ok(());
+    }
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    const D: usize = 128;
+    let device = Device::Metal;
+    let tokens = Dim::dynamic(1..=512)?;
+    let keys = Dim::dynamic(1..=1024)?;
+    let slot = Input::new((tokens, 1536))?;
+    let rot_slot = Input::new((tokens, 1, D / 2, 2, 2))?;
+    let mut plans = Vec::new();
+    for fail in [true, false] {
+        let x = Tensor::input(&slot);
+        let rope = |t: Tensor<2>, heads: usize| -> Result<Tensor<2>> {
+            let pairs = t
+                .reshape((tokens, heads, 2, D / 2, 1))?
+                .permute([0, 1, 3, 2, 4])?;
+            Tensor::input(&rot_slot)
+                .matmul(&pairs)?
+                .permute([0, 1, 3, 2, 4])?
+                .reshape((tokens, heads * D))
+        };
+        let project = |width: usize, seed: usize| -> Result<Tensor<2>> {
+            let bias = (0..width).map(|i| sample(i * 13 + seed)).collect();
+            &x.project(&bf16_weights(width, 1536, seed)?)? + &Tensor::constant_owned([width], bias)?
+        };
+        let mut outputs = Outputs::new();
+        let q = outputs.request(&rope(project(1536, 1)?, 12)?);
+        let (_, key) = rope(project(256, 2)?, 2)?.append_rows(keys, &mut outputs)?;
+        let (_, value) = project(256, 3)?.append_rows(keys, &mut outputs)?;
+        let mut ws = device.workspace()?;
+        let before = map(&route(), "implementation_fallbacks").to_owned();
+        set_m2(Some(true));
+        tensil_metal_test_optional_fail(fail);
+        let plan = outputs.prepare(&mut ws);
+        tensil_metal_test_optional_fail(false);
+        set_m2(None);
+        let after = map(&route(), "implementation_fallbacks").to_owned();
+        assert_eq!(after != before, fail, "{before} -> {after}");
+        assert!(after.contains("\"post_qkv\""), "{after}");
+        plans.push((plan?, ws, q, key, value));
+    }
+    let (mut xb, mut rb) = (slot.reserve(device)?, rot_slot.reserve(device)?);
+    for rows in [32, 512] {
+        xb.fill([rows, 1536], |i| sample(i * 3 + rows))?;
+        rb.fill([rows, 1, D / 2, 2, 2], |i| {
+            if i % 5 == 0 {
+                0.
+            } else {
+                sample(i * 11 + 1)
+            }
+        })?;
+        let mut runs = Vec::new();
+        for (plan, ws, q, key, value) in &mut plans {
+            let (mut qb, mut kc, mut vc) = (
+                q.reserve(device)?,
+                key.reserve(device)?,
+                value.reserve(device)?,
+            );
+            device.bf16_route(true);
+            plan.run(
+                ws,
+                (slot.bind(&xb), rot_slot.bind(&rb)),
+                [q.bind(&mut qb), key.bind(&mut kc), value.bind(&mut vc)],
+            )?;
+            let route = route();
+            assert_eq!(count(&route, "missing_implementation"), 0, "{route}");
+            assert_eq!(
+                count(&route, "post_qkv_dispatches"),
+                3,
+                "{rows} rows: {route}"
+            );
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let implementations = map(&route, "implementations").to_owned();
+            runs.push((
+                implementations,
+                bits(qb.read()?),
+                bits(kc.read()?),
+                bits(vc.read()?),
+            ));
+        }
+        // Q, K and V each run Kh's generated tile and then post_qkv.
+        let projections = r#""kernel:project_tile:840":[0,3]"#;
+        let twin = format!(r#"{{"kernel:post_qkv":[3,0],{projections}}}"#);
+        assert_eq!(runs[0].0, twin, "{rows} rows, failed build");
+        let generated = format!(r#"{{"kernel:post_qkv":[0,3],{projections}}}"#);
+        assert_eq!(runs[1].0, generated, "{rows} rows");
+        assert!(runs[0].1 == runs[1].1, "{rows} rows: Q bits");
+        assert!(runs[0].2 == runs[1].2, "{rows} rows: K bits");
+        assert!(runs[0].3 == runs[1].3, "{rows} rows: V bits");
     }
     Ok(())
 }
