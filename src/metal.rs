@@ -2091,8 +2091,11 @@ fn concurrent_cold_prepares_lower_once() {
     assert_eq!(builds.load(Ordering::Relaxed), 1);
 }
 
+#[repr(C)]
 pub(super) struct ViewPlan {
     pipeline: NonNull<c_void>,
+    // Run only for the layouts in m2ViewLayout.
+    m2: *mut c_void,
     element_bytes: u32,
 }
 
@@ -2110,8 +2113,14 @@ impl ViewPlan {
             || view::source(element_bytes),
         )?)
         .ok_or(Error::Device("could not prepare Metal view"))?;
+        let m2 = if !cfg!(tensil_cubecl) && !m2_view_stock()? && element_bytes == 4 {
+            qualified_row(c"copy_view", || view::source(4), m2_10_core())?
+        } else {
+            None
+        };
         Ok(Self {
             pipeline,
+            m2: m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             element_bytes,
         })
     }
@@ -2669,7 +2678,7 @@ impl Batch {
                     Stage::Scan(plan) => (plan.0, 3, 0),
                     Stage::Index(plan) => (plan.0, 4, 0),
                     Stage::Indexed(plan) => (plan.0, 5, 0),
-                    Stage::View(plan) => (plan.pipeline, 6, plan.element_bytes),
+                    Stage::View(plan) => (NonNull::from(plan).cast(), 6, plan.element_bytes),
                     Stage::Matmul(plan, rhs) => (plan.0, if plan.1 { 13 } else { 7 }, *rhs),
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
@@ -8714,6 +8723,24 @@ fn m2_decode_tile_stock() -> Result<bool> {
 #[cfg(all(test, not(tensil_cubecl)))]
 thread_local!(pub(crate) static DECODE_TILE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
 
+// Unset, the 10-core base M2 takes the generated copy_view for the 4-byte layouts in m2ViewLayout and keeps stock when
+// it can't build it. TENSIL_M2_VIEW=stock keeps the stock kernel; any other value fails preparation.
+fn m2_view_stock() -> Result<bool> {
+    #[cfg(test)]
+    if let Some(stock) = VIEW_STOCK.get() {
+        return Ok(stock);
+    }
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M2_VIEW").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_VIEW: expected stock")),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+thread_local!(static VIEW_STOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
 #[cfg(test)]
 thread_local!(static MATMUL_STOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
@@ -8856,6 +8883,280 @@ fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
     check(151936, &[1, 2, 32, 512, 1], raced, case == "source")?;
     if case != "bogus" {
         check(97, &[1, 32], &[], false)?;
+    }
+    Ok(())
+}
+
+// Plain Metal: copy_view takes its generated twin only for the one-row Q and K RoPE pairs (87e49304 cells 6 and 7), only on
+// the 10-core base M2, choosing per run, with the stock bits; a failed source or install keeps stock and counts one
+// fallback, and TENSIL_M2_VIEW=stock keeps stock. Every tail, the one-row heads-out copy and other rows stay stock.
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+#[test]
+fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
+    use crate::{Device, Dim, Element, Input, Outputs, Tensor};
+    unsafe extern "C" {
+        safe fn tensil_metal_test_view_fail(fail: bool) -> bool;
+    }
+    let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Dim::dynamic(1..=512)?;
+    // Prepares and runs `y` once. Returns the implementations, the copy_view fallbacks counted while preparing, and
+    // the FNV-1a of the output's bytes.
+    fn run<const R: usize, T: Element, U: Element>(
+        (x, y): &(Input<R, T>, Tensor<2, U>),
+        shape: [usize; R],
+        fill: &dyn Fn(usize) -> T,
+        cores: Option<u32>,
+        stock: bool,
+    ) -> Result<(String, usize, u64)> {
+        let device = Device::Metal;
+        let fallbacks = || {
+            let route = bf16_route(true);
+            let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+            let count = map.split_once('}').unwrap().0.split(',');
+            count
+                .filter_map(|e| e.strip_prefix("\"copy_view\":"))
+                .map(|n| n.parse::<usize>().unwrap())
+                .sum::<usize>()
+        };
+        let before = fallbacks();
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(y);
+        M2_DEFAULTS.set(Some(cores.is_some()));
+        M2_CORES.set(cores);
+        VIEW_STOCK.set(Some(stock));
+        let plan = outputs.prepare(&mut ws);
+        VIEW_STOCK.set(None);
+        set_m2(None);
+        let plan = plan?;
+        let fallbacks = fallbacks() - before;
+        let (mut xb, mut dst) = (x.reserve(device)?, out.reserve(device)?);
+        xb.fill(shape, fill)?;
+        plan.run(&mut ws, [x.bind(&xb)], [out.bind(&mut dst)])?;
+        let route = bf16_route(true);
+        let (_, kernels) = route.split_once("\"implementations\":").unwrap();
+        let kernels = kernels[..=kernels.find('}').unwrap()].to_string();
+        let bits: &[u8] = crate::rows::bytes(dst.read()?);
+        let hash = bits.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        Ok((kernels, fallbacks, hash))
+    }
+    fn check<const R: usize, T: Element, U: Element>(
+        case: &(Input<R, T>, Tensor<2, U>),
+        shape: impl Fn(usize) -> [usize; R],
+        fill: &dyn Fn(usize) -> T,
+        rows: &[(usize, bool)],
+    ) -> Result<()> {
+        const STOCK: &str = r#"{"kernel:copy_view":[1,0]}"#;
+        const GENERATED: &str = r#"{"kernel:copy_view":[0,1]}"#;
+        for &(n, raced) in rows {
+            let at = |cores, stock| run(case, shape(n), fill, cores, stock);
+            let (kernels, fallbacks, bits) = at(Some(10), true)?;
+            assert_eq!((kernels.as_str(), fallbacks), (STOCK, 0), "{n} opt-out");
+            let want = |m: &str, f| (m.to_string(), f, bits);
+            let map = if raced { GENERATED } else { STOCK };
+            assert_eq!(at(Some(10), false)?, want(map, 0), "{n} rows");
+            for cores in [Some(8), Some(0), None] {
+                assert_eq!(
+                    at(cores, false)?,
+                    want(STOCK, 0),
+                    "{n} rows {cores:?} cores"
+                );
+            }
+            if !raced {
+                continue;
+            }
+            FAIL_SOURCE.set(Some(c"copy_view"));
+            let got = at(Some(10), false)?;
+            assert!(FAIL_SOURCE.replace(None).is_none(), "{n} source hook");
+            assert_eq!(got, want(STOCK, 1), "{n} source");
+            assert!(!tensil_metal_test_view_fail(true));
+            let got = at(Some(10), false)?;
+            assert!(
+                !tensil_metal_test_view_fail(false),
+                "{n} install hook unused"
+            );
+            assert_eq!(got, want(STOCK, 1), "{n} install");
+        }
+        Ok(())
+    }
+    let sample = |i: usize| f32::from_bits((i as u32).wrapping_mul(0x9e37_79b1) & 0xbfff_ffff);
+    // Signaling NaNs, which an FP32 load and store could quiet.
+    let high = |i: usize| 0xff80_0001 | (i as u32).wrapping_mul(0x9e37_79b1) >> 10;
+    let pairs = |heads: usize| -> Result<_> {
+        let x = Input::new((t, heads * 128))?;
+        let y = Tensor::input(&x)
+            .reshape((t, heads, 64, 2, 1))?
+            .swap_axes(2, 3)?
+            .reshape((t, heads * 128))?;
+        Ok((x, y))
+    };
+    let words = |heads: usize| -> Result<_> {
+        let x = Input::<2, u32>::new((t, heads * 128))?;
+        let y = Tensor::input(&x)
+            .reshape((t, heads, 64, 2, 1))?
+            .swap_axes(2, 3)?
+            .reshape((t, heads * 128))?;
+        Ok((x, y))
+    };
+    for heads in [12, 2] {
+        let shape = |n| [n, heads * 128];
+        let rows = [(1, true), (2, false), (32, false)];
+        check(&pairs(heads)?, shape, &sample, &rows)?;
+        check(&words(heads)?, shape, &high, &rows)?;
+    }
+    // Neighbours: other head counts, every tail and the one-row heads-out copy, which won batched but lost alone.
+    for heads in [4, 16] {
+        check(&pairs(heads)?, |n| [n, heads * 128], &sample, &[(1, false)])?;
+    }
+    let tails = [
+        (1, false),
+        (2, false),
+        (32, false),
+        (33, false),
+        (512, false),
+    ];
+    let x = Input::new((t, 1536))?;
+    check(
+        &(x.clone(), Tensor::input(&x).tail(0, 1)?),
+        |n| [n, 1536],
+        &sample,
+        &tails,
+    )?;
+    let x = Input::<2, u32>::new((t, 1536))?;
+    check(
+        &(x.clone(), Tensor::input(&x).tail(0, 1)?),
+        |n| [n, 1536],
+        &high,
+        &tails,
+    )?;
+    let x = Input::new((12, t, 128))?;
+    let heads = Tensor::input(&x)
+        .reshape((2, 6, t, 128))?
+        .move_axis(2, 0)?
+        .reshape((t, 1536))?;
+    check(
+        &(x, heads),
+        |n| [12, n, 128],
+        &sample,
+        &[(1, false), (2, false), (32, false)],
+    )?;
+    // One prepared plan chooses per run, so a cached choice fails 1 -> 2 -> 1.
+    let (x, q) = pairs(12)?;
+    let switched = |stock| -> Result<Vec<(String, Vec<u32>)>> {
+        let device = Device::Metal;
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let out = outputs.request(&q);
+        set_m2(Some(true));
+        VIEW_STOCK.set(Some(stock));
+        let plan = outputs.prepare(&mut ws);
+        VIEW_STOCK.set(None);
+        set_m2(None);
+        let plan = plan?;
+        let mut runs = Vec::new();
+        for n in [1, 2, 1] {
+            let (mut xb, mut dst) = (x.reserve(device)?, out.reserve(device)?);
+            xb.fill([n, 1536], &sample)?;
+            plan.run(&mut ws, [x.bind(&xb)], [out.bind(&mut dst)])?;
+            let route = bf16_route(true);
+            let (_, kernels) = route.split_once("\"implementations\":").unwrap();
+            let kernels = kernels[..=kernels.find('}').unwrap()].to_string();
+            runs.push((kernels, dst.read()?.iter().map(|v| v.to_bits()).collect()));
+        }
+        Ok(runs)
+    };
+    let (generated, stock) = (switched(false)?, switched(true)?);
+    let on = |m: &str, run: &(String, Vec<u32>)| {
+        (format!(r#"{{"kernel:copy_view":{m}}}"#), run.1.clone())
+    };
+    assert_eq!(
+        stock,
+        [
+            on("[1,0]", &stock[0]),
+            on("[1,0]", &stock[1]),
+            on("[1,0]", &stock[2])
+        ]
+    );
+    assert_eq!(
+        generated,
+        [
+            on("[0,1]", &stock[0]),
+            on("[1,0]", &stock[1]),
+            on("[0,1]", &stock[2])
+        ]
+    );
+    // A 28-layer step as qwen25-dense issues its views: each layer's Q and K RoPE pairs and the heads-out copy, then the
+    // last-row tail. One row (decode) takes 56 generated copies and leaves 29 stock; 32 and 512 rows (prefill) keep all
+    // stock, with the same bits.
+    let x = Input::new((t, 1536))?;
+    let k = Input::new((t, 256))?;
+    let h = Input::new((12, t, 128))?;
+    let rope = |x: &Input<2>, heads: usize| -> Result<Tensor<2>> {
+        Tensor::input(x)
+            .reshape((t, heads, 64, 2, 1))?
+            .swap_axes(2, 3)?
+            .reshape((t, heads * 128))
+    };
+    let device = Device::Metal;
+    for (n, want) in [(1, "[29,56]"), (32, "[85,0]"), (512, "[85,0]")] {
+        let mut runs = Vec::new();
+        for stock in [false, true] {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let mut ys = Vec::new();
+            for _ in 0..28 {
+                ys.push(outputs.request(&rope(&x, 12)?));
+                ys.push(outputs.request(&rope(&k, 2)?));
+                ys.push(
+                    outputs.request(
+                        &Tensor::input(&h)
+                            .reshape((2, 6, t, 128))?
+                            .move_axis(2, 0)?
+                            .reshape((t, 1536))?,
+                    ),
+                );
+            }
+            ys.push(outputs.request(&Tensor::input(&x).tail(0, 1)?));
+            set_m2(Some(true));
+            VIEW_STOCK.set(Some(stock));
+            let plan = outputs.prepare(&mut ws);
+            VIEW_STOCK.set(None);
+            set_m2(None);
+            let plan = plan?;
+            let (mut xb, mut kb, mut hb) =
+                (x.reserve(device)?, k.reserve(device)?, h.reserve(device)?);
+            xb.fill([n, 1536], &sample)?;
+            kb.fill([n, 256], &|i| sample(i + 7))?;
+            hb.fill([12, n, 128], &|i| sample(i + 11))?;
+            let mut dst = ys
+                .iter()
+                .map(|y| y.reserve(device))
+                .collect::<Result<Vec<_>>>()?;
+            let mut it = dst.iter_mut();
+            let binds: [_; 85] = std::array::from_fn(|i| ys[i].bind(it.next().unwrap()));
+            device.bf16_route(true);
+            plan.run(&mut ws, [x.bind(&xb), k.bind(&kb), h.bind(&hb)], binds)?;
+            let route = bf16_route(true);
+            let (_, kernels) = route.split_once("\"implementations\":").unwrap();
+            let kernels = kernels[..=kernels.find('}').unwrap()].to_string();
+            let bits: Vec<Vec<u32>> = dst
+                .iter_mut()
+                .map(|d| Ok(d.read()?.iter().map(|v| v.to_bits()).collect()))
+                .collect::<Result<_>>()?;
+            runs.push((kernels, bits));
+        }
+        assert_eq!(
+            runs[0].0,
+            format!(r#"{{"kernel:copy_view":{want}}}"#),
+            "{n} rows"
+        );
+        assert_eq!(
+            runs[1].0, r#"{"kernel:copy_view":[85,0]}"#,
+            "{n} rows stock"
+        );
+        assert!(runs[0].1 == runs[1].1, "{n} rows bits");
     }
     Ok(())
 }

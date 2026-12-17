@@ -1560,6 +1560,8 @@ extern "C" void tensil_metal_test_optional_fail(bool fail) { failOptionalKernels
 static thread_local unsigned tileDispatch, downDispatches, generatedDownDispatches;
 extern "C" bool tensil_metal_test_m2_fail(bool fail) { return std::exchange(failM2Install, fail); }
 extern "C" bool tensil_metal_test_m2_failing() { return failM2Install; }
+static thread_local bool failViewInstall;
+extern "C" bool tensil_metal_test_view_fail(bool fail) { return std::exchange(failViewInstall, fail); }
 extern "C" bool tensil_metal_test_down(unsigned expected, unsigned generated) {
     return downDispatches == expected && generatedDownDispatches == generated;
 }
@@ -1674,6 +1676,16 @@ struct PointSpec {
 };
 
 struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16], rhsOffset; };
+
+// The 4-byte copy_view layouts, FP32 or u32 alike, whose generated kernel won its race on the 10-core base M2 (job
+// 87e49304 cells 6 and 7): at one row, the Q and K RoPE pairs back to rows. `width` is the view's first source element.
+static bool m2ViewLayout(const RunSize &s) {
+    auto is = [&](std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> strides) {
+        return s.rank == shape.size() && std::equal(shape.begin(), shape.end(), s.shape) &&
+            std::equal(strides.begin(), strides.end(), s.strides);
+    };
+    return s.width == 0 && (is({1, 12, 2, 64, 1}, {1536, 128, 1, 2, 1}) || is({1, 2, 2, 64, 1}, {256, 128, 1, 2, 1}));
+}
 
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount, viewsBeforeMatmul;
@@ -3400,6 +3412,7 @@ extern "C" void *tensil_metal_generated_pipeline(const char *source, const char 
     if (failOptionalKernels && (!strcmp(name, "gate_up_direct") || !strcmp(name, "post_qkv"))) return nullptr;
     if ((!strcmp(name, "argsort_rows") || !strcmp(name, "conv2d") || !strcmp(name, "matmul_tiled")) &&
         std::exchange(failM2Install, false)) return nullptr;
+    if (!strcmp(name, "copy_view") && std::exchange(failViewInstall, false)) return nullptr;
 #endif
     @autoreleasepool {
         static std::mutex mutex;
@@ -4816,7 +4829,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     offset += width;
                 }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12 || stage.kind == 13) {
-                auto pipeline = (__bridge id<MTLComputePipelineState>)stage.plan;
+                struct ViewPlan { void *pipeline, *m2; uint32_t bytes; };
+                auto view = static_cast<const ViewPlan *>(stage.kind == 6 ? stage.plan : nullptr);
+                auto pipeline = (__bridge id<MTLComputePipelineState>)(
+                    !view ? stage.plan : view->m2 && m2ViewLayout(size) ? view->m2 : view->pipeline);
                 bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
