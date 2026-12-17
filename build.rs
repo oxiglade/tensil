@@ -89,6 +89,8 @@ fn main() {
         "objc",
         "c++",
         "framework=Foundation",
+        "framework=CoreFoundation",
+        "framework=IOKit",
         "framework=Metal",
     ] {
         println!("cargo:rustc-link-lib={lib}");

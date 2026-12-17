@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <atomic>
@@ -2664,6 +2665,25 @@ extern "C" __attribute__((visibility("hidden"))) bool tensil_metal_mx_route(cons
 // shares the name and is covered without a measurement.
 extern "C" bool tensil_metal_m2(void) {
     return isGpu(sharedDevice(), @"Apple M2", @"applegpu_g14g");
+}
+
+extern "C" unsigned tensil_metal_gpu_cores(void) {
+    static const unsigned cores = []() -> unsigned {
+        auto match = IORegistryEntryIDMatching(sharedDevice().registryID);
+        if (!match) return 0;
+        auto service = IOServiceGetMatchingService(MACH_PORT_NULL, match);
+        if (!service) return 0;
+        auto value = IORegistryEntryCreateCFProperty(service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        IOObjectRelease(service);
+        if (!value) return 0;
+        // CFNumber can report a successful integer conversion after truncation or overflow.
+        double count = 0;
+        bool valid = CFGetTypeID(value) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &count);
+        CFRelease(value);
+        return valid && count > 0 && count <= UINT32_MAX && std::trunc(count) == count ? unsigned(count) : 0;
+    }();
+    return cores;
 }
 
 extern "C" bool tensil_metal_apple8_only(void) {

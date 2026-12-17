@@ -624,8 +624,10 @@ extern "C" size_t tensil_metal_route(char *out, size_t cap, bool reset) {
         const unsigned scan1 = reset ? prefillScanRuns[0].exchange(0) : prefillScanRuns[0].load();
         const unsigned scan4 = reset ? prefillScanRuns[1].exchange(0) : prefillScanRuns[1].load();
         NSString *scan = scan1 && scan4 ? @"scan1+scan4" : scan1 ? @"scan1" : scan4 ? @"scan4" : nil;
+        const unsigned cores = tensil_metal_gpu_cores();
         NSMutableDictionary *route = [@{
             @"device": device ? device.name : NSNull.null,
+            @"gpu_cores": cores ? @(cores) : NSNull.null,
             @"gpu_families": families,
             @"metal4": metal4,
             @"gemm_path": path ? @(path) : NSNull.null,

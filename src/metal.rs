@@ -127,6 +127,7 @@ unsafe extern "C" {
     fn tensil_metal_install_mx_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_apple8_only() -> bool;
     fn tensil_metal_m2() -> bool;
+    safe fn tensil_metal_gpu_cores() -> u32;
     fn tensil_metal_runs_single_down(plan: *const c_void) -> bool;
     fn tensil_metal_install_dense_one(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
     fn tensil_metal_drop_plan(plan: *mut c_void);
@@ -8126,6 +8127,39 @@ fn m2_defaults() -> bool {
         return on;
     }
     unsafe { tensil_metal_m2() }
+}
+
+#[cfg(test)]
+thread_local!(static M2_CORES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
+
+fn measured_m2(base: bool, cores: u32) -> bool {
+    base && cores == 10
+}
+
+fn m2_10_core() -> bool {
+    #[cfg(test)]
+    let cores = M2_CORES.get().unwrap_or_else(|| tensil_metal_gpu_cores());
+    #[cfg(not(test))]
+    let cores = tensil_metal_gpu_cores();
+    measured_m2(m2_defaults(), cores)
+}
+
+#[cfg(test)]
+#[test]
+fn m2_10_core_requires_the_measured_gpu() {
+    for (base, cores, eligible) in [
+        (false, 10, false),
+        (true, 0, false),
+        (true, 8, false),
+        (true, 10, true),
+        (true, 12, false),
+    ] {
+        M2_DEFAULTS.set(Some(base));
+        M2_CORES.set(Some(cores));
+        assert_eq!(m2_10_core(), eligible);
+    }
+    M2_CORES.set(None);
+    M2_DEFAULTS.set(None);
 }
 
 // The stock kernel needs Apple7, so on a GPU without it this compares the generic route with
