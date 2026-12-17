@@ -3108,6 +3108,27 @@ impl Drop for Attention {
 #[cfg(test)]
 pub(crate) static COUNTERS: Mutex<()> = Mutex::new(());
 
+// CubeCL parity tests dispatch kernels without taking COUNTERS, so exact route checks need their own process.
+#[cfg(all(test, tensil_cubecl, tensil_metal_test_hooks))]
+fn ran_in_isolation(test: &str) -> bool {
+    const CHILD: &str = "TENSIL_TEST_ROUTE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 thread_local!(static STOCK_RMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 #[cfg(test)]
@@ -8648,6 +8669,10 @@ fn m2_10_core_requires_the_measured_gpu() {
 #[test]
 fn matmul_tiled_takes_only_the_measured_layouts() -> Result<()> {
     use crate::{Device, Dim, Input, Outputs, Tensor};
+    #[cfg(tensil_cubecl)]
+    if ran_in_isolation("metal::matmul_tiled_takes_only_the_measured_layouts") {
+        return Ok(());
+    }
     unsafe extern "C" {
         safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
     }
@@ -9008,6 +9033,10 @@ fn matmul_tiled_takes_only_the_measured_layouts() -> Result<()> {
 #[test]
 fn conv2d_default_takes_only_the_measured_specs() -> Result<()> {
     use crate::{Conv2d, Device, Dim, Input, Outputs, Tensor};
+    #[cfg(tensil_cubecl)]
+    if ran_in_isolation("metal::conv2d_default_takes_only_the_measured_specs") {
+        return Ok(());
+    }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     unsafe extern "C" {
         safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
