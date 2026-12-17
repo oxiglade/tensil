@@ -100,6 +100,8 @@ jobs:
           TENSIL_METAL_ROUTE=generic cargo test --release --locked --offline --features metal --lib metal::generated_one_row_mx_matches_the_stock_kernel -- --exact
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal --lib metal::generated_rms_matches_the_stock_kernel -- --exact | tee "$RUNNER_TEMP/rms-default.log"
           grep -Fx 'test metal::generated_rms_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/rms-default.log"
+          cargo test --release --locked --offline --features metal --lib metal::m5_embedding_takes_only_the_raced_rows -- --exact | tee "$RUNNER_TEMP/m5-embedding.log"
+          grep -Fx 'test metal::m5_embedding_takes_only_the_raced_rows ... ok' "$RUNNER_TEMP/m5-embedding.log"
           TENSIL_METAL_ROUTE=m1 cargo test --release --locked --offline --features metal --lib metal::generated_sum_and_exp_match_the_stock_kernels -- --exact | tee "$RUNNER_TEMP/sum-exp-default.log"
           grep -Fx 'test metal::generated_sum_and_exp_match_the_stock_kernels ... ok' "$RUNNER_TEMP/sum-exp-default.log"
           TENSIL_METAL_ROUTE=generic TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_projection_dispatch_matches_stock -- --exact | tee "$RUNNER_TEMP/m2-projection.log"

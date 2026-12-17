@@ -1895,6 +1895,8 @@ pub(super) struct EmbeddingPlan {
     dims: [u32; 3],
     // Run only for one row.
     m2: *mut c_void,
+    // Run only for 1 or 32 rows.
+    m5: *mut c_void,
 }
 
 #[repr(C)]
@@ -1937,6 +1939,23 @@ impl Stage {
         } else {
             None
         };
+        let m5 = if !cfg!(tensil_cubecl)
+            && (format, width, vocab) == (1, 1536, 151936)
+            && tensil_metal_m5_max()
+            && !m5_embedding_stock()?
+        {
+            optional_source(c"embedding", embed::source(format))?
+                .map(|source| unsafe {
+                    tensil_metal_generated_pipeline(source.as_ptr(), c"embedding".as_ptr())
+                })
+                .filter(|pipeline| !pipeline.is_null())
+                .unwrap_or_else(|| {
+                    unsafe { tensil_metal_note_fallback(c"embedding".as_ptr()) };
+                    std::ptr::null_mut()
+                })
+        } else {
+            std::ptr::null_mut()
+        };
         let dims = [
             width as u32,
             vocab
@@ -1950,6 +1969,7 @@ impl Stage {
                 weights: weights.0,
                 dims,
                 m2: m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                m5,
             },
             weights,
         ))
@@ -8556,6 +8576,15 @@ fn m2_embedding_stock() -> Result<bool> {
     }
 }
 
+fn m5_embedding_stock() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_EMBEDDING").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_EMBEDDING: expected stock")),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 // Only the 10-core base M2 was timed. The 8-core one shares its name and GPU family.
 fn m2_defaults() -> bool {
     #[cfg(test)]
@@ -8779,7 +8808,6 @@ fn m2_10_core_requires_the_measured_gpu() {
 #[cfg(all(test, not(tensil_cubecl)))]
 #[test]
 fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
-    use crate::{Device, Dim, Input, Outputs, Tensor};
     const CHILD: &str = "TENSIL_TEST_M2_EMBEDDING";
     let Ok(case) = std::env::var(CHILD) else {
         for (case, setting) in [
@@ -8794,6 +8822,7 @@ fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
             child
                 .args(["metal::m2_embedding_takes_only_the_raced_rows", "--exact"])
                 .env(CHILD, case)
+                .env("TENSIL_METAL_ROUTE", "generic")
                 .env_remove("TENSIL_M2_EMBEDDING");
             if let Some(setting) = setting {
                 child.env("TENSIL_M2_EMBEDDING", setting);
@@ -8810,6 +8839,49 @@ fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
     };
     M2_DEFAULTS.set(Some(case != "other"));
     M2_CORES.set(Some(if case == "eight" { 8 } else { 10 }));
+    check_embedding_rows(&case, "TENSIL_M2_EMBEDDING: expected stock")
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn m5_embedding_takes_only_the_raced_rows() -> Result<()> {
+    const CHILD: &str = "TENSIL_TEST_M5_EMBEDDING";
+    let Ok(case) = std::env::var(CHILD) else {
+        // The route and TENSIL_M5_EMBEDDING are read once per process.
+        for (case, route, setting) in [
+            ("m5", "m5max", None),
+            ("source", "m5max", None),
+            ("stock", "m5max", Some("stock")),
+            ("bogus", "m5max", Some("bogus")),
+            ("stock", "m1max", None),
+            ("stock", "m1max", Some("bogus")),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["metal::m5_embedding_takes_only_the_raced_rows", "--exact"])
+                .env(CHILD, case)
+                .env("TENSIL_METAL_ROUTE", route)
+                .env_remove("TENSIL_M2_EMBEDDING")
+                .env_remove("TENSIL_M5_EMBEDDING");
+            if let Some(setting) = setting {
+                child.env("TENSIL_M5_EMBEDDING", setting);
+            }
+            let out = child.output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && log.contains("1 passed"),
+                "{case} {route} {setting:?}: {log}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return Ok(());
+    };
+    check_embedding_rows(&case, "TENSIL_M5_EMBEDDING: expected stock")
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+fn check_embedding_rows(case: &str, setting_error: &'static str) -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let weight = |i: usize| ((i as u32).wrapping_mul(0x9e37_79b1) >> 16) as u16 & 0xbfff;
@@ -8835,10 +8907,7 @@ fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
         }
         let plan = outputs.prepare(&mut ws);
         if case == "bogus" {
-            assert_eq!(
-                plan.err(),
-                Some(Error::Unsupported("TENSIL_M2_EMBEDDING: expected stock"))
-            );
+            assert_eq!(plan.err(), Some(Error::Unsupported(setting_error)));
             return Ok(());
         }
         let plan = plan?;
@@ -8879,8 +8948,17 @@ fn m2_embedding_takes_only_the_raced_rows() -> Result<()> {
         }
         Ok(())
     };
-    let raced: &[usize] = if case == "m2" { &[1] } else { &[] };
-    check(151936, &[1, 2, 32, 512, 1], raced, case == "source")?;
+    let raced: &[usize] = match case {
+        "m2" => &[1],
+        "m5" => &[1, 32],
+        _ => &[],
+    };
+    check(
+        151936,
+        &[1, 2, 31, 32, 33, 512, 32, 1],
+        raced,
+        case == "source",
+    )?;
     if case != "bogus" {
         check(97, &[1, 32], &[], false)?;
     }
