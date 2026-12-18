@@ -839,7 +839,13 @@ impl PreparedRows {
                                         && extent.specializes_binary(p)
                                         && extent.binds(&inputs, &chunks, 32 * 1536)
                                         && metal::m5_residual_add()?;
-                                    metal::Stage::Point(metal::PointPlan::new(spec, source, m2_exp, e1, residual)?)
+                                    let binary = match last {
+                                        Some(d) if source.is_none() && !d.is_dynamic() && extent.specializes_binary(p) => {
+                                            metal::m2_binary(spec, d.max(), |n| extent.binds(&inputs, &chunks, n))?
+                                        }
+                                        _ => None,
+                                    };
+                                    metal::Stage::Point(metal::PointPlan::new(spec, source, m2_exp, e1, residual, binary)?)
                                 }
                                 Stage::Scan {
                                     width,

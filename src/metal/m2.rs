@@ -305,6 +305,111 @@ fn attention_output(n: usize, cached: usize) -> Result<(String, Vec<u32>)> {
 }
 
 #[test]
+fn pointwise_matches_stock() -> Result<()> {
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let value = |i: usize| match i % 53 {
+        0 => -0.,
+        1 => 0.,
+        2 => f32::from_bits(1),
+        3 => -f32::from_bits(1),
+        _ => sample(i),
+    };
+    let fallbacks = || {
+        let record = route();
+        let counts = map(&record, "implementation_fallbacks");
+        if counts.contains("\"broadcast_add\":") {
+            count(counts, "broadcast_add")
+        } else {
+            0
+        }
+    };
+    for (mul, broadcast, width, hits) in [
+        (false, true, 256, &[1][..]),
+        (true, true, 1536, &[1, 32]),
+        (false, false, 1536, &[1, 32, 512]),
+        (false, true, 1536, &[1]),
+        (true, false, 8960, &[32]),
+        (false, false, 768, &[]),
+        (true, false, 1536, &[]),
+        (true, true, 256, &[]),
+    ] {
+        let max = if width == 1536 && !mul && !broadcast {
+            513
+        } else {
+            33
+        };
+        let dim = Dim::dynamic(1..=max)?;
+        let x = Input::new((dim, width))?;
+        let r = Input::new((if broadcast { 1.into() } else { dim }, width))?;
+        let (a, b) = (Tensor::input(&x), Tensor::input(&r));
+        let mut ws = device.workspace()?;
+        let (mut xb, mut rb) = (x.reserve(device)?, r.reserve(device)?);
+        let mut stock = Vec::new();
+        for (setting, fail) in [
+            (Some(true), false),
+            (None, false),
+            (None, true),
+            (Some(false), false),
+        ] {
+            if fail && hits.is_empty() {
+                continue;
+            }
+            let mut outputs = Outputs::new();
+            let y = outputs.request(&if mul { a.mul(&b)? } else { a.add(&b)? });
+            let mut yb = y.reserve(device)?;
+            let before = fallbacks();
+            set_m2(Some(true));
+            super::POINTWISE.set(setting);
+            let m5 = super::M5_RESIDUAL_ADD.replace(Some((false, 0)));
+            let plan = if fail {
+                super::fail_source(c"broadcast_add", || outputs.prepare(&mut ws))
+            } else {
+                outputs.prepare(&mut ws)
+            };
+            super::M5_RESIDUAL_ADD.set(m5);
+            super::POINTWISE.set(None);
+            set_m2(None);
+            assert_eq!(fallbacks(), before + usize::from(fail));
+            if setting == Some(false) && !hits.is_empty() {
+                assert!(plan.is_err());
+                continue;
+            }
+            let plan = plan?;
+            for (i, n) in [1, 2, 31, 32, 33, 511, 512, 513]
+                .into_iter()
+                .filter(|&n| n <= max)
+                .enumerate()
+            {
+                xb.fill([n, width], value)?;
+                rb.fill([if broadcast { 1 } else { n }, width], |j| value(j + 53))?;
+                device.bf16_route(true);
+                plan.run(&mut ws, [x.bind(&xb), r.bind(&rb)], [y.bind(&mut yb)])?;
+                let generated = hits.contains(&n) && setting.is_none() && !fail;
+                check_binding(
+                    if generated {
+                        "broadcast_add"
+                    } else {
+                        "pointwise"
+                    },
+                    generated,
+                );
+                let bits = yb.read()?.iter().map(|v| v.to_bits());
+                if setting == Some(true) {
+                    stock.push(bits.collect::<Vec<_>>());
+                } else {
+                    assert!(
+                        bits.eq(stock[i].iter().copied()),
+                        "mul={mul} broadcast={broadcast} {n}x{width}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn decode_rows_match_stock() -> Result<()> {
     let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let dense = || super::MatmulPlan::new(None);
@@ -790,7 +895,9 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
         let before = map(&route(), "implementation_fallbacks").to_owned();
         set_m2(Some(enabled));
         KH_INSTALL_FAIL.set(fail);
+        super::POINTWISE.set(fail.then_some(true));
         let plan = outputs.prepare(&mut ws);
+        super::POINTWISE.set(None);
         KH_INSTALL_FAIL.set(false);
         set_m2(None);
         assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
@@ -819,7 +926,7 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
                 r#"{"kernel:expand16":[2,0],"kernel:gate_up_prefill":[1,0]}"#,
             ),
             _ => (
-                r#"{"kernel:mlp_k64":[0,2],"kernel:pointwise":[2,0]}"#,
+                r#"{"kernel:broadcast_add":[0,1],"kernel:mlp_k64":[0,2],"kernel:pointwise":[1,0]}"#,
                 r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[2,0]}"#,
             ),
         };

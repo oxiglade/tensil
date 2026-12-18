@@ -232,7 +232,8 @@ unsafe extern "C" {
         spec: *const crate::pointwise::PointSpec,
         source: *const std::ffi::c_char,
         generated: *mut c_void,
-        residual: *mut c_void,
+        binary: *mut c_void,
+        counts: *const u32,
     ) -> *mut c_void;
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(not(tensil_cubecl))]
@@ -2156,7 +2157,7 @@ impl ViewPlan {
 #[repr(C)]
 pub(super) struct MatmulPlan(NonNull<c_void>, Option<NonNull<c_void>>, bool);
 
-fn decode_twin(
+fn optional_twin(
     slot: &RowPipeline,
     name: &'static std::ffi::CStr,
     source: impl FnOnce() -> Result<std::ffi::CString>,
@@ -2168,7 +2169,7 @@ fn decode_twin(
         slot
     };
     slot.generated(name, || {
-        optional_source(name, source())?.ok_or(Error::Device("no decode source"))
+        optional_source(name, source())?.ok_or(Error::Device("no generated source"))
     })
     .inspect_err(|_| unsafe { tensil_metal_note_fallback(name.as_ptr()) })
     .ok()
@@ -2189,7 +2190,7 @@ impl MatmulPlan {
         }
         static BUILT: RowPipeline = RowPipeline::new();
         let decode = if !stock_only && decode_rows {
-            decode_twin(&BUILT, c"matmul_dense", || view::source(0))
+            optional_twin(&BUILT, c"matmul_dense", || view::source(0))
         } else {
             None
         };
@@ -2204,6 +2205,37 @@ impl MatmulPlan {
 
 pub(super) struct PointPlan(NonNull<c_void>);
 
+#[cfg(test)]
+thread_local!(static POINTWISE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+pub(super) fn m2_binary(
+    spec: crate::pointwise::PointSpec,
+    last: usize,
+    binds: impl Fn(usize) -> bool,
+) -> Result<Option<(usize, [u32; 3])>> {
+    let (slot, rows) = match (spec.op, spec.width, spec.br, spec.bc, last) {
+        (64, 1, 1, 0, 1536) => (0, [1536, 49152, 786432]),
+        (64, 256, 0, 1, 256) => (1, [1, 0, 0]),
+        (64, 1536, 0, 1, 1536) => (2, [1, 0, 0]),
+        (66, 1, 1, 0, 8960) => (3, [286720, 0, 0]),
+        (66, 1536, 0, 1, 1536) => (4, [1, 32, 0]),
+        _ => return Ok(None),
+    };
+    if !rows.iter().any(|&r| r != 0 && binds(r as usize)) {
+        return Ok(None);
+    }
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    let setting =
+        *SET.get_or_init(|| std::env::var_os("TENSIL_M2_POINTWISE").map(|v| v == "stock"));
+    #[cfg(test)]
+    let setting = POINTWISE.get().or(setting);
+    match setting {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_POINTWISE: expected stock")),
+        Some(true) => Ok(None),
+        None => Ok(m2_10_core().then(|| (slot, rows.map(|r| r * spec.width)))),
+    }
+}
+
 impl PointPlan {
     pub(super) fn new(
         spec: crate::pointwise::PointSpec,
@@ -2211,6 +2243,7 @@ impl PointPlan {
         m2_exp: bool,
         e1: bool,
         residual: bool,
+        binary: Option<(usize, [u32; 3])>,
     ) -> Result<Self> {
         #[cfg(all(test, tensil_cubecl))]
         let source = source.filter(|_| !STOCK_COPY.get());
@@ -2223,17 +2256,24 @@ impl PointPlan {
             (None, Some(slot)) => cached_twin(&E1[slot], c"pointwise", || point::source(spec.op))?,
             (None, None) => qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?,
         };
-        let residual = if residual {
-            residual_pipeline(spec)?
+        let (binary, counts) = if residual {
+            (residual_pipeline(spec)?, [32 * 1536, 0, 0])
+        } else if let Some((slot, counts)) = binary {
+            static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
+            let pipeline = optional_twin(&BUILT[slot], c"broadcast_add", || {
+                crate::broadcast_binary::source(spec, crate::broadcast_binary::Target::Metal)
+            });
+            (pipeline, counts)
         } else {
-            None
+            (None, [0; 3])
         };
         let plan = NonNull::new(unsafe {
             tensil_metal_point_prepare(
                 &spec,
                 source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
-                residual.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                binary.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                counts.as_ptr(),
             )
         })
         .map(Self)
@@ -2346,7 +2386,7 @@ impl ScanPlan {
             && m2_decode_rows()?
             && generated.is_none()
         {
-            decode_twin(&E1[op as usize], c"reduce_rows", || reduce::source(op))
+            optional_twin(&E1[op as usize], c"reduce_rows", || reduce::source(op))
         } else {
             None
         };
@@ -10399,6 +10439,7 @@ fn m5_residual_add_matches_stock_at_its_rows() -> Result<()> {
         }
         return Ok(());
     };
+    set_m2(Some(false));
     let device = Device::Metal;
     // The stock and generated broadcast_add runs since the last reset, and the cumulative broadcast_add fallbacks.
     let bound = || -> [usize; 2] {

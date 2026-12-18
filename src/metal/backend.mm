@@ -2651,7 +2651,8 @@ struct PointPlan {
     id<MTLComputePipelineState> pipeline;
     PointSpec spec;
     bool generatedAdd;
-    id<MTLComputePipelineState> residual;
+    id<MTLComputePipelineState> binary;
+    uint32_t counts[3];
 };
 
 static MTLCompileOptions *rowMathOptions() {
@@ -3498,7 +3499,7 @@ extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
 }
 
 extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source, void *generated,
-                                                 void *residual) {
+                                                 void *binary, const uint32_t *counts) {
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline;
         if (source) {
@@ -3511,7 +3512,8 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
             count(1);
         } else pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(0);
         return pipeline ? new PointPlan{pipeline, *spec, source != nullptr,
-                                        (__bridge id<MTLComputePipelineState>)residual} : nullptr;
+                                        (__bridge id<MTLComputePipelineState>)binary,
+                                        {counts[0], counts[1], counts[2]}} : nullptr;
     }
 }
 
@@ -3548,8 +3550,9 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     s.queries = size.shape[0];
     const size_t count = size_t(s.width)*size.rows;
     // The flat grid folds every leading dimension into the row count.
-    const bool residual = plan->residual && count == 32 * 1536;
-    const auto pipeline = residual ? plan->residual : plan->pipeline;
+    const bool binary = plan->binary && count &&
+        (count == plan->counts[0] || count == plan->counts[1] || count == plan->counts[2]);
+    const auto pipeline = binary ? plan->binary : plan->pipeline;
 #ifdef TENSIL_METAL_TEST_HOOKS
     if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)pipeline;
     ++pointCount;
@@ -3558,7 +3561,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
-    if (plan->generatedAdd || residual) {
+    if (plan->generatedAdd || binary) {
         [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
         return;
     }
