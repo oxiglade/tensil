@@ -361,11 +361,13 @@ fn pointwise_matches_stock() -> Result<()> {
             let before = fallbacks();
             set_m2(Some(true));
             super::POINTWISE.set(setting);
+            let m5 = super::M5_RESIDUAL_ADD.replace(Some((false, 0)));
             let plan = if fail {
                 super::fail_source(c"broadcast_add", || outputs.prepare(&mut ws))
             } else {
                 outputs.prepare(&mut ws)
             };
+            super::M5_RESIDUAL_ADD.set(m5);
             super::POINTWISE.set(None);
             set_m2(None);
             assert_eq!(fallbacks(), before + usize::from(fail));
