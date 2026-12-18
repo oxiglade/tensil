@@ -829,9 +829,9 @@ impl Plan {
                 }
             }
         }
-        // On the 40-core M5 Max, 1536 -> 1536 tiles of variant 0x840 at 512 rows, the attention output st1 timed, run
-        // the generated tile (slot 14), which gives the stock bits. A failed install keeps the stock tile and counts
-        // one fallback.
+        // On the 40-core M5 Max, 1536 -> 1536 tiles of variant 0x840 at 512 rows, the Q and attention output
+        // projections PT2 timed on st1, run the generated tile (slot 14), which gives the stock bits. A failed install
+        // keeps the stock tile and counts one fallback.
         #[cfg(not(tensil_cubecl))]
         if m5_tile()? && (inputs, width) == (1536, 1536) && rows.contains(&512) {
             let mut variants = [0u32; 13];
@@ -10607,6 +10607,9 @@ fn m5_tile_matches_stock_at_its_rows() -> Result<()> {
             for run in &at[1..] {
                 assert!(run.1 == at[0].1, "{what}: bits");
                 assert_eq!(run.0, at[2].0, "{what}");
+            }
+            if *n == 512 && (inputs, width) == (256, 256) {
+                assert!(at[2].0.contains(stock_tile), "{what}: control");
             }
             let mut want = at[2].0.clone();
             if *n == 512 && (inputs, width) == (1536, 1536) && want.contains(stock_tile) {
