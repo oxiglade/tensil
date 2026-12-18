@@ -1687,6 +1687,19 @@ static bool m2ViewLayout(const RunSize &s) {
     return s.width == 0 && (is({1, 12, 2, 64, 1}, {1536, 128, 1, 2, 1}) || is({1, 2, 2, 64, 1}, {256, 128, 1, 2, 1}));
 }
 
+static bool m2DenseLayout(const RunSize &s) {
+    if (s.rhsOffset) return false;
+    auto is = [&](uint32_t k, std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> lhs,
+                  std::initializer_list<uint32_t> rhs) {
+        return s.width == k && s.rank == shape.size() && std::equal(shape.begin(), shape.end(), s.shape) &&
+            std::equal(lhs.begin(), lhs.end(), s.strides) && std::equal(rhs.begin(), rhs.end(), s.rhs_strides);
+    };
+    return is(2, {1,12,64,2,1}, {256,0,4,2,1}, {1536,128,1,64,1}) ||
+           is(2, {1,2,64,2,1}, {256,0,4,2,1}, {256,128,1,64,1}) ||
+           is(128, {2,6,1,33}, {768,128,1536,1}, {128,0,1,256}) ||
+           is(33, {2,6,1,128}, {198,33,33,1}, {128,0,256,1});
+}
+
 #ifdef TENSIL_METAL_TEST_HOOKS
 static thread_local unsigned matmulCount, viewCount, viewsBeforeMatmul;
 static thread_local void *matmulPipeline, *viewPipeline;
@@ -3569,6 +3582,7 @@ struct ScanPlan {
     bool rankColumns = false;
     uint32_t sortThreads = 0;
     id<MTLComputePipelineState> lanes32;
+    id<MTLComputePipelineState> decode;
 };
 
 // 1536-wide RMSNorm dispatches by kernel, for the route record.
@@ -3586,8 +3600,10 @@ extern "C" ScanPlan *tensil_metal_scan_prepare(uint32_t width, uint32_t op, uint
     return scanPlan(1, generated, width, op, reverse, inclusive);
 }
 
-extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op, void *generated) {
-    return scanPlan(2, generated, width, op, 0, 0);
+extern "C" ScanPlan *tensil_metal_reduce_prepare(uint32_t width, uint32_t op, void *generated, void *decode) {
+    auto plan = scanPlan(2, generated, width, op, 0, 0);
+    if (plan) plan->decode = (__bridge id<MTLComputePipelineState>)decode;
+    return plan;
 }
 
 extern "C" size_t tensil_metal_max_threads(void *pipeline) {
@@ -3758,6 +3774,7 @@ static void encodeScan(id<MTLComputeCommandEncoder> enc, const ScanPlan *plan, i
     const bool parallel = plan->single && size.rows == 1 && groups == 1 && dims[1] == 1536;
     const bool ordered = plan->ordered && size.rows > 1 && groups == 1 && dims[1] == 1536;
     auto pipeline = ordered ? plan->ordered : parallel ? plan->single : plan->pipeline;
+    if (plan->decode && size.rows == 12 && dims[0] == 33) pipeline = plan->decode;
     if (ordered && size.rows == 32 && plan->lanes32) {
         pipeline = plan->lanes32;
         ++rmsLanes32Runs;
@@ -4838,9 +4855,15 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12 || stage.kind == 13) {
                 struct ViewPlan { void *pipeline, *m2; uint32_t bytes; };
+                struct MatmulPlan { void *pipeline, *decode; bool tiled; };
                 auto view = static_cast<const ViewPlan *>(stage.kind == 6 ? stage.plan : nullptr);
-                auto pipeline = (__bridge id<MTLComputePipelineState>)(
-                    !view ? stage.plan : view->m2 && m2ViewLayout(size) ? view->m2 : view->pipeline);
+                auto selected = stage.plan;
+                if (view) selected = view->m2 && m2ViewLayout(size) ? view->m2 : view->pipeline;
+                if (stage.kind == 7 || stage.kind == 13) {
+                    auto dot = static_cast<const MatmulPlan *>(stage.plan);
+                    selected = dot->decode && m2DenseLayout(size) ? dot->decode : dot->pipeline;
+                }
+                auto pipeline = (__bridge id<MTLComputePipelineState>)selected;
                 bindPipeline(enc, pipeline);
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];

@@ -254,6 +254,10 @@ fn rms_runs(gained: bool) -> Result<usize> {
 }
 
 fn attention_route(n: usize, cached: usize) -> Result<String> {
+    Ok(attention_output(n, cached)?.0)
+}
+
+fn attention_output(n: usize, cached: usize) -> Result<(String, Vec<u32>)> {
     let device = Device::Metal;
     let rows = Dim::dynamic(1..=32)?;
     let keys = Dim::dynamic(1..=513.max(cached + n))?;
@@ -294,7 +298,88 @@ fn attention_route(n: usize, cached: usize) -> Result<String> {
         [q.bind(&qb), k.bind(&kb), v.bind(&vb)],
         [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut out)],
     )?;
-    Ok(device.bf16_route(true).unwrap())
+    Ok((
+        device.bf16_route(true).unwrap(),
+        out.read()?.iter().map(|x| x.to_bits()).collect(),
+    ))
+}
+
+#[test]
+fn decode_rows_match_stock() -> Result<()> {
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let dense = || super::MatmulPlan::new(None);
+    let sum = || super::ScanPlan::reduce(33, 0, false, false, true);
+    set_m2(Some(false));
+    super::DECODE_ROWS.set(Some(false));
+    assert!(dense().is_err() && sum().is_err());
+    super::DECODE_ROWS.set(None);
+    set_m2(Some(true));
+    assert!(super::fail_source(c"matmul_dense", dense)?.1.is_none());
+    super::fail_source(c"reduce_rows", sum)?;
+    super::DECODE_ROWS.set(Some(true));
+    let (stock, expected) = attention_output(1, 32)?;
+    super::DECODE_ROWS.set(None);
+    set_m2(None);
+    for name in ["matmul_dense", "reduce_rows"] {
+        assert!(
+            stock.contains(&format!("\"kernel:{name}\":[2,0]")),
+            "{stock}"
+        );
+    }
+    assert_eq!(expected, attention_output(1, 32)?.1);
+    let run = |on, cached| {
+        set_m2(Some(on));
+        let result = attention_output(1, cached);
+        set_m2(None);
+        result
+    };
+    for cached in [31, 32, 33] {
+        let (stock, expected) = run(false, cached)?;
+        let (route, actual) = run(true, cached)?;
+        for name in ["matmul_dense", "reduce_rows"] {
+            let hand = format!("\"kernel:{name}\":[2,0]");
+            let twin = format!("\"kernel:{name}\":[0,2]");
+            assert!(stock.contains(&hand), "{stock}");
+            assert!(
+                route.contains(if cached == 32 { &twin } else { &hand }),
+                "{route}"
+            );
+        }
+        assert_eq!(expected, actual);
+    }
+    let rope = |heads, n, on| -> Result<_> {
+        let device = Device::Metal;
+        let mut ws = device.workspace()?;
+        let x = Input::new([n, heads, 2, 64, 1])?;
+        let rot = Input::new([1, 1, 64, 2, 2])?;
+        let pairs = Tensor::input(&x).permute([0, 1, 3, 2, 4])?;
+        let pairs = if n == 2 { pairs.tail(0, 1)? } else { pairs };
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&Tensor::input(&rot).matmul(&pairs)?);
+        set_m2(Some(on));
+        let plan = outputs.prepare(&mut ws);
+        set_m2(None);
+        let mut xb = x.reserve(device)?;
+        let mut rb = rot.reserve(device)?;
+        let mut out = y.reserve(device)?;
+        xb.fill([n, heads, 2, 64, 1], sample)?;
+        rb.fill([1, 1, 64, 2, 2], |i| sample(i + 11))?;
+        device.bf16_route(true);
+        plan?.run(&mut ws, [x.bind(&xb), rot.bind(&rb)], [y.bind(&mut out)])?;
+        let route = device.bf16_route(true).unwrap();
+        let counts = if n == 1 && on { "[0,1]" } else { "[1,0]" };
+        assert!(
+            route.contains(&format!("\"kernel:matmul_dense\":{counts}")),
+            "{route}"
+        );
+        Ok(out.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+    };
+    for heads in [2, 12] {
+        for n in [1, 2] {
+            assert_eq!(rope(heads, n, false)?, rope(heads, n, true)?);
+        }
+    }
+    Ok(())
 }
 
 #[test]

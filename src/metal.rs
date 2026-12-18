@@ -272,7 +272,12 @@ unsafe extern "C" {
         inclusive: u32,
         generated: *mut c_void,
     ) -> *mut c_void;
-    fn tensil_metal_reduce_prepare(width: u32, op: u32, generated: *mut c_void) -> *mut c_void;
+    fn tensil_metal_reduce_prepare(
+        width: u32,
+        op: u32,
+        generated: *mut c_void,
+        decode: *mut c_void,
+    ) -> *mut c_void;
     fn tensil_metal_max_threads(pipeline: *mut c_void) -> usize;
     fn tensil_metal_argsort_prepare(
         width: u32,
@@ -2147,26 +2152,52 @@ impl ViewPlan {
     }
 }
 
-// The pipeline, and whether it is matmul_tiled, which dispatches one thread per output block.
-pub(super) struct MatmulPlan(NonNull<c_void>, bool);
+// Mirrors backend.mm's MatmulPlan: primary pipeline, optional decode twin, tiled dispatch.
+#[repr(C)]
+pub(super) struct MatmulPlan(NonNull<c_void>, Option<NonNull<c_void>>, bool);
+
+fn decode_twin(
+    slot: &RowPipeline,
+    name: &'static std::ffi::CStr,
+    source: impl FnOnce() -> Result<std::ffi::CString>,
+) -> Option<NonNull<c_void>> {
+    #[cfg(test)]
+    let slot = if FAIL_SOURCE.get() == Some(name) {
+        &RowPipeline::new()
+    } else {
+        slot
+    };
+    slot.generated(name, || {
+        optional_source(name, source())?.ok_or(Error::Device("no decode source"))
+    })
+    .inspect_err(|_| unsafe { tensil_metal_note_fallback(name.as_ptr()) })
+    .ok()
+    .and_then(NonNull::new)
+}
 
 impl MatmulPlan {
     // `fixed` gives the sizes of a matmul that has the same sizes on every run.
     pub(super) fn new(fixed: Option<&crate::rows::RunSize>) -> Result<Self> {
         let stock_only = cfg!(tensil_cubecl) || m2_matmul_stock()?;
+        let decode_rows = !cfg!(tensil_cubecl) && m2_decode_rows()?;
         if !stock_only && fixed.is_some_and(measured_matmul) {
             if let Some(pipeline) =
                 qualified_row(c"matmul_tiled", || view::source(5), m2_10_core())?
             {
-                return Ok(Self(pipeline, true));
+                return Ok(Self(pipeline, None, true));
             }
         }
         static BUILT: RowPipeline = RowPipeline::new();
+        let decode = if !stock_only && decode_rows {
+            decode_twin(&BUILT, c"matmul_dense", || view::source(0))
+        } else {
+            None
+        };
         let stock = || unsafe { tensil_metal_matmul_pipeline() };
         NonNull::new(cached_row_pipeline(&BUILT, stock, c"matmul_dense", || {
             view::source(0)
         })?)
-        .map(|pipeline| Self(pipeline, false))
+        .map(|pipeline| Self(pipeline, decode, false))
         .ok_or(Error::Device("could not prepare Metal matmul"))
     }
 }
@@ -2303,16 +2334,33 @@ impl ScanPlan {
         )
     }
 
-    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool, e1: bool) -> Result<Self> {
+    pub(super) fn reduce(width: u32, op: u32, m2_sum: bool, e1: bool, keys: bool) -> Result<Self> {
         static E1: [RowPipeline; 14] = [const { RowPipeline::new() }; 14];
         let generated = match E1.get(op as usize).filter(|_| e1) {
             Some(slot) => cached_twin(slot, c"reduce_rows", || reduce::source(op))?,
             None => qualified_row(c"reduce_rows", || reduce::source(op), m2_sum)?,
         };
+        let decode = if !cfg!(tensil_cubecl)
+            && keys
+            && matches!(op, 0 | 3)
+            && m2_decode_rows()?
+            && generated.is_none()
+        {
+            decode_twin(&E1[op as usize], c"reduce_rows", || reduce::source(op))
+        } else {
+            None
+        };
         Self::prepare(
             generated,
             "could not prepare Metal row reduction",
-            |pipeline| unsafe { tensil_metal_reduce_prepare(width, op, pipeline) },
+            |pipeline| unsafe {
+                tensil_metal_reduce_prepare(
+                    width,
+                    op,
+                    pipeline,
+                    decode.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                )
+            },
         )
     }
 
@@ -2726,7 +2774,11 @@ impl Batch {
                     Stage::Index(plan) => (plan.0, 4, 0),
                     Stage::Indexed(plan) => (plan.0, 5, 0),
                     Stage::View(plan) => (NonNull::from(plan).cast(), 6, plan.element_bytes),
-                    Stage::Matmul(plan, rhs) => (plan.0, if plan.1 { 13 } else { 7 }, *rhs),
+                    Stage::Matmul(plan, rhs) => (
+                        NonNull::from(plan).cast(),
+                        if plan.2 { 13 } else { 7 },
+                        *rhs,
+                    ),
                     Stage::Concat(plan, bytes) => (NonNull::from(plan).cast(), 9, *bytes),
                     Stage::Conv2d(plan, rhs) => (NonNull::from(plan).cast(), 10, *rhs),
                     Stage::Embedding(plan, _weights) => (NonNull::from(plan).cast(), 11, 0),
@@ -8739,6 +8791,22 @@ fn measured_matmul(s: &crate::rows::RunSize) -> bool {
             && s.strides[..r] == *lhs
             && s.rhs_strides[..r] == *rhs
     })
+}
+
+#[cfg(test)]
+thread_local!(static DECODE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+fn m2_decode_rows() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    let setting =
+        *SET.get_or_init(|| std::env::var_os("TENSIL_M2_DECODE_ROWS").map(|v| v == "stock"));
+    #[cfg(test)]
+    let setting = DECODE_ROWS.get().or(setting);
+    match setting {
+        Some(false) => Err(Error::Unsupported("TENSIL_M2_DECODE_ROWS: expected stock")),
+        Some(true) => Ok(false),
+        None => Ok(m2_10_core()),
+    }
 }
 
 // Unset, the 10-core base M2 takes matmul_tiled for the layouts in M2_MATMUL and keeps stock when it can't build it.
