@@ -841,7 +841,7 @@ impl PreparedRows {
                                         && metal::m5_residual_add()?;
                                     let binary = match last {
                                         Some(d) if source.is_none() && !d.is_dynamic() && extent.specializes_binary(p) => {
-                                            metal::m2_binary(spec, d.max(), |n| extent.binds(&inputs, &chunks, n))?
+                                            metal::measured_binary(spec, d.max(), |n| extent.binds(&inputs, &chunks, n))?
                                         }
                                         _ => None,
                                     };

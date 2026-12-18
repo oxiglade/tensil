@@ -306,6 +306,11 @@ fn attention_output(n: usize, cached: usize) -> Result<(String, Vec<u32>)> {
 
 #[test]
 fn pointwise_matches_stock() -> Result<()> {
+    check_pointwise(false)?;
+    check_pointwise(true)
+}
+
+fn check_pointwise(m5: bool) -> Result<()> {
     let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let device = Device::Metal;
     let value = |i: usize| match i % 53 {
@@ -325,7 +330,7 @@ fn pointwise_matches_stock() -> Result<()> {
         }
     };
     for (mul, broadcast, width, hits) in [
-        (false, true, 256, &[1][..]),
+        (false, true, 256, if m5 { &[][..] } else { &[1][..] }),
         (true, true, 1536, &[1, 32]),
         (false, false, 1536, &[1, 32, 512]),
         (false, true, 1536, &[1]),
@@ -352,22 +357,22 @@ fn pointwise_matches_stock() -> Result<()> {
             (None, true),
             (Some(false), false),
         ] {
-            if fail && hits.is_empty() {
+            if fail && (hits.is_empty() || (m5 && !mul && !broadcast && width == 1536)) {
                 continue;
             }
             let mut outputs = Outputs::new();
             let y = outputs.request(&if mul { a.mul(&b)? } else { a.add(&b)? });
             let mut yb = y.reserve(device)?;
             let before = fallbacks();
-            set_m2(Some(true));
+            set_m2(Some(!m5));
             super::POINTWISE.set(setting);
-            let m5 = super::M5_RESIDUAL_ADD.replace(Some((false, 0)));
+            let previous = super::M5_RESIDUAL_ADD.replace(Some((m5 && setting != Some(true), 40)));
             let plan = if fail {
                 super::fail_source(c"broadcast_add", || outputs.prepare(&mut ws))
             } else {
                 outputs.prepare(&mut ws)
             };
-            super::M5_RESIDUAL_ADD.set(m5);
+            super::M5_RESIDUAL_ADD.set(previous);
             super::POINTWISE.set(None);
             set_m2(None);
             assert_eq!(fallbacks(), before + usize::from(fail));
