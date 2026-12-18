@@ -232,6 +232,7 @@ unsafe extern "C" {
         spec: *const crate::pointwise::PointSpec,
         source: *const std::ffi::c_char,
         generated: *mut c_void,
+        residual: *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(not(tensil_cubecl))]
@@ -2178,6 +2179,7 @@ impl PointPlan {
         source: Option<std::ffi::CString>,
         m2_exp: bool,
         e1: bool,
+        residual: bool,
     ) -> Result<Self> {
         #[cfg(all(test, tensil_cubecl))]
         let source = source.filter(|_| !STOCK_COPY.get());
@@ -2190,11 +2192,17 @@ impl PointPlan {
             (None, Some(slot)) => cached_twin(&E1[slot], c"pointwise", || point::source(spec.op))?,
             (None, None) => qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?,
         };
+        let residual = if residual {
+            residual_pipeline(spec)?
+        } else {
+            None
+        };
         let plan = NonNull::new(unsafe {
             tensil_metal_point_prepare(
                 &spec,
                 source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
+                residual.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             )
         })
         .map(Self)
@@ -2213,6 +2221,25 @@ impl PointPlan {
         }
         Ok(plan)
     }
+}
+
+// Every eligible site has the same layout, so they can share one pipeline.
+fn residual_pipeline(spec: crate::pointwise::PointSpec) -> Result<Option<NonNull<c_void>>> {
+    static BUILT: RowPipeline = RowPipeline::new();
+    let name = c"broadcast_add";
+    let pipeline = BUILT.get_or_build(|| {
+        let source = crate::broadcast_binary::source(spec, crate::broadcast_binary::Target::Metal);
+        Ok(match optional_source(name, source)? {
+            Some(source) => unsafe {
+                tensil_metal_generated_pipeline(source.as_ptr(), name.as_ptr()) as usize
+            },
+            None => 0,
+        })
+    })?;
+    if pipeline == 0 {
+        unsafe { tensil_metal_note_fallback(name.as_ptr()) };
+    }
+    Ok(NonNull::new(pipeline as *mut c_void))
 }
 
 impl Drop for PointPlan {
@@ -8773,6 +8800,23 @@ thread_local!(static VIEW_STOCK: std::cell::Cell<Option<bool>> = const { std::ce
 #[cfg(test)]
 thread_local!(static MATMUL_STOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
+// Validate the opt-out before checking the GPU so a typo fails on every device.
+pub(crate) fn m5_residual_add() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_RESIDUAL_ADD").map(|v| v == "stock")) {
+        Some(false) => return Err(Error::Unsupported("TENSIL_M5_RESIDUAL_ADD: expected stock")),
+        Some(true) => return Ok(false),
+        None => {}
+    }
+    let device = || (tensil_metal_m5_max(), tensil_metal_gpu_cores());
+    #[cfg(test)]
+    let device = || M5_RESIDUAL_ADD.get().unwrap_or_else(device);
+    Ok(device() == (true, 40))
+}
+
+#[cfg(test)]
+thread_local!(static M5_RESIDUAL_ADD: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) });
+
 fn measured_m2(base: bool, cores: u32) -> bool {
     base && cores == 10
 }
@@ -10254,4 +10298,197 @@ mod m5_optins {
         outputs.prepare(&mut Device::Metal.workspace()?)?;
         Ok(())
     }
+}
+
+// Each case needs a cold pipeline cache and its own environment.
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn m5_residual_add_matches_stock_at_its_rows() -> Result<()> {
+    use crate::{Device, Dim, Input, Outputs, Tensor};
+    const CASE: &str = "M5_RESIDUAL_ADD_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["generated", "fallback", "stock", "bogus", "smaller"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_remove("TENSIL_M5_RESIDUAL_ADD");
+            if matches!(case, "stock" | "bogus") {
+                child.env("TENSIL_M5_RESIDUAL_ADD", case);
+            }
+            let out = child
+                .args([
+                    "metal::m5_residual_add_matches_stock_at_its_rows",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return Ok(());
+    };
+    let device = Device::Metal;
+    // The stock and generated broadcast_add runs since the last reset, and the cumulative broadcast_add fallbacks.
+    let bound = || -> [usize; 2] {
+        let route = bf16_route(true);
+        let Some(at) = route.find("\"kernel:broadcast_add\":[") else {
+            return [0, 0];
+        };
+        let rest = &route[at + 24..];
+        let pair: Vec<usize> = rest[..rest.find(']').unwrap()]
+            .split(',')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        [pair[0], pair[1]]
+    };
+    let fallbacks = || -> usize {
+        let route = bf16_route(false);
+        let (_, map) = route.split_once("\"implementation_fallbacks\":{").unwrap();
+        let (map, _) = map.split_once('}').unwrap();
+        map.split(',')
+            .find_map(|e| e.strip_prefix("\"broadcast_add\":"))
+            .map_or(0, |n| n.parse().unwrap())
+    };
+    // Varied finite values, then signed zeros, subnormals, infinities and NaN payloads at fixed offsets.
+    let value = |i: usize, salt: u32| -> f32 {
+        const SPECIAL: [u32; 12] = [
+            0x00000000, 0x80000000, 0x00000001, 0x807fffff, 0x00400000, 0x7f800000, 0xff800000,
+            0x7fc00000, 0x7fc0abcd, 0xffc00001, 0x7f7fffff, 0x00800000,
+        ];
+        let x = (i as u32 ^ salt).wrapping_mul(2654435761);
+        if i % 97 < 12 {
+            f32::from_bits(SPECIAL[(i % 97 + salt as usize) % 12])
+        } else {
+            f32::from_bits((x & 0x807fffff) | (((x >> 23) % 60 + 97) << 23))
+        }
+    };
+    let run = |width: usize,
+               mul: bool,
+               on: bool,
+               fail: bool,
+               rows: &[usize]|
+     -> Result<Vec<(Vec<u32>, [usize; 2])>> {
+        let dim = Dim::dynamic(1..=513)?;
+        let (x, r) = (Input::new((dim, width))?, Input::new((dim, width))?);
+        let (xt, rt) = (Tensor::input(&x), Tensor::input(&r));
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&if mul { (&xt * &rt)? } else { (&xt + &rt)? });
+        let mut ws = device.workspace()?;
+        M5_RESIDUAL_ADD.set(Some((on, if case == "smaller" { 32 } else { 40 })));
+        let plan = if fail {
+            fail_source(c"broadcast_add", || outputs.prepare(&mut ws))
+        } else {
+            outputs.prepare(&mut ws)
+        };
+        M5_RESIDUAL_ADD.set(None);
+        let plan = plan?;
+        let mut out = Vec::new();
+        for &n in rows {
+            let (mut xb, mut rb, mut yb) =
+                (x.reserve(device)?, r.reserve(device)?, y.reserve(device)?);
+            xb.fill([n, width], |i| value(i, 0))?;
+            rb.fill([n, width], |i| value(i, 5))?;
+            bound();
+            plan.run(&mut ws, [x.bind(&xb), r.bind(&rb)], [y.bind(&mut yb)])?;
+            out.push((yb.read()?.iter().map(|v| v.to_bits()).collect(), bound()));
+        }
+        Ok(out)
+    };
+    let rows = [1, 2, 32, 31, 33, 512, 511, 513, 32];
+    if matches!(case.as_str(), "bogus" | "fallback") {
+        for dim in [
+            Dim::from(1),
+            Dim::from(31),
+            Dim::from(512),
+            Dim::dynamic(33..=513)?,
+        ] {
+            let x = Input::new((dim, 1536))?;
+            let r = Input::new((dim, 1536))?;
+            let mut outputs = Outputs::new();
+            let _y = outputs.request(&(&Tensor::input(&x) + &Tensor::input(&r))?);
+            let mut ws = device.workspace()?;
+            M5_RESIDUAL_ADD.set(Some((true, 40)));
+            FAIL_SOURCE.set(Some(c"broadcast_add"));
+            let _plan = outputs.prepare(&mut ws)?;
+            M5_RESIDUAL_ADD.set(None);
+            assert_eq!(FAIL_SOURCE.take(), Some(c"broadcast_add"));
+            assert_eq!(fallbacks(), 0);
+        }
+    }
+    if case == "bogus" {
+        assert_eq!(
+            run(1536, false, true, false, &rows).err(),
+            Some(Error::Unsupported("TENSIL_M5_RESIDUAL_ADD: expected stock"))
+        );
+        return Ok(());
+    }
+    let stock = run(1536, false, false, false, &rows)?;
+    for (n, (_, b)) in rows.iter().zip(&stock) {
+        assert_eq!(*b, [0, 0], "opt-out at {n} rows");
+    }
+    let same = |arm: &[(Vec<u32>, [usize; 2])], generated: &[usize]| {
+        for ((n, (s, _)), (g, b)) in rows.iter().zip(&stock).zip(arm) {
+            assert!(s == g, "{case} at {n} rows: bits differ from stock");
+            assert_eq!(
+                *b,
+                [0, usize::from(generated.contains(n))],
+                "{case} at {n} rows"
+            );
+        }
+    };
+    if matches!(case.as_str(), "stock" | "smaller") {
+        same(&run(1536, false, true, false, &rows)?, &[]);
+        assert_eq!(fallbacks(), 0);
+    } else if case == "generated" {
+        same(&run(1536, false, true, false, &rows)?, &[32]);
+        let dim = Dim::dynamic(1..=32)?;
+        let x = Input::new((2, dim, 1536))?;
+        let r = Input::new((2, dim, 1536))?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&(&Tensor::input(&x) + &Tensor::input(&r))?);
+        let mut ws = device.workspace()?;
+        M5_RESIDUAL_ADD.set(Some((true, 40)));
+        let plan = outputs.prepare(&mut ws)?;
+        M5_RESIDUAL_ADD.set(None);
+        let (mut xb, mut rb, mut yb) = (x.reserve(device)?, r.reserve(device)?, y.reserve(device)?);
+        for n in [16, 32] {
+            xb.fill([2, n, 1536], |i| value(i, 0))?;
+            rb.fill([2, n, 1536], |i| value(i, 5))?;
+            bound();
+            plan.run(&mut ws, [x.bind(&xb), r.bind(&rb)], [y.bind(&mut yb)])?;
+            assert_eq!(bound(), [0, usize::from(n == 16)]);
+            if n == 16 {
+                let flat = rows.iter().position(|&n| n == 32).unwrap();
+                assert!(yb
+                    .read()?
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(stock[flat].0.iter().copied()));
+            }
+        }
+        // A source failure armed now would only show if a later prepare lowered again.
+        FAIL_SOURCE.set(Some(c"broadcast_add"));
+        same(&run(1536, false, true, false, &rows)?, &[32]);
+        assert_eq!(
+            FAIL_SOURCE.take(),
+            Some(c"broadcast_add"),
+            "a later prepare lowered again"
+        );
+        for (width, mul) in [(256, false), (8960, false), (1536, true)] {
+            for (_, b) in run(width, mul, true, false, &[1, 32, 512])? {
+                assert_eq!(b, [0, 0], "{width} {mul}");
+            }
+        }
+        assert_eq!(fallbacks(), 0);
+    } else {
+        same(&run(1536, false, true, true, &rows)?, &[]);
+        assert_eq!(fallbacks(), 1);
+        same(&run(1536, false, true, false, &rows)?, &[]);
+        assert_eq!(fallbacks(), 2);
+    }
+    Ok(())
 }

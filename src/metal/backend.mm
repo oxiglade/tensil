@@ -2638,6 +2638,7 @@ struct PointPlan {
     id<MTLComputePipelineState> pipeline;
     PointSpec spec;
     bool generatedAdd;
+    id<MTLComputePipelineState> residual;
 };
 
 static MTLCompileOptions *rowMathOptions() {
@@ -3483,7 +3484,8 @@ extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
     return pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 256 : 0;
 }
 
-extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source, void *generated) {
+extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source, void *generated,
+                                                 void *residual) {
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline;
         if (source) {
@@ -3495,7 +3497,8 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
             if (!pipeline) { NSLog(@"broadcast_add unavailable: %@", error); return nullptr; }
             count(1);
         } else pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(0);
-        return pipeline ? new PointPlan{pipeline, *spec, source != nullptr} : nullptr;
+        return pipeline ? new PointPlan{pipeline, *spec, source != nullptr,
+                                        (__bridge id<MTLComputePipelineState>)residual} : nullptr;
     }
 }
 
@@ -3530,16 +3533,20 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     auto s = plan->spec;
     if (size.width) s.width = size.width;
     s.queries = size.shape[0];
+    const size_t count = size_t(s.width)*size.rows;
+    // The flat grid folds every leading dimension into the row count.
+    const bool residual = plan->residual && count == 32 * 1536;
+    const auto pipeline = residual ? plan->residual : plan->pipeline;
 #ifdef TENSIL_METAL_TEST_HOOKS
-    if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)plan->pipeline;
+    if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)pipeline;
     ++pointCount;
 #endif
-    bindPipeline(enc, plan->pipeline);
+    bindPipeline(enc, pipeline);
     [enc setBuffer:src offset:0 atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBuffer:s.b == UINT32_MAX ? src : slots[s.b] offset:0 atIndex:2];
-    if (plan->generatedAdd) {
-        [enc dispatchThreads:MTLSizeMake(size_t(s.width)*size.rows,1,1) threadsPerThreadgroup:MTLSizeMake(plan->pipeline.threadExecutionWidth,1,1)];
+    if (plan->generatedAdd || residual) {
+        [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
         return;
     }
     [enc setBuffer:s.c == UINT32_MAX ? src : slots[s.c] offset:0 atIndex:3];
