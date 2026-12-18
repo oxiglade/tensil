@@ -895,7 +895,9 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
         let before = map(&route(), "implementation_fallbacks").to_owned();
         set_m2(Some(enabled));
         KH_INSTALL_FAIL.set(fail);
+        super::POINTWISE.set(fail.then_some(true));
         let plan = outputs.prepare(&mut ws);
+        super::POINTWISE.set(None);
         KH_INSTALL_FAIL.set(false);
         set_m2(None);
         assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
@@ -924,7 +926,7 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
                 r#"{"kernel:expand16":[2,0],"kernel:gate_up_prefill":[1,0]}"#,
             ),
             _ => (
-                r#"{"kernel:mlp_k64":[0,2],"kernel:pointwise":[2,0]}"#,
+                r#"{"kernel:broadcast_add":[0,1],"kernel:mlp_k64":[0,2],"kernel:pointwise":[1,0]}"#,
                 r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[2,0]}"#,
             ),
         };
