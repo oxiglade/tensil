@@ -829,6 +829,29 @@ impl Plan {
                 }
             }
         }
+        // On the 40-core M5 Max, 1536 -> 1536 tiles of variant 0x840 at 512 rows, the attention output st1 timed, run
+        // the generated tile (slot 14), which gives the stock bits. A failed install keeps the stock tile and counts
+        // one fallback.
+        #[cfg(not(tensil_cubecl))]
+        if m5_tile()? && (inputs, width) == (1536, 1536) && rows.contains(&512) {
+            let mut variants = [0u32; 13];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if variants[0] == 0x840 {
+                #[cfg(test)]
+                let pipeline = if KH_INSTALL_FAIL.get() {
+                    Ok(None)
+                } else {
+                    bf16_tile()
+                };
+                #[cfg(not(test))]
+                let pipeline = bf16_tile();
+                if !matches!(pipeline, Ok(Some(p))
+                    if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), 14) })
+                {
+                    unsafe { tensil_metal_note_fallback(c"project_tile".as_ptr()) };
+                }
+            }
+        }
         // One-row Q, K, V, O and the head on the 10-core base M2 run Kh's generated tile (slot 15), which won B8 and
         // gives the stock bits. A failed install keeps the stock tile and counts one fallback.
         #[cfg(not(tensil_cubecl))]
@@ -8695,6 +8718,31 @@ fn m2_embedding_stock() -> Result<bool> {
     }
 }
 
+// Validate the opt-out before checking the GPU so a typo fails on every device.
+#[cfg(not(tensil_cubecl))]
+fn m5_tile() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    let env = || *SET.get_or_init(|| std::env::var_os("TENSIL_M5_TILE").map(|v| v == "stock"));
+    let device = || (tensil_metal_m5_max(), tensil_metal_gpu_cores());
+    #[cfg(test)]
+    let (env, device) = (
+        || M5_TILE.get().unwrap_or_else(env),
+        || M5_TILE_GPU.get().unwrap_or_else(device),
+    );
+    match env() {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_TILE: expected stock")),
+        Some(true) => Ok(false),
+        None => Ok(device() == (true, 40)),
+    }
+}
+
+// Stand in for TENSIL_M5_TILE as m5_tile reads it (Some(None) unset, Some(Some(true)) stock, Some(Some(false)) any
+// other value) and for the GPU's M5 Max match and core count.
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static M5_TILE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static M5_TILE_GPU: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) });
+
 fn m5_embedding_stock() -> Result<bool> {
     static SET: OnceLock<Option<bool>> = OnceLock::new();
     match SET.get_or_init(|| std::env::var_os("TENSIL_M5_EMBEDDING").map(|v| v == "stock")) {
@@ -10406,6 +10454,189 @@ mod m5_optins {
         outputs.prepare(&mut Device::Metal.workspace()?)?;
         Ok(())
     }
+}
+
+// Projections with BF16 weights and FP32 rows on the M5 route, in children on TENSIL_METAL_ROUTE=m5max, which sets the
+// backend's own M5 Max check. On the 40-core M5 Max the default runs the generated tile only for 1536 -> 1536 at 512
+// rows, with only project_tile:840 moved to generated, and gives the bits of the stock tile that TENSIL_M5_TILE=stock,
+// a failed install, the 32-core part and other GPUs keep; only the failed install counts a fallback. Other shapes,
+// including 256 -> 256, which also tiles with 0x840 at 512 rows, other row counts, and a joined gate and up plan, which
+// takes slot 14 at one row under TENSIL_DECODE_GEMV=tile, run what stock runs. Any other value fails on every GPU.
+// The base M2's own defaults are off throughout.
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn m5_tile_matches_stock_at_its_rows() -> Result<()> {
+    use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    const CASE: &str = "TENSIL_TEST_M5_TILE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["shapes", "joined"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["metal::m5_tile_matches_stock_at_its_rows", "--exact"])
+                .env(CASE, case)
+                .env("TENSIL_METAL_ROUTE", "m5max")
+                .env_remove("TENSIL_M5_TILE")
+                .env_remove("TENSIL_DECODE_GEMV");
+            if case == "joined" {
+                child.env("TENSIL_DECODE_GEMV", "tile");
+            }
+            let out = child.output().unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{case}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return Ok(());
+    };
+    let joined = case == "joined";
+    let _guard = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let map = |route: &str, key: &str| {
+        let (_, m) = route.split_once(&format!("\"{key}\":")).unwrap();
+        m[..=m.find('}').unwrap()].to_string()
+    };
+    let sample = |i: usize| ((i * 2654435761 % 4093) as f32 - 2046.) / 1536.;
+    let bf16 = |width: usize, inputs: usize, seed: usize| {
+        let weights =
+            (0..width * inputs).map(|i| ((sample(i * 3 + seed) / 16.).to_bits() >> 16) as u16);
+        Linear::dense_bf16([width, inputs], weights.collect())
+    };
+    let (stock_tile, generated_tile) = (
+        "\"kernel:project_tile:840\":[1,0]",
+        "\"kernel:project_tile:840\":[0,1]",
+    );
+    // Prepares `y` once per arm and runs each at `rows`; returns each arm's implementations and bits per row count.
+    // A failed install counts a fallback only where `tiled` says the plan tries one.
+    type Arm = (Option<bool>, (bool, u32), bool);
+    type Run = (String, Vec<u32>);
+    let runs = |x: &Input<2>,
+                inputs: usize,
+                tiled: bool,
+                y: &Tensor<2>,
+                arms: &[Arm],
+                rows: &[usize]|
+     -> Result<Vec<Vec<Run>>> {
+        let mut plans = Vec::new();
+        for &(setting, gpu, fail) in arms {
+            let mut ws = device.workspace()?;
+            let mut outputs = Outputs::new();
+            let y = outputs.request(y);
+            let before = map(&bf16_route(false), "implementation_fallbacks");
+            set_m2(Some(false));
+            M5_TILE.set(Some(setting));
+            M5_TILE_GPU.set(Some(gpu));
+            KH_INSTALL_FAIL.set(fail);
+            let plan = outputs.prepare(&mut ws);
+            KH_INSTALL_FAIL.set(false);
+            M5_TILE.set(None);
+            M5_TILE_GPU.set(None);
+            set_m2(None);
+            let after = map(&bf16_route(false), "implementation_fallbacks");
+            assert_eq!(
+                after != before,
+                fail && tiled,
+                "{setting:?} {gpu:?} {fail}: {after}"
+            );
+            plans.push((plan?, ws, y));
+        }
+        let mut xb = x.reserve(device)?;
+        let mut out = Vec::new();
+        for &n in rows {
+            xb.fill([n, inputs], |i| sample(i * 7 + n))?;
+            let mut at = Vec::new();
+            for (plan, ws, y) in &mut plans {
+                let mut yb = y.reserve(device)?;
+                bf16_route(true);
+                plan.run(ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
+                let bits: Vec<_> = yb.read()?.iter().map(|v| v.to_bits()).collect();
+                at.push((map(&bf16_route(true), "implementations"), bits));
+            }
+            out.push(at);
+        }
+        Ok(out)
+    };
+    let x = Input::new((Dim::dynamic(1..=513)?, 1536))?;
+    if joined {
+        let input = Tensor::input(&x);
+        let (gate, up) = (bf16(8960, 1536, 5)?, bf16(8960, 1536, 11)?);
+        let y = (&input.project(&gate)?.silu() * &input.project(&up)?)?;
+        let rows = [1, 32, 512];
+        let arms = [(None, (true, 40), false), (Some(true), (true, 40), false)];
+        for (n, at) in rows.iter().zip(runs(&x, 1536, false, &y, &arms, &rows)?) {
+            assert!(
+                at[0] == at[1],
+                "joined at {n} rows: {} and {}",
+                at[0].0,
+                at[1].0
+            );
+            if *n == 1 {
+                assert!(at[0].0.contains(stock_tile), "joined at 1 row: {}", at[0].0);
+            }
+        }
+        return Ok(());
+    }
+    let arms = [
+        (None, (true, 40), false),
+        (None, (true, 40), true),
+        (Some(true), (true, 40), false),
+        (None, (true, 32), false),
+        (None, (false, 40), false),
+    ];
+    let rows = [1, 31, 32, 33, 511, 512, 513];
+    let mut switched = Vec::new();
+    for (inputs, width) in [
+        (1536, 1536),
+        (1536, 256),
+        (8960, 1536),
+        (1536, 8960),
+        (256, 256),
+    ] {
+        let x = Input::new((Dim::dynamic(1..=513)?, inputs))?;
+        let y = Tensor::input(&x).project(&bf16(width, inputs, width)?)?;
+        for (n, at) in rows.iter().zip(runs(
+            &x,
+            inputs,
+            (inputs, width) == (1536, 1536),
+            &y,
+            &arms,
+            &rows,
+        )?) {
+            let what = format!("{inputs} -> {width} at {n} rows");
+            for run in &at[1..] {
+                assert!(run.1 == at[0].1, "{what}: bits");
+                assert_eq!(run.0, at[2].0, "{what}");
+            }
+            let mut want = at[2].0.clone();
+            if *n == 512 && (inputs, width) == (1536, 1536) && want.contains(stock_tile) {
+                want = want.replace(stock_tile, generated_tile);
+                switched.push((inputs, width));
+            }
+            assert_eq!(at[0].0, want, "{what}");
+        }
+    }
+    assert_eq!(
+        switched,
+        [(1536, 1536)],
+        "run with TENSIL_METAL_ROUTE=m5max"
+    );
+    for gpu in [(true, 40), (false, 10)] {
+        let mut outputs = Outputs::new();
+        let _y = outputs.request(&Tensor::input(&x).project(&bf16(256, 1536, 3)?)?);
+        let mut ws = device.workspace()?;
+        M5_TILE.set(Some(Some(false)));
+        M5_TILE_GPU.set(Some(gpu));
+        let plan = outputs.prepare(&mut ws);
+        M5_TILE.set(None);
+        M5_TILE_GPU.set(None);
+        assert_eq!(
+            plan.err(),
+            Some(Error::Unsupported("TENSIL_M5_TILE: expected stock")),
+            "{gpu:?}"
+        );
+    }
+    Ok(())
 }
 
 // Each case needs a cold pipeline cache and its own environment.

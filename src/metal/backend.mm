@@ -1613,7 +1613,8 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     else if (gemv && !r) ++decodeGemvRuns;
     else if (decode && !gemv) ++decodeBypassRuns;
     const bool m2 = plan->m2Tile && !partial && !joinedWidth && !r && tensil_metal_m2_tile(plan, n, n);
-    const bool kh = plan->khTile && (plan->width == 8960 ? joinedWidth == 17920 : (n == 32 || n == 512));
+    // The M5 Max installs khTile for 512 rows only; the base M2 also takes it at 32.
+    const bool kh = plan->khTile && (plan->width == 8960 ? joinedWidth == 17920 : (n == 512 || (n == 32 && !tensil_metal_m5_max())));
     auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? (n == 1 && !joinedWidth && plan->oneTile ? plan->oneTile : kh ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
     bindPipeline(enc, pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
