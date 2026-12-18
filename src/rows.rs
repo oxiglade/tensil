@@ -831,7 +831,15 @@ impl PreparedRows {
                                                 | Op::Binary(Binary::Sub | Binary::Div)
                                         )
                                         && last.is_some_and(|d| d.is_dynamic() && d.max() <= 513);
-                                    metal::Stage::Point(metal::PointPlan::new(p.spec(), source, m2_exp, e1)?)
+                                    let spec = p.spec();
+                                    let residual = source.is_none()
+                                        && matches!(p.op, Op::Binary(Binary::Add))
+                                        && (spec.width, spec.br, spec.bc) == (1, 1, 0)
+                                        && last == Some(1536.into())
+                                        && extent.specializes_binary(p)
+                                        && extent.binds(&inputs, &chunks, 32 * 1536)
+                                        && metal::m5_residual_add()?;
+                                    metal::Stage::Point(metal::PointPlan::new(spec, source, m2_exp, e1, residual)?)
                                 }
                                 Stage::Scan {
                                     width,
