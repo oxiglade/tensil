@@ -112,6 +112,28 @@ fn grid<const N: usize>(
     Ok(())
 }
 
+fn check_plan(rows: Dim, single: Option<&str>) -> Result<(), tensil::Error> {
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let mut outputs = Outputs::new();
+    let x = Input::new((rows, WIDTH))?;
+    let y = outputs.request(&Tensor::input(&x).rms_norm(1, 1e-6)?);
+    let plan = outputs.prepare(&mut ws)?;
+    if let Some(kernel) = single {
+        let mut src = x.reserve(device)?;
+        src.fill([1, WIDTH], |i| i as f32)?;
+        let mut dst = y.reserve(device)?;
+        device.bf16_route(true);
+        plan.run(&mut ws, [x.bind(&src)], [y.bind(&mut dst)])?;
+        let route = device.bf16_route(true).unwrap();
+        assert!(
+            route.contains(&format!(r#""implementations":{{"kernel:{kernel}":[1,0]}}"#)),
+            "{route}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn cached_rms_matches_stock() -> Result<(), tensil::Error> {
     use std::env::{remove_var, set_var};
@@ -119,16 +141,34 @@ fn cached_rms_matches_stock() -> Result<(), tensil::Error> {
     use std::process::{Command, Stdio};
 
     set_var("TENSIL_METAL_ROUTE", "m5max");
-    set_var("TENSIL_TEST_RMS_40", "1");
+    remove_var("TENSIL_TEST_RMS_40");
     remove_var("TENSIL_TEST_RMS_FAIL");
     remove_var("TENSIL_DECODE_RMS");
+    remove_var("TENSIL_M5_RMS_SINGLE");
+    let device = Device::Metal.bf16_route(false).unwrap();
+    let forty = device.contains(r#""gpu_cores":40"#);
+    if !forty {
+        check_plan(1.into(), Some("rms_single"))?;
+    }
     set_var("TENSIL_M5_RMS_SINGLE", "invalid");
-    assert!(matches!(
-        grid::<1>(1e-6, false, &mut 0, &mut Vec::new()),
-        Err(tensil::Error::Unsupported(
-            "TENSIL_M5_RMS_SINGLE: expected stock"
-        ))
-    ));
+    if !forty {
+        check_plan(1.into(), None)?;
+    }
+    set_var("TENSIL_TEST_RMS_40", "1");
+    for rows in [1.into(), Dim::dynamic(1..=512)?] {
+        assert!(matches!(
+            check_plan(rows, None),
+            Err(tensil::Error::Unsupported(
+                "TENSIL_M5_RMS_SINGLE: expected stock"
+            ))
+        ));
+    }
+    for rows in [32.into(), 512.into(), Dim::dynamic(2..=512)?] {
+        check_plan(rows, None)?;
+    }
+    set_var("TENSIL_DECODE_RMS", "staged");
+    check_plan(1.into(), Some("rms_single_staged"))?;
+    remove_var("TENSIL_DECODE_RMS");
     let mut reference = Vec::new();
     for mode in ["stock", "generated", "failed install"] {
         if mode != "stock" {
@@ -155,9 +195,7 @@ fn cached_rms_matches_stock() -> Result<(), tensil::Error> {
         }
     }
     // The VM can exercise the route, but the measured digest belongs to the physical M5 Max.
-    remove_var("TENSIL_TEST_RMS_40");
-    let device = Device::Metal.bf16_route(false).unwrap();
-    if device.contains(r#""device":"Apple M5 Max""#) && device.contains(r#""gpu_cores":40"#) {
+    if forty && device.contains(r#""device":"Apple M5 Max""#) {
         let mut child = Command::new("/usr/bin/shasum")
             .args(["-a", "256"])
             .stdin(Stdio::piped())
