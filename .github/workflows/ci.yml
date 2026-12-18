@@ -113,7 +113,7 @@ jobs:
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m5_residual_add_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_residual_add_matches_stock_at_its_rows ... ok'
           TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2::dispatch_matches_stock -- --ignored --exact | tee "$RUNNER_TEMP/m2-defaults.log"
           grep -Fx 'test metal::m2::dispatch_matches_stock ... ok' "$RUNNER_TEMP/m2-defaults.log"
-          for test in kh_gate_up_matches_hand_written decode_tile_matches_hand_written decode_tile_leaves_neighbors decode_tile_rejects_other_values decode_rows_match_stock; do
+          for test in kh_gate_up_matches_hand_written decode_tile_matches_hand_written decode_tile_leaves_neighbors decode_tile_rejects_other_values decode_rows_match_stock pointwise_matches_stock; do
             TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib "metal::m2::$test" -- --exact | grep -Fx "test metal::m2::$test ... ok"
           done
           for test in ordered_decode_counts_fallback ordered_decode_only_at_513_keys; do
