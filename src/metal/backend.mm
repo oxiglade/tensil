@@ -2801,6 +2801,9 @@ extern "C" bool tensil_metal_m2(void) {
 }
 
 extern "C" unsigned tensil_metal_gpu_cores(void) {
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (std::getenv("TENSIL_TEST_RMS_40")) return 40;
+#endif
     static const unsigned cores = []() -> unsigned {
         auto match = IORegistryEntryIDMatching(sharedDevice().registryID);
         if (!match) return 0;
@@ -3725,33 +3728,15 @@ extern "C" bool tensil_metal_install_rms_ordered(ScanPlan *plan, const char *sou
     }
 }
 
-extern "C" bool tensil_metal_install_rms_single(ScanPlan *plan, const char *source) {
-    @autoreleasepool {
-        auto build = [source](NSString *name, NSUInteger threads) -> id<MTLComputePipelineState> {
-            auto device = sharedDevice();
-            NSError *err = nil;
-            auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:rowMathOptions() error:&err];
-            auto fn = [lib newFunctionWithName:name];
-            id<MTLComputePipelineState> p = makePipeline(device, fn, &err, true);
-            if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < threads) {
-                NSLog(@"generated %@ unavailable: %@", name, err);
-                return nil;
-            }
-            count(1);
-            return p;
-        };
-        auto pipeline = plan->staged ? [&] {
-            static id<MTLComputePipelineState> p = build(@"rms_single_staged", 512);
-            return p;
-        }() : [&] {
-            static id<MTLComputePipelineState> p = build(@"rms_single", 32);
-            return p;
-        }();
-        if (!pipeline) return false;
-        plan->single = pipeline;
-        plan->generatedSingle = true;
-        return true;
-    }
+extern "C" bool tensil_metal_use_rms_single(ScanPlan *plan, void *pipeline) {
+#ifdef TENSIL_METAL_TEST_HOOKS
+    if (std::getenv("TENSIL_TEST_RMS_FAIL")) return false;
+#endif
+    auto p = (__bridge id<MTLComputePipelineState>)pipeline;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < (plan->staged ? 512 : 32)) return false;
+    plan->single = p;
+    plan->generatedSingle = true;
+    return true;
 }
 
 extern "C" void tensil_metal_scan_drop(ScanPlan *plan) {

@@ -301,7 +301,7 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> bool;
-    fn tensil_metal_install_rms_single(plan: *mut c_void, source: *const std::ffi::c_char) -> bool;
+    fn tensil_metal_use_rms_single(plan: *mut c_void, pipeline: *mut c_void) -> bool;
     fn tensil_metal_generated_pipeline(
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
@@ -2476,7 +2476,13 @@ impl ScanPlan {
         )
     }
 
-    pub(super) fn normalize(width: u32, group_width: u32, kind: u32, eps: f32) -> Result<Self> {
+    pub(super) fn normalize(
+        width: u32,
+        group_width: u32,
+        kind: u32,
+        eps: f32,
+        one_row: bool,
+    ) -> Result<Self> {
         #[cfg(not(tensil_cubecl))]
         if std::env::var_os("TENSIL_PREFILL_RMS").is_some_and(|v| v == "lanes") && !m2_defaults() {
             return Err(Error::Unsupported(
@@ -2510,11 +2516,26 @@ impl ScanPlan {
                 tensil_metal_norm_prepare(width, group_width, kind, eps, pipeline)
             },
         )?;
-        if !rms || stock || (!cfg!(tensil_cubecl) && !m2_defaults()) {
+        if !rms || stock {
             return Ok(plan);
         }
         let handle = plan.0.as_ptr();
         let kernels = unsafe { tensil_metal_rms_kernels(handle) };
+        if !cfg!(tensil_cubecl) && !m2_defaults() {
+            if !one_row
+                || !kernels.single
+                || kernels.staged
+                || !tensil_metal_m5_max()
+                || tensil_metal_gpu_cores() != 40
+            {
+                return Ok(plan);
+            }
+            match std::env::var_os("TENSIL_M5_RMS_SINGLE") {
+                Some(v) if v == "stock" => return Ok(plan),
+                Some(_) => return Err(Error::Unsupported("TENSIL_M5_RMS_SINGLE: expected stock")),
+                None => {}
+            }
+        }
         let lanes = lanes_rms() && (kernels.ordered || m2_defaults());
         // TENSIL_PREFILL_32_ONLY keeps rms_ordered and runs lanes at 32 rows only.
         #[cfg(tensil_cubecl)]
@@ -2544,22 +2565,26 @@ impl ScanPlan {
             return Err(Error::Device("could not prepare Metal RMSNorm"));
         }
         if kernels.single {
-            let source = if kernels.staged {
+            static SINGLE: RowPipeline = RowPipeline::new();
+            let pipeline = if kernels.staged {
                 #[cfg(not(tensil_cubecl))]
                 return Ok(plan);
                 #[cfg(tensil_cubecl)]
-                norm::staged_source()?
+                {
+                    static STAGED: RowPipeline = RowPipeline::new();
+                    STAGED.generated(c"rms_single_staged", norm::staged_source)?
+                }
             } else {
-                let Some(source) =
-                    optional_source(c"rms_single", norm::source(true, false, false))?
-                else {
-                    unsafe { tensil_metal_note_fallback(c"rms_single".as_ptr()) };
+                let source = || norm::source(true, false, false);
+                if cfg!(tensil_cubecl) {
+                    SINGLE.generated(c"rms_single", source)?
+                } else if let Some(pipeline) = optional_twin(&SINGLE, c"rms_single", source) {
+                    pipeline.as_ptr()
+                } else {
                     return Ok(plan);
-                };
-                source
+                }
             };
-            // A failed base M2 default keeps the stock pipeline.
-            if !unsafe { tensil_metal_install_rms_single(handle, source.as_ptr()) } {
+            if !unsafe { tensil_metal_use_rms_single(handle, pipeline) } {
                 if cfg!(tensil_cubecl) {
                     return Err(Error::Device("could not prepare one-row Metal RMSNorm"));
                 }
