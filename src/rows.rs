@@ -864,7 +864,7 @@ impl PreparedRows {
                                             Reduction::ArgMax => *w == 151936,
                                             _ => false,
                                         };
-                                    metal::Stage::Scan(metal::ScanPlan::reduce(*w as u32, op.opcode(), m2_sum, e1)?)
+                                    metal::Stage::Scan(metal::ScanPlan::reduce(*w as u32, op.opcode(), m2_sum, e1, keys)?)
                                 }
                                 Stage::Argsort(w, desc) => {
                                     metal::Stage::Scan(metal::ScanPlan::argsort(*w as u32, *desc)?)
