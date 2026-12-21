@@ -1678,13 +1678,16 @@ struct PointSpec {
 
 struct RunSize { uint32_t rows, width, rank, shape[16], strides[16], rhs_strides[16], rhsOffset; };
 
-// The 4-byte copy_view layouts, FP32 or u32 alike, whose generated kernel won its race on the 10-core base M2 (job
-// 87e49304 cells 6 and 7): at one row, the Q and K RoPE pairs back to rows. `width` is the view's first source element.
-static bool m2ViewLayout(const RunSize &s) {
+// For copy_view, `width` is the first source element, not the row length.
+static bool m2ViewLayout(const RunSize &s, bool ropeOnly) {
     auto is = [&](std::initializer_list<uint32_t> shape, std::initializer_list<uint32_t> strides) {
         return s.rank == shape.size() && std::equal(shape.begin(), shape.end(), s.shape) &&
             std::equal(strides.begin(), strides.end(), s.strides);
     };
+    if (!ropeOnly) {
+        if (is({1, 1536}, {1536, 1})) return s.width == 0 || s.width == 31 * 1536 || s.width == 511 * 1536;
+        if (is({1, 2, 6, 128}, {128, 768, 128, 1})) return s.width == 0;
+    }
     return s.width == 0 && (is({1, 12, 2, 64, 1}, {1536, 128, 1, 2, 1}) || is({1, 2, 2, 64, 1}, {256, 128, 1, 2, 1}));
 }
 
@@ -2654,6 +2657,7 @@ struct PointPlan {
     bool generatedAdd;
     id<MTLComputePipelineState> binary;
     uint32_t counts[3];
+    id<MTLComputePipelineState> m2;
 };
 
 static MTLCompileOptions *rowMathOptions() {
@@ -3503,7 +3507,7 @@ extern "C" uint32_t tensil_metal_post_qkv_p512_lanes() {
 }
 
 extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const char *source, void *generated,
-                                                 void *binary, const uint32_t *counts) {
+                                                 void *binary, const uint32_t *counts, void *m2) {
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline;
         if (source) {
@@ -3517,7 +3521,7 @@ extern "C" PointPlan *tensil_metal_point_prepare(const PointSpec *spec, const ch
         } else pipeline = generated ? (__bridge id<MTLComputePipelineState>)generated : rowPipeline(0);
         return pipeline ? new PointPlan{pipeline, *spec, source != nullptr,
                                         (__bridge id<MTLComputePipelineState>)binary,
-                                        {counts[0], counts[1], counts[2]}} : nullptr;
+                                        {counts[0], counts[1], counts[2]}, (__bridge id<MTLComputePipelineState>)m2} : nullptr;
     }
 }
 
@@ -3547,6 +3551,17 @@ struct Slots {
     }
 };
 
+static bool m2GenericPoint(const PointSpec &s, uint32_t rows) {
+    switch (s.op) {
+        case 3: return s.width == 1 && rows == 32 * 8960;
+        case 43: if (s.p != 0x1.6a09e6p-4f) return false; [[fallthrough]];
+        case 0: return s.width == 1 && rows == 12 * 33;
+        case 44: return s.width == 33 && rows == 12 && s.queries == 1;
+        case 65: case 67: return s.width == 33 && rows == 12 && s.br == 1 && s.bc == 0;
+        default: return false;
+    }
+}
+
 static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan, id<MTLBuffer> src,
                         id<MTLBuffer> dst, const RunSize &size, const Slots &slots) {
     auto s = plan->spec;
@@ -3556,7 +3571,7 @@ static void encodePoint(id<MTLComputeCommandEncoder> enc, const PointPlan *plan,
     // The flat grid folds every leading dimension into the row count.
     const bool binary = plan->binary && count &&
         (count == plan->counts[0] || count == plan->counts[1] || count == plan->counts[2]);
-    const auto pipeline = binary ? plan->binary : plan->pipeline;
+    const auto pipeline = binary ? plan->binary : plan->m2 && m2GenericPoint(s, size.rows) ? plan->m2 : plan->pipeline;
 #ifdef TENSIL_METAL_TEST_HOOKS
     if (pointCount < std::size(pointPipelines)) pointPipelines[pointCount] = (__bridge void *)pipeline;
     ++pointCount;
@@ -4792,10 +4807,10 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 encodeBank(enc, static_cast<const BankPlan *>(stage.plan), src, dst, rows, slots,
                            (__bridge id<MTLBuffer>)indexError);
             } else if (stage.kind == 11) {
-                struct EmbeddingPlan { void *pipeline; const MetalWeights *weights; uint32_t dims[3]; void *m2; void *m5; };
+                struct EmbeddingPlan { void *pipeline; const MetalWeights *weights; uint32_t dims[3]; void *m2; void *m5; bool prefill; };
                 auto p = static_cast<const EmbeddingPlan *>(stage.plan);
                 auto pipeline = (__bridge id<MTLComputePipelineState>)((rows == 1 || rows == 32) && p->m5 ? p->m5 :
-                                                                     rows == 1 && p->m2 ? p->m2 : p->pipeline);
+                                                                     p->m2 && (rows == 1 || (p->prefill && (rows == 32 || rows == 512))) ? p->m2 : p->pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
                 embeddingPipeline = (__bridge void *)pipeline;
                 ++embeddingCount;
@@ -4843,11 +4858,17 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                     offset += width;
                 }
             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12 || stage.kind == 13) {
-                struct ViewPlan { void *pipeline, *m2; uint32_t bytes; };
+                struct ViewPlan { void *pipeline, *m2; uint32_t bytes; bool ropeOnly; };
                 struct MatmulPlan { void *pipeline, *decode; bool tiled; };
                 auto view = static_cast<const ViewPlan *>(stage.kind == 6 ? stage.plan : nullptr);
                 auto selected = stage.plan;
-                if (view) selected = view->m2 && m2ViewLayout(size) ? view->m2 : view->pipeline;
+                if (view) selected = view->m2 && m2ViewLayout(size, view->ropeOnly) ? view->m2 : view->pipeline;
+                if (stage.kind == 8) {
+                    struct AppendPlan { void *pipeline, *decode; };
+                    auto append = static_cast<const AppendPlan *>(stage.plan);
+                    bool decode = rows == 256 && (size.width == 32 * 256 || size.width == 512 * 256);
+                    selected = append->decode && decode ? append->decode : append->pipeline;
+                }
                 if (stage.kind == 7 || stage.kind == 13) {
                     auto dot = static_cast<const MatmulPlan *>(stage.plan);
                     selected = dot->decode && m2DenseLayout(size) ? dot->decode : dot->pipeline;

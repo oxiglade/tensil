@@ -109,7 +109,7 @@ jobs:
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::conv2d_default_takes_only_the_measured_specs -- --exact | grep -Fx 'test metal::conv2d_default_takes_only_the_measured_specs ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::matmul_tiled_takes_only_the_measured_layouts -- --exact | grep -Fx 'test metal::matmul_tiled_takes_only_the_measured_layouts ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_embedding_takes_only_the_raced_rows -- --exact | grep -Fx 'test metal::m2_embedding_takes_only_the_raced_rows ... ok'
-          TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_view_takes_only_the_qk_rope_copies -- --exact | grep -Fx 'test metal::m2_view_takes_only_the_qk_rope_copies ... ok'
+          TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_view_shipping_layouts -- --exact | grep -Fx 'test metal::m2_view_shipping_layouts ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m5_residual_add_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_residual_add_matches_stock_at_its_rows ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --test m5_rms -- --exact cached_rms_matches_stock | grep -Fx 'test cached_rms_matches_stock ... ok'
           cargo test --release --locked --offline --features metal --lib metal::m5_tile_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_tile_matches_stock_at_its_rows ... ok'
