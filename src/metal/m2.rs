@@ -930,7 +930,9 @@ fn decode_tile_matches_hand_written() -> Result<()> {
                 set_m2(Some(m2));
                 DECODE_TILE.set(Some(stock));
                 KH_INSTALL_FAIL.set(fail);
+                super::VIEW_STOCK.set(Some(true));
                 let plan = outputs.prepare(&mut ws);
+                super::VIEW_STOCK.set(None);
                 KH_INSTALL_FAIL.set(false);
                 DECODE_TILE.set(None);
                 set_m2(None);
