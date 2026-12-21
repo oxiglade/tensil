@@ -299,15 +299,34 @@ On the 10-core M2, plain `metal` uses the generated `matmul_dense` for the one-t
 
 On the same M2, `broadcast_add` handles flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 256 or 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. `TENSIL_M2_POINTWISE=stock` keeps the hand-written kernel. Other values fail preparation for matching layouts. Generation or installation failure counts a fallback and keeps the hand-written kernel.
 
-For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for one row on the 10-core base M2 and for 1 or 32 rows on the M5 Max. The same plan uses the hand-written kernel for other row counts, including 512. Other tables and GPUs keep the hand-written kernel. If generation or installation fails, the plan keeps the hand-written kernel and records an `embedding` fallback in `implementation_fallbacks`.
+For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for 1, 32 or 512 rows on the 10-core base M2 and for 1 or 32 rows on the M5 Max. Other row counts, tables and GPUs keep the hand-written kernel. If generation or installation fails, the plan keeps the hand-written kernel and records an `embedding` fallback in `implementation_fallbacks`.
 
-`TENSIL_M2_EMBEDDING=stock` and `TENSIL_M5_EMBEDDING=stock` disable the respective defaults. Any other value for the M2 setting fails embedding preparation. An invalid M5 setting fails preparation on the M5 Max for the matching table. Builds with `cubecl` ignore both settings.
+`TENSIL_M2_EMBEDDING=stock` and `TENSIL_M5_EMBEDDING=stock` disable the respective defaults. To keep the one-row M2 kernel but disable the 32- and 512-row cases, set `TENSIL_M2_EMBEDDING_PREFILL=stock`. An invalid `TENSIL_M2_EMBEDDING` value fails embedding preparation on every Metal GPU. Metal checks the prefill setting only when the generated M2 kernel is available and the M5 setting only on the M5 Max for the matching table. Both accept only `stock` when set. Builds with `cubecl` ignore all three settings.
 
 On the 40-core M5 Max, plain `metal` uses generated `broadcast_add` for flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. All leading dimensions count toward the row total. `TENSIL_M5_RESIDUAL_ADD=stock` disables only the flat 32-row add. `TENSIL_M5_POINTWISE=stock` disables the other six layouts. Other values fail preparation for matching layouts. If generation or installation fails, the plan keeps the hand-written kernel and records a `broadcast_add` fallback. Builds with `cubecl` ignore both settings.
 
 On the 10-core base M2, plain `metal` uses a generated tile for joined one-row gate and up projections with 1536 FP32 inputs and 2 × 8960 outputs from BF16 weights. This also runs on the last row of the final layer during prefill. `TENSIL_M2_PREFILL=stock` or a failed tile installation keeps the hand-written tile, which gives the same bits.
 
-On the 10-core base M2, `copy_view` also defaults to its generated twin for two layouts, the one-row query and key rotation pairs of Qwen2.5-1.5B decode, where the twin matched the hand-written bits and won a race that timed batches of 64 copies per call. Eligibility is by memory layout: views of 4-byte elements, FP32 or `u32` alike, starting at source element 0, with shape [1, 12, 2, 64, 1] and strides [1536, 128, 1, 2, 1], or shape [1, 2, 2, 64, 1] and strides [256, 128, 1, 2, 1]. Every other view keeps the hand-written kernel, including every last-row copy and the one-row attention heads copy. The choice is made per run, so one plan takes the twin only on the runs that match. The 8-core part and a missing or unreadable core count keep the hand-written kernel. If Metal can't generate or build the twin, the plan keeps the hand-written kernel and counts the substitution under `copy_view` in the route record's `implementation_fallbacks`. `TENSIL_M2_VIEW=stock` keeps the hand-written kernel everywhere; any other value makes every Metal view preparation fail. Builds with `cubecl` ignore the setting.
+On the same M2, plain `metal` selects these generated kernels independently:
+
+| Kernel | When it runs | Keep the hand-written kernel |
+| --- | --- | --- |
+| `gate_up_direct` | Apply SiLU to the gate and multiply by the up projection after a joined one-row projection. This switch leaves the projection tile unchanged. | `TENSIL_M2_GATE_UP=stock` |
+| `pointwise` | SiLU on 32 × 8960 elements, or `exp` or scaling by 1/√128 on 12 × 33 elements. At 12 rows of 33, it also handles a one-query causal mask and subtraction or division by one value per row. | `TENSIL_M2_GENERIC_POINT=stock` |
+| `append_f32` | Append one row of 256 FP32 values after exactly 32 or 512 rows. | `TENSIL_M2_APPEND=stock` |
+
+Other values fail preparation when the plan checks the setting on the 10-core M2. If generation or installation fails, Metal keeps the hand-written kernel and records the fallback. Builds with `cubecl` ignore these settings.
+
+On the 10-core base M2, plain `metal` selects generated `copy_view` per run for these layouts of 4-byte elements (FP32 or `u32`). Offsets and strides count elements.
+
+| Copy | Shape | Strides | Source offset |
+| --- | --- | --- | --- |
+| Query rotation | [1, 12, 2, 64, 1] | [1536, 128, 1, 2, 1] | 0 |
+| Key rotation | [1, 2, 2, 64, 1] | [256, 128, 1, 2, 1] | 0 |
+| Attention heads | [1, 2, 6, 128] | [128, 768, 128, 1] | 0 |
+| Last row | [1, 1536] | [1536, 1] | 0, 31 × 1536 or 511 × 1536 |
+
+Other layouts, the 8-core M2 and devices with an unknown core count keep the hand-written kernel. If generation or installation fails, Metal records a `copy_view` fallback in `implementation_fallbacks`. `TENSIL_M2_VIEW=rope` keeps only the two rotation layouts on the generated kernel. `TENSIL_M2_VIEW=stock` disables all four cases. Other values fail every Metal view preparation. Builds with `cubecl` ignore the setting.
 
 On that same default route, plain `metal` fuses FP32 causal attention for one query at exactly 513 keys, with 12 query heads and two key/value heads of width 128. The generated kernel preserves the order of the dot products and softmax sum. Other key counts keep the unfused stages. If the kernel fails to build, Metal caches the failure, uses the unfused stages and counts each fallback under `decode_attention` in `implementation_fallbacks`.
 
