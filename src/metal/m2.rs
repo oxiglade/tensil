@@ -305,6 +305,127 @@ fn attention_output(n: usize, cached: usize) -> Result<(String, Vec<u32>)> {
 }
 
 #[test]
+fn generic_point_layouts() -> Result<()> {
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let value = |i: usize| match i % 23 {
+        0 => -0.,
+        1 => 0.,
+        2 => f32::from_bits(1),
+        3 => -f32::from_bits(1),
+        4 => f32::from_bits(0x7fc01234),
+        5 => f32::INFINITY,
+        6 => f32::NEG_INFINITY,
+        7 => -81.,
+        8 => -99.,
+        _ => sample(i),
+    };
+    macro_rules! check {
+        ($expr:expr, $args:expr, $eligible:expr) => {{
+            let mut reference = None;
+            for (enabled, fail) in [(false, false), (true, true), (true, false)] {
+                let mut outputs = Outputs::new();
+                let out = outputs.request(&$expr);
+                set_m2(Some(enabled));
+                let plan = if fail && $eligible {
+                    super::fail_source(c"pointwise", || outputs.prepare(&mut ws))
+                } else {
+                    outputs.prepare(&mut ws)
+                };
+                set_m2(None);
+                let mut dst = out.reserve(device)?;
+                super::bf16_route(true);
+                plan?.run(&mut ws, $args, [out.bind(&mut dst)])?;
+                let generated = enabled && !fail && $eligible;
+                assert_eq!(
+                    map(&route(), "implementations"),
+                    if generated {
+                        r#"{"kernel:pointwise":[0,1]}"#
+                    } else {
+                        r#"{"kernel:pointwise":[1,0]}"#
+                    },
+                    stringify!($expr)
+                );
+                let bits: Vec<_> = dst.read()?.iter().map(|x| x.to_bits()).collect();
+                if let Some(want) = &reference {
+                    assert!(want == &bits, "{} bits", stringify!($expr));
+                } else {
+                    reference = Some(bits);
+                }
+            }
+        }};
+    }
+    for n in [32, 31] {
+        let x = Input::new((n, 8960))?;
+        let mut a = x.reserve(device)?;
+        a.fill([n, 8960], value)?;
+        check!(Tensor::input(&x).silu(), [x.bind(&a)], n == 32);
+    }
+    for n in [33, 34] {
+        let x = Input::new((12, 1, n))?;
+        let y = Input::new((12, 1, 1))?;
+        let (mut a, mut b) = (x.reserve(device)?, y.reserve(device)?);
+        a.fill([12, 1, n], value)?;
+        b.fill([12, 1, 1], |i| (i + 1) as f32)?;
+        let (t, u) = (Tensor::input(&x), Tensor::input(&y));
+        check!(&t * (1. / 128f32.sqrt()), [x.bind(&a)], n == 33);
+        check!(t.mask_causal()?, [x.bind(&a)], n == 33);
+        check!(t.exp(), [x.bind(&a)], n == 33);
+        check!((&t - &u)?, [x.bind(&a), y.bind(&b)], n == 33);
+        check!((&t / &u)?, [x.bind(&a), y.bind(&b)], n == 33);
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_direct_bits() -> Result<()> {
+    let _guard = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let weights = |values: &[f32]| {
+        let mut w = vec![0; 8960 * 1536];
+        for (i, first) in w.iter_mut().step_by(1536).enumerate() {
+            *first = (values[i % values.len()].to_bits() >> 16) as u16;
+        }
+        Linear::dense_bf16([8960, 1536], w)
+    };
+    let gate = weights(&[
+        -104., -99., -85., -80.5, -80., -5., -0.5, 0., 0.125, 3., 40.,
+    ])?;
+    let up = weights(&[1., -0.5, 4., 0.25])?;
+    let x = Input::new((1, 1536))?;
+    let t = Tensor::input(&x);
+    let product = (&t.project(&gate)?.silu() * &t.project(&up)?)?;
+    let mut a = x.reserve(device)?;
+    a.fill([1, 1536], |i| if i == 0 { 1. } else { 0. })?;
+    let mut runs = Vec::new();
+    for fail in [true, false] {
+        let mut ws = device.workspace()?;
+        let mut outputs = Outputs::new();
+        let y = outputs.request(&product);
+        set_m2(Some(true));
+        let plan = if fail {
+            super::fail_source(c"gate_up_direct", || outputs.prepare(&mut ws))
+        } else {
+            outputs.prepare(&mut ws)
+        };
+        set_m2(None);
+        let mut dst = y.reserve(device)?;
+        super::bf16_route(true);
+        plan?.run(&mut ws, [x.bind(&a)], [y.bind(&mut dst)])?;
+        assert!(map(&route(), "implementations").contains(if fail {
+            r#""kernel:gate_up_direct":[1,0]"#
+        } else {
+            r#""kernel:gate_up_direct":[0,1]"#
+        }));
+        runs.push(dst.read()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    assert!(runs[0] == runs[1]);
+    assert_ne!(runs[0][6], 0);
+    Ok(())
+}
+
+#[test]
 fn pointwise_matches_stock() -> Result<()> {
     check_pointwise(false)?;
     check_pointwise(true)
@@ -618,6 +739,66 @@ fn map<'a>(route: &'a str, name: &str) -> &'a str {
     &route[at..at + route[at..].find('}').unwrap() + 1]
 }
 
+#[test]
+fn append_decode_layouts() -> Result<()> {
+    let _lock = super::COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::Metal;
+    let mut ws = device.workspace()?;
+    let x = Input::new((Dim::dynamic(1..=2)?, 256))?;
+    let mut src = x.reserve(device)?;
+    let word = |i: usize| match i % 256 {
+        0 => 0x80000000,
+        1 => 1,
+        2 => 0x7f800000,
+        3 => 0xff800123,
+        _ => (i as u32).wrapping_mul(0x9e3779b1),
+    };
+    for (m2, fail) in [(true, true), (false, false), (true, false)] {
+        let mut outputs = Outputs::new();
+        let (_, y) = Tensor::input(&x).append_rows(Dim::dynamic(1..=515)?, &mut outputs)?;
+        let mut dst = y.reserve(device)?;
+        super::bf16_route(true);
+        set_m2(Some(m2));
+        super::FAIL_SOURCE.set(fail.then_some(c"append_f32"));
+        let plan = outputs.prepare(&mut ws);
+        set_m2(None);
+        let plan = plan?;
+        assert!(super::FAIL_SOURCE.replace(None).is_none());
+        let counts = super::bf16_route(true);
+        assert_eq!(
+            count(map(&counts, "implementation_fallbacks"), "append_f32"),
+            1
+        );
+        for (prefix, chunk) in [(32, 1), (31, 1), (32, 2), (512, 1), (511, 1)] {
+            dst.fill([515, 256], |_| f32::from_bits(0xdeadbeef))?;
+            dst.fill([prefix, 256], |i| f32::from_bits(word(i)))?;
+            src.fill([chunk, 256], |i| f32::from_bits(word(prefix * 256 + i)))?;
+            plan.run(&mut ws, [x.bind(&src)], [y.bind(&mut dst)])?;
+            let generated = m2 && !fail && chunk == 1 && matches!(prefix, 32 | 512);
+            assert_eq!(
+                map(&super::bf16_route(true), "implementations"),
+                if generated {
+                    r#"{"kernel:append_f32":[0,1]}"#
+                } else {
+                    r#"{"kernel:append_f32":[1,0]}"#
+                }
+            );
+            for (i, v) in dst.read_capacity()?.iter().enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    if i < (prefix + chunk) * 256 {
+                        word(i)
+                    } else {
+                        0xdeadbeef
+                    },
+                    "{prefix}/{chunk}/{i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // Kh's kernels need Apple7's route: a base M2 has it, and elsewhere TENSIL_METAL_ROUTE (such as m1 or generic)
 // must supply it.
 fn kh_route(test: &str) -> bool {
@@ -901,6 +1082,9 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
         set_m2(Some(enabled));
         KH_INSTALL_FAIL.set(fail);
         super::POINTWISE.set(fail.then_some(true));
+        if fail {
+            super::FAIL_SOURCE.set(Some(c"gate_up_direct"));
+        }
         let plan = outputs.prepare(&mut ws);
         super::POINTWISE.set(None);
         KH_INSTALL_FAIL.set(false);
@@ -923,7 +1107,7 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
         }
         let (generated, hand) = match rows {
             1 => (
-                r#"{"kernel:gate_up_direct":[1,0],"kernel:project_tile:840":[0,1]}"#,
+                r#"{"kernel:gate_up_direct":[0,1],"kernel:project_tile:840":[0,1]}"#,
                 r#"{"kernel:gate_up_direct":[1,0],"kernel:project_tile:840":[1,0]}"#,
             ),
             512 => (
@@ -931,8 +1115,8 @@ fn kh_gate_up_matches_hand_written() -> Result<()> {
                 r#"{"kernel:expand16":[2,0],"kernel:gate_up_prefill":[1,0]}"#,
             ),
             _ => (
-                r#"{"kernel:broadcast_add":[0,1],"kernel:mlp_k64":[0,2],"kernel:pointwise":[1,0]}"#,
-                r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[2,0]}"#,
+                r#"{"kernel:broadcast_add":[0,1],"kernel:mlp_k64":[0,2],"kernel:pointwise":[0,1]}"#,
+                r#"{"kernel:mlp_k64":[2,0],"kernel:pointwise":[1,1]}"#,
             ),
         };
         let off = if rows == 1 {

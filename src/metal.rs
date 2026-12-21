@@ -234,6 +234,7 @@ unsafe extern "C" {
         generated: *mut c_void,
         binary: *mut c_void,
         counts: *const u32,
+        m2: *mut c_void,
     ) -> *mut c_void;
     fn tensil_metal_plan_simdgroup_gemm(plan: *const c_void) -> bool;
     #[cfg(not(tensil_cubecl))]
@@ -1886,25 +1887,40 @@ fn cached_twin(
     .map(NonNull::new)
 }
 
+fn m2_default(setting: &'static str) -> Result<bool> {
+    if cfg!(tensil_cubecl) || !m2_10_core() {
+        return Ok(false);
+    }
+    match std::env::var_os(setting) {
+        None => Ok(true),
+        Some(v) if v == "stock" => Ok(false),
+        Some(_) => Err(Error::Unsupported(setting)),
+    }
+}
+
 impl GateUp {
-    pub(super) fn new(first: usize, scratch: usize) -> Option<Self> {
+    pub(super) fn new(first: usize, scratch: usize) -> Result<Option<Self>> {
         static BUILT: RowPipeline = RowPipeline::new();
         let stock = || unsafe { tensil_metal_gate_up_pipeline() };
-        let pipeline =
+        let pipeline = if m2_default("TENSIL_M2_GATE_UP")? {
+            optional_twin(&BUILT, c"gate_up_direct", || gate::source(false))
+                .map_or_else(stock, NonNull::as_ptr)
+        } else {
             cached_row_pipeline(&BUILT, stock, c"gate_up_direct", || gate::source(false))
                 .inspect_err(|_| unsafe { tensil_metal_note_fallback(c"gate_up_direct".as_ptr()) })
-                .ok()?;
-        NonNull::new(pipeline).map(|pipeline| Self {
+                .unwrap_or(std::ptr::null_mut())
+        };
+        Ok(NonNull::new(pipeline).map(|pipeline| Self {
             pipeline,
             first,
             scratch,
-        })
+        }))
     }
 }
 
 pub(super) enum Stage {
     Copy(CopyPlan, u32),
-    Append,
+    Append(AppendPlan),
     RelativeBias,
     Projection(Plan),
     Point(PointPlan),
@@ -1923,10 +1939,11 @@ pub(super) struct EmbeddingPlan {
     pipeline: NonNull<c_void>,
     weights: NonNull<c_void>,
     dims: [u32; 3],
-    // Run only for one row.
+    // One row, plus the two prefill sizes when enabled.
     m2: *mut c_void,
     // Run only for 1 or 32 rows.
     m5: *mut c_void,
+    prefill: bool,
 }
 
 #[repr(C)]
@@ -2000,6 +2017,7 @@ impl Stage {
                 dims,
                 m2: m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 m5,
+                prefill: m2.is_some() && m2_default("TENSIL_M2_EMBEDDING_PREFILL")?,
             },
             weights,
         ))
@@ -2142,11 +2160,35 @@ fn concurrent_cold_prepares_lower_once() {
 }
 
 #[repr(C)]
+pub(super) struct AppendPlan(NonNull<c_void>, Option<NonNull<c_void>>);
+
+impl AppendPlan {
+    pub(super) fn new(columns: usize) -> Result<Self> {
+        static BUILT: RowPipeline = RowPipeline::new();
+        let stock = || unsafe { tensil_metal_append_pipeline() };
+        let source = || copy::source(0);
+        let pipeline = NonNull::new(cached_row_pipeline(&BUILT, stock, c"append_f32", source)?)
+            .ok_or(Error::Device("could not prepare Metal append"))?;
+        let decode = if columns == 256 && !cfg!(tensil_cubecl) && m2_10_core() {
+            match std::env::var_os("TENSIL_M2_APPEND") {
+                Some(v) if v == "stock" => None,
+                Some(_) => return Err(Error::Unsupported("TENSIL_M2_APPEND: expected stock")),
+                None => optional_twin(&BUILT, c"append_f32", source),
+            }
+        } else {
+            None
+        };
+        Ok(Self(pipeline, decode))
+    }
+}
+
+#[repr(C)]
 pub(super) struct ViewPlan {
     pipeline: NonNull<c_void>,
     // Run only for the layouts in m2ViewLayout.
     m2: *mut c_void,
     element_bytes: u32,
+    rope_only: bool,
 }
 
 impl ViewPlan {
@@ -2163,7 +2205,12 @@ impl ViewPlan {
             || view::source(element_bytes),
         )?)
         .ok_or(Error::Device("could not prepare Metal view"))?;
-        let m2 = if !cfg!(tensil_cubecl) && !m2_view_stock()? && element_bytes == 4 {
+        let mode = if cfg!(tensil_cubecl) {
+            ViewMode::Stock
+        } else {
+            m2_view_mode()?
+        };
+        let m2 = if mode != ViewMode::Stock && element_bytes == 4 {
             qualified_row(c"copy_view", || view::source(4), m2_10_core())?
         } else {
             None
@@ -2172,6 +2219,7 @@ impl ViewPlan {
             pipeline,
             m2: m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             element_bytes,
+            rope_only: mode == ViewMode::Rope,
         })
     }
 }
@@ -2286,6 +2334,13 @@ impl PointPlan {
             (None, Some(slot)) => cached_twin(&E1[slot], c"pointwise", || point::source(spec.op))?,
             (None, None) => qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?,
         };
+        static M2: [RowPipeline; 6] = [const { RowPipeline::new() }; 6];
+        let mut m2 = None;
+        if let Some(slot) = [0, 3, 43, 44, 65, 67].iter().position(|&op| op == spec.op) {
+            if generated.is_none() && !m2_exp && m2_default("TENSIL_M2_GENERIC_POINT")? {
+                m2 = optional_twin(&M2[slot], c"pointwise", || point::source(spec.op));
+            }
+        }
         let (binary, counts) = if residual {
             let mut counts = binary.map_or([0; 3], |(_, counts)| counts);
             counts[2] = 32 * 1536;
@@ -2306,6 +2361,7 @@ impl PointPlan {
                 generated.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 binary.map_or(std::ptr::null_mut(), NonNull::as_ptr),
                 counts.as_ptr(),
+                m2.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             )
         })
         .map(Self)
@@ -2894,18 +2950,7 @@ impl Batch {
                             0,
                         )
                     }
-                    Stage::Append => {
-                        static BUILT: RowPipeline = RowPipeline::new();
-                        let stock = || unsafe { tensil_metal_append_pipeline() };
-                        let pipeline = NonNull::new(cached_row_pipeline(
-                            &BUILT,
-                            stock,
-                            c"append_f32",
-                            || copy::source(0),
-                        )?)
-                        .ok_or(Error::Device("could not prepare Metal append"))?;
-                        (pipeline, 8, 0)
-                    }
+                    Stage::Append(plan) => (NonNull::from(plan).cast(), 8, 0),
                 };
                 Ok(StageDesc {
                     plan,
@@ -3416,11 +3461,11 @@ fn optional_kernel_fallbacks() -> Result<()> {
     tensil_metal_test_optional_fail(true);
     ScanPlan::argsort(7, false)?;
     assert!(bf16_route(true).contains("\"implementation_fallbacks\":{}"));
-    assert!(GateUp::new(0, 1).is_none());
+    assert!(GateUp::new(0, 1)?.is_none());
     assert!(post_qkv_pipeline(true).is_null());
     ScanPlan::argsort(33, false)?;
     tensil_metal_test_optional_fail(false);
-    assert!(GateUp::new(0, 1).is_some());
+    assert!(GateUp::new(0, 1)?.is_some());
     assert!(!post_qkv_pipeline(true).is_null());
     ScanPlan::argsort(33, false)?;
     for reset in [true, false] {
@@ -8969,19 +9014,30 @@ fn m2_decode_tile_stock() -> Result<bool> {
 #[cfg(all(test, not(tensil_cubecl)))]
 thread_local!(pub(crate) static DECODE_TILE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) });
 
-// Unset, the 10-core base M2 takes the generated copy_view for the 4-byte layouts in m2ViewLayout and keeps stock when
-// it can't build it. TENSIL_M2_VIEW=stock keeps the stock kernel; any other value fails preparation.
-fn m2_view_stock() -> Result<bool> {
+#[derive(Clone, Copy, PartialEq)]
+enum ViewMode {
+    Stock,
+    Rope,
+    Default,
+}
+
+fn m2_view_mode() -> Result<ViewMode> {
     #[cfg(test)]
     if let Some(stock) = VIEW_STOCK.get() {
-        return Ok(stock);
+        return Ok(if stock {
+            ViewMode::Stock
+        } else {
+            ViewMode::Default
+        });
     }
-    static SET: OnceLock<Option<bool>> = OnceLock::new();
-    match SET.get_or_init(|| std::env::var_os("TENSIL_M2_VIEW").map(|v| v == "stock")) {
-        Some(false) => Err(Error::Unsupported("TENSIL_M2_VIEW: expected stock")),
-        Some(true) => Ok(true),
-        None => Ok(false),
-    }
+    static SET: OnceLock<Option<ViewMode>> = OnceLock::new();
+    SET.get_or_init(|| match std::env::var_os("TENSIL_M2_VIEW") {
+        Some(v) if v == "stock" => Some(ViewMode::Stock),
+        Some(v) if v == "rope" => Some(ViewMode::Rope),
+        Some(_) => None,
+        None => Some(ViewMode::Default),
+    })
+    .ok_or(Error::Unsupported("TENSIL_M2_VIEW: expected stock or rope"))
 }
 
 #[cfg(test)]
@@ -9187,7 +9243,7 @@ fn check_embedding_rows(case: &str, setting_error: &'static str) -> Result<()> {
         Ok(())
     };
     let raced: &[usize] = match case {
-        "m2" => &[1],
+        "m2" => &[1, 32, 512],
         "m5" => &[1, 32],
         _ => &[],
     };
@@ -9203,27 +9259,23 @@ fn check_embedding_rows(case: &str, setting_error: &'static str) -> Result<()> {
     Ok(())
 }
 
-// Plain Metal: copy_view takes its generated twin only for the one-row Q and K RoPE pairs (87e49304 cells 6 and 7), only on
-// the 10-core base M2, choosing per run, with the stock bits; a failed source or install keeps stock and counts one
-// fallback, and TENSIL_M2_VIEW=stock keeps stock. Every tail, the one-row heads-out copy and other rows stay stock.
+// Plain Metal chooses per run on the 10-core base M2. A failed source or install keeps stock and counts one fallback.
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 #[test]
-fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
+fn m2_view_shipping_layouts() -> Result<()> {
     use crate::{Device, Dim, Element, Input, Outputs, Tensor};
     unsafe extern "C" {
         safe fn tensil_metal_test_view_fail(fail: bool) -> bool;
     }
     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let t = Dim::dynamic(1..=512)?;
-    // Prepares and runs `y` once. Returns the implementations, the copy_view fallbacks counted while preparing, and
-    // the FNV-1a of the output's bytes.
     fn run<const R: usize, T: Element, U: Element>(
         (x, y): &(Input<R, T>, Tensor<2, U>),
         shape: [usize; R],
         fill: &dyn Fn(usize) -> T,
         cores: Option<u32>,
         stock: bool,
-    ) -> Result<(String, usize, u64)> {
+    ) -> Result<(String, usize, Vec<u8>)> {
         let device = Device::Metal;
         let fallbacks = || {
             let route = bf16_route(true);
@@ -9252,11 +9304,7 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
         let route = bf16_route(true);
         let (_, kernels) = route.split_once("\"implementations\":").unwrap();
         let kernels = kernels[..=kernels.find('}').unwrap()].to_string();
-        let bits: &[u8] = crate::rows::bytes(dst.read()?);
-        let hash = bits.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        });
-        Ok((kernels, fallbacks, hash))
+        Ok((kernels, fallbacks, crate::rows::bytes(dst.read()?).to_vec()))
     }
     fn check<const R: usize, T: Element, U: Element>(
         case: &(Input<R, T>, Tensor<2, U>),
@@ -9270,8 +9318,14 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
             let at = |cores, stock| run(case, shape(n), fill, cores, stock);
             let (kernels, fallbacks, bits) = at(Some(10), true)?;
             assert_eq!((kernels.as_str(), fallbacks), (STOCK, 0), "{n} opt-out");
-            let want = |m: &str, f| (m.to_string(), f, bits);
+            let want = |m: &str, f| (m.to_string(), f, bits.clone());
             let map = if raced { GENERATED } else { STOCK };
+            if raced {
+                FAIL_SOURCE.set(Some(c"copy_view"));
+                let got = at(Some(10), false)?;
+                assert!(FAIL_SOURCE.replace(None).is_none(), "{n} source hook");
+                assert_eq!(got, want(STOCK, 1), "{n} source");
+            }
             assert_eq!(at(Some(10), false)?, want(map, 0), "{n} rows");
             for cores in [Some(8), Some(0), None] {
                 assert_eq!(
@@ -9283,10 +9337,6 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
             if !raced {
                 continue;
             }
-            FAIL_SOURCE.set(Some(c"copy_view"));
-            let got = at(Some(10), false)?;
-            assert!(FAIL_SOURCE.replace(None).is_none(), "{n} source hook");
-            assert_eq!(got, want(STOCK, 1), "{n} source");
             assert!(!tensil_metal_test_view_fail(true));
             let got = at(Some(10), false)?;
             assert!(
@@ -9297,7 +9347,19 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
         }
         Ok(())
     }
-    let sample = |i: usize| f32::from_bits((i as u32).wrapping_mul(0x9e37_79b1) & 0xbfff_ffff);
+    let sample = |i: usize| {
+        f32::from_bits(match i % 1536 {
+            0 => 0,
+            1 => 0x8000_0000,
+            2 => 0x7f80_0000,
+            3 => 0xff80_0000,
+            4 => 1,
+            5 => 0x807f_ffff,
+            6 => 0x7fc1_2345,
+            7 => 0xff80_4321,
+            _ => (i as u32).wrapping_mul(0x9e37_79b1) & 0xbfff_ffff,
+        })
+    };
     // Signaling NaNs, which an FP32 load and store could quiet.
     let high = |i: usize| 0xff80_0001 | (i as u32).wrapping_mul(0x9e37_79b1) >> 10;
     let pairs = |heads: usize| -> Result<_> {
@@ -9322,17 +9384,10 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
         check(&pairs(heads)?, shape, &sample, &rows)?;
         check(&words(heads)?, shape, &high, &rows)?;
     }
-    // Neighbours: other head counts, every tail and the one-row heads-out copy, which won batched but lost alone.
     for heads in [4, 16] {
         check(&pairs(heads)?, |n| [n, heads * 128], &sample, &[(1, false)])?;
     }
-    let tails = [
-        (1, false),
-        (2, false),
-        (32, false),
-        (33, false),
-        (512, false),
-    ];
+    let tails = [(1, true), (2, false), (32, true), (33, false), (512, true)];
     let x = Input::new((t, 1536))?;
     check(
         &(x.clone(), Tensor::input(&x).tail(0, 1)?),
@@ -9356,7 +9411,7 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
         &(x, heads),
         |n| [12, n, 128],
         &sample,
-        &[(1, false), (2, false), (32, false)],
+        &[(1, true), (2, false), (32, false)],
     )?;
     // One prepared plan chooses per run, so a cached choice fails 1 -> 2 -> 1.
     let (x, q) = pairs(12)?;
@@ -9403,9 +9458,7 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
             on("[0,1]", &stock[2])
         ]
     );
-    // A 28-layer step as qwen25-dense issues its views: each layer's Q and K RoPE pairs and the heads-out copy, then the
-    // last-row tail. One row (decode) takes 56 generated copies and leaves 29 stock; 32 and 512 rows (prefill) keep all
-    // stock, with the same bits.
+    // One tail after 28 sets of Q and K RoPE pairs and heads-out copies.
     let x = Input::new((t, 1536))?;
     let k = Input::new((t, 256))?;
     let h = Input::new((12, t, 128))?;
@@ -9416,7 +9469,7 @@ fn m2_view_takes_only_the_qk_rope_copies() -> Result<()> {
             .reshape((t, heads * 128))
     };
     let device = Device::Metal;
-    for (n, want) in [(1, "[29,56]"), (32, "[85,0]"), (512, "[85,0]")] {
+    for (n, want) in [(1, "[0,85]"), (32, "[84,1]"), (512, "[84,1]")] {
         let mut runs = Vec::new();
         for stock in [false, true] {
             let mut ws = device.workspace()?;

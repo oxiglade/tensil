@@ -666,10 +666,13 @@ impl PreparedRows {
                 use crate::metal;
                 let bf16 = ws.4 == crate::WorkingPrecision::Bf16Inputs;
                 let mut split = None;
-                let gate_up_plan = if let Some((first, words, plan)) =
-                    gate_up.and_then(|(first, words)| {
-                        metal::GateUp::new(first, scratch.len()).map(|plan| (first, words, plan))
-                    }) {
+                let direct = match gate_up {
+                    Some((first, words)) => {
+                        metal::GateUp::new(first, scratch.len())?.map(|plan| (first, words, plan))
+                    }
+                    None => None,
+                };
+                let gate_up_plan = if let Some((first, words, plan)) = direct {
                     let (Stage::Project(g), Stage::Project(u)) =
                         (&steps[first].0, &steps[first + 2].0)
                     else {
@@ -756,7 +759,7 @@ impl PreparedRows {
                         let range = extent.rows(&inputs);
                         Ok((
                             match s {
-                                Stage::Append(..) => metal::Stage::Append,
+                                Stage::Append(a, _) => metal::Stage::Append(metal::AppendPlan::new(a.columns)?),
                                 Stage::Matmul(rhs) => metal::Stage::Matmul(
                                     metal::MatmulPlan::new(fixed_matmul(extent).as_ref())?,
                                     *rhs,
