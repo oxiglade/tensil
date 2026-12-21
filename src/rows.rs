@@ -899,6 +899,7 @@ impl PreparedRows {
                                     *group as u32,
                                     *kind as u32,
                                     *eps,
+                                    extent.binds(&inputs, &chunks, 1),
                                 )?),
                             },
                             *src,
