@@ -10,6 +10,30 @@ echo "$2  SHA256SUMS" | shasum -a 256 -c -
 shasum -a 256 -c SHA256SUMS
 cp SHA256SUMS ../result/proof/inputs.sha256
 
+proof() {
+    python3 - "$root" "$@" <<'PY'
+import os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+paths = sorted((root / 'result/proof').iterdir())
+failed = len(sys.argv) > 2
+if failed:
+    print(f'build.sh failed at line {sys.argv[2]}')
+    paths += [p for p in sorted((root / 'kit/work').glob('*.log')) if not (root / 'result/proof' / p.name).exists()]
+for path in paths:
+    text = path.read_text(errors='replace')
+    for value, label in [(str(root), '$WORK'), (os.environ['HOME'], '$HOME'),
+                         (os.environ['TMPDIR'].rstrip('/'), '$TMPDIR')]:
+        text = text.replace(value, label)
+    if failed:
+        print(f'--- {path.relative_to(root)} ---')
+        print(text)
+    else:
+        path.write_text(text)
+PY
+}
+exec 3>&2
+trap 'proof "$LINENO" >&3' ERR
+
 export DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer
 export MACOSX_DEPLOYMENT_TARGET=26.0
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
@@ -29,10 +53,14 @@ export CARGO_HOME="$root/cargo"
     rustup which cargo
     rustc -Vv
     cargo -Vv
-    for tool in clang ld metal; do xcrun --find "$tool"; done
+    for tool in clang ld; do xcrun --find "$tool"; done
     xcrun clang --version
     xcrun ld -v
-    xcrun metal --version
+    if ! xcrun --find metal; then
+        echo 'offline metal absent'
+    elif ! xcrun metal --version; then
+        echo 'offline metal unavailable'
+    fi
 } >../result/proof/tools.log 2>&1
 test "$(uname -sm)" = 'Darwin arm64'
 test "$(xcodebuild -version)" = $'Xcode 27.3\nBuild version 27C47'
@@ -54,15 +82,7 @@ for bin in bins/*; do
 done >proof/signatures.log 2>&1
 shasum -a 256 bins/* | cut -d' ' -f1 | sort | uniq -d >duplicates
 test ! -s duplicates
-python3 - <<'PY'
-import os, pathlib
-for path in pathlib.Path('proof').iterdir():
-    text = path.read_text()
-    for value, label in [(os.getcwd().rsplit('/', 1)[0], '$WORK'), (os.environ['HOME'], '$HOME'),
-                         (os.environ['TMPDIR'], '$TMPDIR/')]:
-        text = text.replace(value, label)
-    path.write_text(text)
-PY
+proof
 stat -f '%Lp %N' bins/* proof/* >modes
 shasum -a 256 modes bins/* proof/* >SHA256SUMS
 COPYFILE_DISABLE=1 tar cf ../result.tar bins proof modes SHA256SUMS
