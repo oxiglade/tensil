@@ -2088,7 +2088,7 @@ mod concat_race {
 
 fn concat_generated() -> Result<bool> {
     match std::env::var("TENSIL_METAL_CONCAT").as_deref() {
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(true),
         Ok("stock") => Ok(false),
         Ok("generated") => Ok(true),
         _ => Err(Error::Unsupported(

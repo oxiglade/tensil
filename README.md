@@ -317,6 +317,10 @@ On the same M2, plain `metal` selects these generated kernels independently:
 
 Other values fail preparation when the plan checks the setting on the 10-core M2. If generation or installation fails, Metal keeps the hand-written kernel and records the fallback. Builds with `cubecl` ignore these settings.
 
+On the 10-core base M2, plain `metal` uses generated `concat_part` to join three matrices along the column axis at exactly 512 fixed rows. The column counts must be [1024, 768, 64] for 2-byte elements or [3001, 7, 1021] for 1-byte elements, in that order. Dynamic row counts keep the hand-written kernel even at 512 rows.
+
+`TENSIL_METAL_CONCAT=stock` keeps the hand-written kernel. `generated` selects the default. Other values fail preparation only for matching layouts on that GPU. If generation or installation fails, Metal keeps the hand-written kernel and records a `concat_part` fallback in `implementation_fallbacks`. Builds with `cubecl` ignore this setting.
+
 On the 10-core base M2, plain `metal` selects generated `copy_view` per run for these layouts of 4-byte elements (FP32 or `u32`). Offsets and strides count elements.
 
 | Copy | Shape | Strides | Source offset |

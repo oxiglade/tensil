@@ -208,9 +208,8 @@ fn shipping_layouts() -> Result<()> {
     };
     super::set_m2(Some(true));
     match std::env::var("TENSIL_METAL_CONCAT").as_deref() {
-        Err(std::env::VarError::NotPresent) => check("fixed", "[6,0]", "{}")?,
         Ok("stock") => check("fixed", "[6,0]", "{}")?,
-        Ok("generated") => {
+        Err(std::env::VarError::NotPresent) | Ok("generated") => {
             check("fixed", "[0,6]", "{}")?;
             for mode in ["dynamic", "short", "swap"] {
                 check(mode, "[6,0]", "{}")?;
