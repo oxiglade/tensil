@@ -1,0 +1,109 @@
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -60,7 +60,27 @@
+     }
+ }
+ 
++static char fsStockKey;
++static void fsRemember(id<MTLComputePipelineState> pipeline, id<MTLFunction> fn, NSString *source, MTLCompileOptions *opts) {
++    if (!getenv("TENSIL_METAL_DUMP_PIPELINES")) return;
++    NSDictionary *entry = @{@"function":fn.name, @"source":source, @"language":@(opts.languageVersion),
++        @"math":@(opts.mathMode), @"functions":@(opts.mathFloatingPointFunctions), @"macros":opts.preprocessorMacros ?: @{}};
++    objc_setAssociatedObject(pipeline, &fsStockKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++static void fsSelected(id<MTLComputePipelineState> pipeline) {
++    const char *dir = getenv("TENSIL_METAL_DUMP_PIPELINES");
++    if (!dir) return;
++    NSDictionary *entry = objc_getAssociatedObject(pipeline, &fsStockKey);
++    if (!entry) return;
++    auto data = [NSJSONSerialization dataWithJSONObject:entry options:NSJSONWritingSortedKeys error:nil];
++    auto path = [NSString stringWithFormat:@"%s/%@-%@.json", dir, entry[@"function"], [NSUUID UUID].UUIDString];
++    if (![data writeToFile:path atomically:YES]) abort();
++    objc_setAssociatedObject(pipeline, &fsStockKey, nil, OBJC_ASSOCIATION_ASSIGN);
++}
++
+ static void countDispatch(id<MTLComputePipelineState> pipeline) {
++    fsSelected(pipeline);
+     TensilDispatchCount *counter = objc_getAssociatedObject(pipeline, &implementations);
+     if (counter) counter->runs.fetch_add(1, std::memory_order_relaxed);
+     else ++missingImplementation;
+@@ -610,7 +630,7 @@
+         opts.languageVersion = MTLLanguageVersion4_0;
+         opts.mathMode = MTLMathModeSafe;
+         NSError *err = nil;
+-        auto lib = [device newLibraryWithSource:@R"(
++        NSString *source = @R"(
+ #include <metal_tensor>
+ #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+ using namespace metal;
+@@ -629,9 +649,11 @@
+     matmul2d<shape,execution_simdgroups<4>> op;
+     op.run(at,bt,ct);
+ }
+-)" options:opts error:&err];
++)";
++        auto lib = [device newLibraryWithSource:source options:opts error:&err];
+         auto fn = [lib newFunctionWithName:@"expand"];
+         auto p = makePipeline(device, fn, &err, false);
++        if (p) fsRemember(p, fn, source, opts);
+         if (!p) NSLog(@"Expansion MPP: %@",err);
+         else count(1);
+         return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128 ? p : nil;
+@@ -2892,8 +2914,8 @@
+             options.languageVersion = MTLLanguageVersion4_0;
+             options.preprocessorMacros = @{@"TENSIL_SIMD_RMS": @1};
+             NSError *libError = nil, *productError = nil, *copyError = nil;
+-            auto lib = [device newLibraryWithSource:[pointShader stringByAppendingString:strictSwiGluShader]
+-                                            options:options error:&libError];
++            auto source = [pointShader stringByAppendingString:strictSwiGluShader];
++            auto lib = [device newLibraryWithSource:source options:options error:&libError];
+             auto productFn = [lib newFunctionWithName:@"strict_swiglu"];
+             auto copyFn = [lib newFunctionWithName:@"strict_swiglu_copy"];
+             auto product = makePipeline(device, productFn, &productError, false);
+@@ -2908,6 +2930,8 @@
+                 strictSwiGluState = 2;
+                 return {};
+             }
++            fsRemember(product, productFn, source, options);
++            fsRemember(copy, copyFn, source, options);
+             strictSwiGluState = 1;
+             count(1);
+             count(1);
+@@ -3969,6 +3993,7 @@
+         }
+         if (dst == x) return 0;
+     }
++    fsSelected(p.copy);
+     bindPipeline(enc, p.product);
+     [enc setBuffer:x offset:0 atIndex:0];
+     [enc setBuffer:gate->weights offset:gate->weightOffset atIndex:1];
+@@ -4145,7 +4170,7 @@
+ struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };
+ 
+ static VTagPipelines makeVTagPipelines(id<MTLDevice> device) {
+-    auto w = [device newLibraryWithSource:@R"msl(
++    NSString *writerSource = @R"msl(
+ #include <metal_stdlib>
+ #pragma clang fp contract(off)
+ using namespace metal;
+@@ -4162,7 +4187,9 @@
+     }
+     tags[i]=last;
+ }
+-)msl" options:rowMathOptions() error:nil];
++)msl";
++    auto writerOptions = rowMathOptions();
++    auto w = [device newLibraryWithSource:writerSource options:writerOptions error:nil];
+     auto opt=[MTLCompileOptions new]; opt.mathMode=MTLMathModeSafe;
+     opt.preprocessorMacros=prefillMacros(@{@"TENSIL_VTAGS":@1,@"TENSIL_SCAN_FOUR":@1});
+     auto a=[device newLibraryWithSource:prefillSource options:opt error:nil];
+@@ -4172,6 +4199,8 @@
+     if (wp.threadExecutionWidth!=32 || wp.maxTotalThreadsPerThreadgroup<256 || ap.threadExecutionWidth!=32 ||
+         ap.maxTotalThreadsPerThreadgroup<128 || ap.staticThreadgroupMemoryLength+16384>device.maxThreadgroupMemoryLength) return {};
+     count(1); count(1);
++    fsRemember(wp, wf, writerSource, writerOptions);
++    fsRemember(ap, af, prefillSource, opt);
+     return {wp, ap};
+ }
+ 

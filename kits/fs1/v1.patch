@@ -1,0 +1,142 @@
+From 47cee7e2ee0e6a637afdd53fc611c1ef661e8e68 Mon Sep 17 00:00:00 2001
+From: David Chavez <david@dcvz.io>
+Date: Fri, 18 Dec 2026 13:52:02 +0000
+Subject: [PATCH] perf: add TENSIL_CUBECL_STOCK to keep stock families in the
+ cubecl build
+
+---
+ src/metal.rs | 83 ++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/src/metal.rs b/src/metal.rs
+index 647dc94..f17b3aa 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -918,6 +918,7 @@ impl Plan {
+                         });
+                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
+                     }
++                    (11, _) if cubecl_stock()?.0 => continue,
+                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
+                     _ => {
+                         static BUILT: [RowPipeline; 21] = [const { RowPipeline::new() }; 21];
+@@ -1523,7 +1524,7 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     #[cfg(all(not(test), tensil_cubecl))]
+     let generated = true;
+     #[cfg(tensil_cubecl)]
+-    if generated && tensil_metal_m5_max() {
++    if generated && tensil_metal_m5_max() && !cubecl_stock()?.1 {
+         static BUILT: RowPipeline = RowPipeline::new();
+         return cached_pipeline(
+             &BUILT,
+@@ -1822,7 +1823,7 @@ impl SwiGlu {
+         #[cfg(all(not(test), tensil_cubecl))]
+         let generated = true;
+         #[cfg(tensil_cubecl)]
+-        if generated && self.strict.is_some() && mpp_allowed() {
++        if generated && !cubecl_stock()?.0 && self.strict.is_some() && mpp_allowed() {
+             let (product, copy) = (mpp::strict_source(false)?, mpp::strict_source(true)?);
+             let set =
+                 unsafe { tensil_metal_strict_swiglu_generated(product.as_ptr(), copy.as_ptr()) };
+@@ -1944,6 +1945,8 @@ pub(super) struct ConcatPlan {
+ impl Stage {
+     pub(super) fn embedding(w: &Linear) -> Result<Self> {
+         let format = w.encoded_parts().0;
++        #[cfg(tensil_cubecl)]
++        cubecl_stock()?;
+         #[cfg(all(test, tensil_cubecl))]
+         let stock = STOCK_EMBEDDING.get();
+         #[cfg(all(not(test), tensil_cubecl))]
+@@ -8743,6 +8746,39 @@ thread_local!(static M5_TILE: std::cell::Cell<Option<Option<bool>>> = const { st
+ #[cfg(all(test, not(tensil_cubecl)))]
+ thread_local!(static M5_TILE_GPU: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) });
+ 
++// TENSIL_CUBECL_STOCK keeps stock kernels inside the cubecl build on the M5 Max route, wherever the route would
++// choose the generated ones: `mlp` keeps expand and strict_swiglu, `attention` the V-tag pair, `mlp,attention` both.
++// It is an experiment for attributing the cubecl gap, so any other value fails, and so does a valid one elsewhere.
++#[cfg(tensil_cubecl)]
++fn cubecl_stock() -> Result<(bool, bool)> {
++    static SET: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
++    let set = SET.get_or_init(|| std::env::var_os("TENSIL_CUBECL_STOCK"));
++    cubecl_stock_families(set.as_deref(), tensil_metal_m5_max())
++}
++
++#[cfg(tensil_cubecl)]
++fn cubecl_stock_families(set: Option<&std::ffi::OsStr>, m5_max: bool) -> Result<(bool, bool)> {
++    let Some(set) = set else {
++        return Ok((false, false));
++    };
++    let families = match set.to_str() {
++        Some("mlp") => (true, false),
++        Some("attention") => (false, true),
++        Some("mlp,attention") => (true, true),
++        _ => {
++            return Err(Error::Unsupported(
++                "TENSIL_CUBECL_STOCK: expected mlp, attention or mlp,attention",
++            ))
++        }
++    };
++    if !m5_max {
++        return Err(Error::Unsupported(
++            "TENSIL_CUBECL_STOCK: only on the M5 Max route",
++        ));
++    }
++    Ok(families)
++}
++
+ fn m5_embedding_stock() -> Result<bool> {
+     static SET: OnceLock<Option<bool>> = OnceLock::new();
+     match SET.get_or_init(|| std::env::var_os("TENSIL_M5_EMBEDDING").map(|v| v == "stock")) {
+@@ -10642,6 +10678,49 @@ fn m5_tile_matches_stock_at_its_rows() -> Result<()> {
+     Ok(())
+ }
+ 
++#[cfg(all(test, tensil_cubecl))]
++#[test]
++fn cubecl_stock_accepts_three_values_on_the_m5_max_only() {
++    use std::ffi::OsStr;
++    for m5_max in [true, false] {
++        assert_eq!(cubecl_stock_families(None, m5_max), Ok((false, false)));
++    }
++    for (value, families) in [
++        ("mlp", (true, false)),
++        ("attention", (false, true)),
++        ("mlp,attention", (true, true)),
++    ] {
++        let value = Some(OsStr::new(value));
++        assert_eq!(cubecl_stock_families(value, true), Ok(families));
++        assert_eq!(
++            cubecl_stock_families(value, false),
++            Err(Error::Unsupported(
++                "TENSIL_CUBECL_STOCK: only on the M5 Max route"
++            ))
++        );
++    }
++    for value in [
++        "",
++        "attention,mlp",
++        "mlp,",
++        " mlp",
++        "mlp ",
++        "mlp,mlp",
++        "stock",
++        "MLP",
++    ] {
++        for m5_max in [true, false] {
++            assert_eq!(
++                cubecl_stock_families(Some(OsStr::new(value)), m5_max),
++                Err(Error::Unsupported(
++                    "TENSIL_CUBECL_STOCK: expected mlp, attention or mlp,attention"
++                )),
++                "{value:?} {m5_max}"
++            );
++        }
++    }
++}
++
+ // Each case needs a cold pipeline cache and its own environment.
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[test]
+-- 
+2.47.3
+

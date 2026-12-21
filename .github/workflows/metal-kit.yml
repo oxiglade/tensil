@@ -1,0 +1,50 @@
+name: Metal kit build
+
+on:
+  push:
+    branches: [ci/metal-kit-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - kit: fs1
+            source: 7cb94f988e5237332e9bea7907438d4c14f87020
+            tree: d5ed03aeca0653c96415d236bbcd1c26fa00f46c
+            manifest: a1dffadac525a546dd167eb57756aaf53fcb665375b50db50df0834a386daaf5
+            rust: 1.100.1
+            compiler: 20ddd0171
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: recipe
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.source }}
+          path: source
+      - name: Build and verify signed binaries
+        shell: bash
+        run: |
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C source rev-parse HEAD)" = '${{ matrix.source }}'
+          test "$(git -C source rev-parse HEAD^{tree})" = '${{ matrix.tree }}'
+          rustup toolchain install '${{ matrix.rust }}' --profile minimal
+          env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LC_ALL=C \
+            ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            RUSTUP_TOOLCHAIN='${{ matrix.rust }}' bash recipe/build.sh \
+            '${{ matrix.kit }}' '${{ matrix.manifest }}' '${{ matrix.compiler }}'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.kit }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: result.tar
+          if-no-files-found: error
+          retention-days: 3
