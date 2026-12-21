@@ -2231,14 +2231,16 @@ pub(super) struct PointPlan(NonNull<c_void>);
 #[cfg(test)]
 thread_local!(static POINTWISE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
-pub(super) fn m2_binary(
+pub(super) fn measured_binary(
     spec: crate::pointwise::PointSpec,
     last: usize,
     binds: impl Fn(usize) -> bool,
 ) -> Result<Option<(usize, [u32; 3])>> {
+    let m5 = m5_40_core();
     let (slot, rows) = match (spec.op, spec.width, spec.br, spec.bc, last) {
+        (64, 1, 1, 0, 1536) if m5 => (0, [1536, 786432, 0]),
         (64, 1, 1, 0, 1536) => (0, [1536, 49152, 786432]),
-        (64, 256, 0, 1, 256) => (1, [1, 0, 0]),
+        (64, 256, 0, 1, 256) if !m5 => (1, [1, 0, 0]),
         (64, 1536, 0, 1, 1536) => (2, [1, 0, 0]),
         (66, 1, 1, 0, 8960) => (3, [286720, 0, 0]),
         (66, 1536, 0, 1, 1536) => (4, [1, 32, 0]),
@@ -2247,15 +2249,20 @@ pub(super) fn m2_binary(
     if !rows.iter().any(|&r| r != 0 && binds(r as usize)) {
         return Ok(None);
     }
-    static SET: OnceLock<Option<bool>> = OnceLock::new();
-    let setting =
-        *SET.get_or_init(|| std::env::var_os("TENSIL_M2_POINTWISE").map(|v| v == "stock"));
+    static M2: OnceLock<Option<bool>> = OnceLock::new();
+    static M5: OnceLock<Option<bool>> = OnceLock::new();
+    let setting = if m5 {
+        *M5.get_or_init(|| std::env::var_os("TENSIL_M5_POINTWISE").map(|v| v == "stock"))
+    } else {
+        *M2.get_or_init(|| std::env::var_os("TENSIL_M2_POINTWISE").map(|v| v == "stock"))
+    };
     #[cfg(test)]
     let setting = POINTWISE.get().or(setting);
     match setting {
+        Some(false) if m5 => Err(Error::Unsupported("TENSIL_M5_POINTWISE: expected stock")),
         Some(false) => Err(Error::Unsupported("TENSIL_M2_POINTWISE: expected stock")),
         Some(true) => Ok(None),
-        None => Ok(m2_10_core().then(|| (slot, rows.map(|r| r * spec.width)))),
+        None => Ok((m5 || m2_10_core()).then(|| (slot, rows.map(|r| r * spec.width)))),
     }
 }
 
@@ -2280,7 +2287,9 @@ impl PointPlan {
             (None, None) => qualified_row(c"pointwise", || point::source(spec.op), m2_exp)?,
         };
         let (binary, counts) = if residual {
-            (residual_pipeline(spec)?, [32 * 1536, 0, 0])
+            let mut counts = binary.map_or([0; 3], |(_, counts)| counts);
+            counts[2] = 32 * 1536;
+            (residual_pipeline(spec)?, counts)
         } else if let Some((slot, counts)) = binary {
             static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
             let pipeline = optional_twin(&BUILT[slot], c"broadcast_add", || {
@@ -8989,10 +8998,14 @@ pub(crate) fn m5_residual_add() -> Result<bool> {
         Some(true) => return Ok(false),
         None => {}
     }
+    Ok(m5_40_core())
+}
+
+fn m5_40_core() -> bool {
     let device = || (tensil_metal_m5_max(), tensil_metal_gpu_cores());
     #[cfg(test)]
     let device = || M5_RESIDUAL_ADD.get().unwrap_or_else(device);
-    Ok(device() == (true, 40))
+    device() == (true, 40)
 }
 
 #[cfg(test)]
@@ -10677,6 +10690,7 @@ fn m5_residual_add_matches_stock_at_its_rows() -> Result<()> {
         for case in ["generated", "fallback", "stock", "bogus", "smaller"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.env_remove("TENSIL_M5_RESIDUAL_ADD");
+            child.env("TENSIL_M5_POINTWISE", "stock");
             if matches!(case, "stock" | "bogus") {
                 child.env("TENSIL_M5_RESIDUAL_ADD", case);
             }
