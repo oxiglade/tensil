@@ -647,6 +647,8 @@ pub(super) fn run_batch(
                             ),
                             "cuLaunchKernel concat",
                         )?;
+                        #[cfg(all(test, tensil_cubecl))]
+                        strided::note_concat(kernel);
                     }
                     BatchStep::Projection(plan) => {
                         plan.enqueue(ws, src, None, dst, rows as usize)?

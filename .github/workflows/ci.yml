@@ -39,6 +39,7 @@ jobs:
           check_docs
           check_docs --all-features
       - run: cargo test --locked --offline --release --all-features
+      - run: cargo test --locked --offline --release --features cuda --lib cuda::view::concat_selection -- --exact | grep -Fx 'test cuda::view::concat_selection ... ok'
       - run: cargo test --locked --offline --release --features cuda,cubecl --lib --test prepared
       - name: Check that a debug build lowers the same kernel text
         run: cargo test --locked --offline --all-features --lib lowers_to_the_checked_in_source
@@ -110,6 +111,16 @@ jobs:
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::matmul_tiled_takes_only_the_measured_layouts -- --exact | grep -Fx 'test metal::matmul_tiled_takes_only_the_measured_layouts ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_embedding_takes_only_the_raced_rows -- --exact | grep -Fx 'test metal::m2_embedding_takes_only_the_raced_rows ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2_view_shipping_layouts -- --exact | grep -Fx 'test metal::m2_view_shipping_layouts ... ok'
+          for cell in 1 2; do
+            for setting in unset stock generated invalid ''; do
+              (
+                unset TENSIL_METAL_CONCAT
+                if [[ $setting != unset ]]; then export TENSIL_METAL_CONCAT=$setting; fi
+                CELL=$cell TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::concat_race::shipping_layouts -- --ignored --exact | tee "$RUNNER_TEMP/concat.log"
+                grep -Fx 'test metal::concat_race::shipping_layouts ... ok' "$RUNNER_TEMP/concat.log"
+              )
+            done
+          done
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m5_residual_add_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_residual_add_matches_stock_at_its_rows ... ok'
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --test m5_rms -- --exact cached_rms_matches_stock | grep -Fx 'test cached_rms_matches_stock ... ok'
           cargo test --release --locked --offline --features metal --lib metal::m5_tile_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_tile_matches_stock_at_its_rows ... ok'

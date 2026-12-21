@@ -9,6 +9,8 @@ mod conv;
 #[cfg(tensil_cuda)]
 mod cuda;
 mod fp4;
+#[cfg(test)]
+mod heap;
 mod indexed;
 #[cfg(tensil_metal)]
 mod metal;

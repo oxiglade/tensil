@@ -402,6 +402,33 @@ fn view_source() -> Result<CString> {
     lower(b, "could not lower CUDA view_copy")
 }
 
+#[cube(no_debug_symbols)]
+fn fixed_concat<T: Numeric>(a: &[T], b: &[T], c: &[T], out: &mut [T], #[comptime] w: [u32; 3]) {
+    let i = thread();
+    let width = comptime!(w[0] + w[1] + w[2]);
+    let row = i / width;
+    let col = i % width;
+    if col < w[0] {
+        out[i as usize] = a[(row * w[0] + col) as usize];
+    } else if col < w[0] + w[1] {
+        out[i as usize] = b[(row * w[1] + col - w[0]) as usize];
+    } else {
+        out[i as usize] = c[(row * w[2] + col - w[0] - w[1]) as usize];
+    }
+}
+
+fn fixed_source<T: Numeric>(widths: [u32; 3]) -> Result<CString> {
+    // Both grids have 512 rows, so every 128-thread block is full. The launch still passes size and bytes.
+    let k = builder("concat_fixed");
+    let s = &k.scope;
+    let buf = |i| slice!(s, T, s.global(i, None, T::__expand_as_type(s)));
+    let (a, b, c, mut out) = (buf(0), buf(1), buf(2), buf(3));
+    size_arg(s);
+    arg::<u32>(s);
+    fixed_concat::expand::<T>(s, &a, &b, &c, &mut out, widths);
+    lower(k, "could not lower CUDA concat_fixed")
+}
+
 // Stock's six parameters (a, b, c, out, size, bytes).
 fn concat_source() -> Result<CString> {
     let k = builder("concat_rows");
@@ -491,10 +518,53 @@ pub(super) fn view_kernel() -> Result<Arc<BatchKernel>> {
     load(&CACHE, view_source, c"view_copy")
 }
 
-pub(super) fn concat_kernel() -> Result<Arc<BatchKernel>> {
-    static CACHE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
-    load(&CACHE, concat_source, c"concat_rows")
+#[cfg(test)]
+thread_local! {
+    static EXPECTED: std::cell::Cell<(usize, &'static str)> = const { std::cell::Cell::new((0, "")) };
+    static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(super) fn expect_concat(kernel: &BatchKernel, route: &'static str) {
+    EXPECTED.set((kernel.function as usize, route));
+}
+
+#[cfg(test)]
+pub(super) fn note_concat(kernel: &BatchKernel) {
+    LAUNCHES.set(LAUNCHES.get() + 1);
+    if EXPECTED.get().0 == kernel.function as usize {
+        DISPATCHES.set(DISPATCHES.get() + 1);
+    }
+}
+
+pub(super) fn concat_kernel(bytes: u32, fixed: Option<[u32; 3]>) -> Result<Arc<BatchKernel>> {
+    static CACHE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+    static BYTE: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+    static WORD: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+    if let Some(w) = fixed {
+        let cache = if bytes == 2 { &WORD } else { &BYTE };
+        let kernel = BatchKernel::get_or_load(cache, || {
+            let source = if bytes == 2 {
+                fixed_source::<u16>(w)?
+            } else {
+                fixed_source::<u8>(w)?
+            };
+            super::nvrtc::load(&source, c"concat_fixed")
+        })?;
+        #[cfg(test)]
+        expect_concat(&kernel, "fixed");
+        return Ok(kernel);
+    }
+    let kernel = load(&CACHE, concat_source, c"concat_rows")?;
+    #[cfg(test)]
+    expect_concat(&kernel, "generic");
+    Ok(kernel)
+}
+
+#[cfg(test)]
+#[path = "../concat_race.rs"]
+mod concat_race;
 
 pub(super) fn copy_kernel() -> Result<Arc<BatchKernel>> {
     #[cfg(test)]
@@ -635,6 +705,14 @@ fn generated_strided_matches_the_stock_kernels() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn generated_strided_entries_take_stock_parameters() -> Result<()> {
+    let byte_concat = &[
+        "uint8_t const*",
+        "uint8_t const*",
+        "uint8_t const*",
+        "uint8_t *",
+        "struct_",
+        "uint32_t const",
+    ][..];
     for (source, want) in [
         (
             matmul_source()?,
@@ -644,13 +722,15 @@ fn generated_strided_entries_take_stock_parameters() -> Result<()> {
             view_source()?,
             &["uint8_t const*", "uint8_t *", "struct_", "uint32_t const"],
         ),
+        (concat_source()?, byte_concat),
+        (fixed_source::<u8>([3001, 7, 1021])?, byte_concat),
         (
-            concat_source()?,
+            fixed_source::<u16>([1024, 768, 64])?,
             &[
-                "uint8_t const*",
-                "uint8_t const*",
-                "uint8_t const*",
-                "uint8_t *",
+                "uint16_t const*",
+                "uint16_t const*",
+                "uint16_t const*",
+                "uint16_t *",
                 "struct_",
                 "uint32_t const",
             ],

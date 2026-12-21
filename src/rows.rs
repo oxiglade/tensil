@@ -779,9 +779,11 @@ impl PreparedRows {
                                 Stage::View(bytes) => {
                                     metal::Stage::View(metal::ViewPlan::new(*bytes as u32)?)
                                 }
-                                Stage::Concat(bytes, sides) => {
-                                    metal::Stage::concat(*bytes as u32, *sides)?
-                                }
+                                Stage::Concat(bytes, sides) => metal::Stage::concat(
+                                    *bytes as u32,
+                                    *sides,
+                                    fixed_concat(extent, *bytes).is_some(),
+                                )?,
                                 Stage::Copy(c) => metal::Stage::Copy(
                                     c.native(*range.end())?,
                                     c.row.numel() as u32,
@@ -1045,9 +1047,11 @@ impl PreparedRows {
                                 Stage::View(bytes) => {
                                     cuda::BatchStep::View(cuda::ViewPlan::new(*bytes as u32)?)
                                 }
-                                Stage::Concat(bytes, sides) => {
-                                    cuda::BatchStep::concat(*bytes as u32, *sides)?
-                                }
+                                Stage::Concat(bytes, sides) => cuda::BatchStep::concat(
+                                    *bytes as u32,
+                                    *sides,
+                                    fixed_concat(extent, *bytes),
+                                )?,
                                 Stage::Project(w) => {
                                     let one_row = match extent {
                                         Extent::InputRows(i) => {
@@ -2379,6 +2383,50 @@ fn size_shaped(
             }
         };
         strides(source, axes, &mut size.strides)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+mod concat_race {
+    include!("concat_race.rs");
+}
+
+#[cfg(any(tensil_metal, tensil_cuda))]
+fn fixed_concat(extent: &Extent<Arc<Geometry>>, bytes: usize) -> Option<[u32; 3]> {
+    let Extent::Shaped(g) = extent else {
+        return None;
+    };
+    let [rows, _] = &*g.out else { return None };
+    if rows.is_dynamic() || rows.max() != 512 {
+        return None;
+    }
+    match (bytes, &g.layouts) {
+        (2, Some(Layouts::Concat(1, w @ [1024, 768, 64])))
+        | (1, Some(Layouts::Concat(1, w @ [3001, 7, 1021]))) => Some(*w),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, any(tensil_cuda, tensil_metal)))]
+#[test]
+fn concat_requires_fixed_ordered_parts() -> Result<()> {
+    for (bytes, widths) in [(2, [1024, 768, 64]), (1, [3001, 7, 1021])] {
+        let cols = Dim::from(widths.iter().sum::<u32>() as usize);
+        let choose = |rows, axis, parts, size| {
+            let mut g = Geometry::flat(&[rows, cols]);
+            g.layouts = Some(Layouts::Concat(axis, parts));
+            fixed_concat(&Extent::Shaped(Arc::new(g)), size)
+        };
+        let rows = Dim::from(512);
+        assert_eq!(choose(rows, 1, widths, bytes), Some(widths));
+        assert_eq!(choose(Dim::dynamic(1..=512)?, 1, widths, bytes), None);
+        assert_eq!(choose(511.into(), 1, widths, bytes), None);
+        assert_eq!(choose(rows, 0, widths, bytes), None);
+        assert_eq!(choose(rows, 1, widths, 3 - bytes), None);
+        let [a, b, c] = widths;
+        assert_eq!(choose(rows, 1, [b, a, c], bytes), None);
+        assert_eq!(choose(rows, 1, [a, b + c, 0], bytes), None);
     }
     Ok(())
 }
