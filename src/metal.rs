@@ -2062,17 +2062,38 @@ impl Stage {
         Ok(Self::Conv2d(ConvPlan { pipeline, spec }, rhs))
     }
 
-    pub(super) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
+    pub(super) fn concat(bytes: u32, sides: [u32; 2], fixed: bool) -> Result<Self> {
         static BUILT: [RowPipeline; 5] = [const { RowPipeline::new() }; 5];
         let slot = BUILT
             .get(bytes as usize)
             .ok_or(Error::Unsupported("Metal concat element size"))?;
         let stock = || unsafe { tensil_metal_concat_pipeline() };
-        let pipeline = NonNull::new(cached_row_pipeline(slot, stock, c"concat_part", || {
-            copy::source(bytes)
-        })?)
+        let pipeline = if fixed && !cfg!(tensil_cubecl) && m2_10_core() && concat_generated()? {
+            qualified_row(c"concat_part", || copy::source(bytes), true)?
+                .or_else(|| NonNull::new(stock()))
+        } else {
+            NonNull::new(cached_row_pipeline(slot, stock, c"concat_part", || {
+                copy::source(bytes)
+            })?)
+        }
         .ok_or(Error::Device("could not prepare Metal concat"))?;
         Ok(Self::Concat(ConcatPlan { pipeline, sides }, bytes))
+    }
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+mod concat_race {
+    include!("concat_race.rs");
+}
+
+fn concat_generated() -> Result<bool> {
+    match std::env::var("TENSIL_METAL_CONCAT").as_deref() {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok("stock") => Ok(false),
+        Ok("generated") => Ok(true),
+        _ => Err(Error::Unsupported(
+            "TENSIL_METAL_CONCAT: expected stock or generated",
+        )),
     }
 }
 

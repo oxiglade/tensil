@@ -4,6 +4,70 @@ use crate::rows::RunSize;
 const VIEW_PTX: &CStr = ptx(concat!(include_str!("view.ptx"), "\0"));
 static VIEW_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 
+#[derive(Debug, PartialEq)]
+enum Concat {
+    Ptx,
+    Generated(Option<[u32; 3]>),
+}
+
+fn concat_route(
+    fixed: Option<[u32; 3]>,
+    setting: impl FnOnce() -> Option<std::ffi::OsString>,
+) -> Result<Concat> {
+    if !cfg!(tensil_cubecl) {
+        return Ok(Concat::Ptx);
+    }
+    #[cfg(tensil_cubecl)]
+    if super::strided::stock() {
+        return Ok(Concat::Ptx);
+    }
+    let Some(widths) = fixed else {
+        return Ok(Concat::Generated(None));
+    };
+    match setting() {
+        None => Ok(Concat::Generated(None)),
+        Some(s) if s == "generic" => Ok(Concat::Generated(None)),
+        Some(s) if s == "fixed" => Ok(Concat::Generated(Some(widths))),
+        _ => Err(Error::Unsupported(
+            "TENSIL_CUDA_CONCAT: expected generic or fixed",
+        )),
+    }
+}
+
+#[test]
+fn concat_selection() -> Result<()> {
+    for widths in [[1024, 768, 64], [3001, 7, 1021]] {
+        for value in [
+            None,
+            Some("generic"),
+            Some("fixed"),
+            Some(""),
+            Some("invalid"),
+        ] {
+            let setting = || value.map(Into::into);
+            let fixed = Some(widths);
+            if cfg!(tensil_cubecl) {
+                assert_eq!(concat_route(None, setting)?, Concat::Generated(None));
+                let expected = match value {
+                    None | Some("generic") => Ok(Concat::Generated(None)),
+                    Some("fixed") => Ok(Concat::Generated(Some(widths))),
+                    _ => Err(Error::Unsupported(
+                        "TENSIL_CUDA_CONCAT: expected generic or fixed",
+                    )),
+                };
+                assert_eq!(concat_route(fixed, setting), expected);
+            }
+            #[cfg(tensil_cubecl)]
+            super::strided::STOCK_STRIDED.set(true);
+            assert_eq!(concat_route(fixed, setting)?, Concat::Ptx);
+            assert_eq!(concat_route(None, setting)?, Concat::Ptx);
+            #[cfg(tensil_cubecl)]
+            super::strided::STOCK_STRIDED.set(false);
+        }
+    }
+    Ok(())
+}
+
 impl BatchStep {
     pub(crate) fn relative_bias() -> Result<Self> {
         #[cfg(tensil_cubecl)]
@@ -20,17 +84,22 @@ impl BatchStep {
         ))
     }
 
-    pub(crate) fn concat(bytes: u32, sides: [u32; 2]) -> Result<Self> {
+    pub(crate) fn concat(bytes: u32, sides: [u32; 2], fixed: Option<[u32; 3]>) -> Result<Self> {
         static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
+        let route = concat_route(fixed, || std::env::var_os("TENSIL_CUDA_CONCAT"))?;
         #[cfg(tensil_cubecl)]
-        if !super::strided::stock() {
-            return Ok(Self::Concat(super::strided::concat_kernel()?, bytes, sides));
+        if let Concat::Generated(widths) = route {
+            return Ok(Self::Concat(
+                super::strided::concat_kernel(bytes, widths)?,
+                bytes,
+                sides,
+            ));
         }
-        Ok(Self::Concat(
-            BatchKernel::get(&KERNEL, VIEW_PTX, c"concat_rows")?,
-            bytes,
-            sides,
-        ))
+        debug_assert_eq!(route, Concat::Ptx);
+        let kernel = BatchKernel::get(&KERNEL, VIEW_PTX, c"concat_rows")?;
+        #[cfg(all(test, tensil_cubecl))]
+        super::strided::expect_concat(&kernel, "ptx");
+        Ok(Self::Concat(kernel, bytes, sides))
     }
 }
 
