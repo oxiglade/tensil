@@ -18,7 +18,8 @@ paths = sorted((root / 'result/proof').iterdir())
 failed = len(sys.argv) > 2
 if failed:
     print(f'build.sh failed at line {sys.argv[2]}')
-    paths += [p for p in sorted((root / 'kit/work').glob('*.log')) if not (root / 'result/proof' / p.name).exists()]
+    for pattern in ('kit/work/*.log', 'kit/proof/*.json'):
+        paths += [p for p in sorted(root.glob(pattern)) if not (root / 'result/proof' / p.name).exists()]
 for path in paths:
     text = path.read_text(errors='replace')
     for value, label in [(str(root), '$WORK'), (os.environ['HOME'], '$HOME'),

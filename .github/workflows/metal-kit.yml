@@ -14,12 +14,14 @@ jobs:
     strategy:
       matrix:
         include:
-          - kit: fs1
-            source: 7cb94f988e5237332e9bea7907438d4c14f87020
-            tree: d5ed03aeca0653c96415d236bbcd1c26fa00f46c
-            manifest: a1dffadac525a546dd167eb57756aaf53fcb665375b50db50df0834a386daaf5
-            rust: 1.100.1
-            compiler: 20ddd0171
+          - kit: concat
+            source: e64ecfaabafba573379889fae896cf1f6a1fe83b
+            tree: efa98a694166026a7f686af740f486ce437899f4
+            candidate: d01b86cbdacc6fc9d4e78bdd304843a9771ad9cd
+            candidate_tree: a1a0ec6c45c27a2d4391ffa993fa998491c86178
+            manifest: 88389337534392f3ac3e4b5fbac0ca5c5ae556ac0981b18024d6680a5ac71fcc
+            rust: 1.100.0
+            compiler: 0ef1bc386
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,12 +32,19 @@ jobs:
           persist-credentials: false
           ref: ${{ matrix.source }}
           path: source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.candidate }}
+          path: candidate
       - name: Build and verify signed binaries
         shell: bash
         run: |
           test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C source rev-parse HEAD)" = '${{ matrix.source }}'
           test "$(git -C source rev-parse HEAD^{tree})" = '${{ matrix.tree }}'
+          test "$(git -C candidate rev-parse HEAD)" = '${{ matrix.candidate }}'
+          test "$(git -C candidate rev-parse HEAD^{tree})" = '${{ matrix.candidate_tree }}'
           rustup toolchain install '${{ matrix.rust }}' --profile minimal
           env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LC_ALL=C \
             ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
