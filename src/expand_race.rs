@@ -28,6 +28,10 @@ fn grid() -> Result<()> {
     if mode == "neighbor" {
         rows = 64;
     }
+    if mode == "rows" {
+        rows = std::env::var("ROWS").unwrap().parse().unwrap();
+        assert!(matches!(rows, 1 | 32 | 33 | 511 | 513));
+    }
     let weights = |salt: u32| {
         let data = (0..n * k)
             .map(|i| {
@@ -38,7 +42,7 @@ fn grid() -> Result<()> {
             .collect();
         Linear::dense_bf16([n, k], data)
     };
-    let input = Input::new((Dim::dynamic(1..=512)?, k))?;
+    let input = Input::new((Dim::dynamic(1..=rows.max(512))?, k))?;
     let x = Tensor::input(&input);
     let mut y = x.project(&weights(7)?)?;
     if mode == "offset" {
