@@ -4140,6 +4140,9 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
 }
 
 #include "prefill.inc"
+#ifdef TENSIL_SOURCE_CACHE
+#include "source_cache.inc"
+#endif
 #include "bf16_attention.inc"
 
 struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };

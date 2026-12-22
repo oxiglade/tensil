@@ -285,6 +285,10 @@ fn prefill8<T: CubePrimitive>(
 // prefill8 holding `cap` keys of scores per row, with stock's V scan, register and V-tag variants. Its
 // float contraction stays as Metal compiles the stock text.
 pub(super) fn source(cap: u32, scan4: bool, reg: bool, vtags: bool) -> Result<CString> {
+    #[cfg(tensil_source_cache)]
+    if vtags {
+        super::source_cache::LOWERINGS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if !CAPACITIES.contains(&cap) {
         return Err(Error::Unsupported("Metal prefill attention capacity"));
     }
@@ -349,6 +353,8 @@ fn post_vtags(src: &[f32], dst: &mut [f32], bias: &[f32], tags: &mut [u8]) {
 
 // post_vtags for the 8192-thread dispatch of the tagged V append, in groups of 256.
 pub(super) fn tag_source() -> Result<CString> {
+    #[cfg(tensil_source_cache)]
+    super::source_cache::LOWERINGS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(256).into(),

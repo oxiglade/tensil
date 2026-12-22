@@ -40,7 +40,7 @@ mod point;
 #[cfg(all(test, not(tensil_cubecl)))]
 #[path = "point_race.rs"]
 mod point_race;
-#[cfg(tensil_cubecl)]
+#[cfg(any(tensil_cubecl, tensil_source_cache))]
 mod prefill;
 #[cfg(tensil_cubecl)]
 mod project;
@@ -50,6 +50,8 @@ mod qkv;
 mod qkv_race;
 mod reduce;
 mod scan;
+#[cfg(tensil_source_cache)]
+mod source_cache;
 mod strided;
 mod tile;
 mod unique;
@@ -218,14 +220,14 @@ unsafe extern "C" {
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
-    #[cfg(tensil_cubecl)]
+    #[cfg(any(tensil_cubecl, tensil_source_cache))]
     fn tensil_metal_prefill_variant() -> u32;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_prefill_generated(
         sources: *const *const std::ffi::c_char,
         len: usize,
     ) -> *mut c_void;
-    #[cfg(tensil_cubecl)]
+    #[cfg(any(tensil_cubecl, tensil_source_cache))]
     fn tensil_metal_vtags_generated(
         writer: *const std::ffi::c_char,
         attention: *const std::ffi::c_char,
@@ -1550,8 +1552,6 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
     Ok(stock)
 }
 
-// The generated V-tag pair under `cubecl` on M5 Max, for a plan whose 512-row V append can be tagged, built
-// once for the process; None where the stock pair serves.
 fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
     #[cfg(all(test, tensil_cubecl))]
     let generated = !STOCK_COPY.get();
@@ -1570,6 +1570,33 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
                 Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
             },
         );
+    }
+    #[cfg(tensil_source_cache)]
+    if m5_40_core() && !tensil_metal_capability() {
+        if unsafe { tensil_metal_prefill_variant() } & 2 != 0 {
+            return Ok(None);
+        }
+        static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
+        let mut built = false;
+        let pair = V_TAG_PAIR.get_or_init(|| {
+            built = true;
+            let pair = source_cache::v_tags().unwrap_or(std::ptr::null_mut());
+            if pair.is_null() {
+                unsafe { tensil_metal_note_fallback(c"v_tags".as_ptr()) };
+            }
+            pair as usize
+        });
+        let pair = NonNull::new(*pair as *mut c_void);
+        if source_cache::receipts() {
+            let [w, r] = source_cache::LOWERINGS
+                .each_ref()
+                .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+            eprintln!(
+                "vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}",
+                pair.is_some()
+            );
+        }
+        return Ok(pair);
     }
     Ok(None)
 }

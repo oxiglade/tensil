@@ -72,6 +72,10 @@ jobs:
           TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd cargo test --release --locked --offline --features metal,cubecl --test attn_f32 attn_f32_takes_the_m5max_v_tag_site -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/vtags.log"
           grep -Fx 'test attn_f32_takes_the_m5max_v_tag_site ... ok' "$RUNNER_TEMP/vtags.log"
           if grep -q '^skipped:' "$RUNNER_TEMP/vtags.log"; then exit 1; fi
+          TMPDIR=/private/tmp cargo test --release --locked --offline --features metal --lib metal::source_cache | tee "$RUNNER_TEMP/cache.log"
+          grep -Fx 'test metal::source_cache::tests::private_roots_only ... ok' "$RUNNER_TEMP/cache.log"
+          grep -Fx 'test metal::source_cache::tests::only_a_complete_approved_pair_skips_lowering ... ok' "$RUNNER_TEMP/cache.log"
+          grep -Fx 'test metal::source_cache::tests::generated_pair_matches_pinned_sources ... ok' "$RUNNER_TEMP/cache.log"
           cargo test --release --locked --offline --features metal,cubecl --lib | tee "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test rows::prepared_broadcast_add_matches_generic ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test rows::prepared_binary_ops_match_the_hand_kernel_bits ... ok' "$RUNNER_TEMP/cubecl.log"
