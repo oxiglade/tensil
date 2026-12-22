@@ -103,7 +103,8 @@ fn grid() -> Result<()> {
     };
     let first = run(0)? + run(1)?;
     let (mut warm, mut warm_ns, mut begin, mut total) = (0, 0, 0, 0);
-    let mut retained = Vec::with_capacity(100_000);
+    const MAX_SAMPLES: usize = 500_000;
+    let mut retained = Vec::with_capacity(MAX_SAMPLES);
     let stamp = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -111,13 +112,15 @@ fn grid() -> Result<()> {
             .as_nanos()
     };
     if mode == "time" {
+        let seconds: u128 = std::env::var("VISIT_S").unwrap().parse().unwrap();
+        assert!(matches!(seconds, 2 | 4));
         while warm_ns < 1_000_000_000 || warm % 2 != 0 {
             warm_ns += run(2 + warm)?;
             warm += 1;
         }
         begin = stamp();
-        while total < 2_000_000_000 || retained.len() < 22 || retained.len() % 2 != 0 {
-            assert!(retained.len() < retained.capacity());
+        while total < seconds * 1_000_000_000 || retained.len() < 22 || retained.len() % 2 != 0 {
+            assert!(retained.len() < MAX_SAMPLES);
             let ns = run(2 + warm + retained.len())?;
             total += ns;
             retained.push(ns);

@@ -190,7 +190,8 @@ fn grid() -> Result<()> {
     };
     let first = run(0)? + run(1)?;
     let (mut warm, mut warm_ns, mut begin, mut total) = (0, 0, 0, 0);
-    let mut retained = Vec::with_capacity(100_000);
+    const MAX_SAMPLES: usize = 500_000;
+    let mut retained = Vec::with_capacity(MAX_SAMPLES);
     let stamp = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -198,13 +199,15 @@ fn grid() -> Result<()> {
             .as_nanos()
     };
     if mode == "time" {
+        let seconds: u128 = std::env::var("VISIT_S").unwrap().parse().unwrap();
+        assert!(matches!(seconds, 2 | 4));
         while warm_ns < 1_000_000_000 || warm % 2 != 0 {
             warm_ns += run(2 + warm)?;
             warm += 1;
         }
         begin = stamp();
-        while total < 2_000_000_000 || retained.len() < 22 || retained.len() % 2 != 0 {
-            assert!(retained.len() < retained.capacity());
+        while total < seconds * 1_000_000_000 || retained.len() < 22 || retained.len() % 2 != 0 {
+            assert!(retained.len() < MAX_SAMPLES);
             let ns = run(2 + retained.len())?;
             total += ns;
             retained.push(ns);
@@ -216,8 +219,21 @@ fn grid() -> Result<()> {
     {
         let route = super::bf16_route(true);
         if mode == "hosted" {
-            assert!(route.contains("\"kernel:post_qkv\":[6,0]"), "{route}");
-            assert!(route.contains("\"kernel:decode_gemv\":[6,0]"), "{route}");
+            for (kernel, enabled) in [
+                ("post_qkv", super::M5_POST_QKV),
+                ("decode_gemv", super::M5_DECODE_GEMV),
+            ] {
+                let key = format!("TENSIL_M5_{}", kernel.to_ascii_uppercase());
+                let counts = if enabled && std::env::var_os(key).is_none() {
+                    "[0,6]"
+                } else {
+                    "[6,0]"
+                };
+                assert!(
+                    route.contains(&format!("\"kernel:{kernel}\":{counts}")),
+                    "{route}"
+                );
+            }
             assert!(route.contains("\"implementation_fallbacks\":{}"), "{route}");
         }
         eprintln!("route {route}");
