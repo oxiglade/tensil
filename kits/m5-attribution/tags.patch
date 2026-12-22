@@ -1,0 +1,818 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b4331c0..06ce10a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,9 +15,9 @@ cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2
+ 
+ [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+ libc = { version = "0.2", optional = true }
+-sha2 = { version = "0.10", optional = true }
+ 
+ [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
++sha2 = { version = "0.10", optional = true }
+ cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std"] }
+ cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
+ half = { version = "2.7.1", optional = true, default-features = false }
+diff --git a/src/metal.rs b/src/metal.rs
+index 883898a..1f755f9 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -35,6 +35,8 @@ mod mpp;
+ mod mx;
+ mod norm;
+ mod normalize;
++#[cfg(all(test, tensil_cubecl))]
++mod parity;
+ mod pending;
+ mod point;
+ #[cfg(all(test, not(tensil_cubecl)))]
+@@ -1565,8 +1567,10 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+             "could not prepare the generated Metal V-tag pipelines",
+             || {
+                 let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+-                let writer = prefill::tag_source()?;
+-                let attention = prefill::source(520, true, reg, true)?;
++                #[cfg(not(test))]
++                let (writer, attention) = (prefill::tag_source()?, prefill::source(520, true, reg, true)?);
++                #[cfg(test)]
++                let (writer, attention) = parity::sources(reg);
+                 Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
+             },
+         );
+@@ -7318,6 +7322,10 @@ fn generated_expansion_matches_the_stock_kernel() -> Result<()> {
+ #[test]
+ fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
+     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
++    unsafe extern "C" {
++        fn parity_strict(generated: bool, copy: bool) -> u64;
++    }
++    parity::device();
+     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+     let device = Device::Metal;
+     let sample = |i: usize, salt: usize| {
+@@ -7325,15 +7333,6 @@ fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
+         let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+         (x >> 8) as f32 / 4194304. - 2.
+     };
+-    let runs = |route: &str, name: &str| {
+-        let key = format!("\"{name}\":");
+-        let at = route.find(&key).expect(name) + key.len();
+-        let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+-        route[at..at + digits].parse::<usize>().unwrap()
+-    };
+-    let m5 = std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"))
+-        && std::env::var_os("TENSIL_M5_PREFILL_GEMM").is_none()
+-        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
+     let weights = |n: usize, k: usize, salt: usize| {
+         let bits = (0..n * k)
+             .map(|i| ((sample(i, salt) / 64.).to_bits() >> 16) as u16)
+@@ -7381,26 +7380,44 @@ fn generated_strict_swiglu_matches_the_stock_kernel() -> Result<()> {
+         let (mlp, swiglu, reused) = (mlp?, swiglu?, reused?);
+         let (mut yb, mut zb) = (y.reserve(device)?, z.reserve(device)?);
+         let mut out = Vec::new();
++        let counts = |step: u64| {
++            for generated in [false, true] {
++                let product = unsafe { parity_strict(generated, false) };
++                let copy = unsafe { parity_strict(generated, true) };
++                println!("alias {step} {stock} {generated} {product} {copy}");
++                let expected = if stock != generated {
++                    (step, u64::from(step == 3))
++                } else {
++                    (0, 0)
++                };
++                assert_eq!((product, copy), expected);
++            }
++        };
+         device.bf16_route(true);
+         mlp.run(&mut ws, [x.bind(&xb)], [y.bind(&mut yb)])?;
++        counts(1);
+         out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+         swiglu.run(&mut ws, [x.bind(&xb)], [z.bind(&mut zb)])?;
++        counts(2);
+         out.extend(zb.read()?.iter().map(|v| v.to_bits()));
+         let (mut vb, mut ub) = (v.reserve(device)?, u.reserve(device)?);
+         reused.run(&mut ws, [x.bind(&xb)], [v.bind(&mut vb), u.bind(&mut ub)])?;
++        counts(3);
+         out.extend(vb.read()?.iter().map(|v| v.to_bits()));
+         out.extend(ub.read()?.iter().map(|v| v.to_bits()));
+-        let route = device.bf16_route(true).unwrap();
+-        let ran = runs(&route, "strict_swiglu");
+-        if m5 && route.contains("\"metal4\":true") {
+-            assert_eq!(ran, 3, "{route}");
+-        }
+-        out.push(ran as u32);
+         outs.push(out);
+     }
+-    let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+-    let got = at.map(|i| (i, f32::from_bits(outs[0][i]), f32::from_bits(outs[1][i])));
+-    assert_eq!(got, None, "(first output that differs, stock, generated)");
++    let mut start = 0;
++    for (name, width) in [
++        ("down", 1536),
++        ("product", 8960),
++        ("reused-down", 1536),
++        ("reused-product", 8960),
++    ] {
++        let end = start + 512 * width;
++        parity::compare(name, &outs[0][start..end], &outs[1][start..end]);
++        start = end;
++    }
+     Ok(())
+ }
+ 
+@@ -8068,18 +8085,8 @@ fn v_tags_match_untagged_scan() -> Result<()> {
+ #[cfg(all(test, tensil_cubecl))]
+ fn check_v_tags(untagged: bool) -> Result<()> {
+     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
++    parity::device();
+     const IN: usize = 64;
+-    // The forced M5 Max route is CI's witness for the V-tag pair, so a missing prefill8 fails there; other
+-    // hosts without one check nothing.
+-    let forced =
+-        std::env::var("TENSIL_METAL_ROUTE").is_ok_and(|r| r.split('+').any(|p| p == "m5max"));
+-    if unsafe { tensil_metal_prefill_pipeline() }.is_null() {
+-        assert!(
+-            !forced && !untagged,
+-            "no prefill8 on the forced M5 Max route"
+-        );
+-        return Ok(());
+-    }
+     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+     let device = Device::Metal;
+     let value = |i: usize, seed: usize| {
+@@ -8096,7 +8103,7 @@ fn check_v_tags(untagged: bool) -> Result<()> {
+     let writes =
+         tensil_metal_m5_max() && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
+     let reads = writes && std::env::var_os("TENSIL_PREFILL_ATTN").is_none();
+-    assert!(!untagged || reads);
++    assert!(reads);
+     let rows = Dim::dynamic(1..=512)?;
+     let keys = Dim::dynamic(1..=513)?;
+     let (q, k, x) = (
+@@ -8157,20 +8164,41 @@ fn check_v_tags(untagged: bool) -> Result<()> {
+                         runs(&route, name),
+                         runs(&route, &format!("{name}_generated")),
+                     );
++                    println!("vroute {name} {} {stock} {n} {s} {g}", poison.len());
+                     assert_eq!(
+                         (s, g),
+                         if stock { (first, 0) } else { (0, first) },
+                         "{name}: {route}"
+                     );
+                 }
+-                out.extend(yb.read()?.iter().map(|v| v.to_bits()));
+-                out.extend(vcb.read()?.iter().map(|v| v.to_bits()));
++                let y = yb.read()?;
++                let v = vcb.read()?;
++                assert_eq!(y.len(), n * 1536);
++                assert_eq!(v.len(), (cursor + n) * 256);
++                if n == 512 && !(stock && untagged) {
++                    parity::tags(&ws, v, poison, stock);
++                }
++                out.extend(y.iter().map(|v| v.to_bits()));
++                out.extend(v.iter().map(|v| v.to_bits()));
+                 cursor += n;
+             }
+             outs.push(out);
+         }
+-        let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
+-        assert_eq!(at, None, "{poison:?}: first output word that differs");
++        let mut start = 0;
++        for (name, len) in [
++            ("attention512", 512 * 1536),
++            ("cache512", 512 * 256),
++            ("attention1", 1536),
++            ("cache513", 513 * 256),
++        ] {
++            let end = start + len;
++            parity::compare(
++                &format!("vtags-{untagged}-{name}-{}", poison.len()),
++                &outs[0][start..end],
++                &outs[1][start..end],
++            );
++            start = end;
++        }
+     }
+     Ok(())
+ }
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 692a9f0..0a10c49 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -5309,3 +5309,5 @@ extern "C" bool tensil_metal_attention_run(AttentionPlan *p, unsigned rows, cons
+         return true;
+     }
+ }
++
++#include "parity.inc"
+diff --git a/src/metal/parity.inc b/src/metal/parity.inc
+new file mode 100644
+index 0000000..fafbc10
+--- /dev/null
++++ b/src/metal/parity.inc
+@@ -0,0 +1,84 @@
++extern "C" uint64_t parity_strict(bool generated, bool copy) {
++    return dispatchCounter(copy ? @"strict_swiglu_copy" : @"strict_swiglu", generated)->runs.load();
++}
++
++extern "C" bool parity_tags(Workspace *ws, uint8_t *bytes) {
++    @autoreleasepool {
++        if (ws->vTags.length != 8192) return false;
++        auto copy = [ws->queue.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
++        auto cb = [ws->queue commandBuffer];
++        auto blit = [cb blitCommandEncoder];
++        if (!copy || !blit) return false;
++        [blit copyFromBuffer:ws->vTags sourceOffset:0 toBuffer:copy destinationOffset:0 size:8192];
++        [blit endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status != MTLCommandBufferStatusCompleted) return false;
++        std::memcpy(bytes, copy.contents, 8192);
++        return true;
++    }
++}
++
++using ParityPipeline = id<MTLComputePipelineState>;
++
++static ParityPipeline parityPipeline(NSString *key, const char *source, const char *other) {
++    if ([key isEqualToString:@"prefill8:scan"]) {
++        if (!source) return (__bridge ParityPipeline)tensil_metal_prefill_pipeline();
++        NSArray *set = (__bridge NSArray *)tensil_metal_prefill_generated(&source, 1);
++        return set.firstObject;
++    }
++    if ([key isEqualToString:@"decode_attention"])
++        return (__bridge ParityPipeline)tensil_metal_decode_attention(source);
++    if ([key hasPrefix:@"strict_swiglu"]) {
++        auto pair = source ? static_cast<const StrictSwiGlu *>(tensil_metal_strict_swiglu_generated(source, other))
++                           : tensil_metal_strict_swiglu();
++        if (!pair) return nil;
++        return [key hasSuffix:@"_copy"] ? pair->copy : pair->product;
++    }
++    if ([key isEqualToString:@"expand"])
++        return source ? (__bridge ParityPipeline)tensil_metal_mpp_pipeline(source, "expand") : expansionPipeline(sharedDevice());
++    if (source) return (__bridge ParityPipeline)tensil_metal_generated_pipeline(source, key.UTF8String);
++    if ([key isEqualToString:@"decode_gemv"]) {
++        auto options = [MTLCompileOptions new];
++        options.mathMode = MTLMathModeSafe;
++        return gemvKernel(sharedDevice(), options, key);
++    }
++    if ([key isEqualToString:@"rms_ordered_gain"]) return (__bridge ParityPipeline)tensil_metal_rms_gain_pipeline();
++    if ([key isEqualToString:@"rms_ordered"]) {
++        auto plan = tensil_metal_norm_prepare(1536,1536,0,1e-6f,nullptr);
++        if (!plan) return nil;
++        auto pipeline = plan->ordered;
++        tensil_metal_scan_drop(plan);
++        return pipeline;
++    }
++    NSDictionary *rows = @{@"pointwise": @0, @"reduce_rows": @2, @"copy_view": @8, @"matmul_dense": @9,
++                           @"gate_up_direct": @12, @"post_qkv": @14, @"embedding": @17};
++    return rows[key] ? rowPipeline([rows[key] unsignedIntValue]) : nil;
++}
++
++extern "C" bool parity_run(const char *name, const char *source, const char *other, void *const *buffers,
++                           const uint32_t *grid, const uint32_t *params, unsigned length, unsigned index) {
++    @autoreleasepool {
++        NSString *key = [NSString stringWithUTF8String:name];
++        auto p = parityPipeline(key, source, other);
++        auto expected = dispatchCounter(key, source != nullptr);
++        if (!p || p.threadExecutionWidth != 32 || objc_getAssociatedObject(p, &implementations) != expected) return false;
++        auto before = expected->runs.load();
++        auto queue = [p.device newCommandQueue];
++        auto cb = [queue commandBuffer];
++        auto enc = [cb computeCommandEncoder];
++        if (!enc) return false;
++        bindPipeline(enc,p);
++        for (unsigned i=0; i<7; ++i)
++            if (buffers[i]) [enc setBuffer:(__bridge id<MTLBuffer>)buffers[i] offset:0 atIndex:i];
++        if (length) [enc setBytes:params length:length*4 atIndex:index];
++        if (grid[4] && !source) [enc setThreadgroupMemoryLength:grid[4] atIndex:0];
++        auto size = MTLSizeMake(grid[0],grid[1],1), threads = MTLSizeMake(grid[2],1,1);
++        if (grid[3]) [enc dispatchThreadgroups:size threadsPerThreadgroup:threads];
++        else [enc dispatchThreads:size threadsPerThreadgroup:threads];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        return cb.status == MTLCommandBufferStatusCompleted && expected->runs.load() == before+1;
++    }
++}
+diff --git a/src/metal/parity.rs b/src/metal/parity.rs
+new file mode 100644
+index 0000000..e674d62
+--- /dev/null
++++ b/src/metal/parity.rs
+@@ -0,0 +1,515 @@
++use super::*;
++use sha2::{Digest, Sha256};
++use std::ffi::{c_char, CString};
++use std::ptr::{null, null_mut};
++
++unsafe extern "C" {
++    fn parity_tags(ws: *mut c_void, dst: *mut u8) -> bool;
++    fn parity_run(
++        name: *const c_char,
++        source: *const c_char,
++        other: *const c_char,
++        buffers: *const *mut c_void,
++        grid: *const u32,
++        params: *const u32,
++        length: u32,
++        index: u32,
++    ) -> bool;
++}
++
++pub(super) fn device() {
++    assert!(tensil_metal_m5_max());
++    assert_eq!(tensil_metal_gpu_cores(), 40);
++    assert!(mpp_allowed());
++    assert_eq!(tensil_metal_decode_mode(), 1);
++    assert!(!unsafe { tensil_metal_prefill_pipeline() }.is_null());
++    let variant = unsafe { tensil_metal_prefill_variant() };
++    assert_eq!(variant, if std::env::var_os("TENSIL_PREFILL8").is_some() { 3 } else { 1 });
++}
++
++pub(super) fn sources(reg: bool) -> (CString, CString) {
++    let variant = unsafe { tensil_metal_prefill_variant() };
++    assert_eq!(variant, if reg { 3 } else { 1 });
++    let natural = prefill::tag_source().unwrap();
++    let reader = prefill::source(520, true, reg, true).unwrap();
++    let input = |key| {
++        let text = std::fs::read_to_string(std::env::var_os(key).unwrap()).unwrap();
++        CString::new(text).unwrap()
++    };
++    let w = input("TAG_WRITER");
++    let r = input("TAG_READER");
++    println!("sources {variant} {:x} {:x} {:x} {:x}",
++        Sha256::digest(natural.as_bytes()), Sha256::digest(reader.as_bytes()),
++        Sha256::digest(w.as_bytes()), Sha256::digest(r.as_bytes()));
++    (w, r)
++}
++
++pub(super) fn tags(ws: &crate::Workspace, v: &[f32], poison: &[usize], stock: bool) {
++    let crate::storage::Queue::Metal(metal) = &ws.0 else {
++        unreachable!()
++    };
++    let mut actual = [0xffu8; 8192];
++    assert!(unsafe { parity_tags(metal.0.as_ptr(), actual.as_mut_ptr()) });
++    let mut expected = [0u8; 8192];
++    for (r, row) in v.chunks_exact(256).enumerate() {
++        for (d, x) in row.iter().enumerate() {
++            assert_eq!(!x.is_finite(), poison.contains(&r), "V {r} {d}");
++            if !x.is_finite() {
++                expected[r / 16 * 256 + d] = (r % 16 + 1) as u8;
++            }
++        }
++    }
++    println!(
++        "tags {stock} {} {:x} {:x}",
++        poison.len(),
++        Sha256::digest(actual),
++        Sha256::digest(expected)
++    );
++    if let Some(i) = actual.iter().zip(expected).position(|(&a, b)| a != b) {
++        println!("DIFF post_vtags 512x256 {i} {} {}", actual[i], expected[i]);
++    }
++}
++
++pub(super) fn compare(label: &str, a: &[u32], b: &[u32]) {
++    assert_eq!(a.len(), b.len());
++    assert!(!a.is_empty());
++    let hash = |x: &[u32]| {
++        Sha256::digest(unsafe { slice::from_raw_parts(x.as_ptr().cast::<u8>(), size_of_val(x)) })
++    };
++    let mut first = None;
++    let mut peak = 0f64;
++    let mut changed = 0;
++    let mut exceptional = 0;
++    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
++        if x != y {
++            changed += 1;
++            first.get_or_insert(i);
++            let d = (f32::from_bits(x) as f64 - f32::from_bits(y) as f64).abs();
++            if d.is_finite() {
++                peak = peak.max(d)
++            } else {
++                exceptional += 1
++            }
++        }
++    }
++    println!("bits {label} {} {:x} {:x}", a.len(), hash(a), hash(b));
++    if let Some(i) = first {
++        println!("DIFF {label} count={changed} first={i} {:08x} {:08x} max_abs={peak:e} nonfinite={exceptional}",a[i],b[i]);
++    }
++}
++
++fn words(n: u32, f: impl Fn(u32) -> u32) -> Buffer<u32> {
++    let mut b = Buffer::new(n as usize).unwrap();
++    for (i, x) in b.as_mut_slice().iter_mut().enumerate() {
++        *x = f(i as u32)
++    }
++    b
++}
++
++fn sample(i: u32, seed: u32) -> f32 {
++    let x = (i ^ seed).wrapping_mul(0x9e3779b1);
++    let y = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
++    (y >> 8) as f32 / 4194304. - 2.
++}
++
++fn floats(n: u32, seed: u32) -> Buffer<u32> {
++    words(n, |i| sample(i, seed).to_bits())
++}
++
++fn weights(n: u32, seed: u32) -> Buffer<u32> {
++    let bf = |i| (sample(i, seed) / 64.).to_bits() >> 16;
++    words(n / 2, |i| bf(i * 2) | (bf(i * 2 + 1) << 16))
++}
++
++fn check(
++    name: &str,
++    case: &str,
++    source: CString,
++    inputs: &[(usize, &Buffer<u32>)],
++    output: usize,
++    offset: u32,
++    n: u32,
++    params: &[u32],
++    index: u32,
++    grid: [u32; 5],
++) {
++    let key = CString::new(name).unwrap();
++    let extra = name
++        .starts_with("strict_swiglu")
++        .then(|| mpp::strict_source(true).unwrap());
++    let mut buffers = [null_mut(); 7];
++    for &(slot, b) in inputs {
++        buffers[slot] = b.handle().as_ptr()
++    }
++    let mut results = Vec::new();
++    for (generated, poison) in [(false, 0x7fa12345), (true, 0xffa56789)] {
++        let out = words(offset + n + 64, |_| poison);
++        buffers[output] = out.handle().as_ptr();
++        let text = if generated { source.as_ptr() } else { null() };
++        assert!(
++            unsafe {
++                parity_run(
++                    key.as_ptr(),
++                    text,
++                    extra.as_ref().map_or(null(), |x| x.as_ptr()),
++                    buffers.as_ptr(),
++                    grid.as_ptr(),
++                    params.as_ptr(),
++                    params.len() as u32,
++                    index,
++                )
++            },
++            "{name} {case} {generated}"
++        );
++        let (prefix, data) = out.as_slice().split_at(offset as usize);
++        let (values, tail) = data.split_at(n as usize);
++        assert!(
++            prefix.iter().chain(tail).all(|&x| x == poison),
++            "guard {name} {case}"
++        );
++        assert!(!values.contains(&poison), "unwritten {name} {case}");
++        results.push(values.to_vec());
++    }
++    println!("route {name}-{case} 1 1");
++    compare(&format!("{name}-{case}"), &results[0], &results[1]);
++}
++
++#[test]
++fn rows() -> Result<()> {
++    device();
++    let tail = [-104., -99., -85., -80.5, -80., -0., 0., 0.125, 3., 40.];
++    let x = words(32 * 8960, |i| {
++        if i < 10 {
++            tail[i as usize]
++        } else {
++            sample(i, 31)
++        }
++        .to_bits()
++    });
++    check(
++        "gate_up_direct",
++        "8960",
++        gate::source(false)?,
++        &[(0, &x)],
++        1,
++        0,
++        8960,
++        &[8960],
++        2,
++        [8960, 1, 32, 0, 0],
++    );
++    let rhs = words(12, |i| (i as f32 + 0.125).to_bits());
++    for op in [43, 44, 65, 0, 67, 3] {
++        let width = if matches!(op, 44 | 65 | 67) { 33 } else { 1 };
++        let n = if op == 3 { 32 * 8960 } else { 396 };
++        let spec = [
++            op,
++            width,
++            1,
++            if op == 65 || op == 67 { 1 } else { u32::MAX },
++            u32::MAX,
++            1,
++            0,
++            0,
++            0,
++            (1. / 128f32.sqrt()).to_bits(),
++            0,
++            0,
++            0,
++        ];
++        check(
++            "pointwise",
++            &op.to_string(),
++            point::source(op)?,
++            &[(0, &x), (2, &rhs), (3, &x)],
++            1,
++            0,
++            n,
++            &spec,
++            4,
++            [width, n / width, width.min(32), 0, 0],
++        );
++    }
++    for op in [0, 3] {
++        check(
++            "reduce_rows",
++            &op.to_string(),
++            reduce::source(op)?,
++            &[(0, &x)],
++            1,
++            0,
++            12,
++            &[33, op, 0, 0],
++            2,
++            [12, 1, 32, 0, 0],
++        );
++    }
++    for (name, rows, gain) in [("rms_ordered", 32, false), ("rms_ordered_gain", 512, true)] {
++        let input = floats(rows * 1536, 77);
++        check(
++            name,
++            &rows.to_string(),
++            norm::source(false, gain, false)?,
++            &[(0, &input), (3, &x)],
++            1,
++            0,
++            rows * 1536,
++            &[1536, 1536, 0, 1e-6f32.to_bits()],
++            2,
++            [rows, 1, 32, 1, 0],
++        );
++    }
++    let ids = words(512, |i| if i == 511 { 151935 } else { (i * 347) % 151936 });
++    let w = weights(151936 * 1536, 8);
++    let status = words(1, |_| 0);
++    check(
++        "embedding",
++        "512",
++        embed::source(1)?,
++        &[(0, &ids), (1, &w), (3, &status), (5, &w), (6, &w)],
++        2,
++        0,
++        512 * 1536,
++        &[1536, 151936, 1],
++        4,
++        [512 * 1536, 1, 32, 0, 0],
++    );
++    assert_eq!(status.as_slice(), [0]);
++    Ok(())
++}
++
++#[test]
++fn layouts() -> Result<()> {
++    device();
++    let a = floats(512 * 1536, 4);
++    let b = floats(33 * 256, 9);
++    for (k, shape, left, right) in [
++        (128, [2, 6, 1, 33], [768, 128, 1536, 1], [128, 0, 1, 256]),
++        (33, [2, 6, 1, 128], [198, 33, 33, 1], [128, 0, 256, 1]),
++    ] {
++        let n = shape.iter().product();
++        let mut size = [0; 52];
++        size[..3].copy_from_slice(&[n, k, 4]);
++        size[3..7].copy_from_slice(&shape);
++        size[19..23].copy_from_slice(&left);
++        size[35..39].copy_from_slice(&right);
++        check(
++            "matmul_dense",
++            &k.to_string(),
++            view::source(0)?,
++            &[(0, &a), (3, &b)],
++            1,
++            0,
++            n,
++            &size,
++            2,
++            [n, 1, 32, 0, 0],
++        );
++    }
++    let bytes = words(1, |_| 4);
++    for row in [0, 31, 511] {
++        let mut size = [0; 52];
++        size[..5].copy_from_slice(&[1536, row * 1536, 2, 1, 1536]);
++        size[19..21].copy_from_slice(&[1536, 1]);
++        check(
++            "copy_view",
++            &row.to_string(),
++            view::source(4)?,
++            &[(0, &a), (3, &bytes)],
++            1,
++            0,
++            1536,
++            &size,
++            2,
++            [1536, 1, 32, 0, 0],
++        );
++    }
++    for n in [1, 32, 512] {
++        for (case, heads) in [("q", 12), ("k", 2), ("heads", 12)] {
++            let len = n * heads * 128;
++            let mut size = [0; 52];
++            if case == "heads" {
++                size[..7].copy_from_slice(&[len, 0, 4, n, 2, 6, 128]);
++                size[19..23].copy_from_slice(&[128, 768 * n, 128 * n, 1]);
++            } else {
++                size[..8].copy_from_slice(&[len, 0, 5, n, heads, 2, 64, 1]);
++                size[19..24].copy_from_slice(&[128 * heads, 128, 1, 2, 1]);
++            }
++            check(
++                "copy_view",
++                &format!("{case}-{n}"),
++                view::source(4)?,
++                &[(0, &a), (3, &bytes)],
++                1,
++                0,
++                len,
++                &size,
++                2,
++                [len, 1, 32, 0, 0],
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn attention() -> Result<()> {
++    device();
++    for (n, keys) in [(32, 32), (1, 513)] {
++        let q = words(n * 1536, |i| (sample(i, 1) * 4.).to_bits());
++        let k = floats(keys * 256, 2);
++        for poison in [false, true] {
++            let v = words(keys * 256, |i| {
++                if poison && i / 256 == keys - 1 && i % 128 == 17 {
++                    f32::INFINITY.to_bits()
++                } else {
++                    sample(i, 3).to_bits()
++                }
++            });
++            let (name, source, scratch) = if n == 32 {
++                (
++                    "prefill8:scan",
++                    prefill::source(128, true, false, false)?,
++                    8 * 32 * 4,
++                )
++            } else {
++                ("decode_attention", decode::source(1)?, 520 * 4)
++            };
++            let shape = [
++                1536,
++                128,
++                256,
++                128,
++                256,
++                128,
++                1536,
++                128,
++                n,
++                keys,
++                12,
++                2,
++                keys - n,
++                (1. / 128f32.sqrt()).to_bits(),
++            ];
++            check(
++                name,
++                &format!("{keys}-{poison}"),
++                source,
++                &[(0, &q), (1, &k), (2, &v)],
++                3,
++                0,
++                n * 1536,
++                &shape,
++                4,
++                [12, if n == 32 { 4 } else { 1 }, 128, 1, scratch],
++            );
++        }
++    }
++    let x = floats(512 * 1536, 10);
++    let bias = floats(1536, 3);
++    let rot = floats(512 * 256, 2);
++    for (n, base) in [(1, 32), (1, 512), (32, 0), (512, 0)] {
++        for width in [1536, 256, 0] {
++            if width == 0 && n == 512 {
++                continue;
++            }
++            let len = n * width.max(256);
++            let offset = if width == 1536 { 0 } else { base * 256 };
++            let lanes = if n == 512 {
++                tensil_metal_post_qkv_p512_lanes()
++            } else {
++                32
++            };
++            assert_ne!(lanes, 0);
++            check(
++                "post_qkv",
++                &format!("{n}-{base}-{width}"),
++                qkv::source()?,
++                &[(0, &x), (2, &bias), (3, &rot)],
++                1,
++                offset,
++                len,
++                &[width, offset],
++                4,
++                [if width == 0 { len } else { len / 2 }, 1, lanes, 0, 0],
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn projections() -> Result<()> {
++    device();
++    for (n, k, width) in [
++        (1, 1536, 256),
++        (1, 1536, 1536),
++        (1, 1536, 17920),
++        (1, 8960, 1536),
++        (1, 1536, 151936),
++        (32, 1536, 256),
++        (32, 1536, 1536),
++        (32, 1536, 8960),
++        (32, 8960, 1536),
++        (512, 1536, 256),
++        (512, 1536, 1536),
++    ] {
++        let x = floats(n * k, 6);
++        let w = weights(k * width, 11);
++        let groups = if width >= 4096 { 8 } else { 4 };
++        let (name, src, grid) = if n == 1 {
++            (
++                "decode_gemv",
++                gemv::source(0, false)?,
++                [width / (4 * groups), 1, 32 * groups, 1, 0],
++            )
++        } else {
++            (
++                "expand",
++                mpp::expand_source(k)?,
++                [width / 32, n / 32, 128, 1, 0],
++            )
++        };
++        check(
++            name,
++            &format!("{n}-{k}-{width}"),
++            src,
++            &[(0, &x), (1, &x), (2, &w)],
++            3,
++            0,
++            n * width,
++            &[n, k, width, 0],
++            4,
++            grid,
++        );
++    }
++    let x = floats(512 * 1536, 19);
++    let g = weights(8960 * 1536, 23);
++    let u = weights(8960 * 1536, 27);
++    check(
++        "strict_swiglu",
++        "512",
++        mpp::strict_source(false)?,
++        &[(0, &x), (1, &g), (2, &u)],
++        3,
++        0,
++        512 * 8960,
++        &[],
++        0,
++        [280, 16, 128, 1, 0],
++    );
++    let raw = words(512 * 8960, |i| i.wrapping_mul(0x9e3779b1));
++    check(
++        "strict_swiglu_copy",
++        "512",
++        mpp::strict_source(false)?,
++        &[(0, &raw)],
++        1,
++        0,
++        512 * 8960,
++        &[],
++        0,
++        [512 * 8960, 1, 128, 0, 0],
++    );
++    Ok(())
++}

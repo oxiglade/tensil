@@ -1,0 +1,344 @@
+diff --git a/experiments/qwen25-dense/src/main.rs b/experiments/qwen25-dense/src/main.rs
+index aca4321..00ae579 100644
+--- a/experiments/qwen25-dense/src/main.rs
++++ b/experiments/qwen25-dense/src/main.rs
+@@ -40,7 +40,9 @@ fn allocations() -> u64 {
+     ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+-#[derive(Deserialize)]
++use tensil::attribution::attr_now;
++
++#[derive(Clone, Deserialize)]
+ struct Config {
+     model_type: String,
+     hidden_act: String,
+@@ -161,6 +163,7 @@ struct Model {
+     head_out: HeadOutput,
+     allowed: Option<IoBuffer<2, u8>>,
+     workspace: Workspace,
++    prepare_ns: Vec<(u64, u64)>,
+     hidden: IoBuffer<2>,
+     next: IoBuffer<2>,
+     rotation: IoBuffer<5>,
+@@ -183,7 +186,16 @@ impl Model {
+         let m = cfg.intermediate_size;
+         let kv = cfg.kv_width();
+         let d = cfg.head_dim();
+-        let mut workspace = device.workspace_with(precision)?;
++        let mut prepare_ns = Vec::with_capacity(36);
++        macro_rules! measure {
++            ($call:expr) => {{
++                let start = attr_now();
++                let value = $call?;
++                prepare_ns.push((start, attr_now()));
++                value
++            }};
++        }
++        let mut workspace = measure!(device.workspace_with(precision));
+         let embedding_key = "model.embed_tokens.weight";
+         let embedding = w.linear(embedding_key, [cfg.vocab_size, h])?;
+         let embedding_bytes = w.bytes(embedding_key);
+@@ -222,10 +234,10 @@ impl Model {
+             }
+         } else {
+             let slot = outputs.request(&logits);
+-            let buf = slot.reserve(device)?;
++            let buf = measure!(slot.reserve(device));
+             HeadOutput::Logits(slot, buf)
+         };
+-        let head = outputs.prepare(&mut workspace)?;
++        let head = measure!(outputs.prepare(&mut workspace));
+         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+         for i in 0..cfg.num_hidden_layers {
+             let x = if i == 0 {
+@@ -275,7 +287,7 @@ impl Model {
+             let down = (&gate.silu() * &up)?.project(&linear("mlp.down_proj.weight", [h, m])?)?;
+             let output = outputs.request(&(&residual + &down)?);
+             layers.push(Layer {
+-                block: outputs.prepare(&mut workspace)?,
++                block: measure!(outputs.prepare(&mut workspace)),
+                 output,
+                 key,
+                 value,
+@@ -295,17 +307,18 @@ impl Model {
+             cfg,
+             cap,
+             context,
+-            token_ids: token_slot.reserve(device)?,
++            token_ids: measure!(token_slot.reserve(device)),
+             embedding_bytes,
+             rotary,
+-            hidden: hidden_slot.reserve(device)?,
+-            next: hidden_slot.reserve(device)?,
+-            rotation: rotation_slot.reserve(device)?,
++            hidden: measure!(hidden_slot.reserve(device)),
++            next: measure!(hidden_slot.reserve(device)),
++            rotation: measure!(rotation_slot.reserve(device)),
+             layers,
+             head,
+             head_out,
+             allowed,
+             workspace,
++            prepare_ns,
+         })
+     }
+ 
+@@ -492,7 +505,9 @@ fn time_pairs(
+     let (keep, attempts, judged) = match std::env::var("TENSIL_PAIR_JUDGE") {
+         Ok(v) => match v.split_once(',').map(|(k, a)| (k.parse(), a.parse())) {
+             Some((Ok(k), Ok(a))) if 0 < k && k <= a => (k, a, true),
+-            _ => return Err(format!("invalid TENSIL_PAIR_JUDGE={v}: expected KEEP,ATTEMPTS").into()),
++            _ => {
++                return Err(format!("invalid TENSIL_PAIR_JUDGE={v}: expected KEEP,ATTEMPTS").into())
++            }
+         },
+         Err(_) => (21, 21, false),
+     };
+@@ -684,19 +699,26 @@ fn main() -> Result<()> {
+         .min(reqs.iter().map(|r| r.prompt.len()).max().unwrap_or(0));
+     cfg.validate(context, cap)?;
+     let before = (args.len() == 5).then(footprint).flatten();
+-    let started = Instant::now();
+-    let mut model = Model::load(
+-        dir,
+-        cfg,
+-        device,
+-        precision,
+-        cap,
+-        context,
+-        token_only,
+-        constrained,
+-    )?;
+-    let mut seq = model.sequence(device)?;
+-    let load_s = started.elapsed().as_secs_f64();
++    let load = |cfg| -> Result<_> {
++        let start = attr_now();
++        let mut model = Model::load(
++            dir,
++            cfg,
++            device,
++            precision,
++            cap,
++            context,
++            token_only,
++            constrained,
++        )?;
++        let sequence_start = attr_now();
++        let seq = model.sequence(device)?;
++        let end = attr_now();
++        model.prepare_ns.push((sequence_start, end));
++        Ok((model, seq, (start, end)))
++    };
++    let (mut model, mut seq, wall) = load(cfg.clone())?;
++    let load_s = (wall.1 - wall.0) as f64 / 1e9;
+     let precision = precision.to_string();
+     let host_logits_len = if token_only { 0 } else { model.cfg.vocab_size };
+     println!(
+@@ -752,8 +774,9 @@ fn main() -> Result<()> {
+         .filter(|_| !token_only)
+         .map(File::create)
+         .transpose()?;
+-    for (case, req) in reqs.iter().enumerate() {
+-        if case != 0 {
++    let mut uses = Vec::with_capacity(4);
++    for (case, req) in reqs.iter().enumerate().rev() {
++        if case == 0 {
+             seq.reset();
+         }
+         if let Some(mask) = &mut model.allowed {
+@@ -779,12 +802,14 @@ fn main() -> Result<()> {
+             };
+             let n = ids.len();
+             device.bf16_route(true);
++            let begin = attr_now();
+             let seconds = if token_only {
+                 let start = Instant::now();
+                 next[0] = model.next_token(&mut seq, ids)?;
+                 start.elapsed().as_secs_f64()
+             } else {
+                 let seconds = model.host_logits(&mut seq, ids, &mut logits)? / 1e3;
++                uses.push((begin, attr_now()));
+                 topk_into(&logits, &mut next, &mut [0.])?;
+                 seconds
+             };
+@@ -803,5 +828,19 @@ fn main() -> Result<()> {
+             }
+         }
+     }
++    let prepare = std::mem::take(&mut model.prepare_ns);
++    drop((seq, model));
++    let (again, _seq, repeat) = load(cfg)?;
++    let (events, texts) = tensil::attribution::take();
++    let natural = tensil::attribution::natural_tags()?;
++    let file = File::create("trace.json")?;
++    serde_json::to_writer(
++        std::io::BufWriter::new(file),
++        &json!({
++            "patch": env!("ATTR_PATCH"), "wall": wall, "prepare": prepare, "uses": uses,
++            "repeat": repeat, "warm": again.prepare_ns, "events": events, "texts": texts,
++            "natural": natural
++        }),
++    )?;
+     Ok(())
+ }
+diff --git a/src/attribution.rs b/src/attribution.rs
+new file mode 100644
+index 0000000..4688f7e
+--- /dev/null
++++ b/src/attribution.rs
+@@ -0,0 +1,51 @@
++use std::ffi::{c_char, CStr};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++pub type Event = (u64, u64, String, String, usize, usize, usize, u64);
++static EVENTS: Mutex<(Vec<Event>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
++
++#[no_mangle]
++pub extern "C" fn attr_now() -> u64 {
++    static START: OnceLock<Instant> = OnceLock::new();
++    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
++}
++
++pub fn record(start: u64, end: u64, kind: &str, name: String, from: usize, to: usize, text: &str) {
++    let mut trace = EVENTS.lock().unwrap();
++    let (events, texts) = &mut *trace;
++    let id = texts.iter().position(|s| s == text).unwrap_or_else(|| {
++        texts.push(text.into());
++        texts.len() - 1
++    });
++    events.push((start, end, kind.into(), name, from, to, id, attr_now()));
++}
++
++#[no_mangle]
++unsafe extern "C" fn attr_native(
++    start: u64,
++    end: u64,
++    kind: *const c_char,
++    name: *const c_char,
++    from: usize,
++    to: usize,
++    text: *const c_char,
++) {
++    record(
++        start,
++        end,
++        CStr::from_ptr(kind).to_str().unwrap(),
++        CStr::from_ptr(name).to_str().unwrap().into(),
++        from,
++        to,
++        CStr::from_ptr(text).to_str().unwrap(),
++    );
++}
++
++pub fn take() -> (Vec<Event>, Vec<String>) {
++    std::mem::take(&mut *EVENTS.lock().unwrap())
++}
++
++pub fn natural_tags() -> crate::Result<(u64, (bool, String, String))> {
++    Ok((attr_now(), crate::metal::natural_tags()?))
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 260a5c2..bd0ef43 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,6 +2,7 @@ use std::fmt;
+ use std::ops::{RangeInclusive, RangeTo};
+ use std::sync::{Arc, Mutex};
+ 
++pub mod attribution;
+ mod attention;
+ #[cfg(any(tensil_cubecl, tensil_metal))]
+ mod broadcast_binary;
+diff --git a/src/metal.rs b/src/metal.rs
+index 2b75eff..cf437f6 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -950,6 +950,7 @@ impl Plan {
+                         });
+                         NonNull::new(pipeline.map_err(|_| gemv_failure())? as *mut c_void)
+                     }
++                    (11, _) if diagnostic_stock() => continue,
+                     (11, _) => generated_mpp(c"expand", || mpp::expand_source(variant))?,
+                     _ => {
+                         static BUILT: [RowPipeline; 21] = [const { RowPipeline::new() }; 21];
+@@ -1569,9 +1570,28 @@ fn m5_v_tags() -> Result<bool> {
+     }
+ }
+ 
++#[cfg(tensil_cubecl)]
++fn diagnostic_stock() -> bool {
++    static STOCK: OnceLock<bool> = OnceLock::new();
++    *STOCK.get_or_init(
++        || match std::env::var_os("TENSIL_CUBECL_STOCK").as_deref() {
++            None => false,
++            Some(value) if value == "mlp,attention" && tensil_metal_m5_max() => true,
++            _ => panic!("expected M5 both-stock diagnostic"),
++        },
++    )
++}
++
++pub(crate) fn natural_tags() -> Result<(bool, String, String)> {
++    let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
++    let writer = prefill::tag_source()?;
++    let reader = prefill::source(520, true, reg, true)?;
++    Ok((reg, writer.into_string().unwrap(), reader.into_string().unwrap()))
++}
++
+ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     #[cfg(tensil_cubecl)]
+-    let generated = tensil_metal_m5_max();
++    let generated = tensil_metal_m5_max() && !diagnostic_stock();
+     #[cfg(all(test, tensil_cubecl))]
+     let generated = generated && !STOCK_COPY.get();
+     #[cfg(not(tensil_cubecl))]
+@@ -1602,6 +1622,19 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     }
+     #[cfg(not(tensil_cubecl))]
+     {
++        let start = crate::attribution::attr_now();
++        if let Some(pair) = V_TAG_PAIR.get() {
++            crate::attribution::record(
++                start,
++                crate::attribution::attr_now(),
++                "reuse",
++                "v_tags".into(),
++                0,
++                *pair,
++                "",
++            );
++            return Ok(NonNull::new(*pair as *mut c_void));
++        }
+         let pair = V_TAG_PAIR.get_or_init(|| {
+             let pair = build().unwrap_or(std::ptr::null_mut());
+             if pair.is_null() {
+@@ -1909,7 +1942,7 @@ impl SwiGlu {
+         #[cfg(all(not(test), tensil_cubecl))]
+         let generated = true;
+         #[cfg(tensil_cubecl)]
+-        if generated && self.strict.is_some() && mpp_allowed() {
++        if generated && !diagnostic_stock() && self.strict.is_some() && mpp_allowed() {
+             let (product, copy) = (mpp::strict_source(false)?, mpp::strict_source(true)?);
+             let set =
+                 unsafe { tensil_metal_strict_swiglu_generated(product.as_ptr(), copy.as_ptr()) };
+@@ -2197,8 +2230,19 @@ impl<T: Copy> RowPipeline<T> {
+         }
+     }
+ 
++    #[track_caller]
+     fn get_or_build(&self, build: impl FnOnce() -> Result<T>) -> Result<T> {
++        let start = crate::attribution::attr_now();
+         if let Some(&pipeline) = self.pipeline.get() {
++            crate::attribution::record(
++                start,
++                crate::attribution::attr_now(),
++                "reuse",
++                std::panic::Location::caller().to_string(),
++                0,
++                self as *const Self as usize,
++                "",
++            );
+             return Ok(pipeline);
+         }
+         let _guard = self.build.lock().unwrap_or_else(|e| e.into_inner());

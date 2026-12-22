@@ -1,0 +1,12 @@
+diff --git a/src/metal.rs b/src/metal.rs
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -8085,6 +8085,8 @@
+ #[cfg(all(test, tensil_cubecl))]
+ fn check_v_tags(untagged: bool) -> Result<()> {
+     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
++    eprintln!("pid {}", std::process::id());
++    std::thread::sleep(std::time::Duration::from_secs(2));
+     parity::device();
+     const IN: usize = 64;
+     let _counters = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());

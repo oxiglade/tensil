@@ -1,0 +1,502 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b4331c0..be8c1fe 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,17 +7,15 @@ exclude = ["/experiments"]
+ publish = false
+ 
+ [features]
+-metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
++metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+ cuda = []
+ cuda-sm61-split = []
+ cuda-sm75-fast = []
+ cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+ 
+-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
++[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ libc = { version = "0.2", optional = true }
+ sha2 = { version = "0.10", optional = true }
+-
+-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std"] }
+ cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
+ half = { version = "2.7.1", optional = true, default-features = false }
+diff --git a/build.rs b/build.rs
+index 4501e66..823fe6c 100644
+--- a/build.rs
++++ b/build.rs
+@@ -51,6 +51,8 @@ fn main() {
+     let arch = if arch == "aarch64" { "arm64" } else { &arch };
+     let mut clang = Command::new("xcrun");
+     clang.args(["--sdk", "macosx", "clang++"]);
++    println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
++    println!("cargo:rustc-link-lib=framework=Security");
+     println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
+     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
+         clang.arg("-DTENSIL_METAL_COUNTERS");
+diff --git a/experiments/qwen25-dense/Cargo.lock b/experiments/qwen25-dense/Cargo.lock
+index 7109cda..d3bc5e4 100644
+--- a/experiments/qwen25-dense/Cargo.lock
++++ b/experiments/qwen25-dense/Cargo.lock
+@@ -156,6 +156,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block-buffer"
+ version = "0.12.2"
+@@ -228,7 +237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures",
++ "cpufeatures 0.3.2",
+  "rand_core",
+ ]
+ 
+@@ -309,6 +318,15 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.2"
+@@ -336,6 +354,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+@@ -652,15 +680,25 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
++ "block-buffer 0.12.2",
+  "const-oid",
+- "crypto-common",
++ "crypto-common 0.2.2",
+ ]
+ 
+ [[package]]
+@@ -859,6 +897,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.4"
+@@ -1069,7 +1117,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+ dependencies = [
+  "cfg-if",
+- "digest",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -1502,6 +1550,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest 0.10.7",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1571,6 +1630,8 @@ dependencies = [
+  "cubecl-core",
+  "cubecl-cpp",
+  "half",
++ "libc",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/experiments/qwen25-dense/src/main.rs b/experiments/qwen25-dense/src/main.rs
+index 00ae579..69437db 100644
+--- a/experiments/qwen25-dense/src/main.rs
++++ b/experiments/qwen25-dense/src/main.rs
+@@ -833,13 +833,14 @@ fn main() -> Result<()> {
+     let (again, _seq, repeat) = load(cfg)?;
+     let (events, texts) = tensil::attribution::take();
+     let natural = tensil::attribution::natural_tags()?;
++    let identity = tensil::attribution::identity();
+     let file = File::create("trace.json")?;
+     serde_json::to_writer(
+         std::io::BufWriter::new(file),
+         &json!({
+             "patch": env!("ATTR_PATCH"), "wall": wall, "prepare": prepare, "uses": uses,
+             "repeat": repeat, "warm": again.prepare_ns, "events": events, "texts": texts,
+-            "natural": natural
++            "natural": natural, "identity": identity
+         }),
+     )?;
+     Ok(())
+diff --git a/src/attribution.rs b/src/attribution.rs
+index 4688f7e..c7409dd 100644
+--- a/src/attribution.rs
++++ b/src/attribution.rs
+@@ -49,3 +49,7 @@ pub fn take() -> (Vec<Event>, Vec<String>) {
+ pub fn natural_tags() -> crate::Result<(u64, (bool, String, String))> {
+     Ok((attr_now(), crate::metal::natural_tags()?))
+ }
++
++pub fn identity() -> (String, [(u64, u64, Option<String>, u64, u64, bool); 2]) {
++    (std::env::var("HOME").unwrap_or_default(), [crate::metal::probe(), crate::metal::probe()])
++}
+diff --git a/src/metal.rs b/src/metal.rs
+index cf437f6..ba1ff55 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -41,6 +41,8 @@ mod point;
+ #[path = "point_race.rs"]
+ mod point_race;
+ mod prefill;
++mod source_cache;
++pub(crate) use source_cache::probe;
+ #[cfg(tensil_cubecl)]
+ mod project;
+ mod qkv;
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index dbe3e38..f2b3d68 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -4182,6 +4182,7 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
+ }
+ 
+ #include "prefill.inc"
++#include "source_cache.inc"
+ #include "bf16_attention.inc"
+ 
+ #ifdef TENSIL_METAL_TEST_HOOKS
+diff --git a/src/metal/source_cache.inc b/src/metal/source_cache.inc
+new file mode 100644
+index 0000000..8784053
+--- /dev/null
++++ b/src/metal/source_cache.inc
+@@ -0,0 +1,126 @@
++#import <Security/Security.h>
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include <sys/acl.h>
++#include <sys/sysctl.h>
++
++extern "C" bool tensil_metal_private_acl(int fd) {
++    errno = 0;
++    auto acl = acl_get_fd(fd);
++    if (!acl) return errno == ENOENT;
++    acl_entry_t entry;
++    int which = ACL_FIRST_ENTRY;
++    bool ok = false;
++    for (;;) {
++        if (acl_get_entry(acl, which, &entry) != 0) {
++            // Darwin reports EINVAL at the end of a valid ACL.
++            ok = errno == EINVAL;
++            break;
++        }
++        acl_tag_t tag;
++        if (acl_get_tag_type(entry, &tag) || tag != ACL_EXTENDED_DENY) break;
++        which = ACL_NEXT_ENTRY;
++    }
++    acl_free(acl);
++    return ok;
++}
++
++static NSData *codeIdentity() {
++    SecCodeRef code = nullptr;
++    if (SecCodeCopySelf(kSecCSDefaultFlags, &code) != errSecSuccess) return nil;
++    CFDictionaryRef info = nullptr;
++    bool valid = SecCodeCheckValidity(code, kSecCSNoNetworkAccess, nullptr) == errSecSuccess &&
++        SecCodeCopySigningInformation(code, kSecCSDynamicInformation, &info) == errSecSuccess;
++    CFRelease(code);
++    if (!valid) return nil;
++    NSDictionary *fields = CFBridgingRelease(info);
++    NSNumber *status = fields[(__bridge NSString *)kSecCodeInfoStatus];
++    NSNumber *algorithm = fields[(__bridge NSString *)kSecCodeInfoDigestAlgorithm];
++    NSData *hash = fields[(__bridge NSString *)kSecCodeInfoUnique];
++    if (!status || CFGetTypeID((__bridge CFTypeRef)status) != CFNumberGetTypeID() ||
++        !(status.unsignedIntValue & kSecCodeStatusValid) ||
++        !algorithm || CFGetTypeID((__bridge CFTypeRef)algorithm) != CFNumberGetTypeID() ||
++        ![algorithm isEqualToNumber:@(kSecCodeSignatureHashSHA256)] ||
++        !hash || CFGetTypeID((__bridge CFTypeRef)hash) != CFDataGetTypeID() || hash.length != 20) return nil;
++    return hash;
++}
++
++static NSData *generatorImage(const void *writer, const void *reader, const void *compiler) {
++    Dl_info image;
++    if (!dladdr((const void *)&tensil_metal_vtags_generated, &image)) return nil;
++    auto header = static_cast<const mach_header_64 *>(image.dli_fbase);
++    if (!header || header->magic != MH_MAGIC_64 || header->filetype != MH_EXECUTE) return nil;
++    for (auto address : {writer, reader, compiler}) {
++        if (!dladdr(address, &image) || image.dli_fbase != header) return nil;
++    }
++    NSData *uuid = nil;
++    auto p = reinterpret_cast<const char *>(header + 1);
++    auto end = p + header->sizeofcmds;
++    for (uint32_t i = 0; i < header->ncmds; ++i) {
++        if (end - p < sizeof(load_command)) return nil;
++        auto cmd = reinterpret_cast<const load_command *>(p);
++        if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > end - p) return nil;
++        switch (cmd->cmd) {
++            case LC_UUID:
++                if (uuid || cmd->cmdsize != sizeof(uuid_command)) return nil;
++                uuid = [NSData dataWithBytes:reinterpret_cast<const uuid_command *>(p)->uuid length:16];
++                break;
++            case LC_LOAD_DYLIB:
++            case LC_LOAD_WEAK_DYLIB: {
++                if (cmd->cmdsize < sizeof(dylib_command)) return nil;
++                auto off = reinterpret_cast<const dylib_command *>(p)->dylib.name.offset;
++                if (off >= cmd->cmdsize || !memchr(p + off, 0, cmd->cmdsize - off)) return nil;
++                auto name = [NSString stringWithUTF8String:p + off];
++                if (![name hasPrefix:@"/usr/lib/"] && ![name hasPrefix:@"/System/Library/Frameworks/"]) return nil;
++                if (![name isEqualToString:name.stringByStandardizingPath]) return nil;
++                break;
++            }
++            case LC_REEXPORT_DYLIB:
++            case LC_LOAD_UPWARD_DYLIB:
++            case LC_LAZY_LOAD_DYLIB:
++            case LC_DYLD_ENVIRONMENT:
++                return nil;
++        }
++        p += cmd->cmdsize;
++    }
++    return p == end ? uuid : nil;
++}
++
++extern "C" size_t tensil_metal_source_identity(const void *writer, const void *reader, const void *compiler,
++                                               uint8_t *bytes, size_t capacity) {
++    @autoreleasepool {
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
++        if (@available(macOS 26.0, *)) {
++            auto uuid = generatorImage(writer, reader, compiler);
++            auto hash = codeIdentity();
++            auto device = sharedDevice();
++            char build[128];
++            size_t n = sizeof(build);
++            if (!uuid) { NSLog(@"cache bypass: executable closure or UUID"); return 0; }
++            if (!hash) { NSLog(@"cache bypass: code validity or cdhash"); return 0; }
++            if (![device.name isEqualToString:@"Apple M5 Max"] ||
++                ![device.architecture.name isEqualToString:@"applegpu_g17s"] || ![device supportsFamily:MTLGPUFamilyApple10] ||
++                sysctlbyname("kern.osversion", build, &n, nullptr, 0) || n < 2 || build[n-1]) {
++                NSLog(@"cache bypass: device or OS build");
++                return 0;
++            }
++            auto size = device.maxThreadsPerThreadgroup;
++            auto options = rowMathOptions();
++            auto attention = [MTLCompileOptions new];
++            attention.mathMode = MTLMathModeSafe;
++            NSArray *fields = @[uuid, hash, [NSData dataWithBytes:build length:n], device.name, device.architecture.name,
++                @([device supportsFamily:MTLGPUFamilyApple9]), @([device supportsFamily:MTLGPUFamilyMac2]),
++                @(size.width), @(size.height), @(size.depth), @(device.maxThreadgroupMemoryLength), @(device.maxBufferLength),
++                @(options.languageVersion), @(options.mathMode), @(options.mathFloatingPointFunctions),
++                @(attention.languageVersion), @(attention.mathMode), @(attention.mathFloatingPointFunctions)];
++            auto data = [NSPropertyListSerialization dataWithPropertyList:fields format:NSPropertyListBinaryFormat_v1_0
++                                                                  options:0 error:nullptr];
++            if (!data.length || data.length > capacity) { NSLog(@"cache bypass: encoding"); return 0; }
++            [data getBytes:bytes length:data.length];
++            return data.length;
++        }
++#endif
++        NSLog(@"cache bypass: unsupported OS or SDK");
++        return 0;
++    }
++}
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+new file mode 100644
+index 0000000..898ebbd
+--- /dev/null
++++ b/src/metal/source_cache.rs
+@@ -0,0 +1,127 @@
++use super::prefill;
++use cubecl_core::Compiler;
++use cubecl_cpp::{shared::CppCompiler, target::Metal};
++use sha2::{Digest, Sha256};
++use std::ffi::{c_void, CStr, CString};
++use std::fs::File;
++use std::io;
++use std::os::fd::{AsRawFd, FromRawFd};
++use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
++use std::path::Path;
++
++pub(crate) fn probe() -> (u64, u64, Option<String>, u64, u64, bool) {
++    use crate::attribution::attr_now;
++    let start = attr_now();
++    let digest = identity();
++    let end = attr_now();
++    let walk_start = attr_now();
++    let ok = directory().is_some();
++    let walk_end = attr_now();
++    if !ok {
++        eprintln!("cache bypass: private HOME traversal or creation failed");
++    }
++    let hex = digest.map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect());
++    (start, end, hex, walk_start, walk_end, ok)
++}
++
++unsafe extern "C" {
++    fn tensil_metal_source_identity(
++        writer: *const c_void,
++        reader: *const c_void,
++        compiler: *const c_void,
++        bytes: *mut u8,
++        capacity: usize,
++    ) -> usize;
++    #[cfg(target_os = "macos")]
++    fn tensil_metal_private_acl(fd: i32) -> bool;
++}
++
++pub(super) fn identity() -> Option<[u8; 32]> {
++    let mut bytes = [0; 4096];
++    let n = unsafe {
++        tensil_metal_source_identity(
++            prefill::tag_source as *const c_void,
++            prefill::source as *const c_void,
++            CppCompiler::<Metal>::compile as *const c_void,
++            bytes.as_mut_ptr(),
++            bytes.len(),
++        )
++    };
++    (n != 0).then(|| Sha256::digest(&bytes[..n]).into())
++}
++
++fn private_acl(file: &File) -> bool {
++    #[cfg(target_os = "macos")]
++    unsafe {
++        tensil_metal_private_acl(file.as_raw_fd())
++    }
++    #[cfg(not(target_os = "macos"))]
++    {
++        let _ = file;
++        cfg!(test)
++    }
++}
++
++fn open(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
++    let fd = unsafe {
++        libc::openat(
++            dir.as_raw_fd(),
++            name.as_ptr(),
++            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
++            0o600,
++        )
++    };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++
++pub(super) fn directory() -> Option<File> {
++    let home = std::env::var_os("HOME")?;
++    unsafe { walk(Path::new(&home), libc::getuid(), libc::geteuid()) }
++}
++
++fn walk(home: &Path, uid: u32, euid: u32) -> Option<File> {
++    if uid != euid || !home.is_absolute() {
++        return None;
++    }
++    let mut dir = File::open("/").ok()?;
++    let parts = home.as_os_str().as_bytes().split(|&b| b == b'/');
++    for part in parts.filter(|p| !p.is_empty()) {
++        if part == b"." || part == b".." {
++            return None;
++        }
++        dir = open(&dir, &CString::new(part).ok()?, libc::O_DIRECTORY).ok()?;
++        let m = dir.metadata().ok()?;
++        if (m.uid() != uid && m.uid() != 0)
++            || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
++            || !private_acl(&dir)
++        {
++            eprintln!("cache bypass: ancestor owner, mode or ACL: {part:?}");
++            return None;
++        }
++    }
++    if dir.metadata().ok()?.uid() != uid {
++        return None;
++    }
++    for name in [c"Library", c"Caches", c"tensil", c"metal-source-v1"] {
++        dir = match open(&dir, name, libc::O_DIRECTORY) {
++            Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
++                open(&dir, name, libc::O_DIRECTORY).ok()?
++            }
++            other => other.ok()?,
++        };
++        let m = dir.metadata().ok()?;
++        if m.uid() != uid || m.mode() & 0o022 != 0 || !private_acl(&dir) {
++            eprintln!("cache bypass: suffix owner, mode or ACL: {name:?}");
++            return None;
++        }
++        if (name == c"tensil" || name == c"metal-source-v1") && m.mode() & 0o7777 != 0o700 {
++            eprintln!("cache bypass: non-private {name:?}");
++            return None;
++        }
++    }
++    Some(dir)
++}
