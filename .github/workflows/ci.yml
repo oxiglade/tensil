@@ -192,6 +192,7 @@ jobs:
             grep -Fx "test $test ... ok" "$RUNNER_TEMP/bits.log"
           done
           TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal,cubecl --lib metal::generated_v_tags_match_the_stock_kernels -- --exact
+          TENSIL_METAL_ROUTE=m5max cargo test --release --locked --offline --features metal --lib -- --exact metal::smaller_m5_max_keeps_stock_tags metal::generated_v_tags_match_the_stock_kernels | grep -F 'test result: ok. 2 passed;'
           grep -Fx 'test metal::generated_embedding_matches_the_stock_kernel ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_copies_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"
           grep -Fx 'test metal::generated_views_match_the_stock_kernels ... ok' "$RUNNER_TEMP/cubecl.log"
