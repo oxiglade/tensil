@@ -845,23 +845,37 @@ fn kh_projections_match_hand_written() -> Result<()> {
     let device = Device::Metal;
     for (inputs, width) in [(1536, 1536), (1536, 256), (8960, 1536), (1536, 8960)] {
         let layer = bf16_weights(width, inputs, width)?;
-        let x = Input::new((Dim::dynamic(1..=512)?, inputs))?;
+        let x = Input::new((Dim::dynamic(1..=513)?, inputs))?;
         let mut plans = Vec::new();
-        for (enabled, fail) in [(true, false), (true, true), (false, false)] {
+        let down = (inputs, width) == (8960, 1536);
+        let mut cases = vec![
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+        ];
+        if down {
+            cases.push((true, false, true));
+        }
+        for (enabled, fail, fail_wide) in cases {
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let y = outputs.request(&Tensor::input(&x).project(&layer)?);
             let before = map(&route(), "implementation_fallbacks").to_owned();
             set_m2(Some(enabled));
             KH_INSTALL_FAIL.set(fail);
+            super::EXPAND16_INSTALL_FAIL.set(fail_wide);
             let plan = outputs.prepare(&mut ws);
+            super::EXPAND16_INSTALL_FAIL.set(false);
             KH_INSTALL_FAIL.set(false);
             set_m2(None);
-            assert_eq!(map(&route(), "implementation_fallbacks") != before, fail);
+            assert_eq!(
+                map(&route(), "implementation_fallbacks") != before,
+                fail || fail_wide
+            );
             plans.push((plan?, ws, y));
         }
         let mut xb = x.reserve(device)?;
-        for rows in [1, 32, 33, 512] {
+        for rows in [1, 32, 33, 511, 512, 513] {
             let kernel = match (inputs, width, rows) {
                 (1536, 8960, 512) => "expand16",
                 (1536, 8960, _) | (8960, 1536, 32) => "mlp_k64",
@@ -880,11 +894,30 @@ fn kh_projections_match_hand_written() -> Result<()> {
                 runs.push((map(&route, "implementations").to_owned(), bits));
             }
             let at = format!("{inputs} -> {width} at {rows} rows");
-            if rows == 33 || (rows == 1 && !matches!((inputs, width), (1536, 1536) | (1536, 256))) {
+            if down {
+                assert!(runs[0].1 == runs[3].1, "{at}: stock Kh bits");
+                if rows == 512 {
+                    assert_eq!(runs[3].0, r#"{"kernel:project_tile:840":[0,1]}"#, "{at}");
+                } else {
+                    assert_eq!(runs[0].0, runs[3].0, "{at}");
+                }
+            }
+            if matches!(rows, 33 | 511 | 513)
+                || (rows == 1 && !matches!((inputs, width), (1536, 1536) | (1536, 256)))
+            {
                 assert!(runs[0] == runs[1], "{at}: {} and {}", runs[0].0, runs[1].0);
                 continue;
             }
-            assert_eq!(runs[0].0, format!("{{\"kernel:{kernel}\":[0,1]}}"), "{at}");
+            let generated = if (inputs, width, rows) == (8960, 1536, 512) {
+                "expand16"
+            } else {
+                kernel
+            };
+            assert_eq!(
+                runs[0].0,
+                format!("{{\"kernel:{generated}\":[0,1]}}"),
+                "{at}"
+            );
             assert_eq!(runs[1].0, format!("{{\"kernel:{kernel}\":[1,0]}}"), "{at}");
             assert!(runs[0].1 == runs[1].1, "{at}: bits");
             // Off the default, the M1 route runs its own 32-row gate tile for 1536 -> 8960.
