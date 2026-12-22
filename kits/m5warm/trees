@@ -1,0 +1,7 @@
+cache-local-r2.patch 86af50588f10d2bda2453f00f2ce8a383d0bcaf9
+cache-receipts-r3.patch f61b77be3813cd154a337de7a5f7e06e5450cfda
+plain.patch 909832820bdc54390196bbd26e65ba2787883f08
+receipts.patch d7c88ea3b9e1a996aca22332eb5478eea17222f6
+g-cache-scope.patch 90f78afde29d76af7aaf2aab8e3f76778a46458f
+cache-ci.patch a4f7fd42b99f27eee29fc8a58c162c4252aa35ab
+installed-pair.patch 450792338b2dcd9f48cf565f15149ba699806ef6

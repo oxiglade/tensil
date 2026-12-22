@@ -1,0 +1,799 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 33754b1..3bd848e 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -72,6 +72,10 @@ jobs:
+           TENSIL_METAL_ROUTE=m5max TENSIL_FP32_ATTN=simd cargo test --release --locked --offline --features metal,cubecl --test attn_f32 attn_f32_takes_the_m5max_v_tag_site -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/vtags.log"
+           grep -Fx 'test attn_f32_takes_the_m5max_v_tag_site ... ok' "$RUNNER_TEMP/vtags.log"
+           if grep -q '^skipped:' "$RUNNER_TEMP/vtags.log"; then exit 1; fi
++          TMPDIR=/private/tmp cargo test --release --locked --offline --features metal --lib metal::source_cache | tee "$RUNNER_TEMP/cache.log"
++          grep -Fx 'test metal::source_cache::tests::private_roots_only ... ok' "$RUNNER_TEMP/cache.log"
++          grep -Fx 'test metal::source_cache::tests::only_a_complete_approved_pair_skips_lowering ... ok' "$RUNNER_TEMP/cache.log"
++          grep -Fx 'test metal::source_cache::tests::generated_pair_matches_pinned_sources ... ok' "$RUNNER_TEMP/cache.log"
+           cargo test --release --locked --offline --features metal,cubecl --lib | tee "$RUNNER_TEMP/cubecl.log"
+           grep -Fx 'test rows::prepared_broadcast_add_matches_generic ... ok' "$RUNNER_TEMP/cubecl.log"
+           grep -Fx 'test rows::prepared_binary_ops_match_the_hand_kernel_bits ... ok' "$RUNNER_TEMP/cubecl.log"
+diff --git a/README.md b/README.md
+index e5d83c9..7712aba 100644
+--- a/README.md
++++ b/README.md
+@@ -305,7 +305,9 @@ For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for
+ 
+ Plain `metal` keeps the hand-written `post_qkv` and `decode_gemv` kernels whether you leave `TENSIL_M5_POST_QKV` and `TENSIL_M5_DECODE_GEMV` unset or set them to `stock`. Other values fail preparation. Metal checks the first setting only for FP32 post-QKV batches on a 40-core M5 Max and the second when preparing a projection on any Metal GPU. Builds with `cubecl` ignore both settings.
+ 
+-Set `TENSIL_VTAG_RECEIPTS=1` to write V-tag preparation diagnostics to stderr on the plain 40-core M5 Max route. Tensil reads it once at first use. Unset or any other value leaves these diagnostics off.
++On the 40-core M5 Max, plain `metal` prepares and uses the generated V-tag writer and reader by default for eligible 512-row prefill plans. If generation or installation fails, Tensil keeps the stock pair and records a `v_tags` fallback. `TENSIL_PREFILL8=reg` keeps the stock pair and prints no `vtags` receipts.
++
++Set `TENSIL_VTAG_RECEIPTS=1` to write V-tag preparation diagnostics to stderr on this generated route. Tensil reads it once at first use. Unset or any other value leaves these diagnostics off.
+ 
+ On the 40-core M5 Max, plain `metal` uses generated `broadcast_add` for flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. All leading dimensions count toward the row total. `TENSIL_M5_RESIDUAL_ADD=stock` disables only the flat 32-row add. `TENSIL_M5_POINTWISE=stock` disables the other six layouts. Other values fail preparation for matching layouts. If generation or installation fails, the plan keeps the hand-written kernel and records a `broadcast_add` fallback. Builds with `cubecl` ignore both settings.
+ 
+diff --git a/experiments/dense-llama/Cargo.lock b/experiments/dense-llama/Cargo.lock
+index f2b8d84..6892450 100644
+--- a/experiments/dense-llama/Cargo.lock
++++ b/experiments/dense-llama/Cargo.lock
+@@ -156,6 +156,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block-buffer"
+ version = "0.12.2"
+@@ -228,7 +237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures",
++ "cpufeatures 0.3.2",
+  "rand_core",
+ ]
+ 
+@@ -309,6 +318,15 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.2"
+@@ -336,6 +354,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+@@ -659,15 +687,25 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
++ "block-buffer 0.12.2",
+  "const-oid",
+- "crypto-common",
++ "crypto-common 0.2.2",
+ ]
+ 
+ [[package]]
+@@ -866,6 +904,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.4"
+@@ -1076,7 +1124,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+ dependencies = [
+  "cfg-if",
+- "digest",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -1500,6 +1548,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest 0.10.7",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1569,6 +1628,8 @@ dependencies = [
+  "cubecl-core",
+  "cubecl-cpp",
+  "half",
++ "libc",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/experiments/diffusion/Cargo.lock b/experiments/diffusion/Cargo.lock
+index 423bfb0..21a3d4b 100644
+--- a/experiments/diffusion/Cargo.lock
++++ b/experiments/diffusion/Cargo.lock
+@@ -156,6 +156,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block-buffer"
+ version = "0.12.2"
+@@ -228,7 +237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures",
++ "cpufeatures 0.3.2",
+  "rand_core",
+ ]
+ 
+@@ -309,6 +318,15 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.2"
+@@ -336,6 +354,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+@@ -661,15 +689,25 @@ dependencies = [
+  "tensil",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
++ "block-buffer 0.12.2",
+  "const-oid",
+- "crypto-common",
++ "crypto-common 0.2.2",
+ ]
+ 
+ [[package]]
+@@ -868,6 +906,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.4"
+@@ -1078,7 +1126,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+ dependencies = [
+  "cfg-if",
+- "digest",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -1512,6 +1560,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest 0.10.7",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1581,6 +1640,8 @@ dependencies = [
+  "cubecl-core",
+  "cubecl-cpp",
+  "half",
++ "libc",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/experiments/expert-mlp/Cargo.lock b/experiments/expert-mlp/Cargo.lock
+index 43b0258..45d03e8 100644
+--- a/experiments/expert-mlp/Cargo.lock
++++ b/experiments/expert-mlp/Cargo.lock
+@@ -156,6 +156,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block-buffer"
+ version = "0.12.1"
+@@ -228,7 +237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures",
++ "cpufeatures 0.3.1",
+  "rand_core",
+ ]
+ 
+@@ -309,6 +318,15 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.1"
+@@ -336,6 +354,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+@@ -652,15 +680,25 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
++ "block-buffer 0.12.1",
+  "const-oid",
+- "crypto-common",
++ "crypto-common 0.2.2",
+ ]
+ 
+ [[package]]
+@@ -867,6 +905,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.3"
+@@ -1077,7 +1125,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+ dependencies = [
+  "cfg-if",
+- "digest",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -1501,6 +1549,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest 0.10.7",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1570,6 +1629,8 @@ dependencies = [
+  "cubecl-core",
+  "cubecl-cpp",
+  "half",
++ "libc",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/src/metal.rs b/src/metal.rs
+index 3d6b03e..5d98375 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -45,13 +45,13 @@ mod prefill;
+ #[cfg(tensil_cubecl)]
+ mod project;
+ mod qkv;
+-#[cfg(tensil_source_cache)]
+-mod source_cache;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "qkv_race.rs"]
+ mod qkv_race;
+ mod reduce;
+ mod scan;
++#[cfg(tensil_source_cache)]
++mod source_cache;
+ mod strided;
+ mod tile;
+ mod unique;
+@@ -1573,12 +1573,14 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     }
+     #[cfg(tensil_source_cache)]
+     if m5_40_core() && !tensil_metal_capability() {
++        if unsafe { tensil_metal_prefill_variant() } & 2 != 0 {
++            return Ok(None);
++        }
+         static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
+         let mut built = false;
+         let pair = V_TAG_PAIR.get_or_init(|| {
+             built = true;
+-            let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+-            let pair = source_cache::v_tags(reg).unwrap_or(std::ptr::null_mut());
++            let pair = source_cache::v_tags().unwrap_or(std::ptr::null_mut());
+             if pair.is_null() {
+                 unsafe { tensil_metal_note_fallback(c"v_tags".as_ptr()) };
+             }
+@@ -1589,7 +1591,10 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+             let [w, r] = source_cache::LOWERINGS
+                 .each_ref()
+                 .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+-            eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", pair.is_some());
++            eprintln!(
++                "vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}",
++                pair.is_some()
++            );
+         }
+         return Ok(pair);
+     }
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+index b6fe4cd..b8e5b7f 100644
+--- a/src/metal/source_cache.rs
++++ b/src/metal/source_cache.rs
+@@ -26,8 +26,12 @@ macro_rules! trace {
+ }
+ 
+ fn receipt(route: &str, w: &CStr, r: &CStr, pair: *mut c_void) {
+-    trace!("vtags {route} writer={:x} reader={:x} native_ok={}",
+-        Sha256::digest(w.to_bytes()), Sha256::digest(r.to_bytes()), !pair.is_null());
++    trace!(
++        "vtags {route} writer={:x} reader={:x} native_ok={}",
++        Sha256::digest(w.to_bytes()),
++        Sha256::digest(r.to_bytes()),
++        !pair.is_null()
++    );
+ }
+ 
+ unsafe extern "C" {
+@@ -207,7 +211,7 @@ fn remove(dir: &File, name: &CStr) {
+     unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+ }
+ 
+-fn slots(image: Hash, reg: bool, approved: [&[Hash]; 2]) -> [Slot<'_>; 2] {
++fn slots(image: Hash, approved: [&[Hash]; 2]) -> [Slot<'_>; 2] {
+     let slot = |name: &'static CStr, recipe: &[u8], approved| {
+         let mut hash = Sha256::new();
+         for field in [
+@@ -231,7 +235,7 @@ fn slots(image: Hash, reg: bool, approved: [&[Hash]; 2]) -> [Slot<'_>; 2] {
+             approved[0],
+         ),
+         slot(
+-            if reg { c"reader-reg" } else { c"reader" },
++            c"reader",
+             b"prefill8;128;0:f32,1:f32,2:f32,3:f32,4:u32,5:u8;cap:u32=520,scan4=true,vtags=true",
+             approved[1],
+         ),
+@@ -282,7 +286,10 @@ fn prepare(
+         {
+             for (slot, src) in entries {
+                 let published = slot.publish(&dir, src.as_bytes()).is_ok();
+-                trace!("vtags publish {} ok={published}", slot.name.to_str().unwrap());
++                trace!(
++                    "vtags publish {} ok={published}",
++                    slot.name.to_str().unwrap()
++                );
+                 if !published {
+                     remove(&dir, TEMP);
+                     break;
+@@ -293,20 +300,72 @@ fn prepare(
+     Ok(pair)
+ }
+ 
+-pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
++// Remove this adapter when CubeCL orders both Metal builtins and their component reads.
++fn fixed_pair(writer: CString, reader: CString) -> crate::Result<[CString; 2]> {
++    let unknown = || crate::Error::Device("unexpected Metal V-tag source");
++    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
++    if digest(writer.as_bytes())
++        != "dd6c49f9a3712da66086c4a7b41884cbba4c94b9adbb4f6553aab9a578882f0a"
++    {
++        return Err(unknown());
++    }
++    // Index bits: 1 swaps the trailing parameters, 2 swaps the x/y temporary names.
++    let variants = [
++        "30d95d2767ea7579d7e5bbef3ae5b5848a40ad64887e5985a5f1798c1a73417e",
++        "be760ccb051674d26927754f9624ba3eadaa35beffc9bf7f767aa7f01dec2e57",
++        "de39d6aee9fddfeab4a6226ff040ccd20857cd2f578dd990380b3b76724ac62c",
++        "057d40b41fd6acd3035681a6a3f41c2d97577f7f7a2df2fd71843a1a2edbc4a9",
++    ];
++    let [thread, group, y, x] = ["v9582", "v9583", "v9584", "v9585"];
++    let input = digest(reader.as_bytes());
++    let order = variants
++        .iter()
++        .position(|&s| s == input)
++        .ok_or_else(unknown)?;
++    if order == 0 {
++        return Ok([writer, reader]);
++    }
++    let mut source = reader.into_string().map_err(|_| unknown())?;
++    if order & 1 != 0 {
++        let (params, _) = source.split_once(") {").ok_or_else(unknown)?;
++        let (rest, last) = params.rsplit_once(", ").ok_or_else(unknown)?;
++        let (buffers, first) = rest.rsplit_once(", ").ok_or_else(unknown)?;
++        source.replace_range(buffers.len() + 2..params.len(), &format!("{last}, {first}"));
++    }
++    let mut source = source.into_bytes();
++    for id in source.split_mut(|b| !b.is_ascii_alphanumeric()) {
++        if order & 1 != 0 && id == thread.as_bytes() {
++            id.copy_from_slice(group.as_bytes());
++        } else if order & 1 != 0 && id == group.as_bytes() {
++            id.copy_from_slice(thread.as_bytes());
++        } else if order & 2 != 0 && id == y.as_bytes() {
++            id.copy_from_slice(x.as_bytes());
++        } else if order & 2 != 0 && id == x.as_bytes() {
++            id.copy_from_slice(y.as_bytes());
++        }
++    }
++    if digest(&source) != variants[0] {
++        return Err(unknown());
++    }
++    Ok([writer, CString::new(source).map_err(|_| unknown())?])
++}
++
++pub(super) fn v_tags() -> crate::Result<*mut c_void> {
+     // No digest qualifies until every native variant matches stock.
+     const WRITER: &[Hash] = &[];
+-    const READERS: [&[Hash]; 2] = [&[], &[]];
+-    let approved = [WRITER, READERS[reg as usize]];
+-    trace!("vtags post_vtags prefill8 cap=520 scan4=true reg={reg}");
++    const READER: &[Hash] = &[];
++    let approved = [WRITER, READER];
++    trace!("vtags post_vtags prefill8 cap=520 scan4=true reg=false");
+     let cache = if approved.iter().any(|set| set.is_empty()) {
+         trace!("vtags bypass unproved");
+         None
+     } else if let Some(image) = timed_identity() {
+-        directory().map(|dir| (dir, slots(image, reg, approved))).or_else(|| {
+-            trace!("vtags bypass directory");
+-            None
+-        })
++        directory()
++            .map(|dir| (dir, slots(image, approved)))
++            .or_else(|| {
++                trace!("vtags bypass directory");
++                None
++            })
+     } else {
+         trace!("vtags bypass identity");
+         None
+@@ -316,19 +375,22 @@ pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
+         let image = identity()?;
+         if let Some(start) = start {
+             let ns = start.elapsed().as_nanos();
+-            eprintln!("vtags identity={:x} ns={ns}", sha2::digest::Output::<Sha256>::from(image));
++            eprintln!(
++                "vtags identity={:x} ns={ns}",
++                sha2::digest::Output::<Sha256>::from(image)
++            );
+         }
+         Some(image)
+     }
+     prepare(
+         cache,
+         || {
+-            Ok([
++            fixed_pair(
+                 super::optional_source(c"post_vtags", prefill::tag_source())?
+                     .ok_or(crate::Error::Device("V-tag writer unavailable"))?,
+-                super::optional_source(c"prefill8_vtags", prefill::source(520, true, reg, true))?
++                super::optional_source(c"prefill8_vtags", prefill::source(520, true, false, true))?
+                     .ok_or(crate::Error::Device("V-tag reader unavailable"))?,
+-            ])
++            )
+         },
+         |writer, reader| unsafe {
+             super::tensil_metal_vtags_generated(writer.as_ptr(), reader.as_ptr())
+@@ -343,11 +405,23 @@ mod tests {
+     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+     use std::ptr::{dangling_mut, null_mut};
+ 
++    #[test]
++    fn generated_pair_matches_pinned_sources() -> crate::Result<()> {
++        let reader = prefill::source(520, true, false, true)?;
++        fixed_pair(prefill::tag_source()?, reader)?;
++        Ok(())
++    }
++
+     #[cfg(tensil_metal_test_hooks)]
+     #[test]
+     fn signed_private_home() {
+         unsafe extern "C" {
+-            fn warm_probe(w: *const c_void, r: *const c_void, c: *const c_void, hash: *mut u8) -> bool;
++            fn warm_probe(
++                w: *const c_void,
++                r: *const c_void,
++                c: *const c_void,
++                hash: *mut u8,
++            ) -> bool;
+         }
+         let mut hash = [0; 20];
+         assert!(unsafe {
+@@ -365,7 +439,8 @@ mod tests {
+         }
+         let dir = directory().unwrap();
+         let other = directory().unwrap();
+-        let lock = |file: &File| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
++        let lock =
++            |file: &File| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+         assert_eq!(lock(&dir), 0);
+         assert_eq!(lock(&other), -1);
+         assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+@@ -415,21 +490,16 @@ mod tests {
+         let reader = root.join("reader");
+         let w = [Sha256::digest(b"w").into()];
+         let r = [Sha256::digest(b"r").into(), Sha256::digest(b"other").into()];
+-        let cache = |build, reg| {
+-            Some((
+-                walk(&home, uid, uid).unwrap(),
+-                slots([build; 32], reg, [&w, &r]),
+-            ))
+-        };
++        let cache = |build| Some((walk(&home, uid, uid).unwrap(), slots([build; 32], [&w, &r])));
+         let fresh = || Ok([c"w".into(), c"r".into()]);
+         let install = |a: &CStr, b: &CStr| {
+             assert_eq!((a, b), (c"w", c"r"));
+             dangling_mut()
+         };
+-        let fill = |build, reg| {
++        let fill = |build| {
+             let mut lowered = false;
+             prepare(
+-                cache(build, reg),
++                cache(build),
+                 || {
+                     lowered = true;
+                     fresh()
+@@ -438,58 +508,55 @@ mod tests {
+             )
+             .unwrap();
+             assert!(lowered);
+-            prepare(cache(build, reg), || panic!("expected a hit"), install).unwrap();
++            prepare(cache(build), || panic!("expected a hit"), install).unwrap();
+         };
+-        prepare(cache(1, false), fresh, |_, _| null_mut()).unwrap();
++        prepare(cache(1), fresh, |_, _| null_mut()).unwrap();
+         assert!(!writer.exists() && !reader.exists());
+         prepare(
+-            cache(1, false),
++            cache(1),
+             || Ok([c"w".into(), c"unknown".into()]),
+             |_, _| dangling_mut(),
+         )
+         .unwrap();
+         assert!(!writer.exists() && !reader.exists());
+-        fill(1, false);
+-        fill(2, false);
+-        fill(1, false);
+-        fill(1, true);
++        fill(1);
++        fill(2);
++        fill(1);
+         let bytes = fs::read(&reader).unwrap();
+         for i in [0, 8, 43, 44, bytes.len() - 1] {
+             let mut bad = bytes.clone();
+             bad[i] ^= 128;
+             fs::write(&reader, bad).unwrap();
+-            fill(1, false);
++            fill(1);
+         }
+         fs::write(&reader, [&bytes[..], b"extra"].concat()).unwrap();
+-        fill(1, false);
++        fill(1);
+         fs::write(&reader, &bytes[..bytes.len() - 1]).unwrap();
+-        fill(1, false);
++        fill(1);
+         fs::hard_link(&reader, root.join("link")).unwrap();
+-        fill(1, false);
++        fill(1);
+         fs::rename(&reader, root.join("target")).unwrap();
+         symlink(root.join("target"), &reader).unwrap();
+-        fill(1, false);
++        fill(1);
+         assert_eq!(fs::read(root.join("target")).unwrap(), bytes);
+         fs::remove_file(&reader).unwrap();
+         let fifo = CString::new(reader.as_os_str().as_bytes()).unwrap();
+         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+-        fill(1, false);
++        fill(1);
+         fs::set_permissions(&writer, fs::Permissions::from_mode(0o644)).unwrap();
+-        fill(1, false);
++        fill(1);
+         fs::write(root.join(".publishing"), b"partial").unwrap();
+         for success in [true, false] {
+             let mut calls = 0;
+             let pair = prepare(
+-                cache(1, false),
++                cache(1),
+                 || Ok([c"w".into(), c"other".into()]),
+                 |_, b| {
+                     calls += 1;
+                     if calls == 1 {
+                         assert_eq!(b, if success { c"r" } else { c"other" });
+                         std::thread::scope(|s| {
+-                            s.spawn(|| fill_while_locked(cache(1, false)))
+-                                .join()
+-                                .unwrap();
++                            s.spawn(|| fill_while_locked(cache(1))).join().unwrap();
+                         });
+                         null_mut()
+                     } else {

@@ -1,0 +1,126 @@
+diff --git a/README.md b/README.md
+index e1574a949d4f285e9e7b8c458eb92121fcbc4da3..e5d83c975ea9c67ba1cbac1259f03f73f77270aa 100644
+--- a/README.md
++++ b/README.md
+@@ -305,6 +305,8 @@ For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for
+ 
+ Plain `metal` keeps the hand-written `post_qkv` and `decode_gemv` kernels whether you leave `TENSIL_M5_POST_QKV` and `TENSIL_M5_DECODE_GEMV` unset or set them to `stock`. Other values fail preparation. Metal checks the first setting only for FP32 post-QKV batches on a 40-core M5 Max and the second when preparing a projection on any Metal GPU. Builds with `cubecl` ignore both settings.
+ 
++Set `TENSIL_VTAG_RECEIPTS=1` to write V-tag preparation diagnostics to stderr on the plain 40-core M5 Max route. Tensil reads it once at first use. Unset or any other value leaves these diagnostics off.
++
+ On the 40-core M5 Max, plain `metal` uses generated `broadcast_add` for flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. All leading dimensions count toward the row total. `TENSIL_M5_RESIDUAL_ADD=stock` disables only the flat 32-row add. `TENSIL_M5_POINTWISE=stock` disables the other six layouts. Other values fail preparation for matching layouts. If generation or installation fails, the plan keeps the hand-written kernel and records a `broadcast_add` fallback. Builds with `cubecl` ignore both settings.
+ 
+ On the 10-core base M2, plain `metal` uses a generated tile for joined one-row gate and up projections with 1536 FP32 inputs and 2 × 8960 outputs from BF16 weights. This also runs on the last row of the final layer during prefill. `TENSIL_M2_PREFILL=stock` or a failed tile installation keeps the hand-written tile, which gives the same bits.
+diff --git a/src/metal.rs b/src/metal.rs
+index 93010fde3382d92167337428c71b5b550b9c1ed6..39e161bee363f0eeddd9b04070caee86e5084c00 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -1580,11 +1580,13 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+             }
+             pair as usize
+         });
+-        let [w, r] = source_cache::LOWERINGS
+-            .each_ref()
+-            .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+         let pair = NonNull::new(*pair as *mut c_void);
+-        eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", pair.is_some());
++        if source_cache::receipts() {
++            let [w, r] = source_cache::LOWERINGS
++                .each_ref()
++                .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
++            eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", pair.is_some());
++        }
+         return Ok(pair);
+     }
+     Ok(None)
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+index 9cafa863805b9d640ffca8c5a7754dfd3052f5e0..b6fe4cd4d395ad99f9ef4af39a3e95e346ff6834 100644
+--- a/src/metal/source_cache.rs
++++ b/src/metal/source_cache.rs
+@@ -12,8 +12,21 @@ use std::sync::atomic::AtomicUsize;
+ 
+ pub(super) static LOWERINGS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+ 
++pub(super) fn receipts() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("TENSIL_VTAG_RECEIPTS").is_some_and(|v| v == "1"))
++}
++
++macro_rules! trace {
++    ($($arg:tt)*) => {
++        if receipts() {
++            eprintln!($($arg)*);
++        }
++    };
++}
++
+ fn receipt(route: &str, w: &CStr, r: &CStr, pair: *mut c_void) {
+-    eprintln!("vtags {route} writer={:x} reader={:x} native_ok={}",
++    trace!("vtags {route} writer={:x} reader={:x} native_ok={}",
+         Sha256::digest(w.to_bytes()), Sha256::digest(r.to_bytes()), !pair.is_null());
+ }
+ 
+@@ -238,7 +251,7 @@ fn prepare(
+                 io::ErrorKind::WouldBlock => "would-block",
+                 _ => "lock-error",
+             };
+-            eprintln!("vtags bypass {reason}");
++            trace!("vtags bypass {reason}");
+         }
+         locked
+     });
+@@ -252,9 +265,9 @@ fn prepare(
+             }
+             remove(dir, writer.name);
+             remove(dir, reader.name);
+-            eprintln!("vtags retry");
++            trace!("vtags retry");
+         } else {
+-            eprintln!("vtags miss");
++            trace!("vtags miss");
+         }
+     }
+     let sources = lower()?;
+@@ -269,7 +282,7 @@ fn prepare(
+         {
+             for (slot, src) in entries {
+                 let published = slot.publish(&dir, src.as_bytes()).is_ok();
+-                eprintln!("vtags publish {} ok={published}", slot.name.to_str().unwrap());
++                trace!("vtags publish {} ok={published}", slot.name.to_str().unwrap());
+                 if !published {
+                     remove(&dir, TEMP);
+                     break;
+@@ -285,24 +298,26 @@ pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
+     const WRITER: &[Hash] = &[];
+     const READERS: [&[Hash]; 2] = [&[], &[]];
+     let approved = [WRITER, READERS[reg as usize]];
+-    eprintln!("vtags post_vtags prefill8 cap=520 scan4=true reg={reg}");
++    trace!("vtags post_vtags prefill8 cap=520 scan4=true reg={reg}");
+     let cache = if approved.iter().any(|set| set.is_empty()) {
+-        eprintln!("vtags bypass unproved");
++        trace!("vtags bypass unproved");
+         None
+     } else if let Some(image) = timed_identity() {
+         directory().map(|dir| (dir, slots(image, reg, approved))).or_else(|| {
+-            eprintln!("vtags bypass directory");
++            trace!("vtags bypass directory");
+             None
+         })
+     } else {
+-        eprintln!("vtags bypass identity");
++        trace!("vtags bypass identity");
+         None
+     };
+     fn timed_identity() -> Option<Hash> {
+-        let start = std::time::Instant::now();
++        let start = receipts().then(std::time::Instant::now);
+         let image = identity()?;
+-        let ns = start.elapsed().as_nanos();
+-        eprintln!("vtags identity={:x} ns={ns}", sha2::digest::Output::<Sha256>::from(image));
++        if let Some(start) = start {
++            let ns = start.elapsed().as_nanos();
++            eprintln!("vtags identity={:x} ns={ns}", sha2::digest::Output::<Sha256>::from(image));
++        }
+         Some(image)
+     }
+     prepare(

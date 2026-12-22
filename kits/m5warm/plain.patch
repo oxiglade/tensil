@@ -1,0 +1,364 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 98d3ab44c9422c5792383ac15256d917b3101c4b..be8c1fe4504accf90846bc57a3bf382c3cae3f9a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,7 +7,7 @@ exclude = ["/experiments"]
+ publish = false
+ 
+ [features]
+-metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
++metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+ cuda = []
+ cuda-sm61-split = []
+ cuda-sm75-fast = []
+diff --git a/build.rs b/build.rs
+index b2a18d57cbaddb430edafa6eacae1c6a4e27b02d..a0e50789074f71a226aaaed29006b4ab11ad97eb 100644
+--- a/build.rs
++++ b/build.rs
+@@ -51,11 +51,9 @@ fn main() {
+     let arch = if arch == "aarch64" { "arm64" } else { &arch };
+     let mut clang = Command::new("xcrun");
+     clang.args(["--sdk", "macosx", "clang++"]);
+-    if cubecl {
+-        println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
+-        println!("cargo:rustc-link-lib=framework=Security");
+-        clang.arg("-DTENSIL_SOURCE_CACHE");
+-    }
++    println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
++    println!("cargo:rustc-link-lib=framework=Security");
++    clang.arg("-DTENSIL_SOURCE_CACHE");
+     println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
+     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
+         clang.arg("-DTENSIL_METAL_COUNTERS");
+diff --git a/experiments/qwen25-dense/Cargo.lock b/experiments/qwen25-dense/Cargo.lock
+index 7109cda8567738cbdccb3f9cacd40981c749464d..d3bc5e444ffab8a86fbd35c3c6649cab570df2ec 100644
+--- a/experiments/qwen25-dense/Cargo.lock
++++ b/experiments/qwen25-dense/Cargo.lock
+@@ -156,6 +156,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "block-buffer"
+ version = "0.12.2"
+@@ -228,7 +237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+- "cpufeatures",
++ "cpufeatures 0.3.2",
+  "rand_core",
+ ]
+ 
+@@ -309,6 +318,15 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.2"
+@@ -336,6 +354,16 @@ version = "0.2.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
+ [[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+@@ -652,15 +680,25 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer 0.10.4",
++ "crypto-common 0.1.7",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+- "block-buffer",
++ "block-buffer 0.12.2",
+  "const-oid",
+- "crypto-common",
++ "crypto-common 0.2.2",
+ ]
+ 
+ [[package]]
+@@ -859,6 +897,16 @@ dependencies = [
+  "slab",
+ ]
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.4"
+@@ -1069,7 +1117,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+ dependencies = [
+  "cfg-if",
+- "digest",
++ "digest 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -1502,6 +1550,17 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest 0.10.7",
++]
++
+ [[package]]
+ name = "slab"
+ version = "0.4.12"
+@@ -1571,6 +1630,8 @@ dependencies = [
+  "cubecl-core",
+  "cubecl-cpp",
+  "half",
++ "libc",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/src/metal.rs b/src/metal.rs
+index be20f1c702cfd77c5def62f4d7bb60e28d80ca9e..93010fde3382d92167337428c71b5b550b9c1ed6 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -40,12 +40,10 @@ mod point;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "point_race.rs"]
+ mod point_race;
+-#[cfg(tensil_cubecl)]
+ mod prefill;
+ #[cfg(tensil_cubecl)]
+ mod project;
+ mod qkv;
+-#[cfg(tensil_cubecl)]
+ mod source_cache;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "qkv_race.rs"]
+@@ -220,14 +218,12 @@ unsafe extern "C" {
+     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
+     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
+     fn tensil_metal_prefill_pipeline() -> *mut c_void;
+-    #[cfg(tensil_cubecl)]
+     fn tensil_metal_prefill_variant() -> u32;
+     #[cfg(tensil_cubecl)]
+     fn tensil_metal_prefill_generated(
+         sources: *const *const std::ffi::c_char,
+         len: usize,
+     ) -> *mut c_void;
+-    #[cfg(tensil_cubecl)]
+     fn tensil_metal_vtags_generated(
+         writer: *const std::ffi::c_char,
+         attention: *const std::ffi::c_char,
+@@ -1552,8 +1548,6 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
+     Ok(stock)
+ }
+ 
+-// The generated V-tag pair under `cubecl` on M5 Max, for a plan whose 512-row V append can be tagged, built
+-// once for the process; None where the stock pair serves.
+ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     #[cfg(all(test, tensil_cubecl))]
+     let generated = !STOCK_COPY.get();
+@@ -1562,19 +1556,36 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     #[cfg(tensil_cubecl)]
+     if generated && tensil_metal_m5_max() {
+         static BUILT: RowPipeline = RowPipeline::new();
+-        let mut built = false;
+-        let result = cached_pipeline(
++        return cached_pipeline(
+             &BUILT,
+             "could not prepare the generated Metal V-tag pipelines",
+             || {
+-                built = true;
+                 let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+-                source_cache::v_tags(reg)
++                let writer = prefill::tag_source()?;
++                let attention = prefill::source(520, true, reg, true)?;
++                Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
+             },
+         );
+-        let [w, r] = source_cache::LOWERINGS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+-        eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", result.is_ok());
+-        return result;
++    }
++    #[cfg(not(tensil_cubecl))]
++    if m5_40_core() && !tensil_metal_capability() {
++        static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
++        let mut built = false;
++        let pair = V_TAG_PAIR.get_or_init(|| {
++            built = true;
++            let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
++            let pair = source_cache::v_tags(reg).unwrap_or(std::ptr::null_mut());
++            if pair.is_null() {
++                unsafe { tensil_metal_note_fallback(c"v_tags".as_ptr()) };
++            }
++            pair as usize
++        });
++        let [w, r] = source_cache::LOWERINGS
++            .each_ref()
++            .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
++        let pair = NonNull::new(*pair as *mut c_void);
++        eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", pair.is_some());
++        return Ok(pair);
+     }
+     Ok(None)
+ }
+diff --git a/src/metal/prefill.inc b/src/metal/prefill.inc
+index 9ca1e230527a70088ddc1d4c7cd96eb451ec1d3f..34d53844245350d454256692ca0ad0b9346553cd 100644
+--- a/src/metal/prefill.inc
++++ b/src/metal/prefill.inc
+@@ -228,7 +228,7 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
+ // the attention in a list as encodePrefill takes generated prefill8 variants. Null if either fails.
+ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *attention) {
+     @autoreleasepool {
+-        // RowPipeline serializes construction. Plans borrow the first successful pair.
++        // The Rust initializer serializes both attempts. Retain only a successful pair.
+         static NSArray *pair;
+         if (!pair) {
+             auto device = sharedDevice();
+@@ -244,7 +244,6 @@ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *at
+             auto a = makePipeline(device, fn, &error, true, @"vtags");
+             if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
+                 a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+-                NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+                 return nullptr;
+             }
+             count(1);
+diff --git a/src/metal/source_cache.inc b/src/metal/source_cache.inc
+index 5cad8eee107f2448685e3eda48ab6e9312da217b..171849338c8b1f0b54abe4ca1ee494eb0438658c 100644
+--- a/src/metal/source_cache.inc
++++ b/src/metal/source_cache.inc
+@@ -86,6 +86,17 @@ static NSData *generatorImage(const void *writer, const void *reader, const void
+     return p == end ? uuid : nil;
+ }
+ 
++#ifdef TENSIL_METAL_TEST_HOOKS
++extern "C" bool warm_probe(const void *writer, const void *reader, const void *compiler, uint8_t *hash) {
++    @autoreleasepool {
++        auto code = codeIdentity();
++        if (!code || !generatorImage(writer, reader, compiler)) return false;
++        [code getBytes:hash length:20];
++        return true;
++    }
++}
++#endif
++
+ extern "C" size_t tensil_metal_source_identity(const void *writer, const void *reader, const void *compiler,
+                                                uint8_t *bytes, size_t capacity) {
+     @autoreleasepool {
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+index 6472c5804bba9665680803d4365a54def15ffe2f..9cafa863805b9d640ffca8c5a7754dfd3052f5e0 100644
+--- a/src/metal/source_cache.rs
++++ b/src/metal/source_cache.rs
+@@ -199,7 +199,7 @@ fn slots(image: Hash, reg: bool, approved: [&[Hash]; 2]) -> [Slot<'_>; 2] {
+         let mut hash = Sha256::new();
+         for field in [
+             MAGIC.as_slice(), &image, std::env::consts::ARCH.as_bytes(),
+-            b"d39427924d8c2536a525eb0486d4a7571c49c6b2;metal,cubecl;CppCompiler<Metal>:default;unchecked,u32,no_debug;macros:none",
++            b"d39427924d8c2536a525eb0486d4a7571c49c6b2;metal;CppCompiler<Metal>:default;unchecked,u32,no_debug;macros:none",
+             name.to_bytes(), recipe,
+         ] {
+             hash.update((field.len() as u64).to_le_bytes());
+@@ -309,8 +309,10 @@ pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
+         cache,
+         || {
+             Ok([
+-                prefill::tag_source()?,
+-                prefill::source(520, true, reg, true)?,
++                super::optional_source(c"post_vtags", prefill::tag_source())?
++                    .ok_or(crate::Error::Device("V-tag writer unavailable"))?,
++                super::optional_source(c"prefill8_vtags", prefill::source(520, true, reg, true))?
++                    .ok_or(crate::Error::Device("V-tag reader unavailable"))?,
+             ])
+         },
+         |writer, reader| unsafe {
+@@ -326,6 +328,34 @@ mod tests {
+     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+     use std::ptr::{dangling_mut, null_mut};
+ 
++    #[cfg(tensil_metal_test_hooks)]
++    #[test]
++    fn signed_private_home() {
++        unsafe extern "C" {
++            fn warm_probe(w: *const c_void, r: *const c_void, c: *const c_void, hash: *mut u8) -> bool;
++        }
++        let mut hash = [0; 20];
++        assert!(unsafe {
++            warm_probe(
++                prefill::tag_source as *const c_void,
++                prefill::source as *const c_void,
++                CppCompiler::<Metal>::compile as *const c_void,
++                hash.as_mut_ptr(),
++            )
++        });
++        let expected = std::env::var("PROBE_CDHASH").unwrap();
++        assert_eq!(expected.len(), 40);
++        for (i, byte) in hash.iter().enumerate() {
++            assert_eq!(format!("{byte:02x}"), expected[2 * i..2 * i + 2]);
++        }
++        let dir = directory().unwrap();
++        let other = directory().unwrap();
++        let lock = |file: &File| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
++        assert_eq!(lock(&dir), 0);
++        assert_eq!(lock(&other), -1);
++        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
++    }
++
+     #[test]
+     fn private_roots_only() {
+         let uid = unsafe { libc::getuid() };

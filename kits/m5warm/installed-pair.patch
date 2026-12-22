@@ -1,0 +1,38 @@
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+index b8e5b7f..65ea3ec 100644
+--- a/src/metal/source_cache.rs
++++ b/src/metal/source_cache.rs
+@@ -350,10 +350,17 @@ fn fixed_pair(writer: CString, reader: CString) -> crate::Result<[CString; 2]> {
+     Ok([writer, CString::new(source).map_err(|_| unknown())?])
+ }
+ 
++// Only the installed pair qualifies, never the alternate inputs to fixed_pair.
++const WRITER: &[Hash] = &[[
++    0xdd, 0x6c, 0x49, 0xf9, 0xa3, 0x71, 0x2d, 0xa6, 0x60, 0x86, 0xc4, 0xa7, 0xb4, 0x18, 0x84, 0xcb,
++    0xba, 0x4c, 0x94, 0xb9, 0xad, 0xbb, 0x4f, 0x65, 0x53, 0xaa, 0xb9, 0xa5, 0x78, 0x88, 0x2f, 0x0a,
++]];
++const READER: &[Hash] = &[[
++    0x30, 0xd9, 0x5d, 0x27, 0x67, 0xea, 0x75, 0x79, 0xd7, 0xe5, 0xbb, 0xef, 0x3a, 0xe5, 0xb5, 0x84,
++    0x8a, 0x40, 0xad, 0x64, 0x88, 0x7e, 0x59, 0x85, 0xa5, 0xf1, 0x79, 0x8c, 0x1a, 0x73, 0x41, 0x7e,
++]];
++
+ pub(super) fn v_tags() -> crate::Result<*mut c_void> {
+-    // No digest qualifies until every native variant matches stock.
+-    const WRITER: &[Hash] = &[];
+-    const READER: &[Hash] = &[];
+     let approved = [WRITER, READER];
+     trace!("vtags post_vtags prefill8 cap=520 scan4=true reg=false");
+     let cache = if approved.iter().any(|set| set.is_empty()) {
+@@ -407,8 +414,11 @@ mod tests {
+ 
+     #[test]
+     fn generated_pair_matches_pinned_sources() -> crate::Result<()> {
++        let writer = prefill::tag_source()?;
+         let reader = prefill::source(520, true, false, true)?;
+-        fixed_pair(prefill::tag_source()?, reader)?;
++        let [w, r] = fixed_pair(writer, reader)?.map(|s| Hash::from(Sha256::digest(s.as_bytes())));
++        assert_eq!(WRITER, [w]);
++        assert_eq!(READER, [r]);
+         Ok(())
+     }
+ 

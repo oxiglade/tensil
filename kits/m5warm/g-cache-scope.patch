@@ -1,0 +1,106 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index be8c1fe..8d05335 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,9 +13,11 @@ cuda-sm61-split = []
+ cuda-sm75-fast = []
+ cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+ 
+-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
++[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ libc = { version = "0.2", optional = true }
+ sha2 = { version = "0.10", optional = true }
++
++[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std"] }
+ cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
+ half = { version = "2.7.1", optional = true, default-features = false }
+diff --git a/build.rs b/build.rs
+index a0e5078..a74a04f 100644
+--- a/build.rs
++++ b/build.rs
+@@ -8,6 +8,7 @@ fn main() {
+     println!("cargo:rerun-if-changed=src/metal/mlp_geometry.inc");
+     println!("cargo:rerun-if-changed=src/metal/prefill.inc");
+     println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
++    println!("cargo:rustc-check-cfg=cfg(tensil_source_cache)");
+     println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
+     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
+     println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
+@@ -51,9 +52,12 @@ fn main() {
+     let arch = if arch == "aarch64" { "arm64" } else { &arch };
+     let mut clang = Command::new("xcrun");
+     clang.args(["--sdk", "macosx", "clang++"]);
+-    println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
+-    println!("cargo:rustc-link-lib=framework=Security");
+-    clang.arg("-DTENSIL_SOURCE_CACHE");
++    if arch == "arm64" && !cubecl {
++        println!("cargo:rustc-cfg=tensil_source_cache");
++        println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
++        println!("cargo:rustc-link-lib=framework=Security");
++        clang.arg("-DTENSIL_SOURCE_CACHE");
++    }
+     println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
+     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
+         clang.arg("-DTENSIL_METAL_COUNTERS");
+diff --git a/src/metal.rs b/src/metal.rs
+index 39e161b..3d6b03e 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -40,10 +40,12 @@ mod point;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "point_race.rs"]
+ mod point_race;
++#[cfg(any(tensil_cubecl, tensil_source_cache))]
+ mod prefill;
+ #[cfg(tensil_cubecl)]
+ mod project;
+ mod qkv;
++#[cfg(tensil_source_cache)]
+ mod source_cache;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "qkv_race.rs"]
+@@ -218,12 +220,14 @@ unsafe extern "C" {
+     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
+     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
+     fn tensil_metal_prefill_pipeline() -> *mut c_void;
++    #[cfg(any(tensil_cubecl, tensil_source_cache))]
+     fn tensil_metal_prefill_variant() -> u32;
+     #[cfg(tensil_cubecl)]
+     fn tensil_metal_prefill_generated(
+         sources: *const *const std::ffi::c_char,
+         len: usize,
+     ) -> *mut c_void;
++    #[cfg(any(tensil_cubecl, tensil_source_cache))]
+     fn tensil_metal_vtags_generated(
+         writer: *const std::ffi::c_char,
+         attention: *const std::ffi::c_char,
+@@ -1567,7 +1571,7 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+             },
+         );
+     }
+-    #[cfg(not(tensil_cubecl))]
++    #[cfg(tensil_source_cache)]
+     if m5_40_core() && !tensil_metal_capability() {
+         static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
+         let mut built = false;
+diff --git a/src/metal/prefill.rs b/src/metal/prefill.rs
+index 8d55555..d329529 100644
+--- a/src/metal/prefill.rs
++++ b/src/metal/prefill.rs
+@@ -285,6 +285,7 @@ fn prefill8<T: CubePrimitive>(
+ // prefill8 holding `cap` keys of scores per row, with stock's V scan, register and V-tag variants. Its
+ // float contraction stays as Metal compiles the stock text.
+ pub(super) fn source(cap: u32, scan4: bool, reg: bool, vtags: bool) -> Result<CString> {
++    #[cfg(tensil_source_cache)]
+     if vtags {
+         super::source_cache::LOWERINGS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     }
+@@ -352,6 +353,7 @@ fn post_vtags(src: &[f32], dst: &mut [f32], bias: &[f32], tags: &mut [u8]) {
+ 
+ // post_vtags for the 8192-thread dispatch of the tagged V append, in groups of 256.
+ pub(super) fn tag_source() -> Result<CString> {
++    #[cfg(tensil_source_cache)]
+     super::source_cache::LOWERINGS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let builder = KernelBuilder::new(
+         KernelSettings::new(

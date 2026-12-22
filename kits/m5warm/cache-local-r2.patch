@@ -1,0 +1,700 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b4331c0..98d3ab4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,11 +13,9 @@ cuda-sm61-split = []
+ cuda-sm75-fast = []
+ cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+ 
+-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
++[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ libc = { version = "0.2", optional = true }
+ sha2 = { version = "0.10", optional = true }
+-
+-[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std"] }
+ cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std", "cuda", "metal"] }
+ half = { version = "2.7.1", optional = true, default-features = false }
+diff --git a/build.rs b/build.rs
+index 4501e66..b2a18d5 100644
+--- a/build.rs
++++ b/build.rs
+@@ -51,6 +51,11 @@ fn main() {
+     let arch = if arch == "aarch64" { "arm64" } else { &arch };
+     let mut clang = Command::new("xcrun");
+     clang.args(["--sdk", "macosx", "clang++"]);
++    if cubecl {
++        println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
++        println!("cargo:rustc-link-lib=framework=Security");
++        clang.arg("-DTENSIL_SOURCE_CACHE");
++    }
+     println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
+     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
+         clang.arg("-DTENSIL_METAL_COUNTERS");
+diff --git a/src/metal.rs b/src/metal.rs
+index 883898a..22f0dcf 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -45,6 +45,8 @@ mod prefill;
+ #[cfg(tensil_cubecl)]
+ mod project;
+ mod qkv;
++#[cfg(tensil_cubecl)]
++mod source_cache;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "qkv_race.rs"]
+ mod qkv_race;
+@@ -1565,9 +1567,7 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+             "could not prepare the generated Metal V-tag pipelines",
+             || {
+                 let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+-                let writer = prefill::tag_source()?;
+-                let attention = prefill::source(520, true, reg, true)?;
+-                Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
++                source_cache::v_tags(reg)
+             },
+         );
+     }
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 692a9f0..13a3190 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -4140,6 +4140,9 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
+ }
+ 
+ #include "prefill.inc"
++#ifdef TENSIL_SOURCE_CACHE
++#include "source_cache.inc"
++#endif
+ #include "bf16_attention.inc"
+ 
+ struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };
+diff --git a/src/metal/prefill.inc b/src/metal/prefill.inc
+index eaddb86..9ca1e23 100644
+--- a/src/metal/prefill.inc
++++ b/src/metal/prefill.inc
+@@ -228,24 +228,28 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
+ // the attention in a list as encodePrefill takes generated prefill8 variants. Null if either fails.
+ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *attention) {
+     @autoreleasepool {
+-        static NSArray *pair = [&]() -> NSArray * {
++        // RowPipeline serializes construction. Plans borrow the first successful pair.
++        static NSArray *pair;
++        if (!pair) {
+             auto device = sharedDevice();
+             auto options = [MTLCompileOptions new];
+             if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
+             else options.fastMathEnabled = NO;
+-            auto w = (__bridge id<MTLComputePipelineState>)tensil_metal_generated_pipeline(writer, "post_vtags");
+             NSError *error = nil;
++            auto post = [device newLibraryWithSource:[NSString stringWithUTF8String:writer] options:rowMathOptions() error:&error];
++            auto w = makePipeline(device, [post newFunctionWithName:@"post_vtags"], &error, true);
++            if (w) count(1);
+             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:attention] options:options error:&error];
+             auto fn = [lib newFunctionWithName:@"prefill8"];
+             auto a = makePipeline(device, fn, &error, true, @"vtags");
+             if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
+                 a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
+                 NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
+-                return nil;
++                return nullptr;
+             }
+             count(1);
+-            return @[w, @[a]];
+-        }();
++            pair = @[w, @[a]];
++        }
+         return (__bridge void *)pair;
+     }
+ }
+diff --git a/src/metal/source_cache.inc b/src/metal/source_cache.inc
+new file mode 100644
+index 0000000..5cad8ee
+--- /dev/null
++++ b/src/metal/source_cache.inc
+@@ -0,0 +1,120 @@
++#import <Security/Security.h>
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include <sys/acl.h>
++#include <sys/sysctl.h>
++
++extern "C" bool tensil_metal_private_acl(int fd) {
++    errno = 0;
++    auto acl = acl_get_fd(fd);
++    if (!acl) return errno == ENOENT;
++    acl_entry_t entry;
++    int which = ACL_FIRST_ENTRY;
++    bool ok = false;
++    for (;;) {
++        if (acl_get_entry(acl, which, &entry) != 0) {
++            // Darwin reports EINVAL at the end of a valid ACL.
++            ok = errno == EINVAL;
++            break;
++        }
++        acl_tag_t tag;
++        if (acl_get_tag_type(entry, &tag) || tag != ACL_EXTENDED_DENY) break;
++        which = ACL_NEXT_ENTRY;
++    }
++    acl_free(acl);
++    return ok;
++}
++
++static NSData *codeIdentity() {
++    SecCodeRef code = nullptr;
++    if (SecCodeCopySelf(kSecCSDefaultFlags, &code) != errSecSuccess) return nil;
++    CFDictionaryRef info = nullptr;
++    bool valid = SecCodeCheckValidity(code, kSecCSNoNetworkAccess, nullptr) == errSecSuccess &&
++        SecCodeCopySigningInformation(code, kSecCSDynamicInformation, &info) == errSecSuccess;
++    CFRelease(code);
++    if (!valid) return nil;
++    NSDictionary *fields = CFBridgingRelease(info);
++    NSNumber *status = fields[(__bridge NSString *)kSecCodeInfoStatus];
++    NSNumber *algorithm = fields[(__bridge NSString *)kSecCodeInfoDigestAlgorithm];
++    NSData *hash = fields[(__bridge NSString *)kSecCodeInfoUnique];
++    if (!status || CFGetTypeID((__bridge CFTypeRef)status) != CFNumberGetTypeID() ||
++        !(status.unsignedIntValue & kSecCodeStatusValid) ||
++        !algorithm || CFGetTypeID((__bridge CFTypeRef)algorithm) != CFNumberGetTypeID() ||
++        ![algorithm isEqualToNumber:@(kSecCodeSignatureHashSHA256)] ||
++        !hash || CFGetTypeID((__bridge CFTypeRef)hash) != CFDataGetTypeID() || hash.length != 20) return nil;
++    return hash;
++}
++
++static NSData *generatorImage(const void *writer, const void *reader, const void *compiler) {
++    Dl_info image;
++    if (!dladdr((const void *)&tensil_metal_vtags_generated, &image)) return nil;
++    auto header = static_cast<const mach_header_64 *>(image.dli_fbase);
++    if (!header || header->magic != MH_MAGIC_64 || header->filetype != MH_EXECUTE) return nil;
++    for (auto address : {writer, reader, compiler}) {
++        if (!dladdr(address, &image) || image.dli_fbase != header) return nil;
++    }
++    NSData *uuid = nil;
++    auto p = reinterpret_cast<const char *>(header + 1);
++    auto end = p + header->sizeofcmds;
++    for (uint32_t i = 0; i < header->ncmds; ++i) {
++        if (end - p < sizeof(load_command)) return nil;
++        auto cmd = reinterpret_cast<const load_command *>(p);
++        if (cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > end - p) return nil;
++        switch (cmd->cmd) {
++            case LC_UUID:
++                if (uuid || cmd->cmdsize != sizeof(uuid_command)) return nil;
++                uuid = [NSData dataWithBytes:reinterpret_cast<const uuid_command *>(p)->uuid length:16];
++                break;
++            case LC_LOAD_DYLIB:
++            case LC_LOAD_WEAK_DYLIB: {
++                if (cmd->cmdsize < sizeof(dylib_command)) return nil;
++                auto off = reinterpret_cast<const dylib_command *>(p)->dylib.name.offset;
++                if (off >= cmd->cmdsize || !memchr(p + off, 0, cmd->cmdsize - off)) return nil;
++                auto name = [NSString stringWithUTF8String:p + off];
++                if (![name hasPrefix:@"/usr/lib/"] && ![name hasPrefix:@"/System/Library/Frameworks/"]) return nil;
++                if (![name isEqualToString:name.stringByStandardizingPath]) return nil;
++                break;
++            }
++            case LC_REEXPORT_DYLIB:
++            case LC_LOAD_UPWARD_DYLIB:
++            case LC_LAZY_LOAD_DYLIB:
++            case LC_DYLD_ENVIRONMENT:
++                return nil;
++        }
++        p += cmd->cmdsize;
++    }
++    return p == end ? uuid : nil;
++}
++
++extern "C" size_t tensil_metal_source_identity(const void *writer, const void *reader, const void *compiler,
++                                               uint8_t *bytes, size_t capacity) {
++    @autoreleasepool {
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
++        if (@available(macOS 26.0, *)) {
++            auto uuid = generatorImage(writer, reader, compiler);
++            auto hash = codeIdentity();
++            auto device = sharedDevice();
++            char build[128];
++            size_t n = sizeof(build);
++            if (!uuid || !hash || ![device.name isEqualToString:@"Apple M5 Max"] ||
++                ![device.architecture.name isEqualToString:@"applegpu_g17s"] || ![device supportsFamily:MTLGPUFamilyApple10] ||
++                sysctlbyname("kern.osversion", build, &n, nullptr, 0) || n < 2 || build[n-1]) return 0;
++            auto size = device.maxThreadsPerThreadgroup;
++            auto options = rowMathOptions();
++            auto attention = [MTLCompileOptions new];
++            attention.mathMode = MTLMathModeSafe;
++            NSArray *fields = @[uuid, hash, [NSData dataWithBytes:build length:n], device.name, device.architecture.name,
++                @([device supportsFamily:MTLGPUFamilyApple9]), @([device supportsFamily:MTLGPUFamilyMac2]),
++                @(size.width), @(size.height), @(size.depth), @(device.maxThreadgroupMemoryLength), @(device.maxBufferLength),
++                @(options.languageVersion), @(options.mathMode), @(options.mathFloatingPointFunctions),
++                @(attention.languageVersion), @(attention.mathMode), @(attention.mathFloatingPointFunctions)];
++            auto data = [NSPropertyListSerialization dataWithPropertyList:fields format:NSPropertyListBinaryFormat_v1_0
++                                                                  options:0 error:nullptr];
++            if (data.length > capacity) return 0;
++            [data getBytes:bytes length:data.length];
++            return data.length;
++        }
++#endif
++        return 0;
++    }
++}
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+new file mode 100644
+index 0000000..64c5801
+--- /dev/null
++++ b/src/metal/source_cache.rs
+@@ -0,0 +1,459 @@
++use super::prefill;
++use cubecl_core::Compiler;
++use cubecl_cpp::{shared::CppCompiler, target::Metal};
++use sha2::{Digest, Sha256};
++use std::ffi::{c_void, CStr, CString};
++use std::fs::File;
++use std::io::{self, Read, Write};
++use std::os::fd::{AsRawFd, FromRawFd};
++use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
++use std::path::Path;
++
++unsafe extern "C" {
++    fn tensil_metal_source_identity(
++        writer: *const c_void,
++        reader: *const c_void,
++        compiler: *const c_void,
++        bytes: *mut u8,
++        capacity: usize,
++    ) -> usize;
++    #[cfg(target_os = "macos")]
++    fn tensil_metal_private_acl(fd: i32) -> bool;
++}
++
++pub(super) fn identity() -> Option<[u8; 32]> {
++    let mut bytes = [0; 4096];
++    let n = unsafe {
++        tensil_metal_source_identity(
++            prefill::tag_source as *const c_void,
++            prefill::source as *const c_void,
++            CppCompiler::<Metal>::compile as *const c_void,
++            bytes.as_mut_ptr(),
++            bytes.len(),
++        )
++    };
++    (n != 0).then(|| Sha256::digest(&bytes[..n]).into())
++}
++
++fn private_acl(file: &File) -> bool {
++    #[cfg(target_os = "macos")]
++    unsafe {
++        tensil_metal_private_acl(file.as_raw_fd())
++    }
++    #[cfg(not(target_os = "macos"))]
++    {
++        let _ = file;
++        cfg!(test)
++    }
++}
++
++fn open(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
++    let fd = unsafe {
++        libc::openat(
++            dir.as_raw_fd(),
++            name.as_ptr(),
++            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
++            0o600,
++        )
++    };
++    if fd < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++
++pub(super) fn directory() -> Option<File> {
++    let home = std::env::var_os("HOME")?;
++    unsafe { walk(Path::new(&home), libc::getuid(), libc::geteuid()) }
++}
++
++fn walk(home: &Path, uid: u32, euid: u32) -> Option<File> {
++    if uid != euid || !home.is_absolute() {
++        return None;
++    }
++    let mut dir = File::open("/").ok()?;
++    let parts = home.as_os_str().as_bytes().split(|&b| b == b'/');
++    for part in parts.filter(|p| !p.is_empty()) {
++        if part == b"." || part == b".." {
++            return None;
++        }
++        dir = open(&dir, &CString::new(part).ok()?, libc::O_DIRECTORY).ok()?;
++        let m = dir.metadata().ok()?;
++        if (m.uid() != uid && m.uid() != 0)
++            || (m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0))
++            || !private_acl(&dir)
++        {
++            return None;
++        }
++    }
++    if dir.metadata().ok()?.uid() != uid {
++        return None;
++    }
++    for name in [c"Library", c"Caches", c"tensil", c"metal-source-v1"] {
++        dir = match open(&dir, name, libc::O_DIRECTORY) {
++            Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
++                open(&dir, name, libc::O_DIRECTORY).ok()?
++            }
++            other => other.ok()?,
++        };
++        let m = dir.metadata().ok()?;
++        if m.uid() != uid || m.mode() & 0o022 != 0 || !private_acl(&dir) {
++            return None;
++        }
++        if (name == c"tensil" || name == c"metal-source-v1") && m.mode() & 0o7777 != 0o700 {
++            return None;
++        }
++    }
++    Some(dir)
++}
++
++const MAGIC: &[u8; 8] = b"TMSL0001";
++const MAX_SOURCE: usize = 1 << 20;
++const TEMP: &CStr = c".publishing";
++type Hash = [u8; 32];
++
++struct Slot<'a> {
++    name: &'static CStr,
++    key: Hash,
++    approved: &'a [Hash],
++}
++
++impl Slot<'_> {
++    fn accepts(&self, source: &[u8]) -> bool {
++        !source.is_empty()
++            && source.len() <= MAX_SOURCE
++            && self.approved.contains(&Sha256::digest(source).into())
++    }
++
++    fn checksum(&self, source: &[u8]) -> Hash {
++        Sha256::new()
++            .chain_update(self.key)
++            .chain_update(source)
++            .finalize()
++            .into()
++    }
++
++    fn read(&self, dir: &File) -> Option<CString> {
++        let mut file = open(dir, self.name, libc::O_RDONLY).ok()?;
++        if !private_file(&file) {
++            return None;
++        }
++        let mut header = [0; 8 + 32 + 4 + 32];
++        file.read_exact(&mut header).ok()?;
++        let len = u32::from_le_bytes(header[40..44].try_into().unwrap()) as usize;
++        if &header[..8] != MAGIC || header[8..40] != self.key || len > MAX_SOURCE {
++            return None;
++        }
++        let mut source = Vec::with_capacity(len + 1);
++        file.take(len as u64 + 1).read_to_end(&mut source).ok()?;
++        if source.len() != len || self.checksum(&source) != header[44..] || !self.accepts(&source) {
++            return None;
++        }
++        std::str::from_utf8(&source).ok()?;
++        CString::new(source).ok()
++    }
++
++    fn publish(&self, dir: &File, source: &[u8]) -> io::Result<()> {
++        let mut file = open(dir, TEMP, libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL)?;
++        if !private_file(&file) {
++            return Err(io::ErrorKind::PermissionDenied.into());
++        }
++        file.write_all(MAGIC)?;
++        file.write_all(&self.key)?;
++        file.write_all(&(source.len() as u32).to_le_bytes())?;
++        file.write_all(&self.checksum(source))?;
++        file.write_all(source)?;
++        let fd = dir.as_raw_fd();
++        if unsafe { libc::renameat(fd, TEMP.as_ptr(), fd, self.name.as_ptr()) } != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++}
++
++fn private_file(file: &File) -> bool {
++    file.metadata().is_ok_and(|m| {
++        m.is_file()
++            && m.uid() == unsafe { libc::getuid() }
++            && m.nlink() == 1
++            && m.mode() & 0o7777 == 0o600
++            && private_acl(file)
++    })
++}
++
++fn remove(dir: &File, name: &CStr) {
++    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
++}
++
++fn slots(image: Hash, reg: bool, approved: [&[Hash]; 2]) -> [Slot<'_>; 2] {
++    let slot = |name: &'static CStr, recipe: &[u8], approved| {
++        let mut hash = Sha256::new();
++        for field in [
++            MAGIC.as_slice(), &image, std::env::consts::ARCH.as_bytes(),
++            b"d39427924d8c2536a525eb0486d4a7571c49c6b2;metal,cubecl;CppCompiler<Metal>:default;unchecked,u32,no_debug;macros:none",
++            name.to_bytes(), recipe,
++        ] {
++            hash.update((field.len() as u64).to_le_bytes());
++            hash.update(field);
++        }
++        Slot {
++            name,
++            key: hash.finalize().into(),
++            approved,
++        }
++    };
++    [
++        slot(
++            c"writer",
++            b"post_vtags;256;0:f32,1:f32,2:f32,5:u8",
++            approved[0],
++        ),
++        slot(
++            if reg { c"reader-reg" } else { c"reader" },
++            b"prefill8;128;0:f32,1:f32,2:f32,3:f32,4:u32,5:u8;cap:u32=520,scan4=true,vtags=true",
++            approved[1],
++        ),
++    ]
++}
++
++fn prepare(
++    cache: Option<(File, [Slot<'_>; 2])>,
++    lower: impl FnOnce() -> crate::Result<[CString; 2]>,
++    mut install: impl FnMut(&CStr, &CStr) -> *mut c_void,
++) -> crate::Result<*mut c_void> {
++    // One nonblocking lock covers rejection and publication, including the single crash leftover.
++    let cache = cache.filter(|(dir, _)| unsafe {
++        libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
++    });
++    if let Some((dir, [writer, reader])) = &cache {
++        remove(dir, TEMP);
++        if let (Some(w), Some(r)) = (writer.read(dir), reader.read(dir)) {
++            let pair = install(&w, &r);
++            if !pair.is_null() {
++                return Ok(pair);
++            }
++            remove(dir, writer.name);
++            remove(dir, reader.name);
++        }
++    }
++    let sources = lower()?;
++    let pair = install(&sources[0], &sources[1]);
++    if let Some((dir, slots)) = cache {
++        let entries = slots.iter().zip(&sources);
++        if !pair.is_null()
++            && entries
++                .clone()
++                .all(|(slot, src)| slot.accepts(src.as_bytes()))
++        {
++            for (slot, src) in entries {
++                if slot.publish(&dir, src.as_bytes()).is_err() {
++                    remove(&dir, TEMP);
++                    break;
++                }
++            }
++        }
++    }
++    Ok(pair)
++}
++
++pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
++    // No digest qualifies until every native variant matches stock.
++    const WRITER: &[Hash] = &[];
++    const READERS: [&[Hash]; 2] = [&[], &[]];
++    let approved = [WRITER, READERS[reg as usize]];
++    let cache = if approved.iter().any(|set| set.is_empty()) {
++        None
++    } else {
++        identity().and_then(|image| Some((directory()?, slots(image, reg, approved))))
++    };
++    prepare(
++        cache,
++        || {
++            Ok([
++                prefill::tag_source()?,
++                prefill::source(520, true, reg, true)?,
++            ])
++        },
++        |writer, reader| unsafe {
++            super::tensil_metal_vtags_generated(writer.as_ptr(), reader.as_ptr())
++        },
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
++    use std::ptr::{dangling_mut, null_mut};
++
++    #[test]
++    fn private_roots_only() {
++        let uid = unsafe { libc::getuid() };
++        let home = std::env::temp_dir()
++            .canonicalize()
++            .unwrap()
++            .join(format!("tensil-home-{}", std::process::id()));
++        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
++        let check = |path: &Path| walk(path, uid, uid).is_some();
++        assert!(!check(Path::new("")));
++        assert!(!check(Path::new("relative")));
++        assert!(!check(&home.join(".")));
++        assert!(!check(&home.join("..")));
++        assert!(walk(&home, uid, uid ^ 1).is_none());
++        assert!(walk(&home, uid ^ 1, uid ^ 1).is_none());
++        fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
++        assert!(!check(&home));
++        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
++        symlink(&home, home.join("Library")).unwrap();
++        assert!(!check(&home));
++        fs::remove_file(home.join("Library")).unwrap();
++        assert!(check(&home));
++        fs::set_permissions(
++            home.join("Library/Caches/tensil"),
++            fs::Permissions::from_mode(0o755),
++        )
++        .unwrap();
++        assert!(!check(&home));
++        fs::remove_dir_all(home).unwrap();
++    }
++
++    #[test]
++    fn only_a_complete_approved_pair_skips_lowering() {
++        let uid = unsafe { libc::getuid() };
++        let home = std::env::temp_dir()
++            .canonicalize()
++            .unwrap()
++            .join(format!("tensil-pair-{}", std::process::id()));
++        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
++        let root = home.join("Library/Caches/tensil/metal-source-v1");
++        let writer = root.join("writer");
++        let reader = root.join("reader");
++        let w = [Sha256::digest(b"w").into()];
++        let r = [Sha256::digest(b"r").into(), Sha256::digest(b"other").into()];
++        let cache = |build, reg| {
++            Some((
++                walk(&home, uid, uid).unwrap(),
++                slots([build; 32], reg, [&w, &r]),
++            ))
++        };
++        let fresh = || Ok([c"w".into(), c"r".into()]);
++        let install = |a: &CStr, b: &CStr| {
++            assert_eq!((a, b), (c"w", c"r"));
++            dangling_mut()
++        };
++        let fill = |build, reg| {
++            let mut lowered = false;
++            prepare(
++                cache(build, reg),
++                || {
++                    lowered = true;
++                    fresh()
++                },
++                install,
++            )
++            .unwrap();
++            assert!(lowered);
++            prepare(cache(build, reg), || panic!("expected a hit"), install).unwrap();
++        };
++        prepare(cache(1, false), fresh, |_, _| null_mut()).unwrap();
++        assert!(!writer.exists() && !reader.exists());
++        prepare(
++            cache(1, false),
++            || Ok([c"w".into(), c"unknown".into()]),
++            |_, _| dangling_mut(),
++        )
++        .unwrap();
++        assert!(!writer.exists() && !reader.exists());
++        fill(1, false);
++        fill(2, false);
++        fill(1, false);
++        fill(1, true);
++        let bytes = fs::read(&reader).unwrap();
++        for i in [0, 8, 43, 44, bytes.len() - 1] {
++            let mut bad = bytes.clone();
++            bad[i] ^= 128;
++            fs::write(&reader, bad).unwrap();
++            fill(1, false);
++        }
++        fs::write(&reader, [&bytes[..], b"extra"].concat()).unwrap();
++        fill(1, false);
++        fs::write(&reader, &bytes[..bytes.len() - 1]).unwrap();
++        fill(1, false);
++        fs::hard_link(&reader, root.join("link")).unwrap();
++        fill(1, false);
++        fs::rename(&reader, root.join("target")).unwrap();
++        symlink(root.join("target"), &reader).unwrap();
++        fill(1, false);
++        assert_eq!(fs::read(root.join("target")).unwrap(), bytes);
++        fs::remove_file(&reader).unwrap();
++        let fifo = CString::new(reader.as_os_str().as_bytes()).unwrap();
++        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
++        fill(1, false);
++        fs::set_permissions(&writer, fs::Permissions::from_mode(0o644)).unwrap();
++        fill(1, false);
++        fs::write(root.join(".publishing"), b"partial").unwrap();
++        for success in [true, false] {
++            let mut calls = 0;
++            let pair = prepare(
++                cache(1, false),
++                || Ok([c"w".into(), c"other".into()]),
++                |_, b| {
++                    calls += 1;
++                    if calls == 1 {
++                        assert_eq!(b, if success { c"r" } else { c"other" });
++                        std::thread::scope(|s| {
++                            s.spawn(|| fill_while_locked(cache(1, false)))
++                                .join()
++                                .unwrap();
++                        });
++                        null_mut()
++                    } else {
++                        assert!(!writer.exists() && !reader.exists());
++                        assert_eq!(b, c"other");
++                        if success {
++                            dangling_mut()
++                        } else {
++                            null_mut()
++                        }
++                    }
++                },
++            )
++            .unwrap();
++            assert_eq!(calls, 2);
++            assert_eq!(!pair.is_null(), success);
++            assert_eq!(writer.exists(), success);
++            assert_eq!(reader.exists(), success);
++            assert!(!root.join(".publishing").exists());
++        }
++        fs::remove_dir_all(home).unwrap();
++    }
++
++    fn fill_while_locked(cache: Option<(File, [Slot<'_>; 2])>) {
++        let dir = cache.as_ref().unwrap().0.try_clone().unwrap();
++        let writer = open(&dir, c"writer", libc::O_RDONLY)
++            .unwrap()
++            .metadata()
++            .unwrap();
++        let mut lowered = false;
++        prepare(
++            cache,
++            || {
++                lowered = true;
++                Ok([c"w".into(), c"r".into()])
++            },
++            |_, _| dangling_mut(),
++        )
++        .unwrap();
++        assert!(lowered);
++        assert_eq!(
++            open(&dir, c"writer", libc::O_RDONLY)
++                .unwrap()
++                .metadata()
++                .unwrap()
++                .ino(),
++            writer.ino()
++        );
++    }
++}

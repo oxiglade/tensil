@@ -1,4 +1,4 @@
-name: M5 Metal AIR capture
+name: M5 warm-load build
 
 on:
   push:
@@ -8,34 +8,33 @@ permissions:
   contents: read
 
 jobs:
-  air:
+  build:
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: recipe
-      - name: Install the paired Metal toolchain and capture AIR
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 84335bb57777e23aa2a401d33565154aa5ddc9ff
+          path: source
+      - name: Build the plain Metal pair and check private folders
         shell: bash
-        timeout-minutes: 15
         run: |
           test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C source rev-parse HEAD)" = 84335bb57777e23aa2a401d33565154aa5ddc9ff
+          rustup toolchain install 1.100.0 --profile minimal
           env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LC_ALL=C \
             ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
-            bash recipe/kits/m5-air/install.sh
+            RUSTUP_TOOLCHAIN=1.100.0 bash recipe/build.sh m5warm \
+            6c0fda0bca967fc2416a38d31f1a9ac627ec29646a8648ff7518c6c61e64f10e 0ef1bc386
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
         with:
-          name: m5-install-${{ github.run_id }}-${{ github.run_attempt }}
-          path: install/
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: m5-air-${{ github.run_id }}-${{ github.run_attempt }}
-          path: air/
+          name: m5warm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: result.tar
           if-no-files-found: error
           retention-days: 3

@@ -1,0 +1,141 @@
+diff --git a/src/metal.rs b/src/metal.rs
+index 22f0dcf..be20f1c 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -1562,14 +1562,19 @@ fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
+     #[cfg(tensil_cubecl)]
+     if generated && tensil_metal_m5_max() {
+         static BUILT: RowPipeline = RowPipeline::new();
+-        return cached_pipeline(
++        let mut built = false;
++        let result = cached_pipeline(
+             &BUILT,
+             "could not prepare the generated Metal V-tag pipelines",
+             || {
++                built = true;
+                 let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+                 source_cache::v_tags(reg)
+             },
+         );
++        let [w, r] = source_cache::LOWERINGS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
++        eprintln!("vtags prepare built={built} writer_lowerings={w} reader_lowerings={r} ok={}", result.is_ok());
++        return result;
+     }
+     Ok(None)
+ }
+diff --git a/src/metal/prefill.rs b/src/metal/prefill.rs
+index c649f57..8d55555 100644
+--- a/src/metal/prefill.rs
++++ b/src/metal/prefill.rs
+@@ -285,6 +285,9 @@ fn prefill8<T: CubePrimitive>(
+ // prefill8 holding `cap` keys of scores per row, with stock's V scan, register and V-tag variants. Its
+ // float contraction stays as Metal compiles the stock text.
+ pub(super) fn source(cap: u32, scan4: bool, reg: bool, vtags: bool) -> Result<CString> {
++    if vtags {
++        super::source_cache::LOWERINGS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    }
+     if !CAPACITIES.contains(&cap) {
+         return Err(Error::Unsupported("Metal prefill attention capacity"));
+     }
+@@ -349,6 +352,7 @@ fn post_vtags(src: &[f32], dst: &mut [f32], bias: &[f32], tags: &mut [u8]) {
+ 
+ // post_vtags for the 8192-thread dispatch of the tagged V append, in groups of 256.
+ pub(super) fn tag_source() -> Result<CString> {
++    super::source_cache::LOWERINGS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let builder = KernelBuilder::new(
+         KernelSettings::new(
+             CubeDim::new_1d(256).into(),
+diff --git a/src/metal/source_cache.rs b/src/metal/source_cache.rs
+index 64c5801..6472c58 100644
+--- a/src/metal/source_cache.rs
++++ b/src/metal/source_cache.rs
+@@ -8,6 +8,14 @@ use std::io::{self, Read, Write};
+ use std::os::fd::{AsRawFd, FromRawFd};
+ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+ use std::path::Path;
++use std::sync::atomic::AtomicUsize;
++
++pub(super) static LOWERINGS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
++
++fn receipt(route: &str, w: &CStr, r: &CStr, pair: *mut c_void) {
++    eprintln!("vtags {route} writer={:x} reader={:x} native_ok={}",
++        Sha256::digest(w.to_bytes()), Sha256::digest(r.to_bytes()), !pair.is_null());
++}
+ 
+ unsafe extern "C" {
+     fn tensil_metal_source_identity(
+@@ -224,21 +232,34 @@ fn prepare(
+ ) -> crate::Result<*mut c_void> {
+     // One nonblocking lock covers rejection and publication, including the single crash leftover.
+     let cache = cache.filter(|(dir, _)| unsafe {
+-        libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
++        let locked = libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0;
++        if !locked {
++            let reason = match io::Error::last_os_error().kind() {
++                io::ErrorKind::WouldBlock => "would-block",
++                _ => "lock-error",
++            };
++            eprintln!("vtags bypass {reason}");
++        }
++        locked
+     });
+     if let Some((dir, [writer, reader])) = &cache {
+         remove(dir, TEMP);
+         if let (Some(w), Some(r)) = (writer.read(dir), reader.read(dir)) {
+             let pair = install(&w, &r);
++            receipt("disk", &w, &r, pair);
+             if !pair.is_null() {
+                 return Ok(pair);
+             }
+             remove(dir, writer.name);
+             remove(dir, reader.name);
++            eprintln!("vtags retry");
++        } else {
++            eprintln!("vtags miss");
+         }
+     }
+     let sources = lower()?;
+     let pair = install(&sources[0], &sources[1]);
++    receipt("fresh", &sources[0], &sources[1], pair);
+     if let Some((dir, slots)) = cache {
+         let entries = slots.iter().zip(&sources);
+         if !pair.is_null()
+@@ -247,7 +268,9 @@ fn prepare(
+                 .all(|(slot, src)| slot.accepts(src.as_bytes()))
+         {
+             for (slot, src) in entries {
+-                if slot.publish(&dir, src.as_bytes()).is_err() {
++                let published = slot.publish(&dir, src.as_bytes()).is_ok();
++                eprintln!("vtags publish {} ok={published}", slot.name.to_str().unwrap());
++                if !published {
+                     remove(&dir, TEMP);
+                     break;
+                 }
+@@ -262,11 +285,26 @@ pub(super) fn v_tags(reg: bool) -> crate::Result<*mut c_void> {
+     const WRITER: &[Hash] = &[];
+     const READERS: [&[Hash]; 2] = [&[], &[]];
+     let approved = [WRITER, READERS[reg as usize]];
++    eprintln!("vtags post_vtags prefill8 cap=520 scan4=true reg={reg}");
+     let cache = if approved.iter().any(|set| set.is_empty()) {
++        eprintln!("vtags bypass unproved");
+         None
++    } else if let Some(image) = timed_identity() {
++        directory().map(|dir| (dir, slots(image, reg, approved))).or_else(|| {
++            eprintln!("vtags bypass directory");
++            None
++        })
+     } else {
+-        identity().and_then(|image| Some((directory()?, slots(image, reg, approved))))
++        eprintln!("vtags bypass identity");
++        None
+     };
++    fn timed_identity() -> Option<Hash> {
++        let start = std::time::Instant::now();
++        let image = identity()?;
++        let ns = start.elapsed().as_nanos();
++        eprintln!("vtags identity={:x} ns={ns}", sha2::digest::Output::<Sha256>::from(image));
++        Some(image)
++    }
+     prepare(
+         cache,
+         || {
