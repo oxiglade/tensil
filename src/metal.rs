@@ -30,7 +30,6 @@ mod gemv;
 mod gemv_race;
 mod index;
 mod mlp;
-#[cfg(tensil_cubecl)]
 mod mpp;
 mod mx;
 mod norm;
@@ -318,9 +317,7 @@ unsafe extern "C" {
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
     ) -> *mut c_void;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_generated_mpp_allowed() -> bool;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_mpp_pipeline(
         source: *const std::ffi::c_char,
         name: *const std::ffi::c_char,
@@ -768,6 +765,38 @@ impl Plan {
             handle,
             _weights: weights,
         };
+        #[cfg(not(tensil_cubecl))]
+        if m5_expand()?
+            && !bf16_inputs
+            && !fused
+            && matches!((inputs, width), (1536, 256 | 1536 | 8960) | (8960, 1536))
+            && (rows.contains(&32) || (rows.contains(&512) && (inputs == 8960 || width == 256)))
+        {
+            let mut variants = [0u32; 13];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if variants[11] != 0 {
+                static BUILT: [RowPipeline; 2] = [const { RowPipeline::new() }; 2];
+                let name = c"expand";
+                let pipeline = BUILT[usize::from(inputs == 8960)].get_or_build(|| {
+                    let source = optional_source(name, mpp::expand_source(variants[11]))?
+                        .ok_or(Error::Device("no generated expansion"))?;
+                    let p = unsafe { tensil_metal_mpp_pipeline(source.as_ptr(), name.as_ptr()) };
+                    NonNull::new(p)
+                        .map(|p| p.as_ptr() as usize)
+                        .ok_or(Error::Device("could not build expansion"))
+                });
+                #[cfg(test)]
+                let pipeline = if expand_race::FAIL_INSTALL.get() {
+                    Err(Error::Device("forced install failure"))
+                } else {
+                    pipeline
+                };
+                if !matches!(pipeline, Ok(p) if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p as *mut c_void, 16) })
+                {
+                    unsafe { tensil_metal_note_fallback(name.as_ptr()) };
+                }
+            }
+        }
         #[cfg(not(tensil_cubecl))]
         if decode && !bf16_inputs && rows.contains(&1) {
             let mut variants = [0u32; 13];
@@ -1827,7 +1856,7 @@ fn m5_post_qkv() -> Result<bool> {
 }
 
 #[cfg(not(tensil_cubecl))]
-const M5_POST_QKV: bool = false;
+const M5_POST_QKV: bool = true;
 
 #[repr(C)]
 pub(super) struct GateUp {
@@ -2405,7 +2434,10 @@ impl PointPlan {
         static M2: [RowPipeline; 6] = [const { RowPipeline::new() }; 6];
         let mut m2 = None;
         if let Some(slot) = [0, 3, 43, 44, 65, 67].iter().position(|&op| op == spec.op) {
-            if generated.is_none() && !m2_exp && m2_default("TENSIL_M2_GENERIC_POINT")? {
+            if generated.is_none()
+                && !m2_exp
+                && (m2_default("TENSIL_M2_GENERIC_POINT")? || m5_generic_point()?)
+            {
                 m2 = optional_twin(&M2[slot], c"pointwise", || point::source(spec.op));
             }
         }
@@ -8883,8 +8915,31 @@ fn m2_embedding_stock() -> Result<bool> {
     }
 }
 
+fn m5_generic_point() -> Result<bool> {
+    if cfg!(tensil_cubecl) || !m5_40_core() || tensil_metal_capability() {
+        return Ok(false);
+    }
+    match std::env::var_os("TENSIL_M5_GENERIC_POINT") {
+        None => Ok(true),
+        Some(v) if v == "stock" => Ok(false),
+        Some(_) => Err(Error::Unsupported("TENSIL_M5_GENERIC_POINT")),
+    }
+}
+
 #[cfg(not(tensil_cubecl))]
-const M5_DECODE_GEMV: bool = false;
+fn m5_expand() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_EXPAND").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_EXPAND: expected stock")),
+        Some(true) => Ok(false),
+        None => Ok(m5_40_core()
+            && !tensil_metal_capability()
+            && unsafe { tensil_metal_generated_mpp_allowed() }),
+    }
+}
+
+#[cfg(not(tensil_cubecl))]
+const M5_DECODE_GEMV: bool = true;
 
 #[cfg(not(tensil_cubecl))]
 fn m5_decode_gemv() -> Result<bool> {
