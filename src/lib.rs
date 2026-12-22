@@ -8,7 +8,11 @@ mod broadcast_binary;
 mod conv;
 #[cfg(tensil_cuda)]
 mod cuda;
+#[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+mod expand_race;
 mod fp4;
+#[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+mod gemv_race;
 #[cfg(test)]
 mod heap;
 mod indexed;
@@ -19,7 +23,11 @@ mod metal;
 #[path = "metal/mx.rs"]
 mod metal_mx;
 mod packed_int;
+#[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+mod point_race;
 mod pointwise;
+#[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+mod qkv_race;
 mod reduce;
 #[cfg(any(tensil_metal, all(tensil_cuda, tensil_cubecl)))]
 mod relative_bias;

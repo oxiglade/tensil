@@ -122,6 +122,17 @@ jobs:
             done
           done
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m5_residual_add_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_residual_add_matches_stock_at_its_rows ... ok'
+          (
+            export TENSIL_METAL_TEST_HOOKS=1 TENSIL_METAL_ROUTE=m5max CELL=1
+            unset TENSIL_M5_POST_QKV TENSIL_M5_DECODE_GEMV
+            grid() {
+              MODE=$2 cargo test --release --locked --offline --features metal --lib "metal::${1}_race::grid" -- --ignored --exact | grep -Fx "test metal::${1}_race::grid ... ok"
+            }
+            grid qkv hosted
+            TENSIL_M5_POST_QKV=stock TENSIL_M5_DECODE_GEMV=stock grid qkv hosted
+            TENSIL_M5_POST_QKV=invalid grid qkv invalid
+            TENSIL_M5_DECODE_GEMV=invalid grid gemv invalid
+          )
           TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --test m5_rms -- --exact cached_rms_matches_stock | grep -Fx 'test cached_rms_matches_stock ... ok'
           cargo test --release --locked --offline --features metal --lib metal::m5_tile_matches_stock_at_its_rows -- --exact | grep -Fx 'test metal::m5_tile_matches_stock_at_its_rows ... ok'
           TENSIL_METAL_ROUTE=m1 TENSIL_METAL_TEST_HOOKS=1 cargo test --release --locked --offline --features metal --lib metal::m2::dispatch_matches_stock -- --ignored --exact | tee "$RUNNER_TEMP/m2-defaults.log"
