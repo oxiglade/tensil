@@ -224,6 +224,13 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
     }
 }
 
+#ifdef TENSIL_METAL_TEST_HOOKS
+static thread_local unsigned failTagPipeline;
+extern "C" unsigned tensil_metal_test_tag_failure(unsigned stage) {
+    return std::exchange(failTagPipeline, stage);
+}
+#endif
+
 // The generated post_vtags and prefill8_vtags, compiled once per process as the stock pair is: @[writer, @[attention]],
 // the attention in a list as encodePrefill takes generated prefill8 variants. Null if either fails.
 extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *attention) {
@@ -238,7 +245,15 @@ extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *at
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:attention] options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];
             auto a = makePipeline(device, fn, &error, true, @"vtags");
-            if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
+            NSUInteger maxThreads = w.maxTotalThreadsPerThreadgroup;
+#ifdef TENSIL_METAL_TEST_HOOKS
+            switch (tensil_metal_test_tag_failure(0)) {
+                case 1: w = nil; break;
+                case 2: a = nil; break;
+                case 3: maxThreads = 255; break;
+            }
+#endif
+            if (w.threadExecutionWidth != 32 || maxThreads < 256 || a.threadExecutionWidth != 32 ||
                 a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
                 NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
                 return nil;
