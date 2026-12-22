@@ -282,6 +282,7 @@ fn fallback(
 // The fp16x2 kernel `kind`: 0 fp16x2_swiglu, 1 fp16x2_project, 2 fp16x2_swiglu_default and 3
 // fp16x2_project_default, the SwiGLU over 1536 inputs and the projection over 8960, as the stock encoders
 // run them. Float contraction is off, as in the stock text.
+#[cfg(tensil_cubecl)]
 pub(super) fn fp16x2_source(kind: u32) -> Result<CString> {
     #[cfg(test)]
     LOWERED.set(LOWERED.get() + 1);
@@ -411,6 +412,7 @@ pub(super) fn expand_source(k: u32) -> Result<CString> {
 
 // The stock strict_swiglu, the 512-row 1536-to-8960 SwiGLU into rows of 8960, or with `copy` its
 // strict_swiglu_copy. Float contraction is off, as in the stock text.
+#[cfg(tensil_cubecl)]
 pub(super) fn strict_source(copy: bool) -> Result<CString> {
     #[cfg(test)]
     LOWERED.set(LOWERED.get() + 1);
@@ -587,6 +589,7 @@ fn native_fallback(x: &[f32], w: &[bf16], y: &mut [f32], bad: &[Atomic<u32>]) {
 
 // The P512 limb kernel `kind`: 0 mlp_guard_reset, 1 mlp_decompose, 2 mlp_local_three, 3
 // mlp_native_fallback. Float contraction stays as Metal compiles the stock text.
+#[cfg(tensil_cubecl)]
 pub(super) fn limb_source(kind: u32) -> Result<CString> {
     #[cfg(test)]
     LOWERED.set(LOWERED.get() + 1);

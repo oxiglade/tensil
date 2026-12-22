@@ -533,6 +533,7 @@ struct ResidualPlan {
     id<MTLComputePipelineState> khTile = nil;
     // The 10-core base M2's generated tile for one-row Q, K, V, O and the head; joined gate and up keep khTile.
     id<MTLComputePipelineState> oneTile = nil;
+    id<MTLComputePipelineState> m5Expand = nil;
 };
 
 // Prefill MLP kernels (1536 <-> 8960 at 32 rows or more) by dispatch, for the route record.
@@ -1616,6 +1617,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
     // The M5 Max installs khTile for 512 rows only; the base M2 also takes it at 32.
     const bool kh = plan->khTile && (plan->width == 8960 ? joinedWidth == 17920 : (n == 512 || (n == 32 && !tensil_metal_m5_max())));
     auto pipeline = widened ? plan->gemvWide : gemv ? (r ? plan->gemvResidual : plan->gemv) : down ? plan->singleDown : expansion ? plan->expansion : wide ? plan->expand16 : mlpP512 ? plan->mlpP512 : narrow ? plan->gate32 : banded ? plan->banded : m2 ? plan->m2Tile : tiled ? (n == 1 && !joinedWidth && plan->oneTile ? plan->oneTile : kh ? plan->khTile : plan->tile) : vector ? plan->vec : plan->project;
+    if (expansion && plan->m5Expand && !joinedWidth &&
+        (n == 32 || (n == 512 && (plan->groups == 8960 || plan->width == 256))))
+        pipeline = plan->m5Expand;
     bindPipeline(enc, pipeline);
 #ifdef TENSIL_METAL_TEST_HOOKS
     tileDispatch = pipeline == plan->tile || pipeline == plan->khTile || pipeline == plan->oneTile ? 1 : pipeline == plan->m2Tile ? 2 : 0;
@@ -2746,13 +2750,13 @@ extern "C" bool tensil_metal_use_kernel(ResidualPlan *plan, void *pipeline, unsi
         return false;
     if (slot == 3 && (p.staticThreadgroupMemoryLength > p.device.maxThreadgroupMemoryLength || !checkExpand16Layout(p)))
         return false;
-    if (slot == 0 || slot >= 13) identifyTile(p, plan->tileVariant);
+    if (slot == 0 || (slot >= 13 && slot <= 15)) identifyTile(p, plan->tileVariant);
     if (slot == 1) identifyTile(p, plan->narrowCols | 1u << 11);
     if (slot == 12) identifyTile(p, plan->tileVariant | (tileBands() << 13));
     id<MTLComputePipelineState> __strong *slots[] = {&plan->tile, &plan->gate32, &plan->mlpP512, &plan->expand16,
                                                      &plan->gateUpPrefill, &plan->gemv, &plan->gemvResidual, &plan->gemvWide,
                                                      &plan->gemvQkv, &plan->project, &plan->vec, &plan->expansion,
-                                                     &plan->banded, &plan->m2Tile, &plan->khTile, &plan->oneTile};
+                                                     &plan->banded, &plan->m2Tile, &plan->khTile, &plan->oneTile, &plan->m5Expand};
     *slots[slot] = p;
     return true;
 }
