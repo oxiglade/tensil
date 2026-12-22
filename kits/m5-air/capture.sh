@@ -5,7 +5,7 @@ export LC_ALL=C
 mkdir air
 cd air
 exec 2>tools.stderr
-echo 'c4e3b2697804bc126cb9322764ee224429683f594e768a7b3a4c542993bad269  ../recipe/kits/m5-air/inputs.tgz' | shasum -a 256 -c -
+echo 'd32d7ea9a823138cdcb01933199a2a62e95db3cbd9ee4439e95b0f629066f961  ../recipe/kits/m5-air/inputs.tgz' | shasum -a 256 -c -
 tar xzf ../recipe/kits/m5-air/inputs.tgz
 shasum -a 256 -c raw.sha256
 {

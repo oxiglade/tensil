@@ -5,7 +5,7 @@ export xcrun_nocache=1
 mkdir install
 exec 2>install/stderr
 echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ImageOS $ImageVersion" >install/run
-echo '9c6179f385bb439f25c79d3511cdae70ac75a276c585128c3917b0899dd516e2  recipe/kits/m5-air/capture.sh' | shasum -a 256 -c -
+echo '19db6717bb9698ee5eefd76877687fc75cf055dc62468085588bdef0617642f5  recipe/kits/m5-air/capture.sh' | shasum -a 256 -c -
 xcodebuild -version >install/xcode
 test "$(cat install/xcode)" = $'Xcode 27.3\nBuild version 27C47'
 sdk=$(xcrun --sdk macosx --show-sdk-path)
