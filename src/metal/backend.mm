@@ -4142,6 +4142,13 @@ static bool encodeP512SwiGlu(id<MTLComputeCommandEncoder> enc, const Workspace &
 #include "prefill.inc"
 #include "bf16_attention.inc"
 
+#ifdef TENSIL_METAL_TEST_HOOKS
+static thread_local unsigned tagOrder;
+extern "C" unsigned tensil_metal_test_tag_order() {
+    return std::exchange(tagOrder, 0u);
+}
+#endif
+
 struct VTagPipelines { id<MTLComputePipelineState> writer, attention; };
 
 static VTagPipelines makeVTagPipelines(id<MTLDevice> device) {
@@ -4414,6 +4421,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 }
                 NSUInteger lanes = n == 512 && postQkvP512Lanes ? postQkvP512Lanes : pipeline.threadExecutionWidth;
                 [enc dispatchThreads:MTLSizeMake(tagged ? 8192 : n*width/(rotate?2:1),1,1) threadsPerThreadgroup:MTLSizeMake(tagged ? 256 : lanes,1,1)];
+#ifdef TENSIL_METAL_TEST_HOOKS
+                if (tagged) tagOrder = tagOrder * 10 + 1;
+#endif
                 ++postQkvRuns;
                 i=end;
                 h.after(i != len-1);
@@ -4465,6 +4475,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                 if (fused) {
                     if (mask.shape[0] == 1 && !tagged) ++unsplitRuns;
                     if (tagged) ++vTagRuns[1][generatedTags != nil];
+#ifdef TENSIL_METAL_TEST_HOOKS
+                    if (tagged) tagOrder = tagOrder * 10 + 2;
+#endif
                     i = p.end;
                     h.after(i != len-1);
                     continue;
