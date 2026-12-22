@@ -33,24 +33,16 @@ fn installed(entry: &CStr, mode: &'static str, ptx: &CStr) {
 }
 
 fn lookup(
-    lib: Handle,
-    compile: usize,
+    compiler: &Compiler,
     source: &CStr,
     entry: &CStr,
 ) -> Option<(&'static images::Images, cache::Entry)> {
     let root = cache::root()?;
-    let symbol = unsafe { dlsym(lib, c"nvrtcVersion".as_ptr()) };
-    if symbol.is_null() {
+    let (major, minor) = compiler.version;
+    if (major, minor) != (12, 9) {
         return None;
     }
-    let version = unsafe {
-        std::mem::transmute::<Handle, unsafe extern "C" fn(*mut i32, *mut i32) -> Status>(symbol)
-    };
-    let (mut major, mut minor) = (0, 0);
-    if unsafe { version(&mut major, &mut minor) } != 0 || (major, minor) != (12, 9) {
-        return None;
-    }
-    let images = images::Images::resolve(compile)?;
+    let images = images::Images::resolve(compiler.compile as usize)?;
     let cc = Context::retain().ok()?.capability().ok()?;
     let file = cache::Entry::new(
         &root,
@@ -71,21 +63,45 @@ fn lookup(
     Some((images, file))
 }
 
-pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
-    RECEIPT.lock().unwrap().calls += 1;
-    static LIB: OnceLock<usize> = OnceLock::new();
-    let lib = *LIB.get_or_init(|| {
-        [c"libnvrtc.so.12", c"libnvrtc.so"]
-            .into_iter()
-            .map(|name| unsafe { dlopen(name.as_ptr(), 2) as usize })
-            .find(|&lib| lib != 0)
-            .unwrap_or(0)
-    }) as Handle;
-    if lib.is_null() {
-        return Err(Error::Unsupported(
-            "CUDA kernel compilation needs a Pascal-capable libnvrtc.so.12 or libnvrtc.so, or a build without the cubecl feature",
-        ));
-    }
+struct Compiler {
+    version: (i32, i32),
+    qualified: Result<()>,
+    create: unsafe extern "C" fn(
+        *mut Handle,
+        *const c_char,
+        *const c_char,
+        i32,
+        *const *const c_char,
+        *const *const c_char,
+    ) -> Status,
+    compile: unsafe extern "C" fn(Handle, i32, *const *const c_char) -> Status,
+    size: unsafe extern "C" fn(Handle, *mut usize) -> Status,
+    get: unsafe extern "C" fn(Handle, *mut c_char) -> Status,
+    destroy: unsafe extern "C" fn(*mut Handle) -> Status,
+    log_size: unsafe extern "C" fn(Handle, *mut usize) -> Status,
+    get_log: unsafe extern "C" fn(Handle, *mut c_char) -> Status,
+}
+
+fn compiler() -> Result<&'static Compiler> {
+    static COMPILER: OnceLock<Result<Compiler>> = OnceLock::new();
+    COMPILER.get_or_init(open).as_ref().map_err(|&e| e)
+}
+
+/// Checks and retains the CUDA compiler once per process, without opening a device.
+/// `Err(Error::Unsupported(reason))` means plain CUDA uses hand-written kernels,
+/// not that CUDA is unavailable. `Ok(())` does not say which kernels a plan uses.
+pub fn cuda_compiler_status() -> Result<()> {
+    compiler()?.qualified
+}
+
+fn open() -> Result<Compiler> {
+    let lib = [c"libnvrtc.so.12", c"libnvrtc.so"]
+        .into_iter()
+        .map(|name| unsafe { dlopen(name.as_ptr(), 2) })
+        .find(|lib| !lib.is_null())
+        .ok_or(Error::Unsupported(
+            "cannot load libnvrtc.so.12 or libnvrtc.so",
+        ))?;
     macro_rules! symbol {
         ($name:literal($($arg:ty),*)) => {{
             let p = unsafe { dlsym(lib, concat!($name, "\0").as_ptr().cast()) };
@@ -102,10 +118,98 @@ pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
     let destroy = symbol!("nvrtcDestroyProgram"(*mut Handle));
     let log_size = symbol!("nvrtcGetProgramLogSize"(Handle, *mut usize));
     let get_log = symbol!("nvrtcGetProgramLog"(Handle, *mut c_char));
-    let cache = lookup(lib, compile as usize, source, entry);
+    let version = symbol!("nvrtcVersion"(*mut i32, *mut i32));
+    let (mut major, mut minor) = (0, 0);
+    let status = unsafe { version(&mut major, &mut minor) };
+    let qualified = (|| {
+        let count = symbol!("nvrtcGetNumSupportedArchs"(*mut i32));
+        let archs = symbol!("nvrtcGetSupportedArchs"(*mut i32));
+        if status != 0 || (major, minor) != (12, 9) {
+            return Err(Error::Unsupported("expected NVRTC 12.9"));
+        }
+        let mut n = 0;
+        if unsafe { count(&mut n) } != 0 || n <= 0 {
+            return Err(Error::Unsupported("nvrtcGetNumSupportedArchs failed"));
+        }
+        let mut supported = vec![0; n as usize];
+        if unsafe { archs(supported.as_mut_ptr()) } != 0 || !supported.contains(&61) {
+            return Err(Error::Unsupported("NVRTC does not support compute_61"));
+        }
+        let images = images::Images::resolve(compile as usize).ok_or(Error::Unsupported(
+            "cannot identify NVRTC and its sibling builtins",
+        ))?;
+        if images.compiler != *b"\x31\xf5\x0d\x4d\x7c\x1c\x47\x5a\x14\xb8\x16\x72\x37\xb9\x69\xac\x50\x27\x1f\xe5"
+            || images.builtins != *b"\x48\x9a\x74\x15\x4c\xbb\x08\x3c\x90\x42\x77\xd0\x37\x2b\xf2\xe0\xd6\x4e\xa2\x2e"
+        {
+            return Err(Error::Unsupported("unqualified NVRTC or builtins build ID"));
+        }
+        Ok(())
+    })();
+    Ok(Compiler {
+        qualified,
+        version: (major, minor),
+        create,
+        compile,
+        size,
+        get,
+        destroy,
+        log_size,
+        get_log,
+    })
+}
+
+pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
+    RECEIPT.lock().unwrap().calls += 1;
+    let compiler = compiler()?;
+    let pins = include_str!("nvrtc/qualified.sha256");
+    let name = entry.to_str().unwrap();
+    let checked = !select::EXPERIMENT
+        && (!select::OPT_IN
+            || pins
+                .lines()
+                .any(|line| line.split_once(' ').unwrap().0 == name));
+    if checked {
+        compiler.qualified?;
+    }
+    let install = |ptx: &CStr| {
+        if checked {
+            let pin = format!(
+                "{name} {:x} {:x}",
+                Sha256::digest(source.to_bytes()),
+                Sha256::digest(ptx.to_bytes())
+            );
+            if !pins.lines().any(|line| line == pin) {
+                return Err(Error::Device("unexpected CUDA source or PTX digest"));
+            }
+        }
+        BatchKernel::load(ptx, entry)
+    };
+    compile_kernel(compiler, source, entry, install).inspect_err(|err| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "NVRTC {entry:?}: {err}");
+    })
+}
+
+fn compile_kernel(
+    compiler: &Compiler,
+    source: &CStr,
+    entry: &CStr,
+    install: impl Fn(&CStr) -> Result<Arc<BatchKernel>>,
+) -> Result<Arc<BatchKernel>> {
+    let Compiler {
+        create,
+        compile,
+        size,
+        get,
+        destroy,
+        log_size,
+        get_log,
+        ..
+    } = compiler;
+    let cache = lookup(compiler, source, entry);
     if let Some((images, file)) = &cache {
         if let Some(ptx) = file.read().filter(|_| images.unique()) {
-            let kernel = BatchKernel::load(&ptx, entry).inspect_err(|err| {
+            let kernel = install(&ptx).inspect_err(|err| {
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
@@ -173,7 +277,7 @@ pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
         return Err(Error::Device("nvrtcDestroyProgram"));
     }
     let ptx = result?;
-    let kernel = BatchKernel::load(&ptx, entry)?;
+    let kernel = install(&ptx)?;
     let published =
         cache.is_some_and(|(images, file)| images.unique() && file.publish(&ptx).is_ok());
     installed(entry, if published { "compiled" } else { "bypass" }, &ptx);

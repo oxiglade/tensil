@@ -73,7 +73,8 @@ impl BankPlan {
         let stock = STOCK_BANK.get();
         // BANK r3 timed these two checked MXFP4 layouts at 1 and 32 rows. The plan covers all row counts.
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = !(packed
+        let stock = !(select::OPT_IN
+            && packed
             && matches!(
                 spec,
                 BankSpec {

@@ -19,16 +19,27 @@ pub(crate) struct PointPlan {
 }
 
 impl PointPlan {
-    pub(crate) fn new(spec: PointSpec, source: Option<std::ffi::CString>) -> Result<Self> {
+    pub(crate) fn new(spec: PointSpec, fixed: bool) -> Result<Self> {
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_POINT.get();
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = false;
-        let (kernel, generated_add) = match &source {
+        let stock = !select::EXPERIMENT;
+        let (kernel, generated_add) = match fixed {
             #[cfg(tensil_cubecl)]
-            Some(source) => (nvrtc::load(source, c"broadcast_add")?, true),
+            true if select::EXPERIMENT
+                || (matches!(
+                    (spec.op, spec.width, spec.br, spec.bc),
+                    (64, 256 | 1536, 0, 1) | (64, 1, 1, 0) | (66, 1536, 0, 1)
+                ) && Entry::AddMul.enabled()) =>
+            {
+                use crate::broadcast_binary::{source, Target};
+                (
+                    nvrtc::load(&source(spec, Target::Cuda)?, c"broadcast_add")?,
+                    true,
+                )
+            }
             #[cfg(tensil_cubecl)]
-            None if generated::serves(spec.op) && !stock => (
+            false if generated::serves(spec.op) && !stock => (
                 nvrtc::load(&generated::source(spec.op)?, c"pointwise")?,
                 false,
             ),

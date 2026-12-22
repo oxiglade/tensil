@@ -58,12 +58,18 @@ macro_rules! driver_api {
                 API.get_or_init(Self::load).as_ref().map_err(|&e| e)
             }
 
-            fn load() -> Result<Self> {
+            fn library() -> Result<Handle> {
                 // Keep libcuda mapped for the process lifetime, including its driver callbacks.
-                let handle = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 2) }; // RTLD_NOW
+                static LIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let handle = *LIB.get_or_init(|| unsafe { dlopen(c"libcuda.so.1".as_ptr(), 2) as usize }) as Handle;
                 if handle.is_null() {
                     return Err(Error::Unsupported("could not load libcuda.so.1"));
                 }
+                Ok(handle)
+            }
+
+            fn load() -> Result<Self> {
+                let handle = Self::library()?;
                 $(let $name = unsafe { dlsym(handle, concat!($symbol, "\0").as_ptr().cast()) };
                   if $name.is_null() {
                       return Err(Error::Unsupported(concat!("missing CUDA driver entry point ", $symbol)));

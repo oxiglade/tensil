@@ -7,6 +7,7 @@ static MATMUL_KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
 pub(crate) struct MatmulPlan {
     pub(super) allow_blas: bool,
     kernel: Arc<BatchKernel>,
+    native: Option<Arc<BatchKernel>>,
     #[cfg(tensil_sm75_fast)]
     score: Option<(Arc<BatchKernel>, u32)>,
 }
@@ -33,9 +34,20 @@ fn p512(s: &RunSize) -> bool {
 
 impl MatmulPlan {
     pub(crate) fn new(allow_blas: bool) -> Result<Self> {
-        let kernel = Self::kernel()?;
+        let stock = || BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul");
+        let (kernel, native) = if !strided::stock() && Entry::Matmul.enabled() {
+            let native = if !select::EXPERIMENT && select::card() == Card::Gtx {
+                Some(stock()?)
+            } else {
+                None
+            };
+            (strided::matmul_kernel()?, native)
+        } else {
+            (stock()?, None)
+        };
         Ok(Self {
             allow_blas,
+            native,
             #[cfg(tensil_sm75_fast)]
             score: if !strided::stock() && kernel.context.fast()? {
                 Some(dense::load(dense::Kernel::Score128)?)
@@ -44,14 +56,6 @@ impl MatmulPlan {
             },
             kernel,
         })
-    }
-
-    fn kernel() -> Result<Arc<BatchKernel>> {
-        #[cfg(tensil_cubecl)]
-        if !super::strided::stock() {
-            return super::strided::matmul_kernel();
-        }
-        BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul")
     }
 
     // Requires the workspace context current and a fence before releasing device borrows.
@@ -96,14 +100,19 @@ impl MatmulPlan {
             }
         }
         let rhs_ptr = rhs.ptr + u64::from(rhs_offset) * size_of::<f32>() as u64;
-        if self.allow_blas && rank == 4 && shape[2] == 512 {
+        let attention = rank == 4 && shape[2] == 512;
+        if self.allow_blas && attention {
             if let Some(b) = ws.blas_for(p512(size))? {
                 if b.attention(lhs.ptr, rhs_ptr, output.ptr, size)? {
                     return Ok(());
                 }
             }
         }
-        let launch = (self.kernel.function, count.div_ceil(128), 0);
+        let kernel = match &self.native {
+            Some(native) if attention => native,
+            _ => &self.kernel,
+        };
+        let launch = (kernel.function, count.div_ceil(128), 0);
         #[cfg(tensil_sm75_fast)]
         let launch = match &self.score {
             Some((kernel, shared)) if scores(size) => {

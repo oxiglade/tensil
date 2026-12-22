@@ -303,7 +303,7 @@ impl CopyPlan {
             },
         };
         #[cfg(tensil_cubecl)]
-        if !super::strided::stock() {
+        if select::EXPERIMENT && !super::strided::stock() {
             let generated = super::strided::copy_kernel()?;
             plan.kernel = generated.function;
             plan._generated = Some(generated);

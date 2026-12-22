@@ -54,6 +54,7 @@ pub(super) struct Blas {
     gemm: Gemm,
     batched: BatchGemm,
     widen: Arc<BatchKernel>,
+    unjoined: Arc<BatchKernel>,
     transpose: Arc<BatchKernel>,
     float_t: Arc<BatchKernel>,
     glu_t: Arc<BatchKernel>,
@@ -108,7 +109,7 @@ impl Blas {
         } else {
             Self::kernels().map(Some)
         };
-        let Ok(Some(([widen, transpose, float_t, glu_t], tile_shared))) = kernels else {
+        let Ok(Some(([widen, unjoined, transpose, float_t, glu_t], tile_shared))) = kernels else {
             require(unsafe { destroy(handle) }, "cublasDestroy");
             return kernels.map(|_| None);
         };
@@ -118,6 +119,7 @@ impl Blas {
             gemm,
             batched,
             widen,
+            unjoined,
             transpose,
             float_t,
             glu_t,
@@ -127,11 +129,20 @@ impl Blas {
         }))
     }
 
-    fn kernels() -> Result<([Arc<BatchKernel>; 4], u32)> {
-        #[cfg(tensil_cubecl)]
-        if !generated::stock() {
+    fn kernels() -> Result<([Arc<BatchKernel>; 5], u32)> {
+        let native = || BatchKernel::get(&WIDEN, PTX, c"widen");
+        let widen = if !generated::stock() && Entry::Widen.enabled() {
+            generated::load(generated::Helper::Widen)?.0
+        } else {
+            native()?
+        };
+        let unjoined = if select::EXPERIMENT {
+            widen.clone()
+        } else {
+            native()?
+        };
+        if !generated::stock() && Entry::Tiles.enabled() {
             use generated::{load, Helper};
-            let (widen, _) = load(Helper::Widen)?;
             let tiles = [
                 load(Helper::Widet)?,
                 load(Helper::TransposeF32)?,
@@ -139,11 +150,12 @@ impl Blas {
             ];
             let shared = tiles.iter().map(|t| t.1).max().unwrap();
             let [t, f, g] = tiles.map(|t| t.0);
-            return Ok(([widen, t, f, g], shared));
+            return Ok(([widen, unjoined, t, f, g], shared));
         }
         Ok((
             [
-                BatchKernel::get(&WIDEN, PTX, c"widen")?,
+                widen,
+                unjoined,
                 BatchKernel::get(&TRANSPOSE, PTX, c"widet")?,
                 BatchKernel::get(&FT, PTX, c"transpose_f32")?,
                 BatchKernel::get(&GT, PTX, c"gated_t")?,
@@ -199,7 +211,12 @@ impl Blas {
                 self.tile_shared,
             )
         } else {
-            (self.widen.function, 256, 1, 256, 1, 0)
+            let kernel = if m == 512 {
+                &self.unjoined
+            } else {
+                &self.widen
+            };
+            (kernel.function, 256, 1, 256, 1, 0)
         };
         check(
             unsafe {

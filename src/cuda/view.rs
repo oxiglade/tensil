@@ -22,10 +22,24 @@ fn concat_route(
         return Ok(Concat::Ptx);
     }
     let Some(widths) = fixed else {
+        #[cfg(tensil_cubecl)]
+        if !select::EXPERIMENT {
+            return Ok(Concat::Ptx);
+        }
         return Ok(Concat::Generated(None));
     };
-    match setting() {
-        None => Ok(Concat::Generated(None)),
+    match select::OPT_IN.then(setting).flatten() {
+        None => {
+            #[cfg(tensil_cubecl)]
+            if !select::EXPERIMENT {
+                return Ok(if Entry::Concat.enabled() {
+                    Concat::Generated(Some(widths))
+                } else {
+                    Concat::Ptx
+                });
+            }
+            Ok(Concat::Generated(None))
+        }
         Some(s) if s == "generic" => Ok(Concat::Generated(None)),
         Some(s) if s == "fixed" => Ok(Concat::Generated(Some(widths))),
         _ => Err(Error::Unsupported(
@@ -71,14 +85,13 @@ fn concat_selection() -> Result<()> {
 impl BatchStep {
     pub(crate) fn relative_bias() -> Result<Self> {
         #[cfg(tensil_cubecl)]
-        {
+        if select::OPT_IN {
             static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
-            Ok(Self::RelativeBias(BatchKernel::get_or_load(
+            return Ok(Self::RelativeBias(BatchKernel::get_or_load(
                 &KERNEL,
                 || nvrtc::load(crate::relative_bias::source()?, c"gather_relative_bias"),
-            )?))
+            )?));
         }
-        #[cfg(not(tensil_cubecl))]
         Err(Error::Unsupported(
             "CUDA relative bias gather needs the cubecl feature",
         ))
@@ -114,7 +127,7 @@ impl ViewPlan {
             return Err(Error::Invalid("invalid CUDA view element size"));
         }
         #[cfg(tensil_cubecl)]
-        if !super::strided::stock() {
+        if !super::strided::stock() && Entry::View.enabled() {
             return Ok(Self {
                 kernel: super::strided::view_kernel()?,
                 element_bytes,
