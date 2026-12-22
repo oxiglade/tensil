@@ -423,6 +423,32 @@ enum Requests {
     Many(Vec<Request>),
 }
 
+struct Witness {
+    cold: [Vec<f32>; 2],
+    comparison_ns: [u128; 2],
+}
+
+impl Witness {
+    fn check(&mut self, n: usize, step: usize, call: usize, row: &[f32]) -> Result<()> {
+        if call == 0 {
+            self.cold[step].copy_from_slice(row);
+        } else {
+            let start = Instant::now();
+            if !self.cold[step]
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(row.iter().map(|x| x.to_bits()))
+            {
+                return Err(
+                    format!("logits differ at prompt {n}, step {step}, pair {call}").into(),
+                );
+            }
+            self.comparison_ns[step] += start.elapsed().as_nanos();
+        }
+        Ok(())
+    }
+}
+
 fn time_pairs(
     model: &mut Model,
     seq: &mut Sequence,
@@ -430,18 +456,22 @@ fn time_pairs(
     logits: &mut [f32],
     precision: &str,
     device: Device,
+    mut witness: Option<&mut Witness>,
 ) -> Result<()> {
     device.bf16_route(true);
     if req.decode_steps != 1 || req.continuation.len() != 1 {
         return Err("timing requires one forced continuation token per prompt".into());
     }
-    let mut pair = |check: bool| -> Result<([f64; 2], [u32; 2])> {
+    let mut pair = |call: usize| -> Result<([f64; 2], [u32; 2])> {
         seq.reset();
         let mut ms = [0.; 2];
         let mut top = [0; 2];
         for (i, ids) in [&req.prompt, &req.continuation].into_iter().enumerate() {
             ms[i] = model.host_logits(seq, ids, logits)?;
-            if check {
+            if let Some(w) = &mut witness {
+                w.check(req.prompt.len(), i, call, logits)?;
+            }
+            if call == 0 {
                 if !logits.iter().all(|x| x.is_finite()) {
                     return Err("nonfinite timing logits".into());
                 }
@@ -450,11 +480,11 @@ fn time_pairs(
         }
         Ok((ms, top))
     };
-    let (first, top1) = pair(true)?;
+    let (first, top1) = pair(0)?;
     let warm = Instant::now();
     let mut warm_pairs = 0;
     while warm.elapsed() < Duration::from_secs(3) {
-        pair(false)?;
+        pair(warm_pairs + 1)?;
         warm_pairs += 1;
     }
     // TENSIL_PAIR_JUDGE=KEEP,ATTEMPTS: after each timed pair, print its CLOCK_UPTIME_RAW bracket
@@ -483,6 +513,9 @@ fn time_pairs(
             let before = allocations();
             sample[step] = model.host_logits(seq, ids, logits)?;
             allocs[step] += allocations() - before;
+            if let Some(w) = &mut witness {
+                w.check(req.prompt.len(), step, warm_pairs + attempted + 1, logits)?;
+            }
             routes[step].push(route(device, true)?);
             if check {
                 if !logits.iter().all(|x| x.is_finite()) {
@@ -679,8 +712,38 @@ fn main() -> Result<()> {
     );
     let mut logits = vec![0.; host_logits_len];
     if timed {
-        for req in &reqs {
-            time_pairs(&mut model, &mut seq, req, &mut logits, &precision, device)?;
+        let dir = std::env::var_os("TENSIL_PAIR_WITNESS");
+        let mut witnesses = dir.as_ref().map(|_| {
+            std::array::from_fn::<_, 2, _>(|_| Witness {
+                cold: std::array::from_fn(|_| vec![f32::NAN; host_logits_len]),
+                comparison_ns: [0; 2],
+            })
+        });
+        for (i, req) in reqs.iter().enumerate() {
+            time_pairs(
+                &mut model,
+                &mut seq,
+                req,
+                &mut logits,
+                &precision,
+                device,
+                witnesses.as_mut().map(|ws| &mut ws[i]),
+            )?;
+        }
+        if let (Some(dir), Some(ws)) = (dir, witnesses) {
+            use std::io::Write;
+            for (req, w) in reqs.iter().zip(ws) {
+                for (i, op) in ["prefill", "decode"].iter().enumerate() {
+                    let cell = format!("{op}-{}", req.prompt.len());
+                    let mut file =
+                        std::io::BufWriter::new(File::create_new(Path::new(&dir).join(&cell))?);
+                    for x in &w.cold[i] {
+                        file.write_all(&x.to_le_bytes())?;
+                    }
+                    file.flush()?;
+                    eprintln!("{cell} comparison_ns {}", w.comparison_ns[i]);
+                }
+            }
         }
         return Ok(());
     }
