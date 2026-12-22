@@ -42,20 +42,6 @@ unsafe extern "C" fn visit(
 ) -> i32 {
     // The dynamic loader holds these images for the duration of the callback.
     let (info, scan) = unsafe { (&*info, &mut *data.cast::<Scan>()) };
-    let path = unsafe { CStr::from_ptr(info.dlpi_name) }.to_bytes();
-    let name = path.rsplit(|&c| c == b'/').next().unwrap();
-    let compiler = name.starts_with(b"libnvrtc.so");
-    if !compiler && !name.starts_with(b"libnvrtc-builtins.so") {
-        return 0;
-    }
-    let slot = if compiler {
-        &mut scan.compiler
-    } else {
-        &mut scan.builtins
-    };
-    if slot.is_some() {
-        return 1;
-    }
     let headers = unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into()) };
     let contains = |addr: u64, size: u64| {
         headers.iter().any(|h| {
@@ -65,7 +51,53 @@ unsafe extern "C" fn visit(
                 && addr.saturating_add(size) <= h.p_vaddr.saturating_add(h.p_memsz)
         })
     };
-    if compiler && !contains((scan.compile as u64).wrapping_sub(info.dlpi_addr), 1) {
+    let path = unsafe { CStr::from_ptr(info.dlpi_name) }.to_bytes();
+    let name = path.rsplit(|&c| c == b'/').next().unwrap();
+    // A second copy can have a different filename but the same ELF SONAME.
+    let mut soname = &b""[..];
+    if let Some(h) = headers.iter().find(|h| h.p_type == libc::PT_DYNAMIC) {
+        if !contains(h.p_vaddr, h.p_filesz) || h.p_filesz > 65536 {
+            return 1;
+        }
+        let base = info.dlpi_addr.wrapping_add(h.p_vaddr) as *const [u64; 2];
+        let (mut strings, mut len, mut offset) = (0, 0, None);
+        for i in 0..h.p_filesz as usize / 16 {
+            let [tag, value] = unsafe { base.add(i).read_unaligned() };
+            match tag {
+                0 => break,
+                5 => strings = value,
+                10 => len = value,
+                14 => offset = Some(value),
+                _ => {}
+            }
+        }
+        if let Some(offset) = offset {
+            // glibc relocates DT_STRTAB in place except in read-only dynamic sections.
+            if contains(strings, len) {
+                strings = strings.wrapping_add(info.dlpi_addr);
+            }
+            if offset >= len || !contains(strings.wrapping_sub(info.dlpi_addr), len) {
+                return 1;
+            }
+            let ptr = strings.wrapping_add(offset) as *const u8;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ptr, (len - offset).min(256) as usize) };
+            soname = bytes.split(|&b| b == 0).next().unwrap();
+        }
+    }
+    let matches = |prefix: &[u8]| name.starts_with(prefix) || soname.starts_with(prefix);
+    let compiler = matches(b"libnvrtc.so");
+    if !compiler && !matches(b"libnvrtc-builtins.so") {
+        return 0;
+    }
+    let slot = if compiler {
+        &mut scan.compiler
+    } else {
+        &mut scan.builtins
+    };
+    if slot.is_some()
+        || (compiler && !contains((scan.compile as u64).wrapping_sub(info.dlpi_addr), 1))
+    {
         return 1;
     }
     for h in headers {
