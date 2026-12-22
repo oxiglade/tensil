@@ -1,0 +1,89 @@
+diff --git a/experiments/qwen25-dense/src/main.rs b/experiments/qwen25-dense/src/main.rs
+index aca4321..b04c820 100644
+--- a/experiments/qwen25-dense/src/main.rs
++++ b/experiments/qwen25-dense/src/main.rs
+@@ -161,6 +161,7 @@ struct Model {
+     head_out: HeadOutput,
+     allowed: Option<IoBuffer<2, u8>>,
+     workspace: Workspace,
++    prepare_ns: Vec<u64>,
+     hidden: IoBuffer<2>,
+     next: IoBuffer<2>,
+     rotation: IoBuffer<5>,
+@@ -183,7 +184,16 @@ impl Model {
+         let m = cfg.intermediate_size;
+         let kv = cfg.kv_width();
+         let d = cfg.head_dim();
+-        let mut workspace = device.workspace_with(precision)?;
++        let mut prepare_ns = Vec::with_capacity(36);
++        macro_rules! measure {
++            ($call:expr) => {{
++                let start = Instant::now();
++                let value = $call?;
++                prepare_ns.push(start.elapsed().as_nanos() as u64);
++                value
++            }};
++        }
++        let mut workspace = measure!(device.workspace_with(precision));
+         let embedding_key = "model.embed_tokens.weight";
+         let embedding = w.linear(embedding_key, [cfg.vocab_size, h])?;
+         let embedding_bytes = w.bytes(embedding_key);
+@@ -222,10 +232,10 @@ impl Model {
+             }
+         } else {
+             let slot = outputs.request(&logits);
+-            let buf = slot.reserve(device)?;
++            let buf = measure!(slot.reserve(device));
+             HeadOutput::Logits(slot, buf)
+         };
+-        let head = outputs.prepare(&mut workspace)?;
++        let head = measure!(outputs.prepare(&mut workspace));
+         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+         for i in 0..cfg.num_hidden_layers {
+             let x = if i == 0 {
+@@ -275,7 +285,7 @@ impl Model {
+             let down = (&gate.silu() * &up)?.project(&linear("mlp.down_proj.weight", [h, m])?)?;
+             let output = outputs.request(&(&residual + &down)?);
+             layers.push(Layer {
+-                block: outputs.prepare(&mut workspace)?,
++                block: measure!(outputs.prepare(&mut workspace)),
+                 output,
+                 key,
+                 value,
+@@ -295,17 +305,18 @@ impl Model {
+             cfg,
+             cap,
+             context,
+-            token_ids: token_slot.reserve(device)?,
++            token_ids: measure!(token_slot.reserve(device)),
+             embedding_bytes,
+             rotary,
+-            hidden: hidden_slot.reserve(device)?,
+-            next: hidden_slot.reserve(device)?,
+-            rotation: rotation_slot.reserve(device)?,
++            hidden: measure!(hidden_slot.reserve(device)),
++            next: measure!(hidden_slot.reserve(device)),
++            rotation: measure!(rotation_slot.reserve(device)),
+             layers,
+             head,
+             head_out,
+             allowed,
+             workspace,
++            prepare_ns,
+         })
+     }
+ 
+@@ -695,8 +706,13 @@ fn main() -> Result<()> {
+         token_only,
+         constrained,
+     )?;
++    let sequence_start = Instant::now();
+     let mut seq = model.sequence(device)?;
++    model
++        .prepare_ns
++        .push(sequence_start.elapsed().as_nanos() as u64);
+     let load_s = started.elapsed().as_secs_f64();
++    eprintln!("prepare_ns {:?}", model.prepare_ns);
+     let precision = precision.to_string();
+     let host_logits_len = if token_only { 0 } else { model.cfg.vocab_size };
+     println!(

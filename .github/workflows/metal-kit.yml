@@ -14,10 +14,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - kit: m5-parity
-            source: 84335bb57777e23aa2a401d33565154aa5ddc9ff
-            tree: f790d20ccc590b7fe76d55daf08114092b426528
-            manifest: d4bf780ab495bdee85a0eeef818be0976fba24797c728fa19a4101901d90975b
+          - kit: m5vt-prepare
+            source: 3c381776d4f81a9444dcda485d1ffefe621f0c32
+            tree: 2ea50e6a2c1cdb994a2ce68f9f655edd2d21d522
+            manifest: efea9623b13c8f1b3573a89317288c7c5d9122cbdee21d1c152efced2beaadda
             rust: 1.100.0
             compiler: 0ef1bc386
     steps:

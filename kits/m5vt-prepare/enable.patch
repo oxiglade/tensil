@@ -1,0 +1,26 @@
+diff --git a/README.md b/README.md
+index c7a4cf0..f59700e 100644
+--- a/README.md
++++ b/README.md
+@@ -305,7 +305,7 @@ For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for
+ 
+ Plain `metal` keeps the hand-written `post_qkv` and `decode_gemv` kernels whether you leave `TENSIL_M5_POST_QKV` and `TENSIL_M5_DECODE_GEMV` unset or set them to `stock`. Other values fail preparation. Metal checks the first setting only for FP32 post-QKV batches on a 40-core M5 Max and the second when preparing a projection on any Metal GPU. Builds with `cubecl` ignore both settings.
+ 
+-`TENSIL_M5_V_TAGS=stock` keeps the hand-written V append and attention kernels together. Plain `metal` already uses that pair by default. It rejects other values when preparing a matching FP32 plan on the 40-core M5 Max. The `capability` route and builds with `cubecl` ignore this setting.
++On the 40-core M5 Max, plain `metal` uses a generated V append and attention pair for eligible 512-row FP32 prefills with key capacity at most 513. If either kernel fails to build, the plan keeps both hand-written kernels and records a `v_tags` fallback. `TENSIL_M5_V_TAGS=stock` keeps the hand-written pair. Other values fail preparation for matching plans. The `capability` route and builds with `cubecl` ignore this setting.
+ 
+ On the 40-core M5 Max, plain `metal` uses generated `broadcast_add` for flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. All leading dimensions count toward the row total. `TENSIL_M5_RESIDUAL_ADD=stock` disables only the flat 32-row add. `TENSIL_M5_POINTWISE=stock` disables the other six layouts. Other values fail preparation for matching layouts. If generation or installation fails, the plan keeps the hand-written kernel and records a `broadcast_add` fallback. Builds with `cubecl` ignore both settings.
+ 
+diff --git a/src/metal.rs b/src/metal.rs
+index d49cc43..2b75eff 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -1548,7 +1548,7 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
+ }
+ 
+ #[cfg(not(tensil_cubecl))]
+-const M5_V_TAGS: bool = false;
++const M5_V_TAGS: bool = true;
+ 
+ #[cfg(not(tensil_cubecl))]
+ static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
