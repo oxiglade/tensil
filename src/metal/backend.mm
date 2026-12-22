@@ -1595,7 +1595,7 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
         uint64_t(n)*std::max(plan->width,plan->groups) <= INT32_MAX;
     bool down = plan->singleDown && n == 1 && !partial && !r;
     bool mlpP512 = (n == 32 || n == 512) && !joinedWidth && !partial && !r && plan->mlpP512 &&
-        !(n == 512 && plan->groups == 8960 && plan->width == 1536 && plan->mlpDownTile);
+        !(n == 512 && plan->groups == 8960 && plan->width == 1536 && plan->mlpDownTile && !plan->expand16);
     bool wide = mlpP512 && n == 512 && plan->expand16;
     expansion = expansion && !mlpP512;
     bool decode = (plan->gemv || plan->gemvWide) && n == 1;
