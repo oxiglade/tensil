@@ -866,6 +866,15 @@ impl Plan {
         if tensil_metal_m2_prefill() {
             let mut variants = [0u32; 13];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if (inputs, width) == (8960, 1536)
+                && !bf16_inputs
+                && rows.contains(&512)
+                && variants[0] == 0x840
+                && variants[2] != 0
+                && std::env::var_os("TENSIL_M1_PREFILL").is_none()
+            {
+                variants[3] = 1;
+            }
             let kh_tile = matches!((inputs, width), (1536, 1536) | (1536, 256) | (8960, 1536))
                 || ((inputs, width) == (1536, 8960)
                     && matches!(storage, Some((_, 0)))
@@ -880,11 +889,12 @@ impl Plan {
                     _ => (c"gate_up_prefill", gate_up_prefill()),
                 };
                 #[cfg(test)]
-                let pipeline = if KH_INSTALL_FAIL.get() {
-                    Ok(None)
-                } else {
-                    pipeline
-                };
+                let pipeline =
+                    if KH_INSTALL_FAIL.get() || (slot == 3 && EXPAND16_INSTALL_FAIL.get()) {
+                        Ok(None)
+                    } else {
+                        pipeline
+                    };
                 let slot = if slot == 0 { 14 } else { slot };
                 let installed = matches!(pipeline, Ok(Some(p))
                     if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), slot) });
@@ -3558,6 +3568,9 @@ thread_local!(pub(crate) static M2_DEFAULTS: std::cell::Cell<Option<bool>> = con
 // Makes the plain Kh install loop treat every generated kernel as failed to build.
 #[cfg(all(test, not(tensil_cubecl)))]
 thread_local!(pub(crate) static KH_INSTALL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static EXPAND16_INSTALL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 unsafe extern "C" {
