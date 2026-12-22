@@ -158,9 +158,16 @@ fn open() -> Result<Compiler> {
     })
 }
 
+pub(super) fn diagnostic<'a>(entry: &'a CStr, stage: &'a str) -> impl FnOnce(&Error) + 'a {
+    move |err| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "NVRTC {entry:?} {stage}: {err}");
+    }
+}
+
 pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
     RECEIPT.lock().unwrap().calls += 1;
-    let compiler = compiler()?;
+    let compiler = compiler().inspect_err(diagnostic(entry, "preflight"))?;
     let pins = include_str!("nvrtc/qualified.sha256");
     let name = entry.to_str().unwrap();
     let checked = !select::EXPERIMENT
@@ -169,7 +176,9 @@ pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
                 .lines()
                 .any(|line| line.split_once(' ').unwrap().0 == name));
     if checked {
-        compiler.qualified?;
+        compiler
+            .qualified
+            .inspect_err(diagnostic(entry, "preflight"))?;
     }
     let install = |ptx: &CStr| {
         if checked {
@@ -184,10 +193,7 @@ pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
         }
         BatchKernel::load(ptx, entry)
     };
-    compile_kernel(compiler, source, entry, install).inspect_err(|err| {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "NVRTC {entry:?}: {err}");
-    })
+    compile_kernel(compiler, source, entry, install).inspect_err(diagnostic(entry, "prepare"))
 }
 
 fn compile_kernel(

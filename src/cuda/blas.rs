@@ -615,7 +615,8 @@ mod generated {
     }
 
     pub(super) fn load(helper: Helper) -> Result<(Arc<BatchKernel>, u32)> {
-        let (source, shared) = source(helper)?;
+        let (source, shared) =
+            source(helper).inspect_err(super::super::nvrtc::diagnostic(helper.entry(), "lower"))?;
         Ok((super::super::nvrtc::load(&source, helper.entry())?, shared))
     }
 
