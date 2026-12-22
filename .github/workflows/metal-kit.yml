@@ -17,7 +17,7 @@ jobs:
           - kit: m5-attribution
             source: 84335bb57777e23aa2a401d33565154aa5ddc9ff
             tree: f790d20ccc590b7fe76d55daf08114092b426528
-            manifest: 949a7390b02ce3d37930af4f1083bbe209d5ecca385dc00cc0cd8a9da840f259
+            manifest: a31c4d354ac5d4f39ea1a69a89073a047250b83327c7a73a4b10a63d9cc7fb9e
             rust: 1.100.0
             compiler: 0ef1bc386
     steps:
