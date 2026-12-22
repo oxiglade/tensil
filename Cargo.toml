@@ -11,7 +11,11 @@ metal = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
 cuda = []
 cuda-sm61-split = []
 cuda-sm75-fast = []
-cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half"]
+cubecl = ["dep:cubecl-core", "dep:cubecl-cpp", "dep:half", "dep:libc", "dep:sha2"]
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = { version = "0.2", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", optional = true, default-features = false, features = ["std"] }
