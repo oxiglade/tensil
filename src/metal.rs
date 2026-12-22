@@ -40,7 +40,6 @@ mod point;
 #[cfg(all(test, not(tensil_cubecl)))]
 #[path = "point_race.rs"]
 mod point_race;
-#[cfg(tensil_cubecl)]
 mod prefill;
 #[cfg(tensil_cubecl)]
 mod project;
@@ -189,7 +188,7 @@ unsafe extern "C" {
         idle: bool,
     ) -> bool;
     pub(super) safe fn tensil_metal_m5_max() -> bool;
-    #[cfg(tensil_cubecl)]
+    #[cfg(any(test, tensil_cubecl))]
     pub(super) safe fn tensil_metal_prefill_32_only() -> bool;
     pub(super) safe fn tensil_metal_fp16x2_bytes() -> usize;
     pub(super) safe fn tensil_metal_capability() -> bool;
@@ -218,14 +217,12 @@ unsafe extern "C" {
     pub(super) safe fn tensil_metal_bf16_inputs_available() -> bool;
     fn tensil_metal_gate_up_pipeline() -> *mut c_void;
     fn tensil_metal_prefill_pipeline() -> *mut c_void;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_prefill_variant() -> u32;
     #[cfg(tensil_cubecl)]
     fn tensil_metal_prefill_generated(
         sources: *const *const std::ffi::c_char,
         len: usize,
     ) -> *mut c_void;
-    #[cfg(tensil_cubecl)]
     fn tensil_metal_vtags_generated(
         writer: *const std::ffi::c_char,
         attention: *const std::ffi::c_char,
@@ -441,7 +438,7 @@ impl Workspace {
     }
 
     pub(super) fn reserve_fusions(&mut self, batch: &Batch, v_tags: bool) -> Result<()> {
-        #[cfg(all(test, tensil_cubecl))]
+        #[cfg(test)]
         let v_tags = v_tags && !UNTAGGED.get();
         if let Some(set) = batch.limbs {
             if !unsafe { tensil_metal_reserve_mlp(self.0.as_ptr(), set.as_ptr()) } {
@@ -837,6 +834,15 @@ impl Plan {
         if tensil_metal_m2_prefill() {
             let mut variants = [0u32; 13];
             unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if (inputs, width) == (8960, 1536)
+                && !bf16_inputs
+                && rows.contains(&512)
+                && variants[0] == 0x840
+                && variants[2] != 0
+                && std::env::var_os("TENSIL_M1_PREFILL").is_none()
+            {
+                variants[3] = 1;
+            }
             let kh_tile = matches!((inputs, width), (1536, 1536) | (1536, 256) | (8960, 1536))
                 || ((inputs, width) == (1536, 8960)
                     && matches!(storage, Some((_, 0)))
@@ -851,11 +857,12 @@ impl Plan {
                     _ => (c"gate_up_prefill", gate_up_prefill()),
                 };
                 #[cfg(test)]
-                let pipeline = if KH_INSTALL_FAIL.get() {
-                    Ok(None)
-                } else {
-                    pipeline
-                };
+                let pipeline =
+                    if KH_INSTALL_FAIL.get() || (slot == 3 && EXPAND16_INSTALL_FAIL.get()) {
+                        Ok(None)
+                    } else {
+                        pipeline
+                    };
                 let slot = if slot == 0 { 14 } else { slot };
                 let installed = matches!(pipeline, Ok(Some(p))
                     if unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), slot) });
@@ -1550,28 +1557,70 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
     Ok(stock)
 }
 
-// The generated V-tag pair under `cubecl` on M5 Max, for a plan whose 512-row V append can be tagged, built
-// once for the process; None where the stock pair serves.
+#[cfg(not(tensil_cubecl))]
+const M5_V_TAGS: bool = true;
+
+#[cfg(not(tensil_cubecl))]
+static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
+
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static V_TAGS: std::cell::Cell<bool> = const { std::cell::Cell::new(M5_V_TAGS) });
+
+#[cfg(not(tensil_cubecl))]
+fn m5_v_tags() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_V_TAGS").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_V_TAGS: expected stock")),
+        Some(true) => Ok(false),
+        #[cfg(not(test))]
+        None => Ok(M5_V_TAGS),
+        #[cfg(test)]
+        None => Ok(V_TAGS.get()),
+    }
+}
+
 fn v_tag_pipelines() -> Result<Option<NonNull<c_void>>> {
-    #[cfg(all(test, tensil_cubecl))]
-    let generated = !STOCK_COPY.get();
-    #[cfg(all(not(test), tensil_cubecl))]
-    let generated = true;
     #[cfg(tensil_cubecl)]
-    if generated && tensil_metal_m5_max() {
+    let generated = tensil_metal_m5_max();
+    #[cfg(all(test, tensil_cubecl))]
+    let generated = generated && !STOCK_COPY.get();
+    #[cfg(not(tensil_cubecl))]
+    let generated = m5_40_core() && !tensil_metal_capability() && m5_v_tags()?;
+    if !generated {
+        return Ok(None);
+    }
+    let build = || -> Result<*mut c_void> {
+        let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
+        let Some(writer) = optional_source(c"post_vtags", prefill::tag_source())? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let Some(attention) =
+            optional_source(c"prefill8_vtags", prefill::source(520, true, reg, true))?
+        else {
+            return Ok(std::ptr::null_mut());
+        };
+        Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
+    };
+    #[cfg(tensil_cubecl)]
+    {
         static BUILT: RowPipeline = RowPipeline::new();
-        return cached_pipeline(
+        cached_pipeline(
             &BUILT,
             "could not prepare the generated Metal V-tag pipelines",
-            || {
-                let reg = unsafe { tensil_metal_prefill_variant() } & 2 != 0;
-                let writer = prefill::tag_source()?;
-                let attention = prefill::source(520, true, reg, true)?;
-                Ok(unsafe { tensil_metal_vtags_generated(writer.as_ptr(), attention.as_ptr()) })
-            },
-        );
+            build,
+        )
     }
-    Ok(None)
+    #[cfg(not(tensil_cubecl))]
+    {
+        let pair = V_TAG_PAIR.get_or_init(|| {
+            let pair = build().unwrap_or(std::ptr::null_mut());
+            if pair.is_null() {
+                unsafe { tensil_metal_note_fallback(c"v_tags".as_ptr()) };
+            }
+            pair as usize
+        });
+        Ok(NonNull::new(*pair as *mut c_void))
+    }
 }
 
 // TENSIL_PREFILL_RMS=lanes runs multi-row 1536-wide RMSNorm with each row summed as the one-row
@@ -3527,6 +3576,9 @@ thread_local!(pub(crate) static M2_DEFAULTS: std::cell::Cell<Option<bool>> = con
 #[cfg(all(test, not(tensil_cubecl)))]
 thread_local!(pub(crate) static KH_INSTALL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
+#[cfg(all(test, not(tensil_cubecl)))]
+thread_local!(static EXPAND16_INSTALL_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 #[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
 unsafe extern "C" {
     safe fn tensil_metal_test_m2_fail(fail: bool) -> bool;
@@ -4182,8 +4234,10 @@ enum QkvReference {
 #[cfg(all(test, tensil_cubecl))]
 thread_local! {
     static QKV_REFERENCE: std::cell::Cell<Option<QkvReference>> = const { std::cell::Cell::new(None) };
-    static UNTAGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+thread_local!(static UNTAGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 // Q/K/V bias, RoPE and append, run by post_qkv, against the stock kernel. Run it where post_qkv serves FP32
 // prefill, such as TENSIL_METAL_ROUTE=m1 TENSIL_POST_QKV=prefill; elsewhere both runs take the unfused
@@ -8052,22 +8106,104 @@ fn generated_prefill_matches_the_stock_kernel() -> Result<()> {
 // route each plan's own pair must write once and read once; under TENSIL_PREFILL_ATTN=flash the tagged V is
 // written but flash_f32 consumes it, and under TENSIL_M5_P512_SWIGLU=1 post_qkv does not run the V append.
 // Elsewhere both plans run untagged and only the bits are compared.
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 #[test]
 fn generated_v_tags_match_the_stock_kernels() -> Result<()> {
-    check_v_tags(false)
+    check_v_tags(false, false)
 }
 
-#[cfg(all(test, tensil_cubecl))]
+#[cfg(test)]
 #[test]
 #[ignore = "requires the M5 Max route"]
 fn v_tags_match_untagged_scan() -> Result<()> {
-    check_v_tags(true)
+    check_v_tags(true, false)
 }
 
-#[cfg(all(test, tensil_cubecl))]
-fn check_v_tags(untagged: bool) -> Result<()> {
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+fn smaller_m5_max_keeps_stock_tags() {
+    M5_RESIDUAL_ADD.set(Some((true, 32)));
+    V_TAGS.set(true);
+    let pair = v_tag_pipelines();
+    V_TAGS.set(M5_V_TAGS);
+    M5_RESIDUAL_ADD.set(None);
+    assert_eq!(pair, Ok(None));
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires TENSIL_M5_V_TAGS=invalid on the 40-core M5 Max route"]
+fn invalid_v_tag_selector_fails_prepare() {
+    assert_eq!(
+        check_v_tags(false, false),
+        Err(Error::Unsupported("TENSIL_M5_V_TAGS: expected stock"))
+    );
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires a 40-core M5 Max and its own process: fallback counts persist"]
+fn failed_tag_writer_keeps_the_stock_pair() -> Result<()> {
+    FAIL_SOURCE.set(Some(c"post_vtags"));
+    check_tag_fallback()
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires a 40-core M5 Max and its own process: fallback counts persist"]
+fn failed_tag_reader_keeps_the_stock_pair() -> Result<()> {
+    FAIL_SOURCE.set(Some(c"prefill8_vtags"));
+    check_tag_fallback()
+}
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires its own 40-core M5 Max process: the native pair caches failure"]
+fn failed_writer_pipeline_keeps_the_stock_pair() -> Result<()> {
+    check_tag_pipeline_failure(1)
+}
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires its own 40-core M5 Max process: the native pair caches failure"]
+fn failed_reader_pipeline_keeps_the_stock_pair() -> Result<()> {
+    check_tag_pipeline_failure(2)
+}
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+#[test]
+#[ignore = "requires its own 40-core M5 Max process: the native pair caches failure"]
+fn short_writer_pipeline_keeps_the_stock_pair() -> Result<()> {
+    check_tag_pipeline_failure(3)
+}
+
+#[cfg(all(test, tensil_metal_test_hooks, not(tensil_cubecl)))]
+fn check_tag_pipeline_failure(stage: u32) -> Result<()> {
+    unsafe extern "C" {
+        safe fn tensil_metal_test_tag_failure(stage: u32) -> u32;
+    }
+    assert_eq!(tensil_metal_test_tag_failure(stage), 0);
+    check_tag_fallback()?;
+    assert_eq!(tensil_metal_test_tag_failure(0), 0);
+    Ok(())
+}
+
+#[cfg(all(test, not(tensil_cubecl)))]
+fn check_tag_fallback() -> Result<()> {
+    assert!(m5_40_core());
+    check_v_tags(false, true)?;
+    assert_eq!(FAIL_SOURCE.get(), None);
+    assert!(bf16_route(false).contains(r#""implementation_fallbacks":{"v_tags":1}"#));
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_v_tags(untagged: bool, fallback: bool) -> Result<()> {
     use crate::{Device, Dim, Input, Linear, Outputs, Tensor};
+    #[cfg(tensil_metal_test_hooks)]
+    unsafe extern "C" {
+        safe fn tensil_metal_test_tag_order() -> u32;
+    }
     const IN: usize = 64;
     // The forced M5 Max route is CI's witness for the V-tag pair, so a missing prefill8 fails there; other
     // hosts without one check nothing.
@@ -8093,12 +8229,21 @@ fn check_v_tags(untagged: bool) -> Result<()> {
         let digits = route[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
         route[at..at + digits].parse::<usize>().unwrap()
     };
-    let writes =
-        tensil_metal_m5_max() && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
-    let reads = writes && std::env::var_os("TENSIL_PREFILL_ATTN").is_none();
-    assert!(!untagged || reads);
-    let rows = Dim::dynamic(1..=512)?;
-    let keys = Dim::dynamic(1..=513)?;
+    let simd = cfg!(tensil_cubecl)
+        && std::env::var_os("TENSIL_FP32_ATTN").is_some_and(|v| v == "simd")
+        && !tensil_metal_prefill_32_only();
+    let writes = tensil_metal_m5_max()
+        && !simd
+        && std::env::var_os("TENSIL_M5_P512_SWIGLU").is_none_or(|v| v != "1");
+    let eligible = cfg!(tensil_cubecl)
+        || (tensil_metal_gpu_cores() == 40
+            && !std::env::var("TENSIL_METAL_ROUTE")
+                .is_ok_and(|r| r.split('+').any(|p| p == "capability"))
+            && std::env::var_os("TENSIL_M5_V_TAGS").is_none());
+    let flash = std::env::var_os("TENSIL_PREFILL_ATTN").is_some();
+    let reads = writes && !flash;
+    assert!(!(untagged || fallback) || (reads && eligible));
+    let rows = Dim::dynamic(1..=513)?;
     let (q, k, x) = (
         Input::new((rows, 1536))?,
         Input::new((rows, 256))?,
@@ -8106,10 +8251,22 @@ fn check_v_tags(untagged: bool) -> Result<()> {
     );
     let wv = Linear::dense([256, IN], (0..256 * IN).map(|i| value(i, 4) / 8.).collect())?;
     let bv = (0..256).map(|i| value(i, 5)).collect::<Vec<_>>();
-    for poison in [&[297usize, 298, 340, 500, 511][..], &[0, 15, 16], &[]] {
+    #[cfg(not(tensil_cubecl))]
+    let mut built = V_TAG_PAIR.get().is_some();
+    for (chunks, poison) in [
+        (&[512usize, 512][..], &[][..]),
+        (&[1, 512], &[15, 16, 512]),
+        (&[512usize, 1][..], &[297usize, 298, 340, 500, 511][..]),
+        (&[512, 1], &[0, 15, 16]),
+        (&[512, 1], &[]),
+        (&[32], &[]),
+        (&[511], &[]),
+        (&[513], &[]),
+    ] {
+        let capacity = chunks.iter().sum::<usize>().max(513);
+        let keys = Dim::dynamic(1..=capacity)?;
         let mut outs = Vec::new();
         for stock in [true, false] {
-            STOCK_COPY.set(stock && !untagged);
             let mut ws = device.workspace()?;
             let mut outputs = Outputs::new();
             let (kc, ko) = Tensor::input(&k).append_rows(keys, &mut outputs)?;
@@ -8126,18 +8283,38 @@ fn check_v_tags(untagged: bool) -> Result<()> {
                     .permute([2, 0, 1, 3])?
                     .reshape((rows, 1536))?,
             );
+            #[cfg(tensil_cubecl)]
+            STOCK_COPY.set(stock && !untagged);
+            #[cfg(not(tensil_cubecl))]
+            V_TAGS.set(!stock || untagged);
             UNTAGGED.set(stock && untagged);
             let plan = outputs.prepare(&mut ws);
             UNTAGGED.set(false);
+            #[cfg(tensil_cubecl)]
             STOCK_COPY.set(false);
+            #[cfg(not(tensil_cubecl))]
+            V_TAGS.set(M5_V_TAGS);
             let plan = plan?;
+            #[cfg(not(tensil_cubecl))]
+            {
+                built |=
+                    capacity == 513 && tensil_metal_m5_max() && eligible && (!stock || untagged);
+                assert_eq!(
+                    V_TAG_PAIR.get().is_some(),
+                    built,
+                    "{chunks:?} stock={stock}"
+                );
+                if built {
+                    assert_eq!(V_TAG_PAIR.get() == Some(&0), fallback);
+                }
+            }
             let (mut qb, mut kb, mut xb) =
                 (q.reserve(device)?, k.reserve(device)?, x.reserve(device)?);
             let (mut kcb, mut vcb, mut yb) =
                 (ko.reserve(device)?, vo.reserve(device)?, y.reserve(device)?);
             let mut out = Vec::new();
             let mut cursor = 0;
-            for n in [512, 1] {
+            for &n in chunks {
                 qb.fill([n, 1536], |i| value(cursor * 1536 + i, 1) * 4.)?;
                 kb.fill([n, 256], |i| value(cursor * 256 + i, 2))?;
                 xb.fill([n, IN], |i| match cursor + i / IN {
@@ -8145,21 +8322,52 @@ fn check_v_tags(untagged: bool) -> Result<()> {
                     _ => value(cursor * IN + i, 3),
                 })?;
                 device.bf16_route(true);
+                #[cfg(tensil_metal_test_hooks)]
+                tensil_metal_test_tag_order();
                 plan.run(
                     &mut ws,
                     [q.bind(&qb), k.bind(&kb), x.bind(&xb)],
                     [ko.bind(&mut kcb), vo.bind(&mut vcb), y.bind(&mut yb)],
                 )?;
                 let route = device.bf16_route(true).unwrap();
+                let matched = n == 512 && cursor == 0 && capacity == 513;
+                if matched && tensil_metal_m5_max() {
+                    assert_eq!(
+                        runs(&route, "attn_f32_dispatches"),
+                        usize::from(simd),
+                        "{route}"
+                    );
+                    assert_eq!(
+                        runs(&route, "flash_f32_dispatches"),
+                        usize::from(flash && !simd),
+                        "{route}"
+                    );
+                }
+                let site = matched && !(stock && untagged);
+                #[cfg(tensil_metal_test_hooks)]
+                assert_eq!(
+                    tensil_metal_test_tag_order(),
+                    if !site || !writes {
+                        0
+                    } else if reads {
+                        12
+                    } else {
+                        1
+                    }
+                );
                 for (name, on) in [("post_vtags", writes), ("prefill8_vtags", reads)] {
-                    let first = usize::from(on && n == 512 && !(stock && untagged));
+                    let first = usize::from(on && site);
                     let (s, g) = (
                         runs(&route, name),
                         runs(&route, &format!("{name}_generated")),
                     );
                     assert_eq!(
                         (s, g),
-                        if stock { (first, 0) } else { (0, first) },
+                        if stock || !eligible || fallback {
+                            (first, 0)
+                        } else {
+                            (0, first)
+                        },
                         "{name}: {route}"
                     );
                 }
@@ -8170,7 +8378,11 @@ fn check_v_tags(untagged: bool) -> Result<()> {
             outs.push(out);
         }
         let at = outs[0].iter().zip(&outs[1]).position(|(a, b)| a != b);
-        assert_eq!(at, None, "{poison:?}: first output word that differs");
+        assert_eq!(outs[0].len(), outs[1].len());
+        assert_eq!(
+            at, None,
+            "{chunks:?} {poison:?}: first output word that differs"
+        );
     }
     Ok(())
 }
