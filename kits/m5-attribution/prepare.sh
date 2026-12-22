@@ -10,9 +10,10 @@ git -C ../source read-tree HEAD
 git -C ../source apply --cached "$root/v-on.patch"
 test "$(git -C ../source write-tree)" = 3491b9eda9ec472ee17588d7205f9ddb0e62d4e9
 git -C ../source apply --cached "$root/measure.patch"
-git -C ../source checkout-index -a --prefix="$root/src/"
+mkdir probes
+git -C ../source archive "$(git -C ../source write-tree)" | tar xf - -C probes
 (
-    cd src
+    cd probes
     python3 -I ../instrument.py
     git --git-dir="$root/../source/.git" --work-tree="$PWD" add -u -- src
 )
@@ -23,8 +24,9 @@ git -C ../source apply --cached "$root/cache-helpers-r2.patch"
 tree=$(git -C ../source write-tree)
 echo "identity $tree"
 test "$tree" = 9d815185c8828dbb9846d6480a7796ad0545ff8b
-git -C ../source checkout-index -af --prefix="$root/src/"
 unset GIT_INDEX_FILE
+mkdir src
+git -C ../source archive "$tree" | tar xf - -C src
 cd src/experiments/qwen25-dense
 lock=4cbc53a3108129ce109b9713eb036d7691d589a28579fe42e755460e3b631a2f
 echo "$lock  Cargo.lock" | shasum -a 256 -c -
@@ -77,8 +79,9 @@ git -C ../source apply --cached "$root/selector-pid.patch"
 tree=$(git -C ../source write-tree)
 echo "selectors $tree"
 test "$tree" = 2586723f1003222b70dbe94d039ce6e2a2f1161f
-git -C ../source checkout-index -a --prefix="$root/tags/"
 unset GIT_INDEX_FILE
+mkdir tags
+git -C ../source archive "$tree" | tar xf - -C tags
 cd tags
 echo '7c262dbb72be3b4d8fb85ba3ee0e7bd177f4434cf6208d0b4bbc20a4b5e98c84  Cargo.lock' | shasum -a 256 -c -
 cargo fetch --locked
