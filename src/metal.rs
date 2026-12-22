@@ -13,6 +13,9 @@ mod copy;
 mod decode;
 mod dense;
 mod embed;
+#[cfg(all(test, not(tensil_cubecl)))]
+#[path = "expand_race.rs"]
+mod expand_race;
 #[cfg(tensil_cubecl)]
 mod flash;
 mod fp;
@@ -21,8 +24,10 @@ mod fp16x2;
 mod gate;
 #[cfg(tensil_cubecl)]
 mod gemm;
-#[cfg(tensil_cubecl)]
 mod gemv;
+#[cfg(all(test, not(tensil_cubecl)))]
+#[path = "gemv_race.rs"]
+mod gemv_race;
 mod index;
 mod mlp;
 #[cfg(tensil_cubecl)]
@@ -32,11 +37,17 @@ mod norm;
 mod normalize;
 mod pending;
 mod point;
+#[cfg(all(test, not(tensil_cubecl)))]
+#[path = "point_race.rs"]
+mod point_race;
 #[cfg(tensil_cubecl)]
 mod prefill;
 #[cfg(tensil_cubecl)]
 mod project;
 mod qkv;
+#[cfg(all(test, not(tensil_cubecl)))]
+#[path = "qkv_race.rs"]
+mod qkv_race;
 mod reduce;
 mod scan;
 mod strided;
@@ -700,6 +711,8 @@ impl Plan {
         can_run_one: bool,
     ) -> Result<Self> {
         #[cfg(not(tensil_cubecl))]
+        let decode = m5_decode_gemv()?;
+        #[cfg(not(tensil_cubecl))]
         if std::env::var_os("TENSIL_DECODE_GEMV")
             .is_some_and(|v| v == "wide4-small" || v == "wide4-mixed")
         {
@@ -747,10 +760,31 @@ impl Plan {
                 Error::Device("could not prepare Metal residual")
             }
         })?;
+        #[cfg(all(test, not(tensil_cubecl)))]
+        if !shared.is_null() && expand_race::OFFSET.get() {
+            eprintln!("shared {shared:p} {offset}");
+        }
         let plan = Self {
             handle,
             _weights: weights,
         };
+        #[cfg(not(tensil_cubecl))]
+        if decode && !bf16_inputs && rows.contains(&1) {
+            let mut variants = [0u32; 13];
+            unsafe { tensil_metal_plan_kernels(handle.as_ptr(), variants.as_mut_ptr()) };
+            if variants[5] != 0 && variants[6] == 0 {
+                static BUILT: RowPipeline = RowPipeline::new();
+                if let Some(p) = optional_twin(&BUILT, c"decode_gemv", || gemv::source(0, false)) {
+                    #[cfg(test)]
+                    let fail = gemv_race::FAIL_INSTALL.get();
+                    #[cfg(not(test))]
+                    let fail = false;
+                    if fail || !unsafe { tensil_metal_use_kernel(handle.as_ptr(), p.as_ptr(), 5) } {
+                        unsafe { tensil_metal_note_fallback(c"decode_gemv".as_ptr()) };
+                    }
+                }
+            }
+        }
         // The one-column text has qualified only on the M2 family (Apple8); elsewhere it needs `cubecl`.
         // Without `cubecl`, a failed install keeps the stock kernel this build used before.
         if can_run_one && (generated_by_default(cols) || cfg!(tensil_cubecl) && cols != 0) {
@@ -1781,6 +1815,19 @@ pub(super) fn post_qkv_pipeline(bf16: bool) -> *mut c_void {
     }
     stock
 }
+
+#[cfg(not(tensil_cubecl))]
+fn m5_post_qkv() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_POST_QKV").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_POST_QKV: expected stock")),
+        Some(true) => Ok(false),
+        None => Ok(M5_POST_QKV),
+    }
+}
+
+#[cfg(not(tensil_cubecl))]
+const M5_POST_QKV: bool = false;
 
 #[repr(C)]
 pub(super) struct GateUp {
@@ -2988,6 +3035,24 @@ impl Batch {
             NonNull::new(post_qkv_pipeline(bf16.is_some()))
         };
         let post_qkv_p512_lanes = post_qkv.map_or(0, |_| tensil_metal_post_qkv_p512_lanes());
+        // The graph probes only availability.
+        #[cfg(not(tensil_cubecl))]
+        let post_qkv = if post_qkv.is_some() && bf16.is_none() && m5_40_core() && m5_post_qkv()? {
+            static BUILT: RowPipeline = RowPipeline::new();
+            optional_twin(&BUILT, c"post_qkv", qkv::source)
+                .filter(|pipeline| {
+                    let fits = unsafe { tensil_metal_max_threads(pipeline.as_ptr()) } >= 256;
+                    if !fits {
+                        unsafe { tensil_metal_note_fallback(c"post_qkv".as_ptr()) };
+                    }
+                    fits
+                })
+                .or(post_qkv)
+        } else {
+            post_qkv
+        };
+        #[cfg(all(test, not(tensil_cubecl)))]
+        qkv_race::LANES.set(post_qkv_p512_lanes);
         #[cfg(all(test, tensil_cubecl))]
         let post_qkv_p512_lanes = if QKV_REFERENCE.get() == Some(QkvReference::OneSimdgroup) {
             0
@@ -8815,6 +8880,23 @@ fn m2_embedding_stock() -> Result<bool> {
         Some(false) => Err(Error::Unsupported("TENSIL_M2_EMBEDDING: expected stock")),
         Some(true) => Ok(true),
         None => Ok(false),
+    }
+}
+
+#[cfg(not(tensil_cubecl))]
+const M5_DECODE_GEMV: bool = false;
+
+#[cfg(not(tensil_cubecl))]
+fn m5_decode_gemv() -> Result<bool> {
+    static SET: OnceLock<Option<bool>> = OnceLock::new();
+    match SET.get_or_init(|| std::env::var_os("TENSIL_M5_DECODE_GEMV").map(|v| v == "stock")) {
+        Some(false) => Err(Error::Unsupported("TENSIL_M5_DECODE_GEMV: expected stock")),
+        Some(true) => Ok(false),
+        None => Ok(M5_DECODE_GEMV
+            && m5_40_core()
+            && !tensil_metal_capability()
+            && !tensil_metal_fuse_residual()
+            && std::env::var_os("TENSIL_DECODE_GEMV").is_none()),
     }
 }
 
