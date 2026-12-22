@@ -1548,7 +1548,7 @@ fn prefill_pipeline() -> Result<Option<NonNull<c_void>>> {
 }
 
 #[cfg(not(tensil_cubecl))]
-const M5_V_TAGS: bool = false;
+const M5_V_TAGS: bool = true;
 
 #[cfg(not(tensil_cubecl))]
 static V_TAG_PAIR: OnceLock<usize> = OnceLock::new();
