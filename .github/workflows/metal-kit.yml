@@ -1,4 +1,4 @@
-name: M5 warm-load build
+name: M5 untimed gate build
 
 on:
   push:
@@ -19,22 +19,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 84335bb57777e23aa2a401d33565154aa5ddc9ff
+          ref: f369134b54404dba021ba6381e911b94a4b6636d
           path: source
-      - name: Build the plain Metal pair and check private folders
+      - name: Compile and sign the gate trial without running it
         shell: bash
         run: |
           test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C source rev-parse HEAD)" = 84335bb57777e23aa2a401d33565154aa5ddc9ff
+          test "$(git -C source rev-parse HEAD)" = f369134b54404dba021ba6381e911b94a4b6636d
           rustup toolchain install 1.100.0 --profile minimal
           env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LC_ALL=C \
             ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
-            RUSTUP_TOOLCHAIN=1.100.0 bash recipe/build.sh m5warm \
-            6c0fda0bca967fc2416a38d31f1a9ac627ec29646a8648ff7518c6c61e64f10e 0ef1bc386
+            RUSTUP_TOOLCHAIN=1.100.0 bash recipe/build.sh m5-gate \
+            5997d3d37761e7c92db35ec5798f8a73d0fc19593a108046a547fb7fbccf3d84 0ef1bc386
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: m5warm-${{ github.run_id }}-${{ github.run_attempt }}
+          name: m5-gate-${{ github.run_id }}-${{ github.run_attempt }}
           path: result.tar
           if-no-files-found: error
           retention-days: 3
