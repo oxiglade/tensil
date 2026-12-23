@@ -228,24 +228,27 @@ extern "C" void *tensil_metal_prefill_generated(const char *const *sources, size
 // the attention in a list as encodePrefill takes generated prefill8 variants. Null if either fails.
 extern "C" void *tensil_metal_vtags_generated(const char *writer, const char *attention) {
     @autoreleasepool {
-        static NSArray *pair = [&]() -> NSArray * {
+        // The Rust initializer serializes both attempts. Retain only a successful pair.
+        static NSArray *pair;
+        if (!pair) {
             auto device = sharedDevice();
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15.0,*)) options.mathMode = MTLMathModeSafe;
             else options.fastMathEnabled = NO;
-            auto w = (__bridge id<MTLComputePipelineState>)tensil_metal_generated_pipeline(writer, "post_vtags");
             NSError *error = nil;
+            auto post = [device newLibraryWithSource:[NSString stringWithUTF8String:writer] options:rowMathOptions() error:&error];
+            auto w = makePipeline(device, [post newFunctionWithName:@"post_vtags"], &error, true);
+            if (w) count(1);
             auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:attention] options:options error:&error];
             auto fn = [lib newFunctionWithName:@"prefill8"];
             auto a = makePipeline(device, fn, &error, true, @"vtags");
             if (w.threadExecutionWidth != 32 || w.maxTotalThreadsPerThreadgroup < 256 || a.threadExecutionWidth != 32 ||
                 a.maxTotalThreadsPerThreadgroup < 128 || a.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength) {
-                NSLog(@"generated V-tag pipelines unavailable: %@", error.localizedDescription ?: @"incompatible pipeline");
-                return nil;
+                return nullptr;
             }
             count(1);
-            return @[w, @[a]];
-        }();
+            pair = @[w, @[a]];
+        }
         return (__bridge void *)pair;
     }
 }

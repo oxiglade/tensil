@@ -305,6 +305,10 @@ For a 151,936 × 1,536 BF16 table, plain `metal` uses generated `embedding` for 
 
 Plain `metal` keeps the hand-written `post_qkv` and `decode_gemv` kernels whether you leave `TENSIL_M5_POST_QKV` and `TENSIL_M5_DECODE_GEMV` unset or set them to `stock`. Other values fail preparation. Metal checks the first setting only for FP32 post-QKV batches on a 40-core M5 Max and the second when preparing a projection on any Metal GPU. Builds with `cubecl` ignore both settings.
 
+On the 40-core M5 Max, plain `metal` prepares and uses the generated V-tag writer and reader by default for eligible 512-row prefill plans. If generation or installation fails, Tensil keeps the stock pair and records a `v_tags` fallback. `TENSIL_PREFILL8=reg` keeps the stock pair and prints no `vtags` receipts.
+
+Set `TENSIL_VTAG_RECEIPTS=1` to write V-tag preparation diagnostics to stderr on this generated route. Tensil reads it once at first use. Unset or any other value leaves these diagnostics off.
+
 On the 40-core M5 Max, plain `metal` uses generated `broadcast_add` for flat FP32 addition at 1, 32 or 512 rows of 1536 and multiplication at 32 rows of 8960. With a broadcast right-hand row it adds at one row of 1536 and multiplies at 1 or 32 rows of 1536. The last dimension must be fixed. All leading dimensions count toward the row total. `TENSIL_M5_RESIDUAL_ADD=stock` disables only the flat 32-row add. `TENSIL_M5_POINTWISE=stock` disables the other six layouts. Other values fail preparation for matching layouts. If generation or installation fails, the plan keeps the hand-written kernel and records a `broadcast_add` fallback. Builds with `cubecl` ignore both settings.
 
 On the 10-core base M2, plain `metal` uses a generated tile for joined one-row gate and up projections with 1536 FP32 inputs and 2 × 8960 outputs from BF16 weights. This also runs on the last row of the final layer during prefill. `TENSIL_M2_PREFILL=stock` or a failed tile installation keeps the hand-written tile, which gives the same bits.

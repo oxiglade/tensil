@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/metal/mlp_geometry.inc");
     println!("cargo:rerun-if-changed=src/metal/prefill.inc");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
+    println!("cargo:rustc-check-cfg=cfg(tensil_source_cache)");
     println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
     println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
@@ -51,6 +52,12 @@ fn main() {
     let arch = if arch == "aarch64" { "arm64" } else { &arch };
     let mut clang = Command::new("xcrun");
     clang.args(["--sdk", "macosx", "clang++"]);
+    if arch == "arm64" && !cubecl {
+        println!("cargo:rustc-cfg=tensil_source_cache");
+        println!("cargo:rerun-if-changed=src/metal/source_cache.inc");
+        println!("cargo:rustc-link-lib=framework=Security");
+        clang.arg("-DTENSIL_SOURCE_CACHE");
+    }
     println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
     if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
         clang.arg("-DTENSIL_METAL_COUNTERS");
