@@ -1,0 +1,206 @@
+diff --git a/src/metal.rs b/src/metal.rs
+index b9ad486dc02655664a2d3a98a2ab23fc64be665f..2547c778e3c3c312dfeacb5ce25e00eb8e87269c 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -12,6 +12,8 @@ mod conv;
+ mod copy;
+ mod decode;
+ mod dense;
++#[cfg(all(test, not(tensil_cubecl), gate_audit))]
++mod dense_pilot;
+ mod embed;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "expand_race.rs"]
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 67f5095b5d0986e147981f8843e76e5ec242c912..1b435568d3c80bd4d1ac00883180b3d7e29b2e98 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -1710,6 +1710,30 @@ static bool m2DenseLayout(const RunSize &s) {
+            is(33, {2,6,1,128}, {198,33,33,1}, {128,0,256,1});
+ }
+ 
++#ifdef TENSIL_GATE_AUDIT
++static bool watchDense;
++extern "C" void dense_watch(bool enable) { watchDense = enable; }
++static void denseBinding(const RunSize &s, id<MTLComputePipelineState> p, id<MTLBuffer> lhs,
++                         id<MTLBuffer> dst, id<MTLBuffer> rhs, size_t a, size_t b, size_t c) {
++    if (!watchDense && !watchGate) return;
++    if (s.rank != 4 || p.threadExecutionWidth != 32 ||
++        objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"matmul_dense", false)) abort();
++    FILE *f = fopen(watchDense ? "bindings" : "dense-bindings", "a");
++    if (!f || fprintf(f,"%zu %zu %zu %u %u %u %zu",a,b,c,s.width,s.rows,s.rhsOffset,
++                      size_t(p.threadExecutionWidth)) < 0) abort();
++    for (auto v : {s.shape,s.strides,s.rhs_strides})
++        for (int i=0;i<4;i++) if (fprintf(f," %u",v[i]) < 0) abort();
++    for (id<MTLBuffer> buf : {lhs,dst,rhs}) {
++        if (!buf || buf.heap) abort();
++        if (@available(macOS 13.0, *)) {
++            if (fprintf(f," %lu %llu %lu",(unsigned long)(__bridge void *)buf,
++                        (unsigned long long)buf.gpuAddress,(unsigned long)buf.length) < 0) abort();
++        } else abort();
++    }
++    if (fputc('\n',f)==EOF || fclose(f)) abort();
++}
++#endif
++
+ #ifdef TENSIL_METAL_TEST_HOOKS
+ static thread_local unsigned matmulCount, viewCount, viewsBeforeMatmul;
+ static thread_local void *matmulPipeline, *viewPipeline;
+@@ -4902,6 +4926,9 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
+                     size_t m = size.shape[size.rank-2], n = size.shape[size.rank-1];
+                     threads = m && n ? rows / (m*n) * ((m+3)/4) * ((n+3)/4) : 0;
+                 }
++#ifdef TENSIL_GATE_AUDIT
++                if (stage.kind == 7) denseBinding(size,pipeline,src,dst,slots[stage.param],stage.src,stage.dst,stage.param);
++#endif
+                 [enc dispatchThreads:MTLSizeMake(threads,1,1) threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth,1,1)];
+ #ifdef TENSIL_METAL_TEST_HOOKS
+                 if (stage.kind == 6) {
+diff --git a/src/metal/dense_pilot.rs b/src/metal/dense_pilot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc3ce7f59076dad124b50786ce7ab4cb67521682
+--- /dev/null
++++ b/src/metal/dense_pilot.rs
+@@ -0,0 +1,142 @@
++use crate::{heap::HEAP, wall_race::Trace, Device, Input, Outputs, Tensor};
++use std::io::{BufWriter, Write};
++use std::sync::atomic::Ordering::Relaxed;
++use std::time::{Duration, Instant};
++
++unsafe extern "C" {
++    fn dense_watch(enable: bool);
++}
++
++fn value(i: usize, seed: u32) -> f32 {
++    let h = (i as u32 ^ seed).wrapping_mul(0x9e3779b1);
++    ((h >> 8) as i32 - (1 << 23)) as f32 * (1.0 / 8388608.0)
++}
++
++#[test]
++#[ignore]
++fn stock() -> Result<(), Box<dyn std::error::Error>> {
++    let mode = std::env::var("MODE")?;
++    let slots = std::env::var("SLOTS")?;
++    assert!(super::m5_40_core());
++    let control = matches!(mode.as_str(), "invalid" | "check" | "neighbor");
++    if control {
++        std::thread::sleep(Duration::from_millis(1600));
++    }
++    if mode == "invalid" {
++        assert!(slots.is_empty());
++        let key = "TENSIL_M5_DENSE";
++        assert!(super::default_setting(key, None)?);
++        assert!(!super::default_setting(key, Some("stock".as_ref()))?);
++        assert!(
++            matches!(super::default_setting(key, Some("invalid".as_ref())), Err(crate::Error::Unsupported(k)) if k == key)
++        );
++        eprintln!("invalid rejected");
++        return Ok(());
++    }
++    let reference = matches!(mode.as_str(), "reference" | "neighbor-reference");
++    let diag = mode == "diag";
++    assert!(control || reference || diag || mode == "visit");
++    let (cell, order) = slots.split_at(1);
++    assert!(matches!(cell, "0" | "1"));
++    if diag {
++        assert!(matches!(order, "ABABBA" | "ABBAAB" | "BAABBA" | "BABAAB"));
++    } else {
++        assert!(order.is_empty());
++    }
++    let len = if mode.starts_with("neighbor") { 34 } else { 33 };
++    let first = cell == "0";
++    let left = if first {
++        [1, 2, 6, 128]
++    } else {
++        [2, 6, 1, len]
++    };
++    let right = [len, 2, 1, 128];
++    let a = Input::new(left)?;
++    let b = Input::new(right)?;
++    let lhs = if first {
++        Tensor::input(&a).move_axis(0, 2)?
++    } else {
++        Tensor::input(&a)
++    };
++    let rhs = Tensor::input(&b).move_axis(0, if first { 3 } else { 2 })?;
++    let device = Device::Metal;
++    let mut ws = device.workspace()?;
++    let mut outputs = Outputs::new();
++    let y = outputs.request(&lhs.matmul(&rhs)?);
++    let plan = outputs.prepare(&mut ws)?;
++    let mut dst = y.reserve(device)?;
++    let mut x = [a.reserve(device)?, a.reserve(device)?];
++    for (j, buf) in x.iter_mut().enumerate() {
++        buf.fill(left, |i| value(i, 121 + j as u32))?;
++    }
++    let mut r = Vec::new();
++    for _ in 0..=usize::from(diag) {
++        let mut buf = b.reserve(device)?;
++        buf.fill(right, |i| value(i, 151))?;
++        assert!(buf
++            .read()?
++            .iter()
++            .enumerate()
++            .all(|(i, &v)| v.to_bits() == value(i, 151).to_bits()));
++        r.push(buf);
++    }
++    let stride = 4 * 12 * if first { len } else { 128 };
++    let expected = if reference {
++        Vec::new()
++    } else {
++        std::fs::read("expected")?
++    };
++    if !reference {
++        assert_eq!(expected.len(), 2 * stride);
++    }
++    let mut evidence = std::fs::File::create_new("words")?;
++    let mut trace = Trace::new();
++    let mut out = BufWriter::new(std::io::stderr().lock());
++    super::bf16_route(true);
++    let mut calls = 0usize;
++    let mut run = |j: usize, slot: usize, checked: bool| -> Result<_, Box<dyn std::error::Error>> {
++        let inputs = [a.bind(&x[j]), b.bind(&r[slot])];
++        if checked {
++            unsafe { dense_watch(true) };
++        }
++        let heap = HEAP.load(Relaxed);
++        let start = Instant::now();
++        plan.run(&mut ws, inputs, [y.bind(&mut dst)])?;
++        let values = dst.read()?;
++        let end = Instant::now();
++        assert_eq!(heap, HEAP.load(Relaxed));
++        assert_eq!(values.len() * 4, stride);
++        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), stride) };
++        if checked {
++            unsafe { dense_watch(false) };
++            assert!(values.iter().all(|v| v.is_finite()) && values.iter().any(|v| *v != 0.0));
++            evidence.write_all(bytes)?;
++        }
++        if !reference {
++            assert!(bytes == &expected[j * stride..(j + 1) * stride]);
++        }
++        calls += 1;
++        Ok((start, end))
++    };
++    run(0, 0, true)?;
++    run(usize::from(!diag), usize::from(diag), true)?;
++    if diag {
++        for (i, s) in order.bytes().enumerate() {
++            let slot = usize::from(s != order.as_bytes()[0]);
++            trace.segment(if i < 2 { 1 } else { 2 }, |_| run(0, slot, false))?;
++        }
++    } else if mode == "visit" {
++        for seconds in [1, 4] {
++            trace.segment(seconds, |i| run(i % 2, 0, false))?;
++        }
++    }
++    std::fs::write("route", super::bf16_route(true))?;
++    std::fs::write("calls", calls.to_string())?;
++    if reference || control {
++        out.write_all(&std::fs::read("words")?)?;
++    } else {
++        trace.write(&mut out)?;
++    }
++    out.flush()?;
++    Ok(())
++}

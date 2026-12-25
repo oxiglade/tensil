@@ -1,7 +1,8 @@
-diff -ruN clean/build.rs tree/build.rs
---- clean/build.rs	2026-12-23 09:04:54.000000000 +0000
-+++ tree/build.rs	2026-12-23 09:36:38.385193345 +0000
-@@ -8,6 +8,7 @@
+diff --git a/build.rs b/build.rs
+index 4501e66..70149e8 100644
+--- a/build.rs
++++ b/build.rs
+@@ -8,6 +8,7 @@ fn main() {
      println!("cargo:rerun-if-changed=src/metal/mlp_geometry.inc");
      println!("cargo:rerun-if-changed=src/metal/prefill.inc");
      println!("cargo:rustc-check-cfg=cfg(tensil_metal)");
@@ -9,7 +10,7 @@ diff -ruN clean/build.rs tree/build.rs
      println!("cargo:rustc-check-cfg=cfg(tensil_post_qkv)");
      println!("cargo:rustc-check-cfg=cfg(tensil_metal_counters)");
      println!("cargo:rustc-check-cfg=cfg(tensil_metal_test_hooks)");
-@@ -51,6 +52,11 @@
+@@ -51,6 +52,11 @@ fn main() {
      let arch = if arch == "aarch64" { "arm64" } else { &arch };
      let mut clang = Command::new("xcrun");
      clang.args(["--sdk", "macosx", "clang++"]);
@@ -21,10 +22,11 @@ diff -ruN clean/build.rs tree/build.rs
      println!("cargo:rerun-if-env-changed=TENSIL_METAL_COUNTERS");
      if env::var("TENSIL_METAL_COUNTERS").as_deref() == Ok("1") {
          clang.arg("-DTENSIL_METAL_COUNTERS");
-diff -ruN clean/experiments/qwen25-dense/Cargo.toml tree/experiments/qwen25-dense/Cargo.toml
---- clean/experiments/qwen25-dense/Cargo.toml	2026-12-23 09:04:54.000000000 +0000
-+++ tree/experiments/qwen25-dense/Cargo.toml	2026-12-23 09:36:38.385193345 +0000
-@@ -4,6 +4,9 @@
+diff --git a/experiments/qwen25-dense/Cargo.toml b/experiments/qwen25-dense/Cargo.toml
+index d509fb6..bfbecc9 100644
+--- a/experiments/qwen25-dense/Cargo.toml
++++ b/experiments/qwen25-dense/Cargo.toml
+@@ -4,6 +4,9 @@ version = "0.0.0"
  edition = "2021"
  publish = false
  
@@ -34,10 +36,11 @@ diff -ruN clean/experiments/qwen25-dense/Cargo.toml tree/experiments/qwen25-dens
  [features]
  cuda = ["tensil/cuda"]
  metal = ["tensil/metal"]
-diff -ruN clean/experiments/qwen25-dense/src/main.rs tree/experiments/qwen25-dense/src/main.rs
---- clean/experiments/qwen25-dense/src/main.rs	2026-12-23 09:04:54.000000000 +0000
-+++ tree/experiments/qwen25-dense/src/main.rs	2026-12-23 09:36:38.387193352 +0000
-@@ -784,7 +784,21 @@
+diff --git a/experiments/qwen25-dense/src/main.rs b/experiments/qwen25-dense/src/main.rs
+index a87c89d..c746e33 100644
+--- a/experiments/qwen25-dense/src/main.rs
++++ b/experiments/qwen25-dense/src/main.rs
+@@ -721,7 +721,21 @@ fn main() -> Result<()> {
                  next[0] = model.next_token(&mut seq, ids)?;
                  start.elapsed().as_secs_f64()
              } else {
@@ -59,10 +62,11 @@ diff -ruN clean/experiments/qwen25-dense/src/main.rs tree/experiments/qwen25-den
                  topk_into(&logits, &mut next, &mut [0.])?;
                  seconds
              };
-diff -ruN clean/src/lib.rs tree/src/lib.rs
---- clean/src/lib.rs	2026-12-23 09:04:54.000000000 +0000
-+++ tree/src/lib.rs	2026-12-23 08:46:38.395861770 +0000
-@@ -36,6 +36,8 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 260a5c2..59c1ec7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -36,6 +36,8 @@ mod rows;
  mod storage;
  mod tensor;
  mod unary;
@@ -71,10 +75,37 @@ diff -ruN clean/src/lib.rs tree/src/lib.rs
  pub use attention::{scaled_dot_product_attention_into, CausalAttention};
  pub use conv::{conv2d_into, Conv1d, Conv2d, Interpolation, Pool2d};
  pub use fp4::{MxFp4, NvFp4};
-diff -ruN clean/src/metal/backend.mm tree/src/metal/backend.mm
---- clean/src/metal/backend.mm	2026-12-23 09:04:54.000000000 +0000
-+++ tree/src/metal/backend.mm	2026-12-23 08:47:58.582095464 +0000
-@@ -1568,6 +1568,9 @@
+diff --git a/src/metal.rs b/src/metal.rs
+index 883898a..b9ad486 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -22,6 +22,8 @@ mod fp;
+ #[cfg(tensil_cubecl)]
+ mod fp16x2;
+ mod gate;
++#[cfg(all(test, not(tensil_cubecl), gate_audit))]
++mod gate_pilot;
+ #[cfg(tensil_cubecl)]
+ mod gemm;
+ mod gemv;
+@@ -1938,7 +1940,11 @@ fn m2_default(setting: &'static str) -> Result<bool> {
+     if cfg!(tensil_cubecl) || !m2_10_core() {
+         return Ok(false);
+     }
+-    match std::env::var_os(setting) {
++    default_setting(setting, std::env::var_os(setting).as_deref())
++}
++
++fn default_setting(setting: &'static str, value: Option<&std::ffi::OsStr>) -> Result<bool> {
++    match value {
+         None => Ok(true),
+         Some(v) if v == "stock" => Ok(false),
+         Some(_) => Err(Error::Unsupported(setting)),
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 692a9f0..67f5095 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -1568,6 +1568,9 @@ extern "C" bool tensil_metal_test_down(unsigned expected, unsigned generated) {
  extern "C" unsigned tensil_metal_test_tile_dispatch() { return std::exchange(tileDispatch, 0u); }
  #endif
  
@@ -84,7 +115,7 @@ diff -ruN clean/src/metal/backend.mm tree/src/metal/backend.mm
  static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPlan *plan, id<MTLBuffer> x, id<MTLBuffer> r, id<MTLBuffer> out, unsigned n, id<MTLBuffer> partial=nil, unsigned joinedWidth=0, bool fusedResidual=false) {
      const bool mlp = n >= 32 && ((plan->groups == 1536 && plan->width == 8960) || (plan->groups == 8960 && plan->width == 1536));
      if (plan->bf16Gemm && n >= 32 && !r && !partial && !joinedWidth &&
-@@ -1631,6 +1634,9 @@
+@@ -1631,6 +1634,9 @@ static void encodeProjection(id<MTLComputeCommandEncoder> enc, const ResidualPla
      const unsigned width = joinedWidth ? joinedWidth : plan->width;
      unsigned dims[] = {n, plan->groups, width, r != nullptr};
      [enc setBytes:dims length:sizeof(dims) atIndex:4];
@@ -94,7 +125,7 @@ diff -ruN clean/src/metal/backend.mm tree/src/metal/backend.mm
      if (plan->scales) [enc setBuffer:plan->scales offset:0 atIndex:5];
      if (plan->nvTable) [enc setBuffer:plan->nvTable offset:0 atIndex:6];
      if (gemv) {
-@@ -3932,11 +3938,18 @@
+@@ -3932,11 +3938,18 @@ static void encodeGateUp(id<MTLComputeCommandEncoder> enc, const GateUp &plan, c
      encodeProjection(enc, gate, slots[s[0].src], nil, joined, 1, nil, 2*width);
      // The product slot can reuse the projection input; fence its last read first.
      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -113,7 +144,7 @@ diff -ruN clean/src/metal/backend.mm tree/src/metal/backend.mm
  }
  
  static unsigned encodeStrictSwiGlu(id<MTLComputeCommandEncoder> enc, const StrictSwiGlu &p,
-@@ -4698,9 +4711,12 @@
+@@ -4698,9 +4711,12 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
                  }
              }
              if (gateUp && i == gateUp->first && sizes[i].rows == 1) {
@@ -129,9 +160,11 @@ diff -ruN clean/src/metal/backend.mm tree/src/metal/backend.mm
                  i += 3;
                  h.after(i != len-1);
                  continue;
-diff -ruN clean/src/metal/gate_audit.inc tree/src/metal/gate_audit.inc
---- clean/src/metal/gate_audit.inc	1970-01-01 00:00:00.000000000 +0000
-+++ tree/src/metal/gate_audit.inc	2026-12-23 09:02:37.061327368 +0000
+diff --git a/src/metal/gate_audit.inc b/src/metal/gate_audit.inc
+new file mode 100644
+index 0000000..e786f49
+--- /dev/null
++++ b/src/metal/gate_audit.inc
 @@ -0,0 +1,83 @@
 +#include <cstdio>
 +
@@ -216,9 +249,11 @@ diff -ruN clean/src/metal/gate_audit.inc tree/src/metal/gate_audit.inc
 +        if (!enc || cb.status != MTLCommandBufferStatusCompleted) abort();
 +    }
 +}
-diff -ruN clean/src/metal/gate_pilot.rs tree/src/metal/gate_pilot.rs
---- clean/src/metal/gate_pilot.rs	1970-01-01 00:00:00.000000000 +0000
-+++ tree/src/metal/gate_pilot.rs	2026-12-23 09:02:37.058327349 +0000
+diff --git a/src/metal/gate_pilot.rs b/src/metal/gate_pilot.rs
+new file mode 100644
+index 0000000..223dddf
+--- /dev/null
++++ b/src/metal/gate_pilot.rs
 @@ -0,0 +1,163 @@
 +use super::{Buffer, Scratch};
 +use crate::{heap::HEAP, wall_race::Trace, Device, Dim, Input, Linear, Outputs, Tensor};
@@ -383,34 +418,11 @@ diff -ruN clean/src/metal/gate_pilot.rs tree/src/metal/gate_pilot.rs
 +    out.flush()?;
 +    Ok(())
 +}
-diff -ruN clean/src/metal.rs tree/src/metal.rs
---- clean/src/metal.rs	2026-12-23 09:04:54.000000000 +0000
-+++ tree/src/metal.rs	2026-12-23 08:49:43.949720541 +0000
-@@ -22,6 +22,8 @@
- #[cfg(tensil_cubecl)]
- mod fp16x2;
- mod gate;
-+#[cfg(all(test, not(tensil_cubecl), gate_audit))]
-+mod gate_pilot;
- #[cfg(tensil_cubecl)]
- mod gemm;
- mod gemv;
-@@ -1948,7 +1950,11 @@
-     if cfg!(tensil_cubecl) || !m2_10_core() {
-         return Ok(false);
-     }
--    match std::env::var_os(setting) {
-+    default_setting(setting, std::env::var_os(setting).as_deref())
-+}
-+
-+fn default_setting(setting: &'static str, value: Option<&std::ffi::OsStr>) -> Result<bool> {
-+    match value {
-         None => Ok(true),
-         Some(v) if v == "stock" => Ok(false),
-         Some(_) => Err(Error::Unsupported(setting)),
-diff -ruN clean/src/wall_race.rs tree/src/wall_race.rs
---- clean/src/wall_race.rs	1970-01-01 00:00:00.000000000 +0000
-+++ tree/src/wall_race.rs	2026-12-23 09:36:38.388193356 +0000
+diff --git a/src/wall_race.rs b/src/wall_race.rs
+new file mode 100644
+index 0000000..d60a0f0
+--- /dev/null
++++ b/src/wall_race.rs
 @@ -0,0 +1,130 @@
 +use std::io::{self, Write};
 +use std::time::{Instant, SystemTime, UNIX_EPOCH};
