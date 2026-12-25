@@ -1,0 +1,72 @@
+diff --git a/src/metal.rs b/src/metal.rs
+index 2547c778e3c3c312dfeacb5ce25e00eb8e87269c..352b7344a3e0d0780f356def60d583dc88b2fbe1 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -2300,9 +2300,9 @@ impl ViewPlan {
+     }
+ }
+ 
+-// Mirrors backend.mm's MatmulPlan: primary pipeline, optional decode twin, tiled dispatch.
++// Mirrors backend.mm's MatmulPlan: primary pipeline, optional decode twin, tiled dispatch, D33 only.
+ #[repr(C)]
+-pub(super) struct MatmulPlan(NonNull<c_void>, Option<NonNull<c_void>>, bool);
++pub(super) struct MatmulPlan(NonNull<c_void>, Option<NonNull<c_void>>, bool, bool);
+ 
+ fn optional_twin(
+     slot: &RowPipeline,
+@@ -2328,15 +2328,21 @@ impl MatmulPlan {
+     pub(super) fn new(fixed: Option<&crate::rows::RunSize>) -> Result<Self> {
+         let stock_only = cfg!(tensil_cubecl) || m2_matmul_stock()?;
+         let decode_rows = !cfg!(tensil_cubecl) && m2_decode_rows()?;
++        let d33 = !cfg!(tensil_cubecl)
++            && m5_40_core()
++            && default_setting(
++                "TENSIL_M5_DENSE",
++                std::env::var_os("TENSIL_M5_DENSE").as_deref(),
++            )?;
+         if !stock_only && fixed.is_some_and(measured_matmul) {
+             if let Some(pipeline) =
+                 qualified_row(c"matmul_tiled", || view::source(5), m2_10_core())?
+             {
+-                return Ok(Self(pipeline, None, true));
++                return Ok(Self(pipeline, None, true, false));
+             }
+         }
+         static BUILT: RowPipeline = RowPipeline::new();
+-        let decode = if !stock_only && decode_rows {
++        let decode = if !stock_only && (decode_rows || d33) {
+             optional_twin(&BUILT, c"matmul_dense", || view::source(0))
+         } else {
+             None
+@@ -2345,7 +2351,7 @@ impl MatmulPlan {
+         NonNull::new(cached_row_pipeline(&BUILT, stock, c"matmul_dense", || {
+             view::source(0)
+         })?)
+-        .map(|pipeline| Self(pipeline, decode, false))
++        .map(|pipeline| Self(pipeline, decode, false, d33))
+         .ok_or(Error::Device("could not prepare Metal matmul"))
+     }
+ }
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 1b435568d3c80bd4d1ac00883180b3d7e29b2e98..6cd30974bb69dd25f2752fb2c293ae31753698cc 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -4899,7 +4899,7 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
+                 }
+             } else if (stage.kind == 6 || stage.kind == 7 || stage.kind == 8 || stage.kind == 12 || stage.kind == 13) {
+                 struct ViewPlan { void *pipeline, *m2; uint32_t bytes; bool ropeOnly; };
+-                struct MatmulPlan { void *pipeline, *decode; bool tiled; };
++                struct MatmulPlan { void *pipeline, *decode; bool tiled, d33Only; };
+                 auto view = static_cast<const ViewPlan *>(stage.kind == 6 ? stage.plan : nullptr);
+                 auto selected = stage.plan;
+                 if (view) selected = view->m2 && m2ViewLayout(size, view->ropeOnly) ? view->m2 : view->pipeline;
+@@ -4911,7 +4911,8 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
+                 }
+                 if (stage.kind == 7 || stage.kind == 13) {
+                     auto dot = static_cast<const MatmulPlan *>(stage.plan);
+-                    selected = dot->decode && m2DenseLayout(size) ? dot->decode : dot->pipeline;
++                    selected = dot->decode && (!dot->d33Only || size.rank == 4) && m2DenseLayout(size)
++                        ? dot->decode : dot->pipeline;
+                 }
+                 auto pipeline = (__bridge id<MTLComputePipelineState>)selected;
+                 bindPipeline(enc, pipeline);

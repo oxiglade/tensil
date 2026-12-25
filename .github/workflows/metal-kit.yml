@@ -1,4 +1,4 @@
-name: M5 gate and dense stock build
+name: M5 untimed gate and dense parity build
 
 on:
   push:
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
           ref: 84335bb57777e23aa2a401d33565154aa5ddc9ff
           path: source
-      - name: Compile and sign shared stock without running it
+      - name: Compile and sign untimed stock and isolated candidates without running them
         shell: bash
         run: |
           test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
@@ -31,7 +31,7 @@ jobs:
             ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             RUSTUP_TOOLCHAIN=1.100.0 bash recipe/build.sh m5-gate \
-            f5e7478b31697f42cb82ee43ec04d6e3fa964b899cbb81775d8b000f3cbfa403 0ef1bc386
+            574999df549c6ab8be7438158b2c9dfab8d226bbaa4e90077d46d3815e9b8a77 0ef1bc386
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m5-gate-${{ github.run_id }}-${{ github.run_attempt }}

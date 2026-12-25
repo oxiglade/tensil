@@ -1,0 +1,14 @@
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 6cd30974bb69dd25f2752fb2c293ae31753698cc..0208f5de35ecca23afe0e41f5d529aa7ac6d9d3d 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -1717,7 +1717,8 @@ static void denseBinding(const RunSize &s, id<MTLComputePipelineState> p, id<MTL
+                          id<MTLBuffer> dst, id<MTLBuffer> rhs, size_t a, size_t b, size_t c) {
+     if (!watchDense && !watchGate) return;
+     if (s.rank != 4 || p.threadExecutionWidth != 32 ||
+-        objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"matmul_dense", false)) abort();
++        objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"matmul_dense",
++            m2DenseLayout(s) && !getenv("TENSIL_M5_DENSE"))) abort();
+     FILE *f = fopen(watchDense ? "bindings" : "dense-bindings", "a");
+     if (!f || fprintf(f,"%zu %zu %zu %u %u %u %zu",a,b,c,s.width,s.rows,s.rhsOffset,
+                       size_t(p.threadExecutionWidth)) < 0) abort();

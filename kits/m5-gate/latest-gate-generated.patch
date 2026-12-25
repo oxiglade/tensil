@@ -1,0 +1,32 @@
+diff --git a/src/metal.rs b/src/metal.rs
+index 2547c778e3c3c312dfeacb5ce25e00eb8e87269c..100c4500469839129e84e1c711e0b17f91916ca4 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -1957,7 +1957,13 @@ impl GateUp {
+     pub(super) fn new(first: usize, scratch: usize) -> Result<Option<Self>> {
+         static BUILT: RowPipeline = RowPipeline::new();
+         let stock = || unsafe { tensil_metal_gate_up_pipeline() };
+-        let pipeline = if m2_default("TENSIL_M2_GATE_UP")? {
++        let m5 = !cfg!(tensil_cubecl)
++            && m5_40_core()
++            && default_setting(
++                "TENSIL_M5_GATE_UP",
++                std::env::var_os("TENSIL_M5_GATE_UP").as_deref(),
++            )?;
++        let pipeline = if m5 || m2_default("TENSIL_M2_GATE_UP")? {
+             optional_twin(&BUILT, c"gate_up_direct", || gate::source(false))
+                 .map_or_else(stock, NonNull::as_ptr)
+         } else {
+diff --git a/src/metal/gate_audit.inc b/src/metal/gate_audit.inc
+index e786f49ec6f486f691a7ffcbb99f022caca459d0..5efd6ebfc4a159c778de28cc246017a5afe66d11 100644
+--- a/src/metal/gate_audit.inc
++++ b/src/metal/gate_audit.inc
+@@ -45,7 +45,7 @@ static void observeConsumer(id<MTLComputePipelineState> p, id<MTLBuffer> joined,
+     if (gateStep != 2 || live[gateCount][2] != joined || !up || width != 8960 || !p.threadExecutionWidth ||
+         p.threadExecutionWidth != 32 || up->weightOffset != 2*8960*1536 ||
+         uintptr_t((__bridge void *)up->weights) != observed[gateCount][1][0] ||
+-        objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"gate_up_direct", false)) abort();
++        objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"gate_up_direct", true)) abort();
+     observeBuffer(3, dst);
+     auto &slots = plannerSlots[gateCount++];
+     slots[0] = src; slots[1] = out; slots[2] = scratch;
