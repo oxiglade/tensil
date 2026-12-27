@@ -61,8 +61,11 @@ mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
 pub(super) use matmul::MatmulPlan;
+pub use nvrtc::CudaCompilerStatus;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
+pub use select::Card as CudaCard;
+pub use storage::CudaStatus;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
 pub(super) use view::ViewPlan;
 

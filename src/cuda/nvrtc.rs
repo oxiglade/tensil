@@ -82,8 +82,26 @@ struct Compiler {
     get_log: unsafe extern "C" fn(Handle, *mut c_char) -> Status,
 }
 
+static COMPILER: OnceLock<Result<Compiler>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaCompilerStatus {
+    OpenFailed(Error),
+    Unqualified(Error),
+    Qualified,
+}
+
+pub(super) fn latched_compiler() -> Option<CudaCompilerStatus> {
+    Some(match COMPILER.get()? {
+        Err(e) => CudaCompilerStatus::OpenFailed(*e),
+        Ok(c) => match c.qualified {
+            Err(e) => CudaCompilerStatus::Unqualified(e),
+            Ok(()) => CudaCompilerStatus::Qualified,
+        },
+    })
+}
+
 fn compiler() -> Result<&'static Compiler> {
-    static COMPILER: OnceLock<Result<Compiler>> = OnceLock::new();
     COMPILER.get_or_init(open).as_ref().map_err(|&e| e)
 }
 

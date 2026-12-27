@@ -2,7 +2,7 @@ use super::*;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Card {
+pub enum Card {
     Gtx,
     Rtx,
     Unknown,
@@ -29,6 +29,10 @@ const RTX: &[Entry] = &[];
 
 // The process-wide kernel caches and this decision require a fixed device ordinal (0).
 static CARD: OnceLock<Card> = OnceLock::new();
+
+pub(super) fn latched_card() -> Option<Card> {
+    CARD.get().copied()
+}
 
 pub(super) fn init(context: &Context) {
     if !EXPERIMENT {
