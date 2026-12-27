@@ -35,7 +35,7 @@ pub(super) fn latched_card() -> Option<Card> {
 }
 
 pub(super) fn init(context: &Context) {
-    if !EXPERIMENT {
+    if !OPT_IN {
         CARD.get_or_init(|| detect(context).unwrap_or(Card::Unknown));
     }
 }
@@ -84,16 +84,11 @@ pub(super) fn card() -> Card {
     *CARD.get_or_init(|| Card::Unknown)
 }
 
-// Parity tests and the explicit split/fast experiments exercise the full generated arm.
-pub(super) const EXPERIMENT: bool = cfg!(any(test, tensil_p32_down));
-
-// Outside the qualified entries, generated kernels still need the explicit opt-in.
 pub(super) const OPT_IN: bool = cfg!(any(test, feature = "cubecl"));
 
 impl Entry {
     pub(super) fn enabled(self) -> bool {
-        EXPERIMENT
-            || (self.selected(card(), GTX, RTX) && (OPT_IN || cuda_compiler_status().is_ok()))
+        OPT_IN || (self.selected(card(), GTX, RTX) && cuda_compiler_status().is_ok())
     }
 
     fn selected(self, card: Card, gtx: &[Self], rtx: &[Self]) -> bool {

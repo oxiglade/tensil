@@ -15,7 +15,7 @@ fn stock() -> bool {
     #[cfg(test)]
     return STOCK_SCAN.get();
     #[cfg(not(test))]
-    !select::EXPERIMENT
+    !select::OPT_IN
 }
 
 // The row_scan kernel for a plan of `mode` and `op`: generated where it serves them, else stock.

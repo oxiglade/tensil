@@ -23,10 +23,10 @@ impl PointPlan {
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_POINT.get();
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = !select::EXPERIMENT;
+        let stock = !select::OPT_IN;
         let (kernel, generated_add) = match fixed {
             #[cfg(tensil_cubecl)]
-            true if select::EXPERIMENT
+            true if select::OPT_IN
                 || (matches!(
                     (spec.op, spec.width, spec.br, spec.bc),
                     (64, 256 | 1536, 0, 1) | (64, 1, 1, 0) | (66, 1536, 0, 1)

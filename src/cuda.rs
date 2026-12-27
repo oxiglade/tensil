@@ -858,7 +858,7 @@ impl Plan {
         let gateup = matches!((inputs, outputs), (1536, 8960) | (8960, 1536));
         let wide = inputs.is_multiple_of(32) && outputs.is_multiple_of(16);
         #[cfg(tensil_cubecl)]
-        if bf16 && select::EXPERIMENT && !dense::stock() {
+        if bf16 && select::OPT_IN && !dense::stock() {
             use dense::Kernel;
             let decode = if plan.parallel_decode {
                 Kernel::DecodeK

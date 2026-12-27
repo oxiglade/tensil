@@ -30,7 +30,7 @@ impl Gated {
         };
         let (act, native_act) = if !stock && Entry::Actmul.enabled() {
             let source = super::pair::act_source()?;
-            let native = if !select::EXPERIMENT && select::card() == Card::Gtx {
+            let native = if !select::OPT_IN && select::card() == Card::Gtx {
                 Some(BatchKernel::get(&ACT, PTX, c"actmul")?)
             } else {
                 None

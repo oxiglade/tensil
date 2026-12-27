@@ -21,25 +21,17 @@ fn concat_route(
     if super::strided::stock() {
         return Ok(Concat::Ptx);
     }
+    if !select::OPT_IN {
+        return Ok(match fixed {
+            Some(widths) if Entry::Concat.enabled() => Concat::Generated(Some(widths)),
+            _ => Concat::Ptx,
+        });
+    }
     let Some(widths) = fixed else {
-        #[cfg(tensil_cubecl)]
-        if !select::EXPERIMENT {
-            return Ok(Concat::Ptx);
-        }
         return Ok(Concat::Generated(None));
     };
-    match select::OPT_IN.then(setting).flatten() {
-        None => {
-            #[cfg(tensil_cubecl)]
-            if !select::EXPERIMENT {
-                return Ok(if Entry::Concat.enabled() {
-                    Concat::Generated(Some(widths))
-                } else {
-                    Concat::Ptx
-                });
-            }
-            Ok(Concat::Generated(None))
-        }
+    match setting() {
+        None => Ok(Concat::Generated(None)),
         Some(s) if s == "generic" => Ok(Concat::Generated(None)),
         Some(s) if s == "fixed" => Ok(Concat::Generated(Some(widths))),
         _ => Err(Error::Unsupported(

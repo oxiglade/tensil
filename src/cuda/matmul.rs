@@ -36,7 +36,7 @@ impl MatmulPlan {
     pub(crate) fn new(allow_blas: bool) -> Result<Self> {
         let stock = || BatchKernel::get(&MATMUL_KERNEL, MATMUL_PTX, c"matmul");
         let (kernel, native) = if !strided::stock() && Entry::Matmul.enabled() {
-            let native = if !select::EXPERIMENT && select::card() == Card::Gtx {
+            let native = if !select::OPT_IN && select::card() == Card::Gtx {
                 Some(stock()?)
             } else {
                 None

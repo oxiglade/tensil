@@ -38,10 +38,7 @@ fn lookup(
     entry: &CStr,
 ) -> Option<(&'static images::Images, cache::Entry)> {
     let root = cache::root()?;
-    let (major, minor) = compiler.version;
-    if (major, minor) != (12, 9) {
-        return None;
-    }
+    let (major, minor) = compiler.cache_version?;
     let images = images::Images::resolve(compiler.compile as usize)?;
     let cc = Context::retain().ok()?.capability().ok()?;
     let file = cache::Entry::new(
@@ -64,7 +61,7 @@ fn lookup(
 }
 
 struct Compiler {
-    version: (i32, i32),
+    cache_version: Option<(i32, i32)>,
     qualified: Result<()>,
     create: unsafe extern "C" fn(
         *mut Handle,
@@ -136,15 +133,16 @@ fn open() -> Result<Compiler> {
     let destroy = symbol!("nvrtcDestroyProgram"(*mut Handle));
     let log_size = symbol!("nvrtcGetProgramLogSize"(Handle, *mut usize));
     let get_log = symbol!("nvrtcGetProgramLog"(Handle, *mut c_char));
-    let version = symbol!("nvrtcVersion"(*mut i32, *mut i32));
-    let (mut major, mut minor) = (0, 0);
-    let status = unsafe { version(&mut major, &mut minor) };
+    let mut cache_version = None;
     let qualified = (|| {
-        let count = symbol!("nvrtcGetNumSupportedArchs"(*mut i32));
-        let archs = symbol!("nvrtcGetSupportedArchs"(*mut i32));
-        if status != 0 || (major, minor) != (12, 9) {
+        let version = symbol!("nvrtcVersion"(*mut i32, *mut i32));
+        let (mut major, mut minor) = (0, 0);
+        if unsafe { version(&mut major, &mut minor) } != 0 || (major, minor) != (12, 9) {
             return Err(Error::Unsupported("expected NVRTC 12.9"));
         }
+        cache_version = Some((major, minor));
+        let count = symbol!("nvrtcGetNumSupportedArchs"(*mut i32));
+        let archs = symbol!("nvrtcGetSupportedArchs"(*mut i32));
         let mut n = 0;
         if unsafe { count(&mut n) } != 0 || n <= 0 {
             return Err(Error::Unsupported("nvrtcGetNumSupportedArchs failed"));
@@ -165,7 +163,7 @@ fn open() -> Result<Compiler> {
     })();
     Ok(Compiler {
         qualified,
-        version: (major, minor),
+        cache_version,
         create,
         compile,
         size,
@@ -186,20 +184,15 @@ pub(super) fn diagnostic<'a>(entry: &'a CStr, stage: &'a str) -> impl FnOnce(&Er
 pub(super) fn load(source: &CStr, entry: &CStr) -> Result<Arc<BatchKernel>> {
     RECEIPT.lock().unwrap().calls += 1;
     let compiler = compiler().inspect_err(diagnostic(entry, "preflight"))?;
-    let pins = include_str!("nvrtc/qualified.sha256");
-    let name = entry.to_str().unwrap();
-    let checked = !select::EXPERIMENT
-        && (!select::OPT_IN
-            || pins
-                .lines()
-                .any(|line| line.split_once(' ').unwrap().0 == name));
-    if checked {
+    if !select::OPT_IN {
         compiler
             .qualified
             .inspect_err(diagnostic(entry, "preflight"))?;
     }
     let install = |ptx: &CStr| {
-        if checked {
+        if !select::OPT_IN {
+            let pins = include_str!("nvrtc/qualified.sha256");
+            let name = entry.to_str().unwrap();
             let pin = format!(
                 "{name} {:x} {:x}",
                 Sha256::digest(source.to_bytes()),

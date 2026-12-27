@@ -136,7 +136,7 @@ impl Blas {
         } else {
             native()?
         };
-        let unjoined = if select::EXPERIMENT {
+        let unjoined = if select::OPT_IN {
             widen.clone()
         } else {
             native()?
