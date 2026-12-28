@@ -1,0 +1,173 @@
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -3959,6 +3959,14 @@
+     const auto *gate = static_cast<const ResidualPlan *>(s[0].plan);
+     const uint32_t width = gate->width;
+     auto pipeline = (__bridge id<MTLComputePipelineState>)plan.pipeline;
++#ifdef TENSIL_GATE_AUDIT
++    if (gateCopy) {
++        if (gateCount || slots.argsLen != 1 || slots.constantsLen || slots.outputsLen != 1) abort();
++        observeBuffer(7, slots[0]);
++        observeBuffer(8, slots[1]);
++        encodeCopy(enc, gateCopy, slots[s[0].src], live[0][4], 1536);
++    }
++#endif
+     encodeProjection(enc, gate, slots[s[0].src], nil, joined, 1, nil, 2*width);
+     // The product slot can reuse the projection input; fence its last read first.
+     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -3973,6 +3981,10 @@
+ #ifdef TENSIL_GATE_AUDIT
+     if (watchGate) observeConsumer(pipeline, joined, slots[s[3].dst], static_cast<const ResidualPlan *>(s[2].plan),
+                                    width, s[0].src, s[3].dst, plan.scratch);
++    if (gateCopy) {
++        encodeCopy(enc, gateCopy, joined, live[0][5], 17920);
++        encodeCopy(enc, gateCopy, slots[s[3].dst], live[0][6], 8960);
++    }
+ #endif
+ }
+ 
+--- a/src/metal/gate_audit.inc
++++ b/src/metal/gate_audit.inc
+@@ -3,9 +3,10 @@
+ static bool watchGate;
+ static void *gateAlternate;
+ static unsigned gateStep, gateCount;
+-static __weak id<MTLBuffer> live[28][4];
+-static uintptr_t observed[28][4][4];
++static __weak id<MTLBuffer> live[28][9];
++static uintptr_t observed[28][9][4];
+ static size_t plannerSlots[28][3];
++static const CopyPlan *gateCopy;
+ 
+ extern "C" void gate_watch() {
+     if (watchGate || gateStep) abort();
+@@ -26,6 +27,14 @@
+     b[3] = buffer.length;
+ }
+ 
++extern "C" void gate_capture(void *copy, void *x, void *joined, void *product) {
++    if (!watchGate || gateCount || gateCopy || gateAlternate || !copy) abort();
++    gateCopy = static_cast<const CopyPlan *>(copy);
++    observeBuffer(4, (__bridge id<MTLBuffer>)x);
++    observeBuffer(5, (__bridge id<MTLBuffer>)joined);
++    observeBuffer(6, (__bridge id<MTLBuffer>)product);
++}
++
+ static void observeProducer(id<MTLComputePipelineState> p, const ResidualPlan *g, id<MTLBuffer> x, id<MTLBuffer> joined) {
+     if (gateStep || g->groups != 1536 || g->width != 8960 || g->weightOffset || p != g->gemv ||
+         objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"decode_gemv", false)) abort();
+@@ -56,13 +65,17 @@
+ extern "C" unsigned gate_finish() {
+     if (!watchGate || gateStep) abort();
+     watchGate = false;
++    if (gateCopy && gateCount != 1) abort();
++    const unsigned fields = gateCopy ? 9 : 4;
++    gateCopy = nullptr;
+     FILE *f = fopen("bindings", "a");
+     if (!f) abort();
+     for (unsigned i = 0; i < gateCount; ++i) {
+-        for (unsigned j = 0; j < 4; ++j)
+-            if (uintptr_t((__bridge void *)live[i][j]) != observed[i][j][0]) abort();
++        for (unsigned j = 0; j < fields; ++j)
++            if (!live[i][j] || uintptr_t((__bridge void *)live[i][j]) != observed[i][j][0]) abort();
+         for (auto v : plannerSlots[i]) if (fprintf(f, "%zu ", v) < 0) abort();
+-        for (auto &buf : observed[i]) for (auto v : buf) if (fprintf(f, "%lu ", (unsigned long)v) < 0) abort();
++        for (unsigned j = 0; j < fields; ++j)
++            for (auto v : observed[i][j]) if (fprintf(f, "%lu ", (unsigned long)v) < 0) abort();
+         if (fputc('\n', f) == EOF) abort();
+     }
+     if (fclose(f)) abort();
+--- a/src/metal/gate_pilot.rs
++++ b/src/metal/gate_pilot.rs
+@@ -11,6 +11,7 @@
+     fn gate_watch();
+     fn gate_finish() -> u32;
+     fn gate_copy(host: *mut c_void);
++    fn gate_capture(copy: *mut c_void, x: *mut c_void, joined: *mut c_void, product: *mut c_void);
+ }
+ 
+ fn value(i: usize, seed: u32) -> f32 {
+@@ -31,9 +32,83 @@
+     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+ }
+ 
++fn fixture_graph(x: &Input<2>, reuse: bool) -> crate::Result<Tensor<2>> {
++    let t = Tensor::input(x);
++    let lhs = if reuse { (&t + &t)? } else { t };
++    let product = (&lhs.project(&weights(5)?)?.silu() * &lhs.project(&weights(11)?)?)?;
++    Ok(&product * 2.)
++}
++
++fn fixture(reuse: bool) -> Result<(), Box<dyn std::error::Error>> {
++    assert!(std::env::var("SLOTS")?.is_empty());
++    assert!(std::env::var_os("TENSIL_METAL_BARRIERS").is_none());
++    let device = Device::Metal;
++    let mut ws = device.workspace()?;
++    let x = Input::new((Dim::dynamic(1..=512)?, H))?;
++    let mut outputs = Outputs::new();
++    let y = outputs.request(&fixture_graph(&x, reuse)?);
++    let plan = outputs.prepare(&mut ws)?;
++    let mut dst = y.reserve(device)?;
++    let mut inputs = [x.reserve(device)?, x.reserve(device)?];
++    let external = |i, j| value(i, 91 + j as u32) * if reuse { 1. } else { 2. };
++    for (j, input) in inputs.iter_mut().enumerate() {
++        input.fill([1, H], |i| external(i, j))?;
++    }
++    let copy = super::CopyPlan::new(&[2 * W as u32], &[1], 0, 0, 0, 0)?;
++    let mut lhs = Buffer::<f32>::new(H)?;
++    let mut joined = Buffer::<f32>::new(2 * W)?;
++    let mut product = Buffer::<f32>::new(W)?;
++    let mut words = std::fs::File::create_new("words")?;
++    let mut check = std::fs::File::create_new("external-consumer")?;
++    super::bf16_route(true);
++    for (j, input) in inputs.iter_mut().enumerate() {
++        for buf in [&mut lhs, &mut joined, &mut product] {
++            buf.as_mut_slice().fill(f32::NAN);
++        }
++        // The three shared buffers and copy plan outlive synchronous readback.
++        unsafe {
++            gate_watch();
++            gate_capture(
++                copy.0.as_ptr(),
++                lhs.handle().as_ptr(),
++                joined.handle().as_ptr(),
++                product.handle().as_ptr(),
++            );
++        }
++        let heap = HEAP.load(Relaxed);
++        plan.run(&mut ws, [x.bind(input)], [y.bind(&mut dst)])?;
++        let values = dst.read()?;
++        assert_eq!(heap, HEAP.load(Relaxed));
++        assert_eq!(unsafe { gate_finish() }, 1);
++        assert_eq!(values.len(), W);
++        assert_eq!(input.read()?.len(), H);
++        for (i, v) in input.read()?.iter().enumerate() {
++            assert_eq!(v.to_bits(), external(i, j).to_bits());
++            assert_eq!(
++                lhs.as_slice()[i].to_bits(),
++                (2. * value(i, 91 + j as u32)).to_bits()
++            );
++        }
++        for (v, p) in values.iter().zip(product.as_slice()) {
++            assert_eq!(v.to_bits(), (2. * p).to_bits());
++        }
++        for buf in [&lhs, &joined, &product] {
++            assert!(buf.as_slice().iter().all(|v| v.is_finite()));
++            words.write_all(bytes(buf.as_slice()))?;
++        }
++        check.write_all(bytes(input.read()?))?;
++        check.write_all(bytes(values))?;
++    }
++    std::fs::write("route", super::bf16_route(true))?;
++    Ok(())
++}
++
+ pub fn stock() -> Result<(), Box<dyn std::error::Error>> {
+     let mode = std::env::var("MODE")?;
+     assert!(super::tensil_metal_m5_max() && super::tensil_metal_gpu_cores() == 40);
++    if matches!(mode.as_str(), "doubled" | "reuse") {
++        return fixture(mode == "reuse");
++    }
+     let control = matches!(mode.as_str(), "invalid" | "check" | "neighbor");
+     if mode == "invalid" {
+         let key = "TENSIL_M5_GATE_UP";

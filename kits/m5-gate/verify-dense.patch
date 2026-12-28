@@ -1,0 +1,41 @@
+--- a/src/metal/dense_pilot.rs
++++ b/src/metal/dense_pilot.rs
+@@ -59,11 +59,12 @@
+     }
+     let mut buf = b.reserve(device)?;
+     buf.fill(right, |i| value(i, 151))?;
+-    assert!(buf
+-        .read()?
+-        .iter()
+-        .enumerate()
+-        .all(|(i, &v)| v.to_bits() == value(i, 151).to_bits()));
++    let verify = |data: &[f32], size: usize, seed| {
++        assert_eq!(data.len(), size);
++        for (i, &v) in data.iter().enumerate() {
++            assert_eq!(v.to_bits(), value(i, seed).to_bits());
++        }
++    };
+     let stride = 4 * 12 * if first { len } else { 128 };
+     let expected = if reference {
+         Vec::new()
+@@ -77,7 +78,10 @@
+     let mut out = BufWriter::new(std::io::stderr().lock());
+     super::bf16_route(true);
+     let mut calls = 0usize;
+-    for (j, input) in x.iter().enumerate() {
++    for (j, input) in x.iter_mut().enumerate() {
++        let seed = 121 + j as u32;
++        verify(input.read()?, left.iter().product(), seed);
++        verify(buf.read()?, right.iter().product(), 151);
+         let inputs = [a.bind(input), b.bind(&buf)];
+         unsafe { dense_watch(true) };
+         let heap = HEAP.load(Relaxed);
+@@ -87,6 +91,8 @@
+         assert_eq!(values.len() * 4, stride);
+         let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), stride) };
+         unsafe { dense_watch(false) };
++        verify(input.read()?, left.iter().product(), seed);
++        verify(buf.read()?, right.iter().product(), 151);
+         assert!(values.iter().all(|v| v.is_finite()) && values.iter().any(|v| *v != 0.0));
+         evidence.write_all(bytes)?;
+         if !reference {
