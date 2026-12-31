@@ -605,6 +605,52 @@ fn cross_attention_with_shared_keys() -> Result<(), Error> {
 }
 
 #[test]
+fn scalar_attention_reuses_a_plan_across_batch_and_sequence_lengths() -> Result<(), Error> {
+    let device = Device::Scalar;
+    let prepare = |batch: Dim, queries: Dim, keys: Dim| {
+        let image = Input::new((batch, queries, 8))?;
+        let text = Input::new((batch, keys, 6))?;
+        let heads = |input: &Input<3>, width, salt| {
+            let weights = (0..8 * width)
+                .map(|i| ((i * salt % 17) as f32 - 8.) / 16.)
+                .collect();
+            Tensor::input(input)
+                .project(&Linear::dense([8, width], weights)?)?
+                .unflatten::<4>(2, [2, 4])?
+                .swap_axes(1, 2)
+        };
+        let y = heads(&image, 8, 3)?
+            .scaled_dot_product_attention(&heads(&text, 6, 5)?, &heads(&text, 6, 7)?, 0.5)?
+            .swap_axes(1, 2)?
+            .flatten::<3>(2..=3)?;
+        assert_eq!(y.dims(), [batch, queries, 8.into()]);
+        let mut outputs = Outputs::new();
+        let result = outputs.request(&y);
+        let mut plan = outputs.prepare_in(device.workspace()?)?;
+        let mut x = image.reserve(device)?;
+        let mut ctx = text.reserve(device)?;
+        let mut out = result.reserve(device)?;
+        Ok::<_, Error>(move |b, q, k| {
+            x.fill([b, q, 8], |i| (i % 13) as f32 / 8.)?;
+            ctx.fill([b, k, 6], |i| (i % 11) as f32 / 4. - 1.)?;
+            plan.run((&x, &ctx), [result.bind(&mut out)])?;
+            assert_eq!(out.shape(), Some([b, q, 8]));
+            Ok::<_, Error>(out.read()?.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+        })
+    };
+    let mut run = prepare(
+        Dim::dynamic(1..=2)?,
+        Dim::dynamic(1..=3)?,
+        Dim::dynamic(1..=5)?,
+    )?;
+    for (b, q, k) in [(1, 1, 1), (2, 3, 5), (1, 3, 2), (2, 1, 4), (1, 1, 1)] {
+        let mut fixed = prepare(b.into(), q.into(), k.into())?;
+        assert_eq!(run(b, q, k)?, fixed(b, q, k)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn causal_attention_prefill_and_decode() -> Result<(), Error> {
     for &device in DEVICES {
         check_causal_attention(device)?;
