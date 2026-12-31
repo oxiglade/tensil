@@ -120,22 +120,16 @@ impl Model {
         }
         let c = x.dims()[2].max();
         let dim = c / 8;
-        let q = self
-            .linear(x, &format!("{name}.to_q"), c, false)?
-            .unflatten::<4>(2, [8, dim])?
-            .swap_axes(1, 2)?;
-        let k = self
-            .linear(ctx, &format!("{name}.to_k"), c, false)?
-            .unflatten::<4>(2, [8, dim])?
-            .move_axis(1, 3)?;
-        let v = self
-            .linear(ctx, &format!("{name}.to_v"), c, false)?
-            .unflatten::<4>(2, [8, dim])?
-            .swap_axes(1, 2)?;
-        let scores = &q.matmul(&k)? * (dim as f32).sqrt().recip();
-        let y = scores
-            .softmax(3)?
-            .matmul(&v)?
+        let mut heads = |input: &Tensor<3>, projection| {
+            self.linear(input, &format!("{name}.to_{projection}"), c, false)?
+                .unflatten::<4>(2, [8, dim])?
+                .swap_axes(1, 2)
+        };
+        let q = heads(x, "q")?;
+        let k = heads(ctx, "k")?;
+        let v = heads(ctx, "v")?;
+        let y = q
+            .scaled_dot_product_attention(&k, &v, (dim as f32).sqrt().recip())?
             .swap_axes(1, 2)?
             .flatten(2..=3)?;
         self.linear(&y, &format!("{name}.to_out.0"), c, true)
