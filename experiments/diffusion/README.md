@@ -161,7 +161,9 @@ The attention tests use two 4,096-token sequences with eight heads of width 40. 
 | Downsample `[1, 4, 5, 9]` | `5.000556e-7` | 240 |
 | CLIP encoder layer `[2, 77, 768]` | `9.128910e-6` | 6,150,144 |
 
-The attention limits are four times the largest difference between Diffusers in FP32 and FP64. Each attention plan needs two score buffers. The third slot fits the larger of a key projection and the softmax reduction (one value per query per head).
+The attention fixtures keep the original limits: four times the largest absolute difference between Diffusers in FP32 and FP64 on the original host. On AMD EPYC, only that measurement changed. The generator repeats the measurement on your CPU and requires the fourfold error, rounded to FP32, to be positive and no greater than the original limit. The Rust tests still check every byte of each file by SHA-256.
+
+Each attention plan needs two score buffers. The third slot fits the larger of a key projection and the softmax reduction (one value per query per head).
 
 For group norm, convolution and CLIP, the generators also accumulate in sequential FP32 order and take four times the larger of the two errors against FP64. Group norm sets a separate limit for each of the 32 groups in each batch item. A single global limit would miss the error from dividing by 40,959 instead of 40,960. The odd-sized convolution checks the bottom and right padding that stride two skips on even inputs.
 
