@@ -564,6 +564,47 @@ unsafe impl GlobalAlloc for Count {
 }
 
 #[test]
+fn cross_attention_with_shared_keys() -> Result<(), Error> {
+    let device = Device::Scalar;
+    let queries = Input::new((1, 2, Dim::dynamic(1..=2)?, 2))?;
+    let keys = Input::new([1, 1, 3, 2])?;
+    let values = Input::new([1, 1, 3, 1])?;
+    let q = Tensor::input(&queries);
+    let k = Tensor::input(&keys);
+    let v = Tensor::input(&values);
+    assert!(q.scaled_dot_product_attention(&k, &v, f32::NAN).is_err());
+    assert!(q.scaled_dot_product_attention(&k, &q, 0.5).is_err());
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&q.scaled_dot_product_attention(&k, &v, 0.5)?);
+    let mut exec = outputs.prepare_in(device.workspace()?)?;
+    let mut out = y.reserve(device)?;
+    let mut q = queries.reserve(device)?;
+    let mut k = keys.reserve(device)?;
+    let mut v = values.reserve(device)?;
+    k.fill([1, 1, 3, 2], |i| [1., -2., 0., 1., 3., 1.][i])?;
+    v.fill([1, 1, 3, 1], |i| [2., -1., 4.][i])?;
+    for n in [2, 1] {
+        q.fill([1, 2, n, 2], |i| i as f32 - 2.)?;
+        exec.run((&q, &k, &v), [y.bind(&mut out)])?;
+        let mut expected = [0.; 4];
+        tensil::scaled_dot_product_attention_into(
+            &q.view()?,
+            &k.view()?,
+            &v.view()?,
+            0.5,
+            None,
+            &mut [0.; 3],
+            &mut expected,
+        )?;
+        assert_eq!(out.shape(), Some([1, 2, n, 1]));
+        for (&actual, want) in out.read()?.iter().zip(expected) {
+            assert!((actual - want).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn causal_attention_prefill_and_decode() -> Result<(), Error> {
     for &device in DEVICES {
         check_causal_attention(device)?;

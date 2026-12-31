@@ -1,4 +1,22 @@
-use crate::{tensor::output_prefix, Device, Error, Result, TensorView};
+use crate::{tensor::output_prefix, Device, Error, Result, Tensor, TensorView};
+
+impl<const R: usize> Tensor<R> {
+    /// Unmasked attention on queries `[..., Q, D]`, keys `[..., K, D]` and values
+    /// `[..., K, V]`. Leading axes broadcast as in [`Self::matmul`]. Each query
+    /// weights the values by the softmax of its key dot products times `scale`.
+    pub fn scaled_dot_product_attention(
+        &self,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+    ) -> Result<Self> {
+        if R < 2 || !scale.is_finite() {
+            return Err(Error::Invalid("incompatible attention operands"));
+        }
+        let scores = &self.matmul(&keys.swap_axes(R - 2, R - 1)?)? * scale;
+        scores.softmax(R - 1)?.matmul(values)
+    }
+}
 
 /// Stateless FP32 attention on host views `[batch, heads, sequence, features]`.
 /// Consecutive query heads share a KV head. `scale` multiplies each Q·K dot.

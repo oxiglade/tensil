@@ -32,8 +32,11 @@ pub(super) fn decode(model: &mut Model, latent: &Input<4>) -> Result<Tensor<4>> 
         .swap_axes(1, 2)?;
     let mut project =
         |input: &Tensor<3>, suffix| model.linear(input, &format!("{name}.{suffix}"), 64, true);
-    let scores = &project(&y, "to_q")?.matmul(&project(&y, "to_k")?.swap_axes(1, 2)?)? * 0.125;
-    let context = scores.softmax(2)?.matmul(&project(&y, "to_v")?)?;
+    let context = project(&y, "to_q")?.scaled_dot_product_attention(
+        &project(&y, "to_k")?,
+        &project(&y, "to_v")?,
+        0.125,
+    )?;
     let x = x.add(
         &project(&context, "to_out.0")?
             .swap_axes(1, 2)?
