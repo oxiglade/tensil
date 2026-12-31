@@ -1,6 +1,6 @@
 use super::{Linear, Model, Tensor};
 use std::path::Path;
-use tensil::{Device, Input, Outputs};
+use tensil::{Device, Dim, Error, Input, Outputs};
 
 pub(super) fn fixture<const N: usize>(prefix: &str) -> crate::Result<(Model, [[u32; N]; 2])> {
     let model = Model(crate::weights(Path::new(&format!(
@@ -37,13 +37,13 @@ pub(super) fn encoder_layer(
     count: usize,
     intermediate: usize,
 ) -> super::Result<Tensor<3>> {
-    let [batch, n, width] = x.dims().map(|d| d.max());
+    let width = x.dims()[2].max();
     let dim = width / count;
     let h = model.layer_norm(x, &format!("{layer}.layer_norm1"))?;
     let mut heads = |name| {
         model
             .linear(&h, &format!("{layer}.self_attn.{name}_proj"), width, true)?
-            .reshape([batch, n, count, dim])?
+            .unflatten::<4>(2, [count, dim])?
             .swap_axes(1, 2)
     };
     let query = &heads("q")? * (dim as f32).sqrt().recip();
@@ -53,7 +53,7 @@ pub(super) fn encoder_layer(
         .softmax(3)?
         .matmul(&heads("v")?)?
         .swap_axes(1, 2)?
-        .reshape([batch, n, width])?;
+        .flatten(2..=3)?;
     let x = x.add(&model.linear(
         &context,
         &format!("{layer}.self_attn.out_proj"),
@@ -64,6 +64,68 @@ pub(super) fn encoder_layer(
     let y = model.linear(&h, &format!("{layer}.mlp.fc1"), intermediate, true)?;
     let quick_gelu = y.mul(&(&y * 1.702).sigmoid())?;
     x.add(&model.linear(&quick_gelu, &format!("{layer}.mlp.fc2"), width, true)?)
+}
+
+#[test]
+fn layer_preserves_live_dimensions() -> crate::Result<()> {
+    let mut model = Model(Default::default());
+    let mut zeros = |name: &str, dims: &[usize]| {
+        model.0.insert(
+            name.into(),
+            (dims.to_vec(), vec![0.; dims.iter().product()]),
+        );
+    };
+    zeros("text_model.embeddings.token_embedding.weight", &[1000, 32]);
+    zeros("text_model.embeddings.position_embedding.weight", &[77, 32]);
+    for kind in ["weight", "bias"] {
+        zeros(&format!("text_model.final_layer_norm.{kind}"), &[32]);
+    }
+    for i in 0..5 {
+        for (name, shape) in [
+            ("layer_norm1", &[32][..]),
+            ("layer_norm2", &[32]),
+            ("self_attn.q_proj", &[32, 32]),
+            ("self_attn.k_proj", &[32, 32]),
+            ("self_attn.v_proj", &[32, 32]),
+            ("self_attn.out_proj", &[32, 32]),
+            ("mlp.fc1", &[37, 32]),
+            ("mlp.fc2", &[32, 37]),
+        ] {
+            let prefix = format!("text_model.encoder.layers.{i}.{name}");
+            zeros(&format!("{prefix}.weight"), shape);
+            zeros(&format!("{prefix}.bias"), &shape[..1]);
+        }
+    }
+    let batch = Dim::dynamic(1..=2)?;
+    let tokens = Dim::dynamic(1..=5)?;
+    let layer = |width: Dim, heads| {
+        let x = Tensor::input(&Input::new((batch, tokens, width))?);
+        encoder_layer(
+            &mut Model(model.0.clone()),
+            &x,
+            "text_model.encoder.layers.0",
+            heads,
+            37,
+        )
+    };
+    assert_eq!(layer(32.into(), 4)?.dims(), [batch, tokens, 32.into()]);
+    assert!(matches!(layer(32.into(), 3), Err(Error::Invalid(_))));
+    assert!(matches!(
+        layer(Dim::dynamic(1..=32)?, 4),
+        Err(Error::Shape { .. })
+    ));
+
+    let ids = Input::new((batch, tokens))?;
+    assert!(matches!(
+        encode(&mut Model(model.0.clone()), &ids),
+        Err(Error::Shape { axis: 1, .. })
+    ));
+    let ids = Input::new((batch, 5))?;
+    assert_eq!(
+        encode(&mut model, &ids)?.dims(),
+        [batch, 5.into(), 32.into()]
+    );
+    Ok(())
 }
 
 #[test]
