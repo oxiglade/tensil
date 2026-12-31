@@ -12,18 +12,16 @@ enum Concat {
 
 fn concat_route(
     fixed: Option<[u32; 3]>,
+    opt_in: bool,
+    fixed_enabled: impl FnOnce() -> bool,
     setting: impl FnOnce() -> Option<std::ffi::OsString>,
 ) -> Result<Concat> {
-    if !cfg!(tensil_cubecl) {
-        return Ok(Concat::Ptx);
-    }
-    #[cfg(tensil_cubecl)]
     if super::strided::stock() {
         return Ok(Concat::Ptx);
     }
-    if !select::OPT_IN {
+    if !opt_in {
         return Ok(match fixed {
-            Some(widths) if Entry::Concat.enabled() => Concat::Generated(Some(widths)),
+            Some(widths) if fixed_enabled() => Concat::Generated(Some(widths)),
             _ => Concat::Ptx,
         });
     }
@@ -52,22 +50,24 @@ fn concat_selection() -> Result<()> {
         ] {
             let setting = || value.map(Into::into);
             let fixed = Some(widths);
-            if cfg!(tensil_cubecl) {
-                assert_eq!(concat_route(None, setting)?, Concat::Generated(None));
-                let expected = match value {
-                    None | Some("generic") => Ok(Concat::Generated(None)),
-                    Some("fixed") => Ok(Concat::Generated(Some(widths))),
-                    _ => Err(Error::Unsupported(
-                        "TENSIL_CUDA_CONCAT: expected generic or fixed",
-                    )),
-                };
-                assert_eq!(concat_route(fixed, setting), expected);
-            }
-            #[cfg(tensil_cubecl)]
+            let plain = |shape, enabled| concat_route(shape, false, || enabled, setting);
+            assert_eq!(plain(None, true)?, Concat::Ptx);
+            assert_eq!(plain(fixed, false)?, Concat::Ptx);
+            assert_eq!(plain(fixed, true)?, Concat::Generated(fixed));
+
+            let explicit = |shape| concat_route(shape, true, || unreachable!(), setting);
+            assert_eq!(explicit(None)?, Concat::Generated(None));
+            let expected = match value {
+                None | Some("generic") => Ok(Concat::Generated(None)),
+                Some("fixed") => Ok(Concat::Generated(fixed)),
+                _ => Err(Error::Unsupported(
+                    "TENSIL_CUDA_CONCAT: expected generic or fixed",
+                )),
+            };
+            assert_eq!(explicit(fixed), expected);
             super::strided::STOCK_STRIDED.set(true);
-            assert_eq!(concat_route(fixed, setting)?, Concat::Ptx);
-            assert_eq!(concat_route(None, setting)?, Concat::Ptx);
-            #[cfg(tensil_cubecl)]
+            assert_eq!(explicit(fixed)?, Concat::Ptx);
+            assert_eq!(explicit(None)?, Concat::Ptx);
             super::strided::STOCK_STRIDED.set(false);
         }
     }
@@ -91,7 +91,12 @@ impl BatchStep {
 
     pub(crate) fn concat(bytes: u32, sides: [u32; 2], fixed: Option<[u32; 3]>) -> Result<Self> {
         static KERNEL: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
-        let route = concat_route(fixed, || std::env::var_os("TENSIL_CUDA_CONCAT"))?;
+        let route = concat_route(
+            fixed,
+            select::OPT_IN,
+            || Entry::Concat.enabled(),
+            || std::env::var_os("TENSIL_CUDA_CONCAT"),
+        )?;
         #[cfg(tensil_cubecl)]
         if let Concat::Generated(widths) = route {
             return Ok(Self::Concat(
