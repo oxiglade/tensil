@@ -1658,6 +1658,28 @@ impl<const R: usize> Tensor<R> {
         self.normalize(axis, eps, crate::Norm::Centered)
     }
 
+    /// Normalize equal groups of consecutive channels and their spatial positions
+    /// in `[N, C, ...]`, without affine weights. Only the batch may be dynamic.
+    /// `groups` must be positive and divide `C`. One group gives layer normalization
+    /// over all non-batch axes; `C` groups give instance normalization.
+    pub fn group_norm(&self, groups: usize, eps: f32) -> Result<Self> {
+        let [batch, channels, spatial @ ..] = self.dims.as_slice() else {
+            return Err(Error::Invalid("group norm needs batch and channel axes"));
+        };
+        let width = channels
+            .max()
+            .checked_div(groups)
+            .ok_or(Error::Invalid("group count must be positive"))?;
+        if self.dims[1..].iter().any(|d| d.is_dynamic()) {
+            return Err(Error::Unsupported("group norm needs fixed non-batch axes"));
+        }
+        self.reshape((*batch, *channels, max_elements(spatial)?))?
+            .unflatten::<4>(1, [groups, width])?
+            .flatten::<3>(2..=3)?
+            .layer_norm(2, eps)?
+            .reshape(self.dims)
+    }
+
     fn normalize(&self, axis: usize, eps: f32, kind: crate::Norm) -> Result<Self> {
         if !(eps.is_finite() && eps > 0.) {
             return Err(Error::Invalid("epsilon must be finite and positive"));

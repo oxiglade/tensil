@@ -69,18 +69,14 @@ impl Model {
     }
 
     fn group_norm(&mut self, x: &Tensor<4>, name: &str, eps: f32) -> Result<Tensor<4>> {
-        let [n, c, h, w] = x.dims().map(|d| d.max());
+        let c = x.dims()[1].max();
         let gain = self
             .weight(&format!("{name}.weight"), [c])?
             .reshape([c, 1, 1])?;
         let bias = self
             .weight(&format!("{name}.bias"), [c])?
             .reshape([c, 1, 1])?;
-        x.reshape([n, 32, c * h * w / 32])?
-            .layer_norm(2, eps)?
-            .reshape([n, c, h, w])?
-            .mul(&gain)?
-            .add(&bias)
+        x.group_norm(32, eps)?.mul(&gain)?.add(&bias)
     }
 
     fn layer_norm(&mut self, x: &Tensor<3>, name: &str) -> Result<Tensor<3>> {
