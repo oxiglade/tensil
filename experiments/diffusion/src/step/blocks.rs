@@ -2,7 +2,54 @@ use super::{Model, Tensor};
 use crate::{weights, Result, ALLOCS};
 use std::path::Path;
 use std::process::Command;
-use tensil::{Device, Error, Input, Outputs};
+use tensil::{Device, Dim, Error, Input, Outputs};
+
+#[test]
+fn attention_preserves_live_dimensions() -> Result<()> {
+    let batch = Dim::dynamic(1..=2)?;
+    let queries = Dim::dynamic(1..=3)?;
+    let keys = Dim::dynamic(1..=5)?;
+    let attention = |b: Dim, context_batch: Dim, width: usize| {
+        let mut model = Model(Default::default());
+        for (name, input) in [
+            ("to_q", width),
+            ("to_k", 6),
+            ("to_v", 6),
+            ("to_out.0", width),
+        ] {
+            model.0.insert(
+                format!("a.{name}.weight"),
+                (vec![width, input], vec![0.; width * input]),
+            );
+        }
+        model
+            .0
+            .insert("a.to_out.0.bias".into(), (vec![width], vec![0.; width]));
+        let x = Tensor::input(&Input::new((b, queries, width))?);
+        let ctx = Tensor::input(&Input::new((context_batch, keys, 6))?);
+        model.attention(&x, &ctx, "a")
+    };
+    for b in [batch, 1.into()] {
+        assert_eq!(attention(b, b, 16)?.dims(), [b, queries, 16.into()]);
+    }
+    for (a, b) in [
+        (2.into(), 1.into()),
+        (1.into(), 2.into()),
+        (batch, 1.into()),
+        (1.into(), batch),
+        (batch, Dim::dynamic(1..=2)?),
+    ] {
+        assert!(matches!(
+            attention(a, b, 16),
+            Err(Error::Shape { axis: 0, .. })
+        ));
+    }
+    assert!(matches!(
+        attention(batch, batch, 17),
+        Err(Error::Invalid(_))
+    ));
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires generate_attention.py and over 2 GiB of scratch"]

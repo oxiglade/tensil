@@ -110,27 +110,34 @@ impl Model {
     }
 
     fn attention(&mut self, x: &Tensor<3>, ctx: &Tensor<3>, name: &str) -> Result<Tensor<3>> {
-        let [n, queries, c] = x.dims().map(|d| d.max());
-        let keys = ctx.dims()[1].max();
+        if x.dims()[0] != ctx.dims()[0] {
+            return Err(Error::Shape {
+                op: "attention batch",
+                axis: 0,
+                left: x.dims()[0],
+                right: ctx.dims()[0],
+            });
+        }
+        let c = x.dims()[2].max();
         let dim = c / 8;
         let q = self
             .linear(x, &format!("{name}.to_q"), c, false)?
-            .reshape([n, queries, 8, dim])?
+            .unflatten::<4>(2, [8, dim])?
             .swap_axes(1, 2)?;
         let k = self
             .linear(ctx, &format!("{name}.to_k"), c, false)?
-            .reshape([n, keys, 8, dim])?
+            .unflatten::<4>(2, [8, dim])?
             .move_axis(1, 3)?;
         let v = self
             .linear(ctx, &format!("{name}.to_v"), c, false)?
-            .reshape([n, keys, 8, dim])?
+            .unflatten::<4>(2, [8, dim])?
             .swap_axes(1, 2)?;
         let scores = &q.matmul(&k)? * (dim as f32).sqrt().recip();
         let y = scores
             .softmax(3)?
             .matmul(&v)?
             .swap_axes(1, 2)?
-            .reshape([n, queries, c])?;
+            .flatten(2..=3)?;
         self.linear(&y, &format!("{name}.to_out.0"), c, true)
     }
 
