@@ -1,5 +1,21 @@
 use crate::rows::{elements, elements_mut};
-use crate::Binary;
+use crate::{Binary, Error, Result, Tensor};
+
+impl<const R: usize> Tensor<R> {
+    /// Scale each vector along `axis` by `min(1, max_norm * (sqrt(sum(x²)) + eps)⁻¹)`.
+    /// `max_norm` and `eps` must be finite and positive. If the FP32 sum of squares
+    /// overflows for a finite vector, the result is a vector of zeros.
+    pub fn clip_norm(&self, axis: usize, max_norm: f32, eps: f32) -> Result<Self> {
+        if !(max_norm.is_finite() && max_norm > 0. && eps.is_finite() && eps > 0.) {
+            return Err(Error::Invalid(
+                "max_norm and epsilon must be finite and positive",
+            ));
+        }
+        let norm = self.square().sum(axis)?.sqrt();
+        let factor = (&(&norm + eps).reciprocal() * max_norm).clamp(f32::NEG_INFINITY, 1.)?;
+        self.mul(&factor)
+    }
+}
 
 /// Ordered FP32 reductions. Extrema propagate NaNs; minimum keeps the first tie,
 /// maximum the last. LogSumExp folds pairs without exponentiating unshifted inputs.
