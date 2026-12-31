@@ -124,14 +124,18 @@ def generate():
     torch.testing.assert_close(evaluate(layer, x), reference, atol=1e-12, rtol=1e-12)
     fp32 = (single - reference).abs().max()
     seq = (scalar - reference).abs().max()
-    limit = 4 * torch.maximum(fp32, seq)
+    limit = torch.tensor([9.128910e-6], dtype=torch.float32)
     print('fp32', fp32.item(), 'sequential', seq.item(), 'limit', limit.item())
+    for name, error in (('fp32', fp32), ('sequential', seq)):
+        measured = (4 * error).float().item()
+        if not 0 < measured <= limit.item():
+            raise ValueError(f'expected 0 < 4 x {name} error <= {limit.item()}, got {measured}')
     tensors['output'] = reference.float()
-    tensors['limit'] = limit.float().reshape(1)
+    tensors['limit'] = limit
     for variant in ('unmasked', 'transpose_mask', 'exclude_diagonal', 'late_mask', 'no_qkv_bias',
                     'none', 'tanh', 'post_norm', 'normalized_residual', 'epsilon', 'head_count',
                     'no_transpose', 'no_affine', 'swap_affine'):
-        ratio = (evaluate(layer, x, variant) - reference).abs().max() / limit
+        ratio = (evaluate(layer, x, variant) - reference).abs().max() / limit.item()
         print(variant, ratio.item(), 'times limit')
         assert ratio > 1
     path = Path('target/clip_layer.safetensors')

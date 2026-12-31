@@ -165,7 +165,9 @@ The attention fixtures keep the original limits: four times the largest absolute
 
 Each attention plan needs two score buffers. The third slot fits the larger of a key projection and the softmax reduction (one value per query per head).
 
-For group norm, convolution and CLIP, the generators also accumulate in sequential FP32 order and take four times the larger of the two errors against FP64. Group norm sets a separate limit for each of the 32 groups in each batch item. A single global limit would miss the error from dividing by 40,959 instead of 40,960. The odd-sized convolution checks the bottom and right padding that stride two skips on even inputs.
+For group norm and convolution, the generators also accumulate in sequential FP32 order and take four times the larger of the two errors against FP64. Group norm sets a separate limit for each of the 32 groups in each batch item. A single global limit would miss the error from dividing by 40,959 instead of 40,960. The odd-sized convolution checks the bottom and right padding that stride two skips on even inputs.
+
+The CLIP fixture keeps the original limit of four times the sequential FP32 error, which exceeded the Transformers FP32 error. On AMD EPYC both errors were smaller. Only the limit word changed in the generated file. The generator checks both errors against the FP64 reference and requires each fourfold error, rounded to FP32, to be positive and no greater than the original limit.
 
 The CLIP layer uses 12 causal attention heads of width 64 and a 3,072-wide QuickGELU projection. It uses the same encoder layer as the tiny CLIP tests. The two layer norms have distinct gains and biases so the test catches dropped or swapped parameters. The generator compares Transformers with an explicit FP64 calculation and checks that changing the mask, activation or residual connections breaks the comparison.
 
