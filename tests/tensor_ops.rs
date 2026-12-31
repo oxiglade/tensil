@@ -3414,6 +3414,27 @@ fn shaped_windows(device: tensil::Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+
+    let len = Dim::dynamic(1..=3)?;
+    let slot = Input::<2>::new((len, Dim::dynamic(4..=6)?))?;
+    let x = Tensor::input(&slot);
+    assert!(x.narrow(1, 2, len).is_err());
+    let mut unbound = Outputs::new();
+    let _ = unbound.request(&x.narrow(1, 1, Dim::dynamic(1..=3)?)?);
+    assert!(unbound.prepare(&mut ws).is_err());
+    let mut outputs = Outputs::new();
+    let window = outputs.request(&x.narrow(1, 1, len)?);
+    let plan = outputs.prepare(&mut ws)?;
+    let mut input = slot.reserve(device)?;
+    let mut out = window.reserve(device)?;
+    for (n, width) in [(2, 6), (3, 4), (1, 5)] {
+        input.fill([n, width], |i| i as f32)?;
+        plan.run(&mut ws, [slot.bind(&input)], [window.bind(&mut out)])?;
+        assert_eq!(out.shape(), Some([n, n]));
+        for (i, &v) in out.read()?.iter().enumerate() {
+            assert_eq!(v, (i / n * width + 1 + i % n) as f32);
+        }
+    }
     Ok(())
 }
 
@@ -4365,6 +4386,8 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
     let check = outputs.request(&RowProgram::new(&source)?.take_along(&indices)?);
     let (v, value) = (&rows * 2.).append_rows(prefix, &mut outputs)?;
     let observed = outputs.request(&(&k + &v)?);
+    let positions =
+        outputs.request(&Tensor::constant([4], &[0., 1., 2., 3.])?.narrow(0, 0, prefix)?);
     let mut ws = device.workspace()?;
     let mut other = Outputs::new();
     let _ = other.request(&k);
@@ -4379,6 +4402,7 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
     let mut j = device.reserve_io::<u32>(1)?;
     let mut selected = device.reserve_io::<f32>(2)?;
     let mut y = observed.reserve(device)?;
+    let mut pos = positions.reserve(device)?;
     let mut a = (key.reserve(device)?, value.reserve(device)?);
     let mut b = (key.reserve(device)?, value.reserve(device)?);
     let mut short = Input::<2>::new([2, 2])?.reserve(device)?;
@@ -4394,6 +4418,7 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
                 [chunk.bind(&x), source.bind_arg(&x), indices.bind_arg(&j)],
                 [
                     observed.bind(&mut y),
+                    positions.bind(&mut pos),
                     check.bind(&mut selected),
                     value.bind(&mut $seq.1),
                     key.bind(&mut $seq.0),
@@ -4402,6 +4427,7 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
         }};
     }
     step!(a, 2, 1., 0)?;
+    assert_eq!(pos.read()?, &[0., 1.]);
     assert_eq!(y.read()?, &[3., 6., 9., 12.]);
     std::mem::swap(&mut ws, &mut worker);
     step!(b, 1, -4., 0)?;
@@ -4424,6 +4450,7 @@ fn append_rows(device: tensil::Device) -> Result<(), Error> {
     append.run(&mut ws, [chunk.bind(&x)], [dest.bind(&mut y)])?;
     assert_eq!(y.read()?, &[99., 100.]);
     step!(a, 1, 5., 1)?;
+    assert_eq!(pos.read()?, &[0., 1., 2.]);
     assert_eq!(y.read()?, &[3., 6., 9., 12., 15., 18.]);
     assert!(step!(a, 2, 50., 0).is_err());
     assert_eq!(y.shape(), Some([3, 2]));

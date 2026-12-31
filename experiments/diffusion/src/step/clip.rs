@@ -12,13 +12,13 @@ pub(super) fn fixture<const N: usize>(prefix: &str) -> crate::Result<(Model, [[u
 }
 
 pub(super) fn encode(model: &mut Model, ids: &Input<2, u32>) -> super::Result<Tensor<3>> {
-    let n = ids.dims()[1].max();
+    let n = ids.dims()[1];
     let table = Linear::dense(
         [1000, 32],
         model.take("text_model.embeddings.token_embedding.weight", [1000, 32]),
     )?;
     let positions = model.weight("text_model.embeddings.position_embedding.weight", [77, 32])?;
-    let positions = if n == 77 {
+    let positions = if n == 77.into() {
         positions
     } else {
         positions.narrow(0, 0, n)?
@@ -115,16 +115,16 @@ fn layer_preserves_live_dimensions() -> crate::Result<()> {
         Err(Error::Shape { .. })
     ));
 
-    let ids = Input::new((batch, tokens))?;
+    let ids = Input::new((batch, Dim::dynamic(1..=78)?))?;
     assert!(matches!(
         encode(&mut Model(model.0.clone()), &ids),
-        Err(Error::Shape { axis: 1, .. })
+        Err(Error::Invalid(_))
     ));
-    let ids = Input::new((batch, 5))?;
-    assert_eq!(
-        encode(&mut model, &ids)?.dims(),
-        [batch, 5.into(), 32.into()]
-    );
+    for n in [5.into(), tokens, Dim::dynamic(1..=77)?] {
+        let ids = Input::new((batch, n))?;
+        let encoded = encode(&mut Model(model.0.clone()), &ids)?;
+        assert_eq!(encoded.dims(), [batch, n, 32.into()]);
+    }
     Ok(())
 }
 

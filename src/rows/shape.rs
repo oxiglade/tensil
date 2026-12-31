@@ -585,9 +585,11 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Ok(self.stage(Stage::View(size_of::<T>()), dims, size))
     }
 
-    /// Materialize a fixed, nonempty window that fits every declared extent of `axis`.
-    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
-        self.window(axis, Some(start), len)
+    /// Materialize a nonempty window at a fixed start. Its maximum length must
+    /// fit even the shortest `axis`. A plan input or append destination must
+    /// bind a dynamic length.
+    pub fn narrow(&self, axis: usize, start: usize, len: impl Into<Dim>) -> Result<Self> {
+        self.window(axis, Some(start), len.into())
     }
 
     /// Split a fixed axis into `N` equal, nonempty parts in order.
@@ -611,30 +613,30 @@ impl<const R: usize, T: Element> Tensor<R, T> {
         Self::check_view_rank(R)?;
         let len = extent.min() / N;
         Ok(std::array::from_fn(|i| {
-            self.window_view(axis, Some(i * len), len)
+            self.window_view(axis, Some(i * len), len.into())
         }))
     }
 
     /// Materialize the last `len` elements of the live axis, keeping its rank.
     pub fn tail(&self, axis: usize, len: usize) -> Result<Self> {
-        self.window(axis, None, len)
+        self.window(axis, None, len.into())
     }
 
-    fn window(&self, axis: usize, start: Option<usize>, len: usize) -> Result<Self> {
+    fn window(&self, axis: usize, start: Option<usize>, len: Dim) -> Result<Self> {
         let extent = self
             .dims
             .get(axis)
             .ok_or(Error::Invalid("invalid narrow axis"))?;
-        if len == 0 || len > extent.min() || start.unwrap_or(0) > extent.min() - len {
+        if len.min() == 0 || len.max() > extent.min().saturating_sub(start.unwrap_or(0)) {
             return Err(Error::Invalid("narrow range outside axis"));
         }
         Self::check_view_rank(R)?;
         Ok(self.window_view(axis, start, len))
     }
 
-    fn window_view(&self, axis: usize, start: Option<usize>, len: usize) -> Self {
+    fn window_view(&self, axis: usize, start: Option<usize>, len: Dim) -> Self {
         let mut dims = self.dims;
-        dims[axis] = len.into();
+        dims[axis] = len;
         let mut size = Geometry::flat(&dims);
         size.layouts = Some(Layouts::Narrow(
             (Arc::from(self.dims), (0..R).collect()),
