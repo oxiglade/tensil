@@ -109,6 +109,36 @@ impl<T: Element, const R: usize> IoBuffer<R, T> {
         self.invalidated = false;
     }
 
+    /// Keep the last `n` rows along axis zero in order without changing capacity.
+    /// Reject rank-zero buffers, buffers marked invalid after a failed write,
+    /// and requests for more rows than are active. Errors leave the buffer unchanged.
+    ///
+    /// Zero calls [`Self::clear`]. Keeping all rows does not check for pending
+    /// device errors. Keeping fewer but nonzero rows calls [`Self::read`] first
+    /// and moves data on the host, which may require a download and a later upload.
+    pub fn retain_last_rows(&mut self, n: usize) -> Result<()> {
+        if R == 0 {
+            return Err(Error::Invalid("rows need an axis"));
+        }
+        if self.invalidated {
+            return Err(Error::Invalid("clear or refill invalidated buffer"));
+        }
+        let rows = self.shape().map_or(0, |shape| shape[0]);
+        if n > rows {
+            return Err(Error::Invalid("cannot retain more rows than are active"));
+        }
+        if n == 0 {
+            self.clear();
+        } else if n < rows {
+            let end = self.read()?.len();
+            let keep = end / rows * n;
+            self.host_mut().copy_within(end - keep..end, 0);
+            self.active = keep;
+            self.axes[0] = n;
+        }
+        Ok(())
+    }
+
     /// Borrow the active prefix in its recorded shape. An empty buffer has no view.
     pub fn view(&mut self) -> Result<TensorView<'_, R, T>> {
         let shape = self.shape().ok_or(Error::Invalid("empty I/O buffer"))?;
