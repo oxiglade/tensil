@@ -25,7 +25,7 @@ impl IndexPlan {
         #[cfg(all(test, tensil_cubecl))]
         let stock = STOCK_INDEX.get();
         #[cfg(all(not(test), tensil_cubecl))]
-        let stock = false;
+        let stock = !select::OPT_IN;
         #[cfg(tensil_cubecl)]
         if !stock {
             return Ok(Self {

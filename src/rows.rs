@@ -1066,21 +1066,10 @@ impl PreparedRows {
                                 Stage::Indexed(w, s) => {
                                     cuda::BatchStep::Indexed(cuda::BankPlan::new(w, *s)?)
                                 }
-                                Stage::Point(p) => {
-                                    #[cfg(tensil_cubecl)]
-                                    let source = extent
-                                        .specializes_binary(p)
-                                        .then(|| {
-                                            crate::broadcast_binary::source(
-                                                p.spec(),
-                                                crate::broadcast_binary::Target::Cuda,
-                                            )
-                                        })
-                                        .transpose()?;
-                                    #[cfg(not(tensil_cubecl))]
-                                    let source = None;
-                                    cuda::BatchStep::Point(cuda::PointPlan::new(p.spec(), source)?)
-                                }
+                                Stage::Point(p) => cuda::BatchStep::Point(cuda::PointPlan::new(
+                                    p.spec(),
+                                    extent.specializes_binary(p),
+                                )?),
                                 Stage::Scan {
                                     width,
                                     op,

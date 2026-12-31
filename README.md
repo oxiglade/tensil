@@ -200,7 +200,7 @@ The dense CPU projection computes eight output columns together so the compiler 
 
 ## Prepare a projection
 
-Add `tensil = { path = "../tensil" }` to your crate's dependencies. In a fresh checkout, run `cargo fetch --locked` before building offline: Cargo resolves the pinned optional compiler crates even though the default build compiles none of them. Those pins are a git revision of Oxiglade's CubeCL fork, so `cargo publish` rejects them even apart from `publish = false`: crates.io has no release of that revision, and a release needs a published form of the pins first. `cargo run --locked --offline --example residual` runs the [3 → 2 FP32 residual](examples/residual.rs) at 7, 8, then 7 rows. On an Apple Silicon Mac, add `--features metal` to run it on Metal too; Metal uses the Xcode command-line tools at build time. On x86-64 Linux with an NVIDIA driver, add `--features cuda` to run it on `Device::Cuda`. No CUDA toolkit is needed.
+Add `tensil = { path = "../tensil" }` to your crate's dependencies. In a fresh checkout, run `cargo fetch --locked` before building offline. Cargo resolves the pinned compiler crates even for a scalar build. Both `cuda` and `metal` compile them. Those pins are a git revision of Oxiglade's CubeCL fork, so `cargo publish` rejects them even apart from `publish = false`: crates.io has no release of that revision, and a release needs a published form of the pins first. `cargo run --locked --offline --example residual` runs the [3 → 2 FP32 residual](examples/residual.rs) at 7, 8, then 7 rows. On an Apple Silicon Mac, add `--features metal` to run it on Metal too; Metal uses the Xcode command-line tools at build time. On x86-64 Linux with an NVIDIA driver, add `--features cuda` to run it on `Device::Cuda`. No CUDA toolkit is needed.
 
 ```rust
 let proj = Linear::from_rows(vec![[2., -1., 0.], [0., 1., 3.]])?;
@@ -338,7 +338,18 @@ On the 40-core M5 Max, plain `metal` uses the generated tile for 512-row project
 
 On the same 40-core M5 Max, plain `metal` caches the generated `rms_single` pipeline for one-row, 1536-wide RMSNorm. Multi-row runs and staged decode keep their existing kernels. `TENSIL_M5_RMS_SINGLE=stock` keeps the hand-written kernel. Any other value fails preparation of an eligible plan. Builds with `cubecl` ignore this setting. If the pipeline fails to build or install, plain `metal` keeps the hand-written kernel and counts an `rms_single` fallback. A later plan retries a failed build.
 
-On CUDA with `cubecl`, preparing any plan that uses a generated kernel needs NVRTC (`libnvrtc.so.12` or `libnvrtc.so`) with `compute_61` support and its matching `libnvrtc-builtins`. A missing or incompatible compiler fails preparation; there is no fallback to the hand-written kernels. Install that NVRTC, or build without `cubecl` to use the hand-written kernels. NVRTC compile failures print the compiler log to stderr when it fits in 8 KiB. The driver must also be able to load the PTX that compiler emits.
+Plain `cuda` can run with just the driver. Tensil checks the compiler once, when you call `tensil::cuda_compiler_status()` or first prepare a plan that selects a generated default. The query opens no CUDA device. `Ok(())` means the compiler qualifies, even if the device or plan selects no generated kernel. `Err(Error::Unsupported(reason))` keeps the whole process on hand-written kernels. Restart after changing libraries.
+
+| Reason | What to check |
+|---|---|
+| `cannot load libnvrtc.so.12 or libnvrtc.so` | The dynamic loader must find NVRTC. |
+| `missing NVRTC entry point NAME` | The named export must exist in the loaded library. |
+| `expected NVRTC 12.9` | `nvrtcVersion` must return 12.9. |
+| `nvrtcGetNumSupportedArchs failed` or `NVRTC does not support compute_61` | The compiler must report a supported architecture list that includes 61. |
+| `cannot identify NVRTC and its sibling builtins` | Load one compiler and one `libnvrtc-builtins.so.12.9` from the same absolute directory. |
+| `unqualified NVRTC or builtins build ID` | The NVRTC and builtins ELF build IDs must be `31f50d4d7c1c475a14b8167237b969ac50271fe5` and `489a74154cbb083c904277d0372bf2e0d64ea22e`, respectively. |
+
+Once Tensil selects a generated default, preparation checks both the source and the PTX against the qualified pair before loading the module, even on a cache hit. A mismatch, compiler failure or driver error fails preparation. Explicit `cubecl` builds also fail preparation if a generated kernel needs a missing or incompatible compiler. NVRTC compile failures print the compiler log to stderr when it fits in 8 KiB.
 
 With NVRTC 12.9 on Linux, Tensil saves PTX after the driver loads the module and finds the kernel. A later process can skip compilation if the source, entry name, options, compute capability and compiler and builtins build IDs match. Both libraries must load from the same directory with unambiguous identities. Other configurations still compile at preparation time. The NVIDIA driver manages its own JIT cache separately.
 

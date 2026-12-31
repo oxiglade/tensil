@@ -31,6 +31,7 @@ mod matmul;
 mod mx;
 #[cfg(tensil_cubecl)]
 mod nvrtc;
+pub use nvrtc::cuda_compiler_status;
 #[cfg(tensil_sm75_fast)]
 mod p32_dense;
 #[cfg(tensil_p32_down)]
@@ -45,6 +46,10 @@ mod pointwise;
 #[cfg(tensil_cubecl)]
 mod rms;
 mod scan;
+#[cfg(tensil_cubecl)]
+mod select;
+#[cfg(tensil_cubecl)]
+use select::{Card, Entry};
 #[cfg(all(test, tensil_p32_down))]
 mod sm75_tests;
 #[cfg(tensil_cubecl)]
@@ -56,8 +61,11 @@ mod view;
 pub(super) use bank::BankPlan;
 pub(super) use index::IndexPlan;
 pub(super) use matmul::MatmulPlan;
+pub use nvrtc::CudaCompilerStatus;
 pub(super) use pointwise::PointPlan;
 pub(super) use scan::ScanPlan;
+pub use select::Card as CudaCard;
+pub use storage::CudaStatus;
 pub(super) use storage::{Allocation, CopyPlan, Workspace};
 pub(super) use view::ViewPlan;
 
@@ -82,11 +90,14 @@ impl Context {
             unsafe { (api.retain)(&mut handle, device) },
             "cuDevicePrimaryCtxRetain",
         )?;
-        Ok(Self {
+        let context = Self {
             api,
             device,
             handle,
-        })
+        };
+        #[cfg(tensil_cubecl)]
+        select::init(&context);
+        Ok(context)
     }
 
     fn push(&self) -> Result<Current> {
@@ -129,7 +140,7 @@ fn split_down(capability: (i32, i32)) -> bool {
 fn split_down_requires_the_matching_opt_in() {
     assert_eq!(
         split_down((6, 1)),
-        cfg!(all(tensil_cubecl, feature = "cuda-sm61-split"))
+        cfg!(all(feature = "cubecl", feature = "cuda-sm61-split"))
     );
     assert_eq!(split_down((7, 5)), sm75_fast((7, 5)));
     for cc in [(6, 0), (6, 2), (7, 0), (8, 0)] {
@@ -141,7 +152,7 @@ fn split_down_requires_the_matching_opt_in() {
 fn fast_requires_cubecl_and_exact_sm75() {
     assert_eq!(
         sm75_fast((7, 5)),
-        cfg!(all(tensil_cubecl, feature = "cuda-sm75-fast"))
+        cfg!(all(feature = "cubecl", feature = "cuda-sm75-fast"))
     );
     for cc in [(6, 1), (7, 0), (7, 6), (8, 0)] {
         assert!(!sm75_fast(cc));
@@ -274,6 +285,7 @@ pub(super) struct Plan {
     parallel_decode: bool,
     pub(crate) allow_workspace_gemm: bool,
     wide: Handle,
+    native_wide: Handle,
     gateup: Handle,
     // Dynamic shared memory bytes of prefill, decode, gateup and wide: zero for the stock kernels.
     shared: [u32; 4],
@@ -323,7 +335,7 @@ impl BatchStep {
             w.encoded_parts().0,
         ];
         #[cfg(tensil_cubecl)]
-        if !embedding::stock() {
+        if !embedding::stock() && Entry::Embedding.enabled() {
             return Ok(Self::Embedding(
                 embedding::load()?,
                 w.device_weights()?,
@@ -344,7 +356,7 @@ impl BatchStep {
     pub(super) fn conv2d(spec: crate::conv::ConvSpec, rhs: u32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         #[cfg(tensil_cubecl)]
-        if !conv::stock() {
+        if select::OPT_IN && !conv::stock() {
             return Ok(Self::Conv2d(conv::load()?, spec, rhs));
         }
         Ok(Self::Conv2d(
@@ -361,7 +373,7 @@ impl BatchStep {
     pub(super) fn softmax(scale: f32) -> Result<Self> {
         static K: Mutex<Weak<BatchKernel>> = Mutex::new(Weak::new());
         #[cfg(tensil_cubecl)]
-        if !softmax::stock() {
+        if !softmax::stock() && Entry::Softmax.enabled() {
             let (kernel, shared) = softmax::load()?;
             return Ok(Self::Softmax(kernel, scale, shared));
         }
@@ -806,6 +818,7 @@ impl Plan {
             parallel_decode: false,
             allow_workspace_gemm: true,
             wide: null_mut(),
+            native_wide: null_mut(),
             gateup: null_mut(),
             shared: [0; 4],
             #[cfg(tensil_cubecl)]
@@ -817,7 +830,8 @@ impl Plan {
         let _current = plan.context.push()?;
         let api = plan.context.api;
         #[cfg(tensil_cubecl)]
-        if raw_one_row
+        if select::OPT_IN
+            && raw_one_row
             && matches!(layer.0.host, Weights::Mx(_))
             && matches!((inputs, outputs), (2880, 2880 | 5760))
             && plan.context.is_sm61()?
@@ -827,6 +841,7 @@ impl Plan {
         }
         #[cfg(tensil_cubecl)]
         if let Some(loaded) = match &layer.0.host {
+            _ if !select::OPT_IN => None,
             Weights::Dense { .. } if !dense_f32::stock() => Some(dense_f32::load()?),
             Weights::Mx(_) | Weights::Nv(_) if !fp4::stock() => Some(fp4::load()?),
             Weights::Int(_) if !packed_int::stock() => Some(packed_int::load()?),
@@ -843,7 +858,7 @@ impl Plan {
         let gateup = matches!((inputs, outputs), (1536, 8960) | (8960, 1536));
         let wide = inputs.is_multiple_of(32) && outputs.is_multiple_of(16);
         #[cfg(tensil_cubecl)]
-        if bf16 && !dense::stock() {
+        if bf16 && select::OPT_IN && !dense::stock() {
             use dense::Kernel;
             let decode = if plan.parallel_decode {
                 Kernel::DecodeK
@@ -926,6 +941,24 @@ impl Plan {
                 }
             }
         }
+        #[cfg(tensil_cubecl)]
+        if bf16 && !dense::stock() {
+            if wide && Entry::Prefill16.enabled() {
+                let (kernel, bytes) = dense::load(dense::Kernel::Prefill16)?;
+                if select::card() == Card::Gtx {
+                    plan.native_wide = plan.wide;
+                }
+                plan.wide = kernel.function;
+                plan.shared[3] = bytes;
+                plan.dense.push(kernel);
+            }
+            if gateup && Entry::Prefill32x64.enabled() {
+                let (kernel, bytes) = dense::load(dense::Kernel::Prefill32x64)?;
+                plan.gateup = kernel.function;
+                plan.shared[2] = bytes;
+                plan.dense.push(kernel);
+            }
+        }
         Ok(plan)
     }
 
@@ -979,15 +1012,13 @@ impl Plan {
                 "cuLaunchKernel mx_raw_row",
             );
         }
-        if !self.prefill.is_null()
-            && self.allow_workspace_gemm
-            && r.is_none()
+        let projection = !self.prefill.is_null()
             && matches!(
                 (self.inputs, self.outputs),
                 (1536, 8960) | (8960, 1536) | (1536, 1536) | (1536, 256)
             )
-            && (rows == 512 || (rows == 32 && self.inputs == 8960))
-        {
+            && (rows == 512 || (rows == 32 && self.inputs == 8960));
+        if projection && self.allow_workspace_gemm && r.is_none() {
             #[cfg(tensil_p32_down)]
             if rows == 32 {
                 if let Some(down) = &self.down {
@@ -1026,7 +1057,11 @@ impl Plan {
                 } else if !self.gateup.is_null() && rows.is_multiple_of(32) {
                     (self.gateup, self.shared[2])
                 } else if !self.wide.is_null() && rows.is_multiple_of(16) {
-                    (self.wide, self.shared[3])
+                    if projection && !self.native_wide.is_null() {
+                        (self.native_wide, 0)
+                    } else {
+                        (self.wide, self.shared[3])
+                    }
                 } else {
                     (self.prefill, self.shared[0])
                 };

@@ -1228,7 +1228,7 @@ fn shaped_relative_bias(device: tensil::Device) -> Result<(), Error> {
     let mut outputs = Outputs::new();
     let logits = outputs.request(&scores.add(&bias)?);
     let mut ws = device.workspace()?;
-    #[cfg(all(tensil_cuda, not(tensil_cubecl)))]
+    #[cfg(all(tensil_cuda, not(feature = "cubecl")))]
     if device == tensil::Device::Cuda {
         assert!(matches!(
             outputs.prepare(&mut ws),

@@ -8,6 +8,11 @@ mod broadcast_binary;
 mod conv;
 #[cfg(tensil_cuda)]
 mod cuda;
+#[cfg(tensil_cuda)]
+pub use cuda::cuda_compiler_status;
+#[cfg(tensil_cuda)]
+#[doc(hidden)]
+pub use cuda::{CudaCard, CudaCompilerStatus, CudaStatus};
 #[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
 mod expand_race;
 mod fp4;

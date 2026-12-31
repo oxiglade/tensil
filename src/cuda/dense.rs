@@ -470,7 +470,8 @@ pub(super) fn load(kernel: Kernel) -> Result<(Arc<BatchKernel>, u32)> {
     let (loaded, shared) = if kernel == Kernel::DecodeK && !cfg!(test) {
         (BatchKernel::load(super::BF16_PTX, kernel.entry())?, 0)
     } else {
-        let (text, shared) = source(kernel)?;
+        let (text, shared) =
+            source(kernel).inspect_err(super::nvrtc::diagnostic(kernel.entry(), "lower"))?;
         (super::nvrtc::load(&text, kernel.entry())?, shared)
     };
     #[cfg(test)]

@@ -7,6 +7,7 @@ pub(crate) struct Gated {
     #[cfg(tensil_sm75_fast)]
     g4: Option<(Arc<BatchKernel>, u32)>,
     act: (Arc<BatchKernel>, u32),
+    native_act: Option<Arc<BatchKernel>>,
 }
 
 #[cfg(all(test, tensil_cubecl))]
@@ -21,28 +22,29 @@ impl Gated {
         let stock = STOCK_PAIR.get();
         #[cfg(all(not(test), tensil_cubecl))]
         let stock = false;
-        #[cfg(tensil_cubecl)]
-        let (pair, act) = if stock {
-            (
-                (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
-                (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
-            )
-        } else {
+        let pair = if !stock && Entry::Gated32.enabled() {
             let (source, shared) = super::pair::source()?;
-            let act = super::pair::act_source()?;
+            (super::nvrtc::load(&source, c"gated32")?, shared)
+        } else {
+            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0)
+        };
+        let (act, native_act) = if !stock && Entry::Actmul.enabled() {
+            let source = super::pair::act_source()?;
+            let native = if !select::OPT_IN && select::card() == Card::Gtx {
+                Some(BatchKernel::get(&ACT, PTX, c"actmul")?)
+            } else {
+                None
+            };
             (
-                (super::nvrtc::load(&source, c"gated32")?, shared),
                 (
-                    super::nvrtc::load(&act, c"actmul")?,
+                    super::nvrtc::load(&source, c"actmul")?,
                     super::pair::ACT_THREADS,
                 ),
+                native,
             )
+        } else {
+            ((BatchKernel::get(&ACT, PTX, c"actmul")?, 256), None)
         };
-        #[cfg(not(tensil_cubecl))]
-        let (pair, act) = (
-            (BatchKernel::get(&PAIR, PTX, c"gated32")?, 0),
-            (BatchKernel::get(&ACT, PTX, c"actmul")?, 256),
-        );
         Ok(Self {
             gate: Plan::new(g, false)?,
             up: Plan::new(u, false)?,
@@ -54,6 +56,7 @@ impl Gated {
             },
             pair,
             act,
+            native_act,
         })
     }
     pub(super) fn reserve(ws: &mut Workspace, max: usize) -> Result<()> {
@@ -145,20 +148,29 @@ impl Gated {
             self.up.enqueue(ws, src, None, u, rows as usize)?;
         }
         let count = (bytes / 16) as u32;
+        let (act, threads) = match &self.native_act {
+            Some(native) if rows == 512 => (native, 256),
+            _ => (&self.act.0, self.act.1),
+        };
         let mut params = [
             &raw const g.ptr as Handle,
             &raw const u.ptr as Handle,
             &raw const dst.ptr as Handle,
             &raw const count as Handle,
         ];
+        let params = if threads == 256 {
+            &mut params[..]
+        } else {
+            &mut params[..3]
+        };
         check(
             unsafe {
                 (ws.context.api.launch)(
-                    self.act.0.function,
-                    count.div_ceil(self.act.1),
+                    act.function,
+                    count.div_ceil(threads),
                     1,
                     1,
-                    self.act.1,
+                    threads,
                     1,
                     1,
                     0,

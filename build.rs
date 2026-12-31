@@ -24,7 +24,7 @@ fn main() {
     }
     let metal = env::var_os("CARGO_FEATURE_METAL").is_some() && os.as_deref() == Ok("macos");
     let cubecl = env::var_os("CARGO_FEATURE_CUBECL").is_some();
-    if (cuda || metal) && cubecl {
+    if cuda || (metal && cubecl) {
         println!("cargo:rustc-cfg=tensil_cubecl");
     }
     let sm61 = cuda && env::var_os("CARGO_FEATURE_CUDA_SM61_SPLIT").is_some();

@@ -109,6 +109,68 @@ pub(crate) struct IndexStatus {
 // SAFETY: The workspace owns the stream and retains its primary context.
 unsafe impl Send for Workspace {}
 
+/// A passive snapshot. `None` means no result is latched, including during initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CudaStatus {
+    pub card: Option<CudaCard>,
+    pub compiler: Option<CudaCompilerStatus>,
+    pub blas_open: Option<bool>,
+}
+
+impl CudaStatus {
+    fn read(blas: &std::cell::OnceCell<Option<blas::Blas>>) -> Self {
+        Self {
+            card: select::latched_card(),
+            compiler: nvrtc::latched_compiler(),
+            blas_open: blas.get().map(Option::is_some),
+        }
+    }
+}
+
+impl crate::Workspace {
+    /// Reads process card and compiler state and this workspace's cuBLAS state without probing.
+    #[doc(hidden)]
+    pub fn cuda_status(&self) -> Option<CudaStatus> {
+        match &self.0 {
+            crate::Queue::Cuda(ws) => Some(CudaStatus::read(&ws.blas)),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn status_does_not_initialize_cuda() {
+    const CHILD: &str = "TENSIL_TEST_CUDA_STATUS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cuda::storage::status_does_not_initialize_cuda"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        crate::Device::Scalar.workspace().unwrap().cuda_status(),
+        None
+    );
+    let blas = std::cell::OnceCell::new();
+    let empty = CudaStatus {
+        card: None,
+        compiler: None,
+        blas_open: None,
+    };
+    assert_eq!(CudaStatus::read(&blas), empty);
+    assert_eq!(CudaStatus::read(&blas), empty);
+    assert!(blas.set(None).is_ok());
+    assert_eq!(CudaStatus::read(&blas).blas_open, Some(false));
+}
+
 impl Workspace {
     pub(crate) fn new() -> Result<Self> {
         let context = Context::retain()?;
@@ -303,7 +365,7 @@ impl CopyPlan {
             },
         };
         #[cfg(tensil_cubecl)]
-        if !super::strided::stock() {
+        if select::OPT_IN && !super::strided::stock() {
             let generated = super::strided::copy_kernel()?;
             plan.kernel = generated.function;
             plan._generated = Some(generated);
