@@ -53,12 +53,6 @@ fn tau(pos: usize) -> f64 {
     1. + 0.1 * ((pos as f64 + 1.) / 8192.).max(1.).ln()
 }
 
-fn clip(x: &Tensor<4>, threshold: f32) -> Result<Tensor<4>, Error> {
-    let norm = x.square().sum(3)?.sqrt();
-    let factor = (&(&norm + 1e-6).reciprocal() * threshold).clamp(f32::NEG_INFINITY, 1.)?;
-    x.mul(&factor)
-}
-
 // One step's per-query inputs. Keys and values for the whole sequence are rows [pos][KV * D].
 struct Step {
     queries: usize,
@@ -220,12 +214,22 @@ fn global_attention(device: Device) -> Result<(), Error> {
         rows.reshape((kn, KV, 1, D))?.permute([1, 2, 0, 3])
     };
     let scale = |x: Tensor<4>| -> Result<Tensor<4>, Error> { x.mul(&Tensor::input(&t)) };
-    let qt = scale(clip(&Tensor::input(&q).mul(&q_scale)?, QK_CLIP)?)?;
-    let kt = clip(&heads(&k_live)?, QK_CLIP)?.permute([0, 1, 3, 2])?;
+    let qt = scale(
+        Tensor::input(&q)
+            .mul(&q_scale)?
+            .clip_norm(3, QK_CLIP, EPS)?,
+    )?;
+    let kt = heads(&k_live)?
+        .clip_norm(3, QK_CLIP, EPS)?
+        .permute([0, 1, 3, 2])?;
     let vt = heads(&v_live)?.rms_norm(3, EPS)?;
-    let bias = scale(clip(&Tensor::input(&r).mul(&r_scale)?, REL_CLIP)?)?
-        .matmul(&table)?
-        .gather_relative_bias(kn)?;
+    let bias = scale(
+        Tensor::input(&r)
+            .mul(&r_scale)?
+            .clip_norm(3, REL_CLIP, EPS)?,
+    )?
+    .matmul(&table)?
+    .gather_relative_bias(kn)?;
     let scores = &qt.matmul(&kt)? * (D as f32).powf(-0.5);
     let logits = scores.add(&bias)?.mask_causal()?;
     let p = logits.softmax_sink(3, &Tensor::input(&sink))?;
@@ -281,6 +285,26 @@ fn global_attention(device: Device) -> Result<(), Error> {
         }
     }
     assert_eq!(ALLOCS.get(), before);
+    Ok(())
+}
+
+#[test]
+fn clip_norm_by_column() -> Result<(), Error> {
+    let input = Input::new([2, 3])?;
+    let x = Tensor::input(&input);
+    assert!(x.clip_norm(2, 3., 1.).is_err());
+    for bad in [0., -1., f32::INFINITY, f32::NAN] {
+        assert!(x.clip_norm(0, bad, 1.).is_err());
+        assert!(x.clip_norm(0, 3., bad).is_err());
+    }
+    let mut outputs = Outputs::new();
+    let y = outputs.request(&x.clip_norm(0, 3., 1.)?);
+    let mut exec = outputs.prepare_in(Device::Scalar.workspace()?)?;
+    let mut data = input.reserve(Device::Scalar)?;
+    data.fill([2, 3], |i| [3., 0., -1., 4., 0., 0.][i])?;
+    let mut out = y.reserve(Device::Scalar)?;
+    exec.run([input.bind(&data)], [y.bind(&mut out)])?;
+    assert_eq!(out.read()?, &[1.5, 0., -1., 2., 0., 0.]);
     Ok(())
 }
 
