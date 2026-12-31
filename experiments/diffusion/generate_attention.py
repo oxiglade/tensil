@@ -31,10 +31,13 @@ def generate(cross):
     x = x.double()
     reference = model(x, context)
     tensors['output'] = reference.float().contiguous()
-    limit = 4 * (single - reference).abs().max()
-    tensors['limit'] = limit.float().reshape(1)
+    limit = torch.tensor([2.0542518e-6 if cross else 2.4124831e-6], dtype=torch.float32)
+    measured = (4 * (single - reference).abs().max()).float().item()
+    if not 0 < measured <= limit.item():
+        raise ValueError(f'expected 0 < 4 x max FP32 error <= {limit.item()}, got {measured}')
+    tensors['limit'] = limit
     print('max', reference.abs().max().item(), 'RMS', reference.square().mean().sqrt().item(),
-          'limit', limit.item())
+          '4 x max FP32 error', measured, 'limit', limit.item())
 
     def heads(values, count=8):
         return values.reshape(2, -1, count, 320 // count).transpose(1, 2)
