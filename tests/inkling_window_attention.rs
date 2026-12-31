@@ -263,9 +263,8 @@ fn cuda_window_attention() -> Result<(), Error> {
 }
 
 fn moving_cache(device: Device) -> Result<(), Error> {
-    use tensil::{Dim, TensorView};
+    use tensil::Dim;
     const ROW: usize = KV * D;
-    let shape = [WINDOW, ROW];
     let heads_shape = [WINDOW, KV, 1, D];
     let heads = KV * REP;
     let mut data = Data {
@@ -343,7 +342,6 @@ fn moving_cache(device: Device) -> Result<(), Error> {
     for b in [&mut kb, &mut vb] {
         b.fill([n, ROW], |_| 0.)?;
     }
-    let mut old = [0.; WINDOW * ROW];
     for t in 0..18usize {
         for j in 0..WINDOW {
             let token = (t + j + 1).checked_sub(WINDOW);
@@ -364,9 +362,7 @@ fn moving_cache(device: Device) -> Result<(), Error> {
         let before = ALLOCS.get();
         if n == 2 * WINDOW {
             for b in [&mut kb, &mut vb] {
-                old.copy_from_slice(&b.read()?[WINDOW * ROW..]);
-                b.clear();
-                b.write_rows(0, &TensorView::from_slice(&old, shape)?)?;
+                b.retain_last_rows(WINDOW)?;
             }
             n = WINDOW;
             compactions += 1;
@@ -388,6 +384,22 @@ fn moving_cache(device: Device) -> Result<(), Error> {
         assert_eq!(before, ALLOCS.get());
     }
     eprintln!("{device:?}: 18 windows, {compactions} compactions, max abs error {worst:.3e}");
+    Ok(())
+}
+
+#[test]
+fn retain_overlapping_rows() -> Result<(), Error> {
+    let mut cache = Input::<3, u32>::new([5, 2, 2])?.reserve(Device::Scalar)?;
+    cache.fill([3, 2, 2], |i| i as u32)?;
+    assert!(cache.retain_last_rows(4).is_err());
+    cache.retain_last_rows(3)?;
+    assert_eq!(cache.read()?, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    cache.retain_last_rows(2)?;
+    assert_eq!(cache.shape(), Some([2, 2, 2]));
+    assert_eq!(cache.read()?, &[4, 5, 6, 7, 8, 9, 10, 11]);
+    cache.retain_last_rows(0)?;
+    assert_eq!(cache.shape(), None);
+    assert!(cache.retain_last_rows(1).is_err());
     Ok(())
 }
 
