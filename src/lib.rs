@@ -49,7 +49,8 @@ pub use packed_int::PackedInt;
 pub use pointwise::{Binary, Bitwise, Classify, Logical};
 pub use reduce::Reduce;
 pub use row_ops::{
-    group_norm_into, layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into, Norm,
+    group_norm_into, layer_norm_into, rms_norm_in_place, rms_norm_into, rope_in_place, softmax,
+    topk_into, Norm,
 };
 pub use rows::shape::{Dim, Input, ScanMode, Tensor, NO_INDEX};
 pub use rows::RowOutputs as Outputs;

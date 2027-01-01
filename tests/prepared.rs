@@ -1166,7 +1166,9 @@ fn check_bf16_attention(
 
 #[test]
 fn transformer_row_operations() -> Result<(), Error> {
-    use tensil::{layer_norm_into, rms_norm_into, rope_in_place, softmax, topk_into};
+    use tensil::{
+        layer_norm_into, rms_norm_in_place, rms_norm_into, rope_in_place, softmax, topk_into,
+    };
     let mut out = [0., 0., 0., -99.];
     let before = ALLOCS.get();
     let row = [1_000_000., 1_000_000., 1_000_003.];
@@ -1180,6 +1182,37 @@ fn transformer_row_operations() -> Result<(), Error> {
     assert_eq!(out, [1., -0.5, 3., -99.]);
     rope_in_place(&mut out, &[[0., 1.], [-1., 0.]])?;
     assert_eq!(out, [-3., 0.5, 1., 99.]);
+
+    let weights = [0.3, -1.7, 2.9, 0.];
+    let mut row = [1.3, -2.7, 3.1, 0.9];
+    rms_norm_into(&row, &weights, 1e-6, &mut out)?;
+    rms_norm_in_place(&mut row, &weights, 1e-6)?;
+    let bits = row.map(f32::to_bits);
+    assert_eq!(bits, [0x3e35570c, 0x400563b9, 0x4082a0f6, 0]);
+    assert_eq!(out.map(f32::to_bits), bits);
+    assert_eq!(
+        rms_norm_into(&row, &weights, 1., &mut out[..3]),
+        Err(Error::Capacity {
+            needed: 4,
+            available: 3,
+        })
+    );
+    assert_eq!(out.map(f32::to_bits), bits);
+    for (n, m, eps) in [
+        (0, 0, 1.),
+        (3, 4, 1.),
+        (4, 3, 1.),
+        (4, 4, 0.),
+        (4, 4, -1.),
+        (4, 4, f32::NAN),
+        (4, 4, f32::INFINITY),
+    ] {
+        let err = rms_norm_into(&row[..n], &weights[..m], eps, &mut []);
+        assert!(matches!(err, Err(Error::Invalid(_))));
+        assert_eq!(rms_norm_in_place(&mut row[..n], &weights[..m], eps), err);
+        assert_eq!(row.map(f32::to_bits), bits);
+    }
+
     let mut ids = [99; 3];
     let mut scores = [0.; 3];
     topk_into(&[998., -55., 1000., 999., 999.], &mut ids, &mut scores)?;
