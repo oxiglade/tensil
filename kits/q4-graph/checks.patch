@@ -943,7 +943,7 @@ index 427d98a16d26bc0237c79025b17692331ae1342d..386c9b272d207ed9cb2c990e59d157af
          _ => unreachable!(),
      }
 diff --git a/experiments/qwen4-serving/src/main.rs b/experiments/qwen4-serving/src/main.rs
-index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..b2e27252123dfbcac5442895a0b51537fd55021a 100644
+index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..3b3cd41d0035542902316d9ebdeab4ef941d0a32 100644
 --- a/experiments/qwen4-serving/src/main.rs
 +++ b/experiments/qwen4-serving/src/main.rs
 @@ -1,8 +1,15 @@
@@ -962,7 +962,7 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..b2e27252123dfbcac5442895a0b51537
  mod prefix;
  mod qsa;
  mod quant;
-@@ -27,6 +34,33 @@ fn rms(x: &mut [f32], scale: &[f32]) {
+@@ -27,6 +34,37 @@ fn rms(x: &mut [f32], scale: &[f32]) {
  
  fn main() -> Result<()> {
      let args: Vec<_> = std::env::args().skip(1).collect();
@@ -985,6 +985,10 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..b2e27252123dfbcac5442895a0b51537
 +            return objc::rc::autoreleasepool(|| qsa::components::gpu::run(Path::new(out)));
 +        }
 +        anyhow::bail!("expected --check-components NEW_DIRECTORY on macOS");
++    }
++    #[cfg(target_os = "macos")]
++    if args.first().is_some_and(|s| s == "--score-text") {
++        return prefix::target::score_text(&args[1..]);
 +    }
 +    #[cfg(target_os = "macos")]
 +    if args.first().is_some_and(|s| s == "--target-pass") {
@@ -1780,10 +1784,10 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..349a880a70209a9e960a34826a16c5d5
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd80dff6f1ffa86f37d528aa449003d5bf49b6f0
+index 0000000000000000000000000000000000000000..e3fcd289e68d734cbbc41ca46faa083a65d447cb
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,339 @@
 +use super::{Prefix, Weights};
 +use crate::{server, Sampler};
 +use anyhow::{ensure, Result};
@@ -1811,6 +1815,121 @@ index 0000000000000000000000000000000000000000..bd80dff6f1ffa86f37d528aa449003d5
 +    for (i, chunk) in data.chunks(4 * VOCAB * 4).enumerate() {
 +        fs::File::create_new(format!("{path}.{i}"))?.write_all(chunk)?;
 +    }
++    Ok(())
++}
++
++fn distribution(row: &[f32], label: usize) -> Result<(f64, usize, f64)> {
++    ensure!(
++        row.len() == VOCAB && row.iter().all(|v| v.is_finite()),
++        "invalid logits"
++    );
++    let mut top = 0;
++    for i in 1..row.len() {
++        if row[i] > row[top] {
++            top = i;
++        }
++    }
++    let peak = f64::from(row[top]);
++    let log_z = peak
++        + row
++            .iter()
++            .map(|&v| (f64::from(v) - peak).exp())
++            .sum::<f64>()
++            .ln();
++    Ok((log_z, top, log_z - f64::from(row[label])))
++}
++
++pub fn score_text(args: &[String]) -> Result<()> {
++    let [first, second, path, output] = args else {
++        anyhow::bail!("expected --score-text SHARD1 SHARD2 TEXT.u32le OUTDIR");
++    };
++    let bytes = fs::read(path)?;
++    ensure!(bytes.len() % 4 == 0, "partial token");
++    let ids: Vec<_> = bytes
++        .chunks_exact(4)
++        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
++        .collect();
++    ensure!(ids.iter().all(|&id| (id as usize) < VOCAB), "bad token");
++    let n = ids.len().saturating_sub(1);
++    ensure!(
++        (32..=262144).contains(&n) && n.is_multiple_of(16),
++        "expected 32 to 262144 inputs in multiples of 16 and one final label"
++    );
++    let paths = [first.as_ref(), second.as_ref()];
++    server::check_source(Some(paths))?;
++    let setup = Instant::now();
++    let w = Weights::open(paths)?.with_metal(n, true)?;
++    let mut graph = w.graph.as_ref().unwrap().lock().unwrap();
++    let setup_ns = setup.elapsed().as_nanos();
++    let fresh = [Prefix::default as fn() -> Prefix, Prefix::int8];
++    for make in fresh {
++        let mut warm = make();
++        graph.run(&mut warm, &w, &[1; 16], false, || Ok(()))?;
++        let saved = warm.snapshot(16);
++        let batch = graph.run(&mut warm, &w, &[2, 3, 4, 5, 6, 7, 8, 9], true, || Ok(()))?;
++        ensure!(batch.len() == 8 * VOCAB, "bad warm-up shape");
++        warm.restore(saved);
++        for (i, row) in batch.chunks_exact(VOCAB).enumerate() {
++            let single = graph.run(&mut warm, &w, &[2 + i as u32], true, || Ok(()))?;
++            ensure!(encode(row) == encode(&single), "warm-up row {i} differs");
++        }
++    }
++    fs::create_dir(output)?;
++    let mut prefixes = fresh.map(|make| make());
++    let mut prefill = [0u128; 2];
++    let mut head = [0u128; 2];
++    let mut digest = [Sha256::new(), Sha256::new()];
++    let start = Instant::now();
++    let width = graph.prompt_rows();
++    for (i, batch) in Prefix::batches(&ids[..n / 2], width).enumerate() {
++        for arm in [i % 2, 1 - i % 2] {
++            let t = Instant::now();
++            graph.run(&mut prefixes[arm], &w, batch, false, || Ok(()))?;
++            prefill[arm] += t.elapsed().as_nanos();
++        }
++    }
++    for (i, batch) in ids[n / 2..n].chunks_exact(8).enumerate() {
++        let mut scores = [Vec::new(), Vec::new()];
++        for arm in [i % 2, 1 - i % 2] {
++            let t = Instant::now();
++            scores[arm] = graph.run(&mut prefixes[arm], &w, batch, true, || Ok(()))?;
++            head[arm] += t.elapsed().as_nanos();
++            ensure!(scores[arm].len() == 8 * VOCAB, "bad score shape");
++        }
++        for j in 0..8 {
++            let pos = n / 2 + 8 * i + j;
++            let label = ids[pos + 1] as usize;
++            let [a, b] = scores.each_ref().map(|s| &s[j * VOCAB..(j + 1) * VOCAB]);
++            let (za, ta, la) = distribution(a, label)?;
++            let (zb, tb, lb) = distribution(b, label)?;
++            let kl: f64 = a
++                .iter()
++                .zip(b)
++                .map(|(&x, &y)| {
++                    let lp = f64::from(x) - za;
++                    lp.exp() * (lp - (f64::from(y) - zb))
++                })
++                .sum();
++            for (arm, row) in [a, b].into_iter().enumerate() {
++                let raw = encode(row);
++                digest[arm].update(&raw);
++                if pos == n / 2 || pos == n - 1 {
++                    fs::write(format!("{output}/{pos}-{arm}.f32"), raw)?;
++                }
++            }
++            println!(
++                "{}",
++                json!({"pos":pos,"label":label,"top":[ta,tb],"nll":[la,lb],"kl":kl,"margin":f64::from(a[ta])-f64::from(a[tb])})
++            );
++        }
++    }
++    let pair_ns = start.elapsed().as_nanos();
++    println!(
++        "{}",
++        json!({"inputs":n,"width":width,"text":format!("{:x}",Sha256::digest(&bytes)),
++        "arms":["fp32","int8"],"sha256":digest.map(|d|format!("{:x}",d.finalize())),
++        "setup_ns":setup_ns,"prefill_ns":prefill,"head_ns":head,"pair_ns":pair_ns,"memory":memory(&w)?})
++    );
 +    Ok(())
 +}
 +
