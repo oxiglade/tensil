@@ -8,7 +8,7 @@ git -C ../source read-tree HEAD
 git -C ../source apply --cached "$root/source.patch"
 git -C ../source apply --cached "$root/checks.patch"
 tree=$(git -C ../source write-tree)
-test "$tree" = d6d4017f946263392b2c4c661f74ad8f7dfdb25b
+test "$tree" = ad607ec68d6682fb97d6510f25059109047fb7d4
 echo "qwen4-serving 01d267a5bc891d17a3495e045e45640f899f556f plus checks.patch tree $tree"
 mkdir work
 git -C ../source archive "$tree" | tar xf - -C work
