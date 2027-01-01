@@ -313,7 +313,7 @@ index 5996ed6208965860b7dd1a65e3622252d1ac5220..e435bb96703d361eaf8e04e09bf5b843
      run(
          262146,
 diff --git a/experiments/qwen4-serving/src/block.rs b/experiments/qwen4-serving/src/block.rs
-index a16a5d99c067fbc91edbe6ebb3657e199b515479..c408031c26112250036329876b75a0082a39cb9d 100644
+index a16a5d99c067fbc91edbe6ebb3657e199b515479..77ecf8ca6a9f24261bec88fdcd9e917d79f70adc 100644
 --- a/experiments/qwen4-serving/src/block.rs
 +++ b/experiments/qwen4-serving/src/block.rs
 @@ -84,9 +84,12 @@ pub fn moe(w: &Weights, layer: usize, inputs: &[&[f32]]) -> io::Result<Vec<Vec<f
@@ -330,6 +330,19 @@ index a16a5d99c067fbc91edbe6ebb3657e199b515479..c408031c26112250036329876b75a008
      }
      let mut outputs = vec![vec![0.0; WIDTH]; inputs.len()];
      let accumulate = |out: &mut [f32], weight: f32, down: &[f32]| {
+@@ -130,7 +133,11 @@ pub fn moe(w: &Weights, layer: usize, inputs: &[&[f32]]) -> io::Result<Vec<Vec<f
+     let rows: Vec<_> = hidden.iter().map(Vec::as_slice).collect();
+     let down = w.project_batch(layer, "ffn_down_shexp.weight", &rows)?;
+     for ((out, x), row) in outputs.iter_mut().zip(inputs).zip(down) {
+-        let weight = sigmoid(tensil::dot(&router, x).map_err(io::Error::other)?);
++        let weight = sigmoid(if crate::quant::split_dense() {
++            crate::quant::split_dot(&router, x)
++        } else {
++            tensil::dot(&router, x).map_err(io::Error::other)?
++        });
+         accumulate(out, weight, &row);
+     }
+     Ok(outputs)
 diff --git a/experiments/qwen4-serving/src/correctness.rs b/experiments/qwen4-serving/src/correctness.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e17844f3903096aa705f0f6792330734fe24acd4
@@ -1638,10 +1651,10 @@ index 0000000000000000000000000000000000000000..e66bfa304c7c80cbb7bddbc898f7cb95
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/components/gpu.rs b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..04aa5985e3c38b5a39631550b50b650d931f7de8
+index 0000000000000000000000000000000000000000..b124fd3dbfc05f011d0bb5518bd8e2aff33c4a37
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/components/gpu.rs
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,280 @@
 +use super::super::device::{buffer, write, State};
 +use super::{kv, packed, pool, query, reference, routing, END, START};
 +use crate::{block::routing::Pipelines, quant};
@@ -1739,6 +1752,12 @@ index 0000000000000000000000000000000000000000..04aa5985e3c38b5a39631550b50b650d
 +        let pipeline = device
 +            .new_compute_pipeline_state_with_function(&f)
 +            .map_err(Error::other)?;
++        let split = (entry == "dense_projection" && quant::split_dense())
++            || (matches!(entry, "project_q5" | "project_q6") && quant::split_packed());
++        ensure!(
++            !split || pipeline.thread_execution_width() == 32,
++            "split width"
++        );
 +        let mut bytes = packed(stride);
 +        let mut decoded = vec![0.; 256 * 2048];
 +        for (src, dst) in bytes
@@ -1747,7 +1766,9 @@ index 0000000000000000000000000000000000000000..04aa5985e3c38b5a39631550b50b650d
 +        {
 +            quant::decode_row(kind, src, dst)?;
 +        }
-+        if matches!(entry, "project_q5" | "project_q6") {
++        if entry == "dense_projection" {
++            quant::dense::kernel::prepare(kind, 256, &mut bytes);
++        } else if matches!(entry, "project_q5" | "project_q6") {
 +            quant::packed::stripe(&mut bytes, stride * 8);
 +        } else if matches!(kind, IQ2XS | IQ2S | IQ3XXS) {
 +            quant::packed::stripe_iq(&mut bytes, stride * 8);
@@ -1782,7 +1803,11 @@ index 0000000000000000000000000000000000000000..04aa5985e3c38b5a39631550b50b650d
 +                }
 +            }
 +            for row in decoded.chunks_exact(2048) {
-+                cpu.push(row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>());
++                cpu.push(if split {
++                    quant::split_dot(row, &x)
++                } else {
++                    row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>()
++                });
 +            }
 +            let input = upload(device, &x)?;
 +            let output = upload(device, &[f32::NAN; 256])?;
@@ -1807,7 +1832,8 @@ index 0000000000000000000000000000000000000000..04aa5985e3c38b5a39631550b50b650d
 +                let spec = [2048u32, 256, 1, 1, 0];
 +                enc.set_bytes(6, 20, spec.as_ptr().cast());
 +            }
-+            enc.dispatch_threads(MTLSize::new(256, 1, 1), MTLSize::new(32, 1, 1));
++            let width = if split { 256 * 32 } else { 256 };
++            enc.dispatch_threads(MTLSize::new(width, 1, 1), MTLSize::new(32, 1, 1));
 +            enc.end_encoding();
 +            complete(cmd)?;
 +            ensure!(words(&error, 1)[0] == 0, "expert error");
@@ -2111,10 +2137,10 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..9d45c17dfe6606ccaa26ef6fb812a328
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
-index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f707602837e2b047 100644
+index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa3c1eedfe 100644
 --- a/experiments/qwen4-serving/src/quant.rs
 +++ b/experiments/qwen4-serving/src/quant.rs
-@@ -13,6 +13,27 @@ pub(crate) mod dense;
+@@ -13,6 +13,68 @@ pub(crate) mod dense;
  #[cfg(target_os = "macos")]
  pub(crate) mod packed;
  
@@ -2124,6 +2150,43 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f7076028
 +    (kind, k, n) == (GgmlType::Q8_0, 8192, 260) && *ENABLED
 +}
 +
++pub(crate) fn split_dense() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> =
++        std::sync::LazyLock::new(|| std::env::var("QWEN4_DENSE_SPLIT").as_deref() == Ok("1"));
++    *ENABLED
++}
++
++pub(crate) fn split_packed() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> =
++        std::sync::LazyLock::new(|| std::env::var("QWEN4_PACKED_SPLIT").as_deref() == Ok("1"));
++    *ENABLED
++}
++
++fn dense_shape(name: &str, shape: &[u64]) -> Option<(u64, u64)> {
++    if !(name.starts_with("blk.") || name.starts_with("output_hc_"))
++        || name.starts_with("blk.40.")
++        || name.ends_with("conv1d.weight")
++        || name.ends_with("attn_qkv_gate.weight")
++    {
++        return None;
++    }
++    match *shape {
++        [k, n] => Some((k, n)),
++        [k] if name.ends_with(".ffn_gate_inp_shexp.weight") => Some((k, 1)),
++        _ => None,
++    }
++}
++
++pub(crate) fn split_dot(row: &[f32], x: &[f32]) -> f32 {
++    assert_eq!(row.len(), x.len());
++    assert!(row.len().is_multiple_of(256));
++    let mut sums = [0.0f32; 32];
++    for (i, (&w, &a)) in row.iter().zip(x).enumerate() {
++        sums[i / 8 % 32] += w * a;
++    }
++    reduce(sums)
++}
++
 +fn hc_dot(row: &[f32], x: &[f32]) -> f32 {
 +    let mut sums = [0.0f32; 32];
 +    for (lane, sum) in sums.iter_mut().enumerate() {
@@ -2131,6 +2194,10 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f7076028
 +            *sum += row[i] * x[i];
 +        }
 +    }
++    reduce(sums)
++}
++
++fn reduce(mut sums: [f32; 32]) -> f32 {
 +    for offset in [16, 8, 4, 2, 1] {
 +        for i in 0..offset {
 +            sums[i] += sums[i + offset];
@@ -2142,7 +2209,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f7076028
  pub struct Weights {
      pub(crate) model: Model,
      files: [File; 2],
-@@ -66,7 +87,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
+@@ -66,7 +128,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
      }
  }
  
@@ -2151,13 +2218,30 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f7076028
      use GgmlType::*;
      match kind {
          F32 => {
-@@ -257,7 +278,11 @@ impl Weights {
+@@ -244,6 +306,14 @@ impl Weights {
+         let start = t.offset as usize + index * bytes;
+         let packed = &self.projections[start..start + bytes];
+         let width = t.shape[0] as usize;
++        let split = (split_dense() && dense_shape(name, &t.shape).is_some())
++            || (split_packed()
++                && width == 2048
++                && match (t.kind, n) {
++                    (GgmlType::Q5K, 12288) => name.ends_with(".attn_qkv_gate.weight"),
++                    (GgmlType::Q6K, 248320) => name == "output.weight",
++                    _ => false,
++                });
+         let tile = 32_768 / width;
+         let mut out = vec![0.; n * inputs.len()];
+         out.par_chunks_mut(tile * inputs.len())
+@@ -257,7 +327,13 @@ impl Weights {
                  {
                      decode_row(t.kind, packed, row)?;
                      for (score, x) in dst.iter_mut().zip(inputs) {
 -                        *score = tensil::dot(row, x).unwrap();
 +                        *score = if split_hc(t.kind, width, n) {
 +                            hc_dot(row, x)
++                        } else if split {
++                            split_dot(row, x)
 +                        } else {
 +                            tensil::dot(row, x).unwrap()
 +                        };
@@ -2165,7 +2249,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..25d8b02ec2703cf3d9b6c575f7076028
                  }
                  Ok::<_, io::Error>(())
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1e2a678ce 100644
+index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82a4c736e8 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
 @@ -10,7 +10,7 @@ use std::io::{Error, ErrorKind, Result};
@@ -2186,11 +2270,11 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
  }
  
  impl Dense {
-@@ -30,18 +30,26 @@ impl Dense {
+@@ -30,34 +30,37 @@ impl Dense {
          let options = CompileOptions::new();
          options.set_fast_math_enabled(false);
          let mut pipelines = HashMap::new();
-+        let one = std::env::var("QWEN4_DENSE_ONE").as_deref() == Ok("1");
++        let one = !super::split_dense() && std::env::var("QWEN4_DENSE_ONE").as_deref() == Ok("1");
          for kind in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::BF16, GgmlType::F32] {
 -            let lib = device
 -                .new_library_with_source(&kernel::source(kind)?, &options)
@@ -2208,8 +2292,12 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
 +                let pipeline = device
 +                    .new_compute_pipeline_state_with_function(&f)
 +                    .map_err(Error::other)?;
-+                if super::split_hc(kind, 8192, 260) && pipeline.thread_execution_width() != 32 {
-+                    return Err(Error::other("split HC requires a 32-lane SIMD group"));
++                if (super::split_dense() || super::split_hc(kind, 8192, 260))
++                    && pipeline.thread_execution_width() != 32
++                {
++                    return Err(Error::other(
++                        "split projection requires a 32-lane SIMD group",
++                    ));
 +                }
 +                Ok(pipeline)
 +            };
@@ -2222,15 +2310,50 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
              );
          }
          let mut matrices = HashMap::new();
-@@ -67,6 +75,7 @@ impl Dense {
+         // Model::read pins both GGUF headers. Block 40 is the unused next-token predictor.
+         for (name, t) in &w.model.tensors {
+-            if !(name.starts_with("blk.") || name.starts_with("output_hc_"))
+-                || name.starts_with("blk.40.")
+-                || name.ends_with("conv1d.weight")
+-                || name.ends_with("attn_qkv_gate.weight")
+-            {
++            let Some((k, n)) = super::dense_shape(name, &t.shape) else {
+                 continue;
+-            }
+-            let (k, n) = match *t.shape.as_slice() {
+-                [k, n] => (k, n),
+-                [k] if name.ends_with(".ffn_gate_inp_shexp.weight") => (k, 1),
+-                _ => continue,
+             };
+             if !pipelines.contains_key(&t.kind) || k > 8192 || n > 8192 || k % 256 != 0 {
+                 return Err(Error::new(ErrorKind::InvalidData, name.clone()));
+@@ -67,6 +70,25 @@ impl Dense {
              let bytes =
                  unsafe { slice::from_raw_parts_mut(weights.contents().cast(), t.bytes as usize) };
              w.files[t.shard].read_exact_at(bytes, t.offset)?;
++            if super::split_dense() && matches!(t.kind, GgmlType::BF16 | GgmlType::F32) {
++                let width = if t.kind == GgmlType::BF16 { 2 } else { 4 };
++                let invalid = bytes
++                    .chunks_exact(width)
++                    .filter(|v| {
++                        let mut word = [0; 4];
++                        word[4 - width..].copy_from_slice(v);
++                        let value = f32::from_le_bytes(word);
++                        value.is_subnormal() || !value.is_finite()
++                    })
++                    .count();
++                if invalid != 0 {
++                    return Err(Error::new(
++                        ErrorKind::InvalidData,
++                        format!("{name}: {invalid} subnormal or nonfinite weights"),
++                    ));
++                }
++            }
 +            kernel::prepare(t.kind, n as usize, bytes);
              matrices.insert(
                  name.clone(),
                  Matrix {
-@@ -122,7 +131,11 @@ impl Dense {
+@@ -122,7 +144,11 @@ impl Dense {
          }
          let shape = [m.k as u32, m.n as u32, rows as u32];
          let enc = cmd.new_compute_command_encoder();
@@ -2243,7 +2366,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
          enc.set_buffer(0, Some(x), 0);
          enc.set_buffer(1, Some(y), 0);
          enc.set_buffer(2, Some(&m.weights), 0);
-@@ -131,10 +144,12 @@ impl Dense {
+@@ -131,10 +157,12 @@ impl Dense {
              std::mem::size_of_val(&shape) as u64,
              shape.as_ptr().cast(),
          );
@@ -2251,7 +2374,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
 -            MTLSize::new(m.n as u64, rows.div_ceil(kernel::ROWS) as u64, 1),
 -            MTLSize::new(32, 1, 1),
 -        );
-+        let grid = if super::split_hc(m.kind, m.k, m.n) {
++        let grid = if super::split_dense() || super::split_hc(m.kind, m.k, m.n) {
 +            MTLSize::new((m.n * 32) as u64, rows as u64, 1)
 +        } else {
 +            MTLSize::new(m.n as u64, rows.div_ceil(kernel::ROWS) as u64, 1)
@@ -2261,7 +2384,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..937f8536e1ff597c48f0ca60265c86c1
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant/dense/kernel.rs b/experiments/qwen4-serving/src/quant/dense/kernel.rs
-index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9cce1bce7a 100644
+index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d2f20a691 100644
 --- a/experiments/qwen4-serving/src/quant/dense/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/dense/kernel.rs
 @@ -4,6 +4,26 @@ use rlx_gguf::GgmlType;
@@ -2269,7 +2392,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
  pub const ROWS: usize = 4;
  
 +fn interleave() -> bool {
-+    std::env::var("QWEN4_DENSE").as_deref() == Ok("interleave")
++    !super::super::split_dense() && std::env::var("QWEN4_DENSE").as_deref() == Ok("interleave")
 +}
 +
 +pub fn prepare(kind: GgmlType, n: usize, bytes: &mut [u8]) {
@@ -2291,7 +2414,40 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
  #[cube(no_debug_symbols)]
  fn word(w: &[u8], at: usize) -> u32 {
      u32::cast_from(w[at]) | (u32::cast_from(w[at + 1]) << 8)
-@@ -47,40 +67,119 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
+@@ -28,17 +48,29 @@ fn scale(bits: u32) -> f32 {
+ }
+ 
+ #[cube(no_debug_symbols)]
+-fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
++fn factor(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
++    if comptime![kind == GgmlType::Q6K as u32] {
++        let b = i / 256 * 210;
++        scale(word(w, b + 208)) * signed(w[b + 192 + i % 256 / 16])
++    } else if comptime![kind == GgmlType::Q8_0 as u32] {
++        scale(word(w, i / 32 * 34))
++    } else {
++        f32::cast_from(1u32)
++    }
++}
++
++#[cube(no_debug_symbols)]
++fn weight(w: &[u8], i: usize, d: f32, #[comptime] kind: u32) -> f32 {
+     if comptime![kind == GgmlType::Q6K as u32] {
+         let b = i / 256 * 210;
+         let lo = u32::cast_from(w[b + i % 256 / 128 * 64 + i % 64]) >> ((i / 64 % 2) as u32 * 4);
+         let hi =
+             u32::cast_from(w[b + 128 + i % 256 / 128 * 32 + i % 32]) >> ((i / 32 % 4) as u32 * 2);
+         let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
+-        scale(word(w, b + 208)) * signed(w[b + 192 + i % 256 / 16]) * f32::cast_from(q)
++        d * f32::cast_from(q)
+     } else if comptime![kind == GgmlType::Q8_0 as u32] {
+         let b = i / 32 * 34;
+-        scale(word(w, b)) * signed(w[b + 2 + i % 32])
++        d * signed(w[b + 2 + i % 32])
+     } else if comptime![kind == GgmlType::BF16 as u32] {
+         f32::reinterpret(word(w, i * 2) << 16)
+     } else {
+@@ -47,40 +79,150 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
  }
  
  #[cube(no_debug_symbols)]
@@ -2304,27 +2460,38 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
 +    #[comptime] kind: u32,
 +    #[comptime] blocked: bool,
 +    #[comptime] split: bool,
++    #[comptime] general: bool,
 +    #[comptime] tile: usize,
 +) {
      let col = ABSOLUTE_POS_X as usize;
 -    let first = ABSOLUTE_POS_Y as usize * ROWS;
-+    let first = ABSOLUTE_POS_Y as usize * tile;
-     let k = shape[0] as usize;
-     let n = shape[1] as usize;
-     let rows = shape[2] as usize;
--    let mut sums = Array::<f32>::new(ROWS);
-+    if comptime![split] && k == 8192 && n == 260 {
++    let k = shape[0] as usize;
++    let n = shape[1] as usize;
++    let hc = comptime![split] && k == 8192 && n == 260;
++    if comptime![general] || hc {
 +        let lane = UNIT_POS_PLANE as usize;
 +        let output = col / 32;
 +        let row = ABSOLUTE_POS_Y as usize;
 +        let mut sum = 0.0f32;
-+        for b in 0..8usize {
-+            let block = lane * 8 + b;
-+            let at = (output * 256 + block) * 34;
-+            let d = scale(word(w, at));
-+            for j in 0..32usize {
-+                let v = d * signed(w[at + 2 + j]);
-+                sum += v * x[row * 8192 + block * 32 + j];
++        if hc {
++            for b in 0..8usize {
++                let block = lane * 8 + b;
++                let at = (output * 256 + block) * 34;
++                let d = scale(word(w, at));
++                for j in 0..32usize {
++                    let v = d * signed(w[at + 2 + j]);
++                    sum += v * x[row * 8192 + block * 32 + j];
++                }
++            }
++        } else if comptime![general] {
++            for b in 0..k / 256 {
++                let base = b * 256 + lane * 8;
++                let d = factor(w, output * k + base, kind);
++                #[unroll]
++                for j in 0..8usize {
++                    let i = base + j;
++                    sum += weight(w, output * k + i, d, kind) * x[row * k + i];
++                }
 +            }
 +        }
 +        #[unroll]
@@ -2332,10 +2499,29 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
 +            sum += plane_shuffle_down(sum, 16u32 >> s);
 +        }
 +        if lane == 0 {
-+            y[row * 260 + output] = sum;
++            y[row * n + output] = sum;
 +        }
-+        return;
++    } else {
++        serial(x, y, w, shape, kind, blocked, tile);
 +    }
++}
++
++#[cube(no_debug_symbols)]
++fn serial(
++    x: &[f32],
++    y: &mut [f32],
++    w: &[u8],
++    shape: &[u32],
++    #[comptime] kind: u32,
++    #[comptime] blocked: bool,
++    #[comptime] tile: usize,
++) {
++    let col = ABSOLUTE_POS_X as usize;
++    let first = ABSOLUTE_POS_Y as usize * tile;
+     let k = shape[0] as usize;
+     let n = shape[1] as usize;
+     let rows = shape[2] as usize;
+-    let mut sums = Array::<f32>::new(ROWS);
 +    let mut sums = Array::<f32>::new(tile);
      #[unroll]
 -    for r in 0..ROWS {
@@ -2388,7 +2574,8 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
 +        }
 +    } else {
 +        for i in 0..k {
-+            let v = weight(w, col * k + i, kind);
++            let at = col * k + i;
++            let v = weight(w, at, factor(w, at, kind), kind);
 +            #[unroll]
 +            for r in 0..tile {
 +                if comptime![tile == 1] || first + r < rows {
@@ -2411,7 +2598,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
 +pub fn source(kind: GgmlType, tile: usize) -> std::io::Result<String> {
 +    let quantized = matches!(kind, GgmlType::Q6K | GgmlType::Q8_0);
 +    let optimized = quantized && interleave();
-+    let address = if optimized {
++    let address = if optimized || super::super::split_dense() {
 +        AddressType::U32
 +    } else {
 +        AddressType::U64
@@ -2425,18 +2612,19 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..47599d70035fcd590b9c01bcd234ec9c
          )
          .no_contraction()
          .no_debug_info()
-@@ -104,6 +203,9 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
+@@ -104,6 +246,10 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
          &buffer!(u8, 2),
          &buffer!(u32, 3),
          kind as u32,
 +        optimized,
 +        super::super::split_hc(kind, 8192, 260),
++        super::super::split_dense(),
 +        tile,
      );
      let compiled = CppCompiler::<Metal>::default()
          .compile(builder.build(), &Default::default())
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc025d4dc4d 100644
+index dc87a737e3edd4714084410c56668bbbe490be03..347db784ec916de6fd9a455d06cfff6daef7f12d 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
@@ -2493,7 +2681,26 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
          dense_out: Buffer,
          input: Buffer,
          out: [Buffer; 2],
-@@ -139,7 +166,16 @@ mod gpu {
+@@ -105,9 +132,16 @@ mod gpu {
+                     .new_library_with_source(&src, &options)
+                     .map_err(Error::other)?;
+                 let f = lib.get_function(name, None).map_err(Error::other)?;
+-                device
++                let pipeline = device
+                     .new_compute_pipeline_state_with_function(&f)
+-                    .map_err(Error::other)
++                    .map_err(Error::other)?;
++                if name.starts_with("project_q")
++                    && super::super::split_packed()
++                    && pipeline.thread_execution_width() != 32
++                {
++                    return Err(Error::other("packed split requires a 32-lane SIMD group"));
++                }
++                Ok(pipeline)
+             };
+             let indexed = |name, grid: &[u8], signs: &[u8]| -> io::Result<_> {
+                 let lut = [grid, signs].concat();
+@@ -139,7 +173,16 @@ mod gpu {
              ];
              let swiglu = compile("swiglu")?;
              let q5 = [compile("project_q5")?, compile("project_q5_batch")?];
@@ -2511,7 +2718,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
              let dense = |name: &str, len| -> io::Result<_> {
                  let buffer = alloc(len)?;
                  let data =
-@@ -165,6 +201,7 @@ mod gpu {
+@@ -165,6 +208,7 @@ mod gpu {
                          slice::from_raw_parts_mut(buffer.contents().cast(), t.bytes as usize)
                      };
                      w.files[t.shard].read_exact_at(data, t.offset)?;
@@ -2519,7 +2726,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
                      Ok(buffer)
                  };
                  banks.push([load("gate")?, load("up")?, load("down")?]);
-@@ -181,6 +218,7 @@ mod gpu {
+@@ -181,6 +225,7 @@ mod gpu {
                  banks,
                  q5,
                  q6,
@@ -2527,7 +2734,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
                  qkvz,
                  vocabulary,
                  dense_out: alloc(16 * 8 * 2048 * 4)?,
-@@ -211,7 +249,11 @@ mod gpu {
+@@ -211,7 +256,11 @@ mod gpu {
                  input,
                  output,
                  rows,
@@ -2540,7 +2747,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
                  &self.qkvz[layer - layer / 4],
                  12288,
              )
-@@ -222,8 +264,20 @@ mod gpu {
+@@ -222,8 +271,20 @@ mod gpu {
              cmd: &CommandBufferRef,
              input: &BufferRef,
              output: &BufferRef,
@@ -2562,7 +2769,21 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
          }
  
          fn encode_dense(
-@@ -278,7 +332,7 @@ mod gpu {
+@@ -251,7 +312,12 @@ mod gpu {
+             enc.set_buffer(1, Some(output), 0);
+             enc.set_buffer(2, Some(weights), 0);
+             enc.set_bytes(3, 4, (rows as u32).to_ne_bytes().as_ptr().cast());
+-            enc.dispatch_threads(MTLSize::new(n, 1, 1), MTLSize::new(32, 1, 1));
++            let grid = if super::super::split_packed() {
++                n * 32
++            } else {
++                n
++            };
++            enc.dispatch_threads(MTLSize::new(grid, 1, 1), MTLSize::new(32, 1, 1));
+             enc.end_encoding();
+             Ok(())
+         }
+@@ -278,7 +344,7 @@ mod gpu {
  
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
@@ -2572,7 +2793,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..4eb2488a47c032f53ecaeb25f20ebbc0
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..7b45521dbac2e00aa3721a7e0a42fc1475ec3db2 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..a6d74c737892307e5ad6149e182e7df098fea29f 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
 @@ -1,8 +1,8 @@
@@ -2715,14 +2936,20 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..7b45521dbac2e00aa3721a7e0a42fc14
                          }
                      }
                  }
-@@ -149,30 +184,33 @@ fn dense(
+@@ -149,30 +184,48 @@ fn dense(
      rows: &[u32],
      #[comptime] q5: bool,
      #[comptime] batch: bool,
 +    #[comptime] count: usize,
 +    #[comptime] lanes: usize,
++    #[comptime] split: bool,
  ) {
-     let col = ABSOLUTE_POS_X as usize;
+-    let col = ABSOLUTE_POS_X as usize;
++    let col = if comptime![split] {
++        ABSOLUTE_POS_X as usize / 32
++    } else {
++        ABSOLUTE_POS_X as usize
++    };
      let stride = comptime![if q5 { 176usize } else { 210usize }];
      let width = comptime![if q5 { 12288usize } else { 248320usize }];
 -    let count = comptime![if batch { 16usize } else { 1usize }];
@@ -2737,54 +2964,94 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..7b45521dbac2e00aa3721a7e0a42fc14
          if comptime![q5] {
 -            let d = scale(word(w, b));
 -            let dm = scale(word(w, b + 2));
-+            let d = scale(u32::cast_from(w[b]) | (u32::cast_from(w[b + lanes]) << 8));
-+            let dm =
-+                scale(u32::cast_from(w[b + 2 * lanes]) | (u32::cast_from(w[b + 3 * lanes]) << 8));
-             for g in 0..8usize {
+-            for g in 0..8usize {
 -                let a = u32::cast_from(w[b + 4 + g % 4]);
 -                let c = u32::cast_from(w[b + 8 + g % 4]);
 -                let tail = u32::cast_from(w[b + 12 + g % 4]);
++            let d = scale(u32::cast_from(w[b]) | (u32::cast_from(w[b + lanes]) << 8));
++            let dm =
++                scale(u32::cast_from(w[b + 2 * lanes]) | (u32::cast_from(w[b + 3 * lanes]) << 8));
++            for group in 0..comptime![if split { 1usize } else { 8usize }] {
++                let g = if comptime![split] {
++                    UNIT_POS_PLANE as usize / 4
++                } else {
++                    group
++                };
 +                let a = u32::cast_from(w[b + (4usize + g % 4) * lanes]);
 +                let c = u32::cast_from(w[b + (8usize + g % 4) * lanes]);
 +                let tail = u32::cast_from(w[b + (12usize + g % 4) * lanes]);
                  let sc = d * f32::cast_from(select(g < 4, a & 63, (tail & 15) | ((a >> 6) << 4)));
                  let min = dm * f32::cast_from(select(g < 4, c & 63, (tail >> 4) | ((c >> 6) << 4)));
-                 for j in 0..32usize {
+-                for j in 0..32usize {
 -                    let lo = u32::cast_from(w[b + 48 + g / 2 * 32 + j]) >> ((g % 2) as u32 * 4);
 -                    let hi = (u32::cast_from(w[b + 16 + j]) >> g as u32) & 1;
++                for k in 0..comptime![if split { 8usize } else { 32usize }] {
++                    let j = if comptime![split] {
++                        UNIT_POS_PLANE as usize % 4 * 8 + k
++                    } else {
++                        k
++                    };
 +                    let lo = u32::cast_from(w[b + (48usize + g / 2 * 32 + j) * lanes])
 +                        >> ((g % 2) as u32 * 4);
 +                    let hi = (u32::cast_from(w[b + (16usize + j) * lanes]) >> g as u32) & 1;
                      let v = sc * f32::cast_from((lo & 15) | (hi << 4)) - min;
                      let i = block * 256 + g * 32 + j;
                      #[unroll]
-@@ -184,15 +222,19 @@ fn dense(
+@@ -184,15 +237,28 @@ fn dense(
                  }
              }
          } else {
 -            let d = scale(word(w, b + 208));
+-            for g in 0..16usize {
+-                let sc =
+-                    d * f32::cast_from(i32::cast_from(u32::cast_from(w[b + 192 + g]) ^ 128) - 128);
+-                for j in 0..16usize {
+-                    let i = g * 16 + j;
+-                    let lo =
+-                        u32::cast_from(w[b + i / 128 * 64 + i % 64]) >> ((i / 64 % 2) as u32 * 4);
+-                    let hi = u32::cast_from(w[b + 128 + i / 128 * 32 + i % 32])
 +            let d = scale(
 +                u32::cast_from(w[b + 208usize * lanes])
 +                    | (u32::cast_from(w[b + 209usize * lanes]) << 8),
 +            );
-             for g in 0..16usize {
--                let sc =
--                    d * f32::cast_from(i32::cast_from(u32::cast_from(w[b + 192 + g]) ^ 128) - 128);
++            for group in 0..comptime![if split { 1usize } else { 16usize }] {
++                let g = if comptime![split] {
++                    UNIT_POS_PLANE as usize / 2
++                } else {
++                    group
++                };
 +                let sc = d * f32::cast_from(
 +                    i32::cast_from(u32::cast_from(w[b + (192usize + g) * lanes]) ^ 128) - 128,
 +                );
-                 for j in 0..16usize {
-                     let i = g * 16 + j;
--                    let lo =
--                        u32::cast_from(w[b + i / 128 * 64 + i % 64]) >> ((i / 64 % 2) as u32 * 4);
--                    let hi = u32::cast_from(w[b + 128 + i / 128 * 32 + i % 32])
++                for j in 0..comptime![if split { 8usize } else { 16usize }] {
++                    let i = if comptime![split] {
++                        UNIT_POS_PLANE as usize * 8 + j
++                    } else {
++                        g * 16 + j
++                    };
 +                    let lo = u32::cast_from(w[b + (i / 128 * 64 + i % 64) * lanes])
 +                        >> ((i / 64 % 2) as u32 * 4);
 +                    let hi = u32::cast_from(w[b + (128usize + i / 128 * 32 + i % 32) * lanes])
                          >> ((i / 32 % 4) as u32 * 2);
                      let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
                      let v = sc * f32::cast_from(q);
-@@ -214,12 +256,24 @@ fn dense(
+@@ -208,18 +274,39 @@ fn dense(
+     }
+     #[unroll]
+     for r in 0..count {
+-        if comptime![!batch] || r < rows[0] as usize {
++        if comptime![split] {
++            let mut sum = sums[r];
++            #[unroll]
++            for s in 0..5u32 {
++                sum += plane_shuffle_down(sum, 16u32 >> s);
++            }
++            if UNIT_POS_PLANE == 0 && (comptime![!batch] || r < rows[0] as usize) {
++                y[r * width + col] = sum;
++            }
++        } else if comptime![!batch] || r < rows[0] as usize {
+             y[r * width + col] = sums[r];
+         }
      }
  }
  
@@ -2810,7 +3077,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..7b45521dbac2e00aa3721a7e0a42fc14
          )
          .no_contraction()
          .no_debug_info()
-@@ -242,7 +296,13 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -242,7 +329,13 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
          swiglu::expand(scope, &x, &mut y);
          return builder.build();
      }
@@ -2825,12 +3092,13 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..7b45521dbac2e00aa3721a7e0a42fc14
          dense::expand(
              scope,
              &x,
-@@ -251,21 +311,36 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -251,21 +344,37 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              &buffer!(u32, 3),
              entry.starts_with("project_q5"),
              entry.ends_with("_batch"),
 +            count,
 +            if striped() { 32 } else { 1 },
++            super::super::split_packed(),
          );
          return builder.build();
      }
