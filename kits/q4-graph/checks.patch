@@ -23,9 +23,18 @@ index 89480fbdbdc9984968aaf9dd1827910feb738cbe..c32b96256a94e506fda485d5b6eedd4f
  objc = "0.2"
  metal-qsa = { path = "metal-qsa" }
 diff --git a/experiments/qwen4-serving/metal-delta/src/host.rs b/experiments/qwen4-serving/metal-delta/src/host.rs
-index ac5e02d157081851eac1a4e121037fb524b02297..b8e7791fd213640a52a2ea86a3fde3be5ea8cc93 100644
+index ac5e02d157081851eac1a4e121037fb524b02297..72eb05b792443c923a95be1f092b6e8a19ac3894 100644
 --- a/experiments/qwen4-serving/metal-delta/src/host.rs
 +++ b/experiments/qwen4-serving/metal-delta/src/host.rs
+@@ -99,7 +99,7 @@ impl MetalDelta {
+         out: &BufferRef,
+         rows: usize,
+     ) -> Result<()> {
+-        if !(1..=MAX_ROWS).contains(&rows)
++        if !(1..=crate::MAX_DEVICE_ROWS).contains(&rows)
+             || qkv.length() < rows as u64 * 8192 * 4
+             || ba.length() < rows as u64 * 64 * 4
+             || out.length() < rows as u64 * 4096 * 4
 @@ -154,6 +154,33 @@ impl MetalDelta {
          Ok(())
      }
@@ -60,6 +69,34 @@ index ac5e02d157081851eac1a4e121037fb524b02297..b8e7791fd213640a52a2ea86a3fde3be
      /// Post-convolution Q|K|V and raw beta|alpha, packed as 1–16 chronological rows.
      pub fn forward(&mut self, qkv: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
          let rows = qkv.len() / 8192;
+diff --git a/experiments/qwen4-serving/metal-delta/src/lib.rs b/experiments/qwen4-serving/metal-delta/src/lib.rs
+index bf1ffc1eb8fb8988d596dbf0397dcab3797a5732..e120e53b5e92aad41de172fc6ec8f680ba85baed 100644
+--- a/experiments/qwen4-serving/metal-delta/src/lib.rs
++++ b/experiments/qwen4-serving/metal-delta/src/lib.rs
+@@ -8,6 +8,7 @@ pub mod host;
+ pub const GROUPS: u32 = 32 * 128;
+ pub const THREADS: u32 = 32;
+ pub const MAX_ROWS: usize = 16;
++pub const MAX_DEVICE_ROWS: usize = 512;
+ 
+ #[cube(no_debug_symbols)]
+ fn decode(
+@@ -107,12 +108,12 @@ pub fn source() -> String {
+     };
+     decode::expand(
+         scope,
+-        &buffer(0, MAX_ROWS * 8192),
+-        &buffer(1, MAX_ROWS * 64),
++        &buffer(0, MAX_DEVICE_ROWS * 8192),
++        &buffer(1, MAX_DEVICE_ROWS * 64),
+         &buffer(2, 32),
+         &buffer(3, 32),
+         &mut buffer(4, 524288),
+-        &mut buffer(5, MAX_ROWS * 4096),
++        &mut buffer(5, MAX_DEVICE_ROWS * 4096),
+         &slice::from_raw_parts::<u32>(
+             scope,
+             scope.global(6, None, u32::__expand_as_type(scope)),
 diff --git a/experiments/qwen4-serving/metal-select/README.md b/experiments/qwen4-serving/metal-select/README.md
 index c5e4e20a678ae32293792fac919bf56fefbf5f09..c2f5f55c3a2a0bc1e9ef7b89fc640b9ef4007b69 100644
 --- a/experiments/qwen4-serving/metal-select/README.md
@@ -343,12 +380,65 @@ index a16a5d99c067fbc91edbe6ebb3657e199b515479..7f550b1c52828e53fe68d87876594301
          accumulate(out, weight, &row);
      }
      Ok(outputs)
+diff --git a/experiments/qwen4-serving/src/block/hc.rs b/experiments/qwen4-serving/src/block/hc.rs
+index 4ce75d4cda50c49a54f17fe3f4960f83a1f38375..e2a505114a1647dcfde84cd0a7567cbe0962f22c 100644
+--- a/experiments/qwen4-serving/src/block/hc.rs
++++ b/experiments/qwen4-serving/src/block/hc.rs
+@@ -127,11 +127,8 @@ impl Hc {
+ }
+ 
+ fn elements(rows: usize) -> Result<usize> {
+-    if !(1..=16).contains(&rows) {
+-        return Err(Error::new(
+-            ErrorKind::InvalidInput,
+-            "HC requires 1..=16 rows",
+-        ));
++    if !(1..=qwen4_metal_delta::MAX_DEVICE_ROWS).contains(&rows) {
++        return Err(Error::new(ErrorKind::InvalidInput, "invalid HC row count"));
+     }
+     Ok(rows * 8192)
+ }
+diff --git a/experiments/qwen4-serving/src/block/routing.rs b/experiments/qwen4-serving/src/block/routing.rs
+index 3da561bf00b426df7742e9151c64bdf85c50612a..c01d983edb92def029469f1925a2eb36a7c42954 100644
+--- a/experiments/qwen4-serving/src/block/routing.rs
++++ b/experiments/qwen4-serving/src/block/routing.rs
+@@ -21,7 +21,7 @@ fn encode(
+     groups_per_row: u64,
+     buffers: &[(&BufferRef, u64)],
+ ) -> Result<()> {
+-    if !(1..=16).contains(&rows)
++    if !(1..=qwen4_metal_delta::MAX_DEVICE_ROWS).contains(&rows)
+         || buffers
+             .iter()
+             .any(|(b, width)| b.length() < rows as u64 * width * 4)
+diff --git a/experiments/qwen4-serving/src/block/routing/kernel.rs b/experiments/qwen4-serving/src/block/routing/kernel.rs
+index c7665fd7e18b75be7032cf701e89014a4febcc2c..7ee1818b96195f511e27dbae77b5c27e403bec60 100644
+--- a/experiments/qwen4-serving/src/block/routing/kernel.rs
++++ b/experiments/qwen4-serving/src/block/routing/kernel.rs
+@@ -98,7 +98,7 @@ pub fn definition(name: &'static str) -> KernelDefinition {
+             scope,
+             scope.global(slot, None, f32::__expand_as_type(scope)),
+             0usize.into_expand(scope),
+-            (16 * width).into_expand(scope),
++            (qwen4_metal_delta::MAX_DEVICE_ROWS * width).into_expand(scope),
+         )
+     };
+     match name {
+@@ -109,7 +109,7 @@ pub fn definition(name: &'static str) -> KernelDefinition {
+                 scope,
+                 scope.global(1, None, u32::__expand_as_type(scope)),
+                 0usize.into_expand(scope),
+-                128usize.into_expand(scope),
++                (qwen4_metal_delta::MAX_DEVICE_ROWS * 8).into_expand(scope),
+             ),
+             &mut buffer(2, 8),
+         ),
 diff --git a/experiments/qwen4-serving/src/correctness.rs b/experiments/qwen4-serving/src/correctness.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..310217948aba115164fb5a2ce7eff836ab0d1f11
+index 0000000000000000000000000000000000000000..ec7292e637475751ca0222b98b64f5539c52aa5f
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/correctness.rs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,89 @@
 +use crate::{server, Prefix, Weights};
 +use anyhow::{ensure, Result};
 +use sha2::{Digest, Sha256};
@@ -404,7 +494,12 @@ index 0000000000000000000000000000000000000000..310217948aba115164fb5a2ce7eff836
 +            continue;
 +        }
 +        let mut prefix = fresh();
-+        for (index, batch) in sequence[..start].chunks(Prefix::BATCH).enumerate() {
++        let rows = if drift {
++            Prefix::BATCH
++        } else {
++            Prefix::prompt_rows(&w)
++        };
++        for (index, batch) in Prefix::batches(&sequence[..start], rows).enumerate() {
 +            prefix.prefill(&w, batch, || Ok(()))?;
 +            if let Some(tap) = crate::drift::TAP.get() {
 +                tap.lock().unwrap().save(out, index * Prefix::BATCH)?;
@@ -752,6 +847,52 @@ index 0000000000000000000000000000000000000000..8fad2440fa611ac8541669cf20f6d500
 +    println!("{mode} p32 L3 {BYTES} {:x}", Sha256::digest(data));
 +    Ok(())
 +}
+diff --git a/experiments/qwen4-serving/src/linear/metal.rs b/experiments/qwen4-serving/src/linear/metal.rs
+index 72f547a783795fc251734a9bb8b4647cfd2e1a92..520c531b633342258660e5a960ad4a7c9e307fb9 100644
+--- a/experiments/qwen4-serving/src/linear/metal.rs
++++ b/experiments/qwen4-serving/src/linear/metal.rs
+@@ -26,7 +26,7 @@ fn validate(
+     count: u64,
+     buffers: &[(&BufferRef, u64)],
+ ) -> Result<()> {
+-    if !(1..=16).contains(&rows)
++    if !(1..=qwen4_metal_delta::MAX_DEVICE_ROWS).contains(&rows)
+         || weights.length() < count * 4
+         || buffers
+             .iter()
+diff --git a/experiments/qwen4-serving/src/linear/metal/kernel.rs b/experiments/qwen4-serving/src/linear/metal/kernel.rs
+index 427d98a16d26bc0237c79025b17692331ae1342d..386c9b272d207ed9cb2c990e59d157afe3af4370 100644
+--- a/experiments/qwen4-serving/src/linear/metal/kernel.rs
++++ b/experiments/qwen4-serving/src/linear/metal/kernel.rs
+@@ -63,14 +63,15 @@ pub fn definition(name: &'static str) -> KernelDefinition {
+             len.into_expand(scope),
+         )
+     };
+-    let qkvz = buffer(0, 16 * 12288);
++    let rows = qwen4_metal_delta::MAX_DEVICE_ROWS;
++    let qkvz = buffer(0, rows * 12288);
+     match name {
+         CONV => convolve::expand(
+             scope,
+             &qkvz,
+             &buffer(1, 8192 * 4),
+             &mut buffer(2, 8192 * 3),
+-            &mut buffer(3, 16 * 8192),
++            &mut buffer(3, rows * 8192),
+             &slice::from_raw_parts::<u32>(
+                 scope,
+                 scope.global(4, None, u32::__expand_as_type(scope)),
+@@ -82,8 +83,8 @@ pub fn definition(name: &'static str) -> KernelDefinition {
+             scope,
+             &qkvz,
+             &buffer(1, 128),
+-            &buffer(2, 16 * 4096),
+-            &mut buffer(3, 16 * 4096),
++            &buffer(2, rows * 4096),
++            &mut buffer(3, rows * 4096),
+         ),
+         _ => unreachable!(),
+     }
 diff --git a/experiments/qwen4-serving/src/main.rs b/experiments/qwen4-serving/src/main.rs
 index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..0f4168cad8b0b462b6885a3487cc04c4e405295e 100644
 --- a/experiments/qwen4-serving/src/main.rs
@@ -803,6 +944,50 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..0f4168cad8b0b462b6885a3487cc04c4
      if args.first().is_some_and(|s| s == "--serve") {
          let [_, config, port, key, name] = args.as_slice() else {
              anyhow::bail!("expected --serve CONFIG PORT KEY_FILE MODEL_NAME");
+diff --git a/experiments/qwen4-serving/src/ple/metal.rs b/experiments/qwen4-serving/src/ple/metal.rs
+index 1a430d056332739281715b1d16fd072729010678..43e05d1b34dd3286aaa8420d7e5416cfe7d5ab34 100644
+--- a/experiments/qwen4-serving/src/ple/metal.rs
++++ b/experiments/qwen4-serving/src/ple/metal.rs
+@@ -86,7 +86,7 @@ impl Pipelines {
+         })
+     }
+ 
+-    /// Append 1..=16 consecutive rows. Streams and key are [T,8192], value is
++    /// Append consecutive rows. Streams and key are [T,8192], value is
+     /// [T,2048], all contiguous f32 at offset zero. Submit in sequence order
+     /// with retained references. Discard history if the command fails or is abandoned.
+     pub fn encode(
+@@ -99,7 +99,7 @@ impl Pipelines {
+         history: &mut History,
+     ) -> Result<()> {
+         let rows = rows as u64;
+-        if !(1..=16).contains(&rows)
++        if !(1..=qwen4_metal_delta::MAX_DEVICE_ROWS as u64).contains(&rows)
+             || streams.length() < rows * ROW_BYTES
+             || key.length() < rows * ROW_BYTES
+             || value.length() < rows * 2048 * 4
+@@ -143,7 +143,20 @@ impl Pipelines {
+             &[streams, key, value, &self.scales, &work],
+         );
+         dispatch(&self.conv, rows * 32, &[streams, &self.taps, &work]);
+-        history.0 = Some((work, rows * ROW_BYTES));
++        if rows > 16 {
++            // A snapshot needs nine rows, not the whole wide prompt workspace.
++            let saved = buffer(
++                streams.device(),
++                HISTORY_BYTES,
++                MTLResourceOptions::StorageModePrivate,
++            )?;
++            let blit = cmd.new_blit_command_encoder();
++            blit.copy_from_buffer(&work, rows * ROW_BYTES, &saved, 0, HISTORY_BYTES);
++            blit.end_encoding();
++            history.0 = Some((saved, 0));
++        } else {
++            history.0 = Some((work, rows * ROW_BYTES));
++        }
+         Ok(())
+     }
+ }
 diff --git a/experiments/qwen4-serving/src/prefill_check.rs b/experiments/qwen4-serving/src/prefill_check.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e9bdd731ec82fa8af4e738a76426fbef3298e9cc
@@ -930,7 +1115,7 @@ index 0000000000000000000000000000000000000000..e9bdd731ec82fa8af4e738a76426fbef
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/prefix.rs b/experiments/qwen4-serving/src/prefix.rs
-index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..d552fc013dd249c5de81813b83d9f805b7d79306 100644
+index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..905c84eb8f7848ea7e51dd043fa20399aea4a591 100644
 --- a/experiments/qwen4-serving/src/prefix.rs
 +++ b/experiments/qwen4-serving/src/prefix.rs
 @@ -2,6 +2,8 @@ use crate::{block, linear, ple, qsa, Weights};
@@ -942,7 +1127,27 @@ index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..d552fc013dd249c5de81813b83d9f805
  
  #[derive(Default)]
  pub struct Prefix {
-@@ -80,12 +82,18 @@ impl Prefix {
+@@ -24,6 +26,19 @@ pub struct Snapshot {
+ impl Prefix {
+     pub const BATCH: usize = 16;
+ 
++    pub fn prompt_rows(_w: &Weights) -> usize {
++        #[cfg(target_os = "macos")]
++        if let Some(graph) = &_w.graph {
++            return graph.lock().unwrap().prompt_rows();
++        }
++        Self::BATCH
++    }
++
++    pub fn batches(tokens: &[u32], rows: usize) -> impl Iterator<Item = &[u32]> {
++        let (full, tail) = tokens.split_at(tokens.len() / Self::BATCH * Self::BATCH);
++        full.chunks(rows).chain(tail.chunks(Self::BATCH))
++    }
++
+     pub fn snapshot(&self, len: usize) -> Snapshot {
+         Snapshot {
+             len,
+@@ -80,12 +95,18 @@ impl Prefix {
              };
              for ((streams, m), y) in rows.iter_mut().zip(mixed).zip(outputs) {
                  block::inject(streams, &m.gates, &y);
@@ -961,20 +1166,30 @@ index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..d552fc013dd249c5de81813b83d9f805
                  capture(layer, streams)?;
              }
          }
+@@ -111,7 +132,7 @@ impl Prefix {
+         #[cfg(target_os = "macos")]
+         if let Some(graph) = &w.graph {
+             let (last, prompt) = tokens.split_last().unwrap();
+-            for batch in prompt.chunks(Self::BATCH) {
++            for batch in Self::batches(prompt, Self::prompt_rows(w)) {
+                 self.prefill(w, batch, || Ok(()))?;
+             }
+             return graph
 diff --git a/experiments/qwen4-serving/src/prefix/graph.rs b/experiments/qwen4-serving/src/prefix/graph.rs
-index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7b422f591 100644
+index 0b4e0936de9dcd9a4810466fc159769536f9143d..165892cf91c697d120a787bc3b8ee122fea0a11b 100644
 --- a/experiments/qwen4-serving/src/prefix/graph.rs
 +++ b/experiments/qwen4-serving/src/prefix/graph.rs
-@@ -1,8 +1,66 @@
+@@ -1,11 +1,76 @@
  use super::{block, linear, ple, qsa, Prefix, Weights};
  use crate::quant::{dense::Dense, packed::GateUp};
 -use metal::{Buffer, BufferRef, CommandBufferRef, DeviceRef, MTLResourceOptions};
 +use metal::{
-+    Buffer, BufferRef, CommandBufferRef, CommandQueueRef, DeviceRef, MTLCommandBufferStatus,
++    Buffer, BufferRef, CommandBufferRef, CommandQueueRef, MTLCommandBufferStatus,
 +    MTLResourceOptions,
 +};
 +use objc::{runtime::Sel, Message};
  use qwen4_metal_delta::host::{buffer, MetalDelta};
++use qwen4_metal_delta::MAX_DEVICE_ROWS;
  use std::io::{Error, Result};
 +use std::time::Instant;
 +
@@ -993,22 +1208,27 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
 +impl<'a> Commands<'a, '_> {
 +    fn cut(&mut self, stage: &'static str) -> Result<&'a CommandBufferRef> {
 +        if self.profile.as_ref().is_some_and(|p| p.split) {
-+            self.submit(stage)?;
-+            self.start = Some(Instant::now());
-+            self.cmd = self.queue.new_command_buffer();
++            self.next(stage)?;
 +        }
 +        Ok(self.cmd)
++    }
++
++    fn next(&mut self, stage: &'static str) -> Result<()> {
++        self.submit(stage)?;
++        self.start = self.profile.as_ref().map(|_| Instant::now());
++        self.cmd = self.queue.new_command_buffer();
++        Ok(())
 +    }
 +
 +    fn submit(&mut self, stage: &'static str) -> Result<()> {
 +        let encoded = self.start.map(|start| start.elapsed().as_nanos());
 +        self.cmd.commit();
 +        self.cmd.wait_until_completed();
++        if self.cmd.status() != MTLCommandBufferStatus::Completed {
++            return Err(Error::other("graph command failed"));
++        }
 +        if let Some(p) = &mut self.profile {
 +            let elapsed = self.start.unwrap().elapsed().as_nanos();
-+            if self.cmd.status() != MTLCommandBufferStatus::Completed {
-+                return Err(Error::other("profile command failed"));
-+            }
 +            // MTLCommandBuffer exposes both completed GPU timestamps as CFTimeInterval seconds.
 +            let time = |name| {
 +                unsafe { self.cmd.send_message::<_, f64>(Sel::register(name), ()) }
@@ -1033,7 +1253,72 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
  
  #[derive(Clone, Default)]
  pub(super) struct Recurrent {
-@@ -97,7 +155,7 @@ impl Graph {
++    incomplete: bool,
+     delta: Vec<MetalDelta>,
+     convolution: [linear::metal::History; 30],
+     ple: ple::metal::History,
+@@ -20,6 +85,8 @@ struct Sparse {
+ }
+ 
+ pub struct Graph {
++    prompt_rows: usize,
++    tile: Option<[Buffer; 5]>,
+     dense: Dense,
+     hc: block::hc::Hc,
+     routing: block::routing::Pipelines,
+@@ -53,7 +120,28 @@ fn write(buffer: &BufferRef, offset: usize, data: &[f32]) -> Result<()> {
+ }
+ 
+ impl Graph {
+-    pub fn new(w: &Weights, device: &DeviceRef) -> Result<Self> {
++    pub fn prompt_rows(&self) -> usize {
++        self.prompt_rows
++    }
++
++    pub fn new(w: &Weights, packed: &GateUp) -> Result<Self> {
++        let device = packed.queue().device();
++        let prompt_rows = match std::env::var_os("QWEN4_PROMPT_ROWS") {
++            None => 16,
++            Some(value) => value
++                .to_str()
++                .and_then(|s| s.parse::<usize>().ok().filter(|n| n.to_string() == s))
++                .unwrap_or(0),
++        };
++        if !(16..=MAX_DEVICE_ROWS).contains(&prompt_rows) || !prompt_rows.is_multiple_of(16) {
++            return Err(Error::other(
++                "QWEN4_PROMPT_ROWS requires a multiple of 16 through 512",
++            ));
++        }
++        let wide = prompt_rows > 16;
++        if wide && !packed.supports_wide() {
++            return Err(Error::other("wide prompts require QWEN4_IQ_GROUPS=1"));
++        }
+         let alloc = |n: u64| buffer(device, n * 4, MTLResourceOptions::StorageModeShared);
+         let load = |name: &str| -> Result<_> {
+             let data = w.read_tensor(name)?;
+@@ -81,8 +169,20 @@ impl Graph {
+             }
+         }
+         scales.push(load("output_hc_norm.weight")?);
+-        let batch = |width: u64| alloc(16 * width);
++        let batch = |width: u64| alloc(prompt_rows as u64 * width);
+         Ok(Self {
++            prompt_rows,
++            tile: if wide {
++                Some([
++                    alloc(16 * 8192)?,
++                    alloc(16 * 512)?,
++                    alloc(16 * 512)?,
++                    alloc(16 * 512)?,
++                    alloc(16 * 128)?,
++                ])
++            } else {
++                None
++            },
+             dense: Dense::prepare(w, device)?,
+             hc: block::hc::Hc::new(device)?,
+             routing: block::routing::Pipelines::new(device)?,
+@@ -97,7 +197,7 @@ impl Graph {
              gates: batch(4)?,
              mixed: batch(2048)?,
              output: batch(2048)?,
@@ -1042,7 +1327,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
              // Serial encoders reuse these slots after each stage consumes its inputs.
              scratch: [
                  batch(16384)?,
-@@ -132,11 +190,20 @@ impl Graph {
+@@ -132,11 +232,20 @@ impl Graph {
          packed: &GateUp,
          layer: usize,
          rows: usize,
@@ -1063,7 +1348,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
          packed.encode_experts(cmd, layer, &self.mixed, ids, experts, rows)?;
          project("ffn_gate_shexp.weight", gate)?;
          project("ffn_up_shexp.weight", up)?;
-@@ -150,7 +217,7 @@ impl Graph {
+@@ -150,7 +259,7 @@ impl Graph {
  
      fn linear(
          &self,
@@ -1072,7 +1357,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
          packed: &GateUp,
          layer: usize,
          rows: usize,
-@@ -159,25 +226,30 @@ impl Graph {
+@@ -159,25 +268,30 @@ impl Graph {
          let i = layer - layer / 4;
          let (taps, norm) = &self.filters[i];
          let [qkvz, qkv, delta, gated, ba, _] = &self.scratch;
@@ -1106,13 +1391,27 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
          let s = &self.sparse[layer / 4];
          let [qg, iq, k, v, sums, pools] = &self.scratch;
          for (key, out) in [
-@@ -189,8 +261,19 @@ impl Graph {
+@@ -189,50 +303,143 @@ impl Graph {
          ] {
              self.dense.encode(cmd, layer, key, rows, &self.mixed, out)?;
          }
 +        let cmd = commands.cut("dense_in")?;
          write(&s.pending, 0, &state.pending)?;
          let (gpu, pos) = state.device(capacity)?;
+-        self.prep.encode(
+-            cmd,
+-            *pos,
+-            rows,
+-            qsa::prep::Buffers {
+-                sums,
+-                iq,
+-                qg,
+-                k,
+-                ik_norm: &s.ik,
+-                iq_norm: &s.iq,
+-                q_norm: &s.q,
+-                k_norm: &s.k,
+-                pending: &s.pending,
 +        if let Some(dst) = lane.filter(|_| layer == 3) {
 +            if (*pos, rows) != (32, 16) {
 +                return Err(Error::other("unexpected lane batch"));
@@ -1123,28 +1422,89 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
 +            blit.copy_from_buffer(k, 256 * 4, dst, 10240 * 4, 256 * 4);
 +            blit.end_encoding();
 +        }
-         self.prep.encode(
-             cmd,
-             *pos,
-@@ -208,28 +291,44 @@ impl Graph {
++        let count = rows.min(16);
++        for start in (0..rows).step_by(16) {
++            let cmd = commands.cmd;
++            let [queries, index, keys, values, partials] = if rows > 16 {
++                let tile = self.tile.as_ref().unwrap();
++                let blit = cmd.new_blit_command_encoder();
++                for (src, dst) in self.scratch.iter().zip(tile) {
++                    blit.copy_from_buffer(
++                        src,
++                        start as u64 / 16 * dst.length(),
++                        dst,
++                        0,
++                        dst.length(),
++                    );
++                }
++                blit.end_encoding();
++                tile.each_ref()
++            } else {
++                [qg, iq, k, v, sums]
++            };
++            self.prep.encode(
++                cmd,
++                *pos + start,
++                count,
++                qsa::prep::Buffers {
++                    sums: partials,
++                    iq: index,
++                    qg: queries,
++                    k: keys,
++                    ik_norm: &s.ik,
++                    iq_norm: &s.iq,
++                    q_norm: &s.q,
++                    k_norm: &s.k,
++                    pending: &s.pending,
++                    pools,
++                },
++            )?;
++            if let Some((raw, codes, _)) = crate::prefill_check::REPLAY.get() {
++                gpu.replay(layer / 4, count, raw, codes)?;
++            }
++            let attended = gpu.encode_device(
++                cmd,
++                *pos + start,
++                count,
++                index,
                  pools,
-             },
-         )?;
-+        if let Some((raw, codes, _)) = crate::prefill_check::REPLAY.get() {
-+            gpu.replay(layer / 4, rows, raw, codes)?;
-+        }
-         let attended = gpu.encode_device(cmd, *pos, rows, iq, pools, qg, k, v)?;
-         self.dense.encode(
+-            },
+-        )?;
+-        let attended = gpu.encode_device(cmd, *pos, rows, iq, pools, qg, k, v)?;
+-        self.dense.encode(
 -            cmd,
-+            commands.cut("sparse")?,
-             layer,
-             "attn_output.weight",
-             rows,
-             attended,
-             &self.output,
+-            layer,
+-            "attn_output.weight",
+-            rows,
+-            attended,
+-            &self.output,
 -        )
-+        )?;
-+        Ok(cmd)
++                queries,
++                keys,
++                values,
++            )?;
++            if rows > 16 {
++                // Each consumed 8192-wide QG row leaves room for its 4096-wide result.
++                let blit = cmd.new_blit_command_encoder();
++                blit.copy_from_buffer(attended, 0, qg, start as u64 * 4096 * 4, 16 * 4096 * 4);
++                blit.end_encoding();
++                if start + count < rows {
++                    commands.next("sparse")?;
++                    gpu.finish(cmd)?;
++                    continue;
++                }
++            }
++            self.dense.encode(
++                commands.cut("sparse")?,
++                layer,
++                "attn_output.weight",
++                rows,
++                if rows > 16 { qg } else { attended },
++                &self.output,
++            )?;
++            return Ok(cmd);
++        }
++        unreachable!()
      }
  
      /// Discard the prefix on error: encoding can already have advanced its history.
@@ -1170,11 +1530,38 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
      ) -> Result<Vec<f32>> {
          let rows = tokens.len();
 -        if !(1..=16).contains(&rows) || (head && rows != 1) {
-+        if !(1..=16).contains(&rows) || (head && rows > 8) {
++        if !(1..=self.prompt_rows()).contains(&rows)
++            || (head && rows > 8)
++            || (rows > 16
++                && (!rows.is_multiple_of(16)
++                    || profile.is_some()
++                    || crate::prefill_check::TRACE.get().is_some()
++                    || crate::prefill_check::REPLAY.get().is_some()
++                    || crate::drift::TAP.get().is_some()
++                    || crate::lane::FILE.get().is_some()))
++        {
              return Err(Error::other("invalid graph batch"));
          }
          let state = &mut prefix.recurrent;
-@@ -255,10 +354,49 @@ impl Graph {
++        if state.incomplete {
++            return Err(Error::other("discard prefix after a failed graph command"));
++        }
++        if rows > 16 {
++            let pos = prefix.sparse[0].device(w.capacity)?.1;
++            if pos + rows > w.capacity {
++                return Err(Error::other("prompt exceeds attention capacity"));
++            }
++            for attention in &mut prefix.sparse[1..] {
++                if attention.device(w.capacity)?.1 != pos {
++                    return Err(Error::other("inconsistent attention positions"));
++                }
++            }
++        }
++        state.incomplete = true;
+         if state.delta.is_empty() {
+             for layer in (0..40).filter(|i| i % 4 != 3) {
+                 state.delta.push(MetalDelta::from_gguf(
+@@ -255,10 +462,49 @@ impl Graph {
          }
          let packed = w.gpu.as_ref().unwrap().lock().unwrap();
          objc::rc::autoreleasepool(|| {
@@ -1226,7 +1613,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
                  if layer == 1 {
                      let [key, value, ..] = &self.scratch;
                      self.dense
-@@ -276,24 +414,61 @@ impl Graph {
+@@ -276,24 +522,65 @@ impl Graph {
                  }
                  self.mix(cmd, rows, 2 * layer)?;
                  if layer % 4 == 3 {
@@ -1254,7 +1641,11 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
                  self.hc
                      .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
 +                save(cmd, 2 * layer + 1);
-+                commands.cut("moe")?;
++                if rows > 16 && layer < 39 {
++                    commands.next("moe")?;
++                } else {
++                    commands.cut("moe")?;
++                }
              }
              if head {
 -                self.mix(cmd, 1, 80)?;
@@ -1296,9 +1687,11 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
                  let (gpu, pos) = attention.device(w.capacity)?;
                  gpu.finish(cmd)?;
                  *pos += rows;
-@@ -307,7 +482,7 @@ impl Graph {
+@@ -306,8 +593,9 @@ impl Graph {
+                 }
              }
              packed.check_expert_error()?;
++            state.incomplete = false;
              Ok(if head {
 -                unsafe { std::slice::from_raw_parts(self.logits.contents().cast(), 248320) }
 +                unsafe { std::slice::from_raw_parts(self.logits.contents().cast(), rows * 248320) }
@@ -1307,10 +1700,10 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..d5aef7c988a522b24fbb3c93e7021af7
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21655381c2
+index 0000000000000000000000000000000000000000..bc7dcd766e28be1e672a71d04ee814a14b06b7c3
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,218 @@
 +use super::{Prefix, Weights};
 +use crate::{server, Sampler};
 +use anyhow::{ensure, Result};
@@ -1344,7 +1737,7 @@ index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21
 +pub fn run(args: &[String]) -> Result<()> {
 +    let [first, second, path, kv, order, output] = args else {
 +        anyhow::bail!(
-+            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV|profile SCORES.f32le"
++            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV|profile|wide:OFFSET SCORES.f32le"
 +        );
 +    };
 +    let mut prefix = match kv.as_str() {
@@ -1353,8 +1746,16 @@ index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21
 +        _ => anyhow::bail!("expected fp32 or int8"),
 +    };
 +    let profile = order == "profile";
++    let wide = order
++        .strip_prefix("wide:")
++        .map(str::parse::<usize>)
++        .transpose()?;
++    let offset = wide.unwrap_or(0);
++    ensure!(offset < 4, "expected offset 0..=3");
 +    let widths = if profile {
 +        vec![1; 12]
++    } else if wide.is_some() {
++        vec![1, 8]
 +    } else {
 +        let widths = order
 +            .split(',')
@@ -1390,11 +1791,28 @@ index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21
 +    let w = w.with_metal(tokens.len() + 7, true)?;
 +    eprintln!("open_ns={open_ns} metal_ns={}", start.elapsed().as_nanos());
 +    let mut graph = w.graph.as_ref().unwrap().lock().unwrap();
++    let rows = graph.prompt_rows();
++    ensure!(base.len() >= offset, "missing initial row");
++    let mut wide_calls = 0;
++    let mut wide_rows = 0;
 +    let start = Instant::now();
-+    for batch in base.chunks(Prefix::BATCH) {
++    for batch in base[..offset]
++        .chunks(1)
++        .chain(Prefix::batches(&base[offset..], rows))
++    {
 +        graph.run(&mut prefix, &w, batch, false, || Ok(()))?;
++        if batch.len() > Prefix::BATCH {
++            wide_calls += 1;
++            wide_rows += batch.len();
++        }
 +    }
 +    let base_ns = start.elapsed().as_nanos();
++    if wide.is_some() || rows > Prefix::BATCH {
++        eprintln!(
++            "prompt_rows={rows} offset={offset} wide_calls={wide_calls} wide_rows={wide_rows}"
++        );
++        ensure!(rows == Prefix::BATCH || wide_calls > 0, "no wide batch ran");
++    }
 +    // Replay the penultimate token to detach copy-on-write caches outside each timer.
 +    let prepare = |prefix: &mut Prefix, graph: &mut super::graph::Graph| -> Result<_> {
 +        let saved = prefix.snapshot(base.len());
@@ -2276,7 +2694,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..9d45c17dfe6606ccaa26ef6fb812a328
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
-index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..d5c0247716444d1c6d12d940c3af1760666d15e9 100644
+index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..472c6ade7f2ba33e0c7030682b1a1c804a4423cf 100644
 --- a/experiments/qwen4-serving/src/quant.rs
 +++ b/experiments/qwen4-serving/src/quant.rs
 @@ -13,6 +13,72 @@ pub(crate) mod dense;
@@ -2361,6 +2779,15 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..d5c0247716444d1c6d12d940c3af1760
      use GgmlType::*;
      match kind {
          F32 => {
+@@ -129,7 +195,7 @@ impl Weights {
+         {
+             let packed = packed::GateUp::prepare(&self)?;
+             let graph = scheduled
+-                .then(|| crate::prefix::graph::Graph::new(&self, packed.queue().device()))
++                .then(|| crate::prefix::graph::Graph::new(&self, &packed))
+                 .transpose()?
+                 .map(std::sync::Mutex::new);
+             Ok(Self {
 @@ -244,6 +310,14 @@ impl Weights {
          let start = t.offset as usize + index * bytes;
          let packed = &self.projections[start..start + bytes];
@@ -2392,7 +2819,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..d5c0247716444d1c6d12d940c3af1760
                  }
                  Ok::<_, io::Error>(())
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..b019d7ed7c352bf9bb7883e0a3e6fe3e11e6d204 100644
+index 7d1824279081d2d451bcdb863e99f4a4dedacf17..9958855385c1417436b7680cdb939479d5be6892 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
 @@ -10,10 +10,11 @@ use std::io::{Error, ErrorKind, Result};
@@ -2558,7 +2985,16 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..b019d7ed7c352bf9bb7883e0a3e6fe3e
          })
      }
  
-@@ -122,19 +184,35 @@ impl Dense {
+@@ -106,7 +168,7 @@ impl Dense {
+         y: &BufferRef,
+     ) -> Result<()> {
+         let m = self.matrix(layer, key)?;
+-        if !(1..=16).contains(&rows)
++        if !(1..=512).contains(&rows)
+             || x.length() < (rows * m.k * 4) as u64
+             || y.length() < (rows * m.n * 4) as u64
+             || std::ptr::eq(x, y)
+@@ -122,19 +184,36 @@ impl Dense {
          }
          let shape = [m.k as u32, m.n as u32, rows as u32];
          let enc = cmd.new_compute_command_encoder();
@@ -2567,9 +3003,10 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..b019d7ed7c352bf9bb7883e0a3e6fe3e
 +        let (batch, one) = &self.pipelines[&(m.kind, split)];
 +        let (pipeline, tile) = match rows {
 +            1 => (one.as_ref().unwrap_or(batch), 1),
-+            16 => self
++            16.. => self
 +                .wide
 +                .get(&(m.kind, m.k, m.n))
++                .filter(|(_, tile)| rows.is_multiple_of(*tile))
 +                .map_or((batch, 1), |(p, t)| (p, *t)),
 +            _ => (batch, 1),
 +        };
@@ -2982,7 +3419,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..e4583a9516f0edf9ee3b47664920e592
          .compile(builder.build(), &Default::default())
          .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f39969d9b80ca 100644
+index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb4ce2c656 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
@@ -3029,7 +3466,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
  }
  
  fn bank<'a>(w: &'a Weights, layer: usize, part: &str) -> io::Result<&'a crate::gguf::Tensor> {
-@@ -69,16 +95,25 @@ mod gpu {
+@@ -69,16 +95,38 @@ mod gpu {
      use metal::*;
      use std::slice;
  
@@ -3039,11 +3476,24 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
 +        projections: [ComputePipelineState; 3],
 +    }
 +
++    struct Wide {
++        count: ComputePipelineState,
++        prefix: ComputePipelineState,
++        scatter: ComputePipelineState,
++        counts: Buffer,
++        tiles: Buffer,
++        projections: [ComputePipelineState; 3],
++    }
++
++    // Each of 257 buckets can leave at most seven unused slots in its last tile.
++    const TILE_PADDING: usize = 257 * 7 / 8;
++
      pub struct GateUp {
          queue: CommandQueue,
          formats: [(ComputePipelineState, Buffer); 3],
          grouped: [ComputePipelineState; 3],
 +        paired: Option<Paired>,
++        wide: Option<Wide>,
          swiglu: ComputePipelineState,
          banks: Vec<[Buffer; 3]>,
          qkvz: Vec<Buffer>,
@@ -3056,7 +3506,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
          dense_out: Buffer,
          input: Buffer,
          out: [Buffer; 2],
-@@ -105,9 +140,16 @@ mod gpu {
+@@ -105,9 +153,16 @@ mod gpu {
                      .new_library_with_source(&src, &options)
                      .map_err(Error::other)?;
                  let f = lib.get_function(name, None).map_err(Error::other)?;
@@ -3075,7 +3525,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
              };
              let indexed = |name, grid: &[u8], signs: &[u8]| -> io::Result<_> {
                  let lut = [grid, signs].concat();
-@@ -139,7 +181,16 @@ mod gpu {
+@@ -139,7 +194,16 @@ mod gpu {
              ];
              let swiglu = compile("swiglu")?;
              let q5 = [compile("project_q5")?, compile("project_q5_batch")?];
@@ -3093,7 +3543,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
              let dense = |name: &str, len| -> io::Result<_> {
                  let buffer = alloc(len)?;
                  let data =
-@@ -165,6 +216,7 @@ mod gpu {
+@@ -165,13 +229,45 @@ mod gpu {
                          slice::from_raw_parts_mut(buffer.contents().cast(), t.bytes as usize)
                      };
                      w.files[t.shard].read_exact_at(data, t.offset)?;
@@ -3101,10 +3551,28 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                      Ok(buffer)
                  };
                  banks.push([load("gate")?, load("up")?, load("down")?]);
-@@ -172,6 +224,19 @@ mod gpu {
+             }
++            let wide = std::env::var("QWEN4_IQ_GROUPS").as_deref() == Ok("1");
++            let out_bytes = if wide { 512 } else { 16 } * 4096 * 4;
              Ok(Self {
                  queue: device.new_command_queue(),
                  formats,
++                wide: if wide {
++                    Some(Wide {
++                        count: compile("count_routes")?,
++                        prefix: compile("route_tiles")?,
++                        scatter: compile("scatter_routes")?,
++                        counts: alloc(257 * 4)?,
++                        tiles: alloc((1 + (512 + TILE_PADDING) * 10) as u64 * 4)?,
++                        projections: [
++                            compile("wide_iq2xs")?,
++                            compile("wide_iq2s")?,
++                            compile("wide_iq3xxs")?,
++                        ],
++                    })
++                } else {
++                    None
++                },
 +                paired: if std::env::var("QWEN4_IQ_PAIRS").as_deref() == Ok("1") {
 +                    Some(Paired {
 +                        routes: compile("pair_routes")?,
@@ -3121,7 +3589,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                  grouped: [
                      compile("grouped_iq2xs")?,
                      compile("grouped_iq2s")?,
-@@ -181,6 +246,14 @@ mod gpu {
+@@ -181,11 +277,19 @@ mod gpu {
                  banks,
                  q5,
                  q6,
@@ -3136,12 +3604,29 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                  qkvz,
                  vocabulary,
                  dense_out: alloc(16 * 8 * 2048 * 4)?,
-@@ -211,7 +284,12 @@ mod gpu {
+                 input: alloc(16 * 2048 * 4)?,
+-                out: [alloc(16 * 4096 * 4)?, alloc(16 * 4096 * 4)?],
++                out: [alloc(out_bytes)?, alloc(out_bytes)?],
+                 error: alloc(4)?,
+             })
+         }
+@@ -194,6 +298,10 @@ mod gpu {
+             &self.queue
+         }
+ 
++        pub fn supports_wide(&self) -> bool {
++            self.wide.is_some()
++        }
++
+         /// Encode row-major f32 [rows, 2048] -> [rows, 12288] without submitting.
+         pub fn encode_qkvz(
+             &self,
+@@ -211,7 +319,12 @@ mod gpu {
                  input,
                  output,
                  rows,
 -                &self.q5[usize::from(rows > 1)],
-+                match (&self.q5_tiles, &self.prefill, rows) {
++                match (&self.q5_tiles, &self.prefill, rows.min(16)) {
 +                    (Some(tiles), _, 16) => (tiles, 2),
 +                    (_, Some([eight, _, _]), 8) => (eight, 1),
 +                    (_, Some([_, sixteen, _]), 16) => (sixteen, 1),
@@ -3150,7 +3635,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                  &self.qkvz[layer - layer / 4],
                  12288,
              )
-@@ -222,8 +300,20 @@ mod gpu {
+@@ -222,8 +335,20 @@ mod gpu {
              cmd: &CommandBufferRef,
              input: &BufferRef,
              output: &BufferRef,
@@ -3172,7 +3657,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
          }
  
          fn encode_dense(
-@@ -231,7 +321,7 @@ mod gpu {
+@@ -231,11 +356,12 @@ mod gpu {
              input: &BufferRef,
              output: &BufferRef,
              rows: usize,
@@ -3181,21 +3666,36 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
              weights: &BufferRef,
              n: u64,
          ) -> io::Result<()> {
-@@ -251,7 +341,12 @@ mod gpu {
-             enc.set_buffer(1, Some(output), 0);
+-            if !(1..=16).contains(&rows)
++            let wide = n == 12288 && (32..=512).contains(&rows) && rows.is_multiple_of(16);
++            if (!wide && !(1..=16).contains(&rows))
+                 || input.length() < rows as u64 * 2048 * 4
+                 || output.length() < rows as u64 * n * 4
+                 || std::ptr::eq(input, output)
+@@ -247,11 +373,18 @@ mod gpu {
+             }
+             let enc = cmd.new_compute_command_encoder();
+             enc.set_compute_pipeline_state(pipeline);
+-            enc.set_buffer(0, Some(input), 0);
+-            enc.set_buffer(1, Some(output), 0);
              enc.set_buffer(2, Some(weights), 0);
-             enc.set_bytes(3, 4, (rows as u32).to_ne_bytes().as_ptr().cast());
+-            enc.set_bytes(3, 4, (rows as u32).to_ne_bytes().as_ptr().cast());
 -            enc.dispatch_threads(MTLSize::new(n, 1, 1), MTLSize::new(32, 1, 1));
++            enc.set_bytes(3, 4, (rows.min(16) as u32).to_ne_bytes().as_ptr().cast());
 +            let grid = if super::super::split_packed() {
 +                n * 32
 +            } else {
 +                n
 +            };
-+            enc.dispatch_threads(MTLSize::new(grid, tiles, 1), MTLSize::new(32, 1, 1));
++            for start in (0..rows as u64).step_by(16) {
++                enc.set_buffer(0, Some(input), start * 2048 * 4);
++                enc.set_buffer(1, Some(output), start * n * 4);
++                enc.dispatch_threads(MTLSize::new(grid, tiles, 1), MTLSize::new(32, 1, 1));
++            }
              enc.end_encoding();
              Ok(())
          }
-@@ -278,7 +373,7 @@ mod gpu {
+@@ -278,7 +411,7 @@ mod gpu {
  
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
@@ -3204,13 +3704,47 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
              })?;
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
-@@ -350,8 +445,18 @@ mod gpu {
+@@ -339,8 +472,9 @@ mod gpu {
+             output: &BufferRef,
+             rows: usize,
+         ) -> io::Result<()> {
++            let wide = self.wide.as_ref().filter(|_| (32..=512).contains(&rows));
+             if layer >= self.banks.len()
+-                || !(1..=16).contains(&rows)
++                || (wide.is_none() && !(1..=16).contains(&rows))
+                 || input.length() < rows as u64 * 2048 * 4
+                 || ids.length() < rows as u64 * 8 * 4
+                 || output.length() < rows as u64 * 8 * 2048 * 4
+@@ -349,9 +483,41 @@ mod gpu {
+             {
                  return Err(Error::new(ErrorKind::InvalidInput, "invalid expert input"));
              }
++            if let Some(w) = wide {
++                let blit = cmd.new_blit_command_encoder();
++                blit.fill_buffer(&w.counts, NSRange::new(0, w.counts.length()), 0);
++                blit.end_encoding();
++            }
              let enc = cmd.new_compute_command_encoder();
 -            enc.set_buffer(2, Some(ids), 0);
 -            self.encode_routes(enc, layer, input, output, rows, None);
-+            let groups = if let (16, Some(paired)) = (rows, &self.paired) {
++            let groups = if let Some(w) = wide {
++                let grid = MTLSize::new(rows as u64 * 8, 1, 1);
++                let block = MTLSize::new(32, 1, 1);
++                enc.set_compute_pipeline_state(&w.count);
++                enc.set_buffer(0, Some(ids), 0);
++                enc.set_buffer(1, Some(&w.counts), 0);
++                enc.dispatch_threads(grid, block);
++                enc.set_compute_pipeline_state(&w.prefix);
++                enc.set_buffer(0, Some(&w.counts), 0);
++                enc.set_buffer(1, Some(&w.tiles), 0);
++                enc.dispatch_threads(MTLSize::new(1, 1, 1), block);
++                enc.set_compute_pipeline_state(&w.scatter);
++                enc.set_buffer(0, Some(ids), 0);
++                enc.set_buffer(1, Some(&w.counts), 0);
++                enc.set_buffer(2, Some(&w.tiles), 0);
++                enc.dispatch_threads(grid, block);
++                Some((&w.projections, rows + TILE_PADDING))
++            } else if let (16, Some(paired)) = (rows, &self.paired) {
 +                enc.set_compute_pipeline_state(&paired.routes);
 +                enc.set_buffer(0, Some(ids), 0);
 +                enc.set_buffer(1, Some(&paired.pairs), 0);
@@ -3225,7 +3759,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
              enc.end_encoding();
              Ok(())
          }
-@@ -363,17 +468,12 @@ mod gpu {
+@@ -363,17 +529,12 @@ mod gpu {
              input: &BufferRef,
              output: &BufferRef,
              rows: usize,
@@ -3245,7 +3779,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                  None => (
                      &self.formats[format].0,
                      &self.formats[format + 1].0,
-@@ -455,7 +555,7 @@ mod gpu {
+@@ -455,7 +616,7 @@ mod gpu {
                      &self.input,
                      &self.dense_out,
                      x.len(),
@@ -3255,7 +3789,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..b0d0a6459a536e98c344e45b910f3996
                  enc.end_encoding();
                  cmd.commit();
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454eb8f6610f 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1cbffd3ca1 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
 @@ -1,8 +1,8 @@
@@ -3269,7 +3803,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
  }
  
  // Widen finite scales without relying on half subnormal arithmetic.
-@@ -25,18 +25,43 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
+@@ -25,25 +25,132 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
      gate[i] = g * (1.0 / (1.0 + f32::exp(-g))) * up[i];
  }
  
@@ -3297,6 +3831,60 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +}
 +
 +#[cube(no_debug_symbols)]
++fn count_routes(ids: &[u32], counts: &[Atomic<u32>]) {
++    let id = ids[ABSOLUTE_POS_X as usize];
++    counts[select(id < 256, id, 256u32) as usize].fetch_add(1u32);
++}
++
++// Bucket 256 keeps invalid IDs out of the weight banks without dropping their outputs.
++#[allow(
++    clippy::needless_range_loop,
++    clippy::manual_div_ceil,
++    reason = "CubeCL uses indexed loops and primitive arithmetic"
++)]
++#[cube(no_debug_symbols)]
++fn route_tiles(counts: &mut [u32], tiles: &mut [u32]) {
++    let mut tile = 0usize;
++    for expert in 0..257usize {
++        let count = counts[expert] as usize;
++        counts[expert] = (tile * 8) as u32;
++        for i in 0..(count + 7) / 8 {
++            let left = count - i * 8;
++            tiles[1 + tile * 10] = expert as u32;
++            tiles[2 + tile * 10] = select(left < 8, left as u32, 8u32);
++            tile += 1;
++        }
++    }
++    tiles[0] = tile as u32;
++}
++
++#[cube(no_debug_symbols)]
++fn scatter_routes(ids: &[u32], counts: &[Atomic<u32>], tiles: &mut [u32]) {
++    let route = ABSOLUTE_POS_X as usize;
++    let id = ids[route];
++    let i = counts[select(id < 256, id, 256u32) as usize].fetch_add(1u32) as usize;
++    tiles[3 + i / 8 * 10 + i % 8] = route as u32;
++}
++
++#[cube(no_debug_symbols)]
++fn accumulate(
++    x: &[f32],
++    offsets: &Sequence<usize>,
++    sums: &mut Sequence<Array<f32>>,
++    len: usize,
++    at: usize,
++    v: f32,
++) {
++    let sums = sums.index_mut(0usize);
++    #[unroll]
++    for r in 0..7usize {
++        if r + 1 < len {
++            sums[r] += v * x[offsets[r] + at];
++        }
++    }
++}
++
++#[cube(no_debug_symbols)]
 +fn project<L: Int>(
      x: &[f32],
      y: &mut [f32],
@@ -3310,12 +3898,48 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
      #[comptime] iq3: bool,
      #[comptime] grouped: bool,
 +    #[comptime] paired: bool,
++    #[comptime] wide: bool,
 +    #[comptime] words: bool,
 +    #[comptime] lanes: usize,
  ) {
      let col = ABSOLUTE_POS_X as usize;
      let slot = ABSOLUTE_POS_Y as usize;
-@@ -54,7 +79,9 @@ fn project(
+     let token = ABSOLUTE_POS_Z as usize;
+     let k = s[0] as usize;
+     let n = s[1] as usize;
+-    let (expert, route, other) = if comptime![grouped] {
++    let mut offsets = Sequence::<usize>::new();
++    let mut sums = Sequence::<Array<f32>>::new();
++    let len = if comptime![wide] {
++        if slot >= ids[0] as usize {
++            terminate!();
++        }
++        ids[slot * 10 + 2] as usize
++    } else {
++        usize::cast_from(1usize)
++    };
++    let (expert, route, other) = if comptime![wide] {
++        let base = slot * 10 + 1;
++        let mut extra = Array::<f32>::new(7usize);
++        #[unroll]
++        for r in 0..7usize {
++            extra[r] = 0.0f32;
++            let offset = if r + 1 < len {
++                let next = ids[base + 3 + r] as usize;
++                select(s[4] != 0, next, next / 8) * k
++            } else {
++                0usize
++            };
++            offsets.push(offset);
++        }
++        sums.push(extra);
++        let first = ids[base + 2] as usize;
++        (ids[base], first, first)
++    } else if comptime![grouped] {
+         (
+             ids[slot * 3],
+             ids[slot * 3 + 1] as usize,
+@@ -54,14 +161,21 @@ fn project(
          (ids[r], r, r)
      };
      let out = route * n + col;
@@ -3326,7 +3950,20 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
          error[0].store(1u32);
          y[out] = 0.0;
          if comptime![grouped] && other != route {
-@@ -75,26 +102,40 @@ fn project(
+             y[other * n + col] = 0.0;
+         }
++        if comptime![wide] {
++            for r in 1..len {
++                y[ids[slot * 10 + 3 + r] as usize * n + col] = 0.0;
++            }
++        }
+     } else {
+-        let row = if comptime![grouped] {
++        let row = if comptime![grouped || wide] {
+             select(s[4] != 0, route, route / 8)
+         } else {
+             select(s[4] != 0, route, token)
+@@ -75,32 +189,49 @@ fn project(
          } else {
              82usize
          }];
@@ -3376,7 +4013,16 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
                                  let lane = half * 4 + j;
                                  let sign =
                                      select(((signs >> lane as u32) & 1) != 0, -1.0f32, 1.0f32);
-@@ -110,25 +151,47 @@ fn project(
+                                 let v = dl * mag * sign;
+                                 let at = b * 256 + g * 8 + lane;
+                                 sum += v * x[row * k + at];
++                                if comptime![wide] {
++                                    accumulate(x, &offsets, &mut sums, len, at, v);
++                                }
+                                 if comptime![grouped] && other != route {
+                                     sum2 += v * x[second * k + at];
+                                 }
+@@ -110,31 +241,68 @@ fn project(
                  }
              } else {
                  for g in 0..32usize {
@@ -3418,6 +4064,9 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +                                    * select(((signs >> lane as u32) & 1) != 0, -1.0f32, 1.0f32);
 +                                let at = b * 256 + g * 8 + lane;
 +                                sum += v * x[row * k + at];
++                                if comptime![wide] {
++                                    accumulate(x, &offsets, &mut sums, len, at, v);
++                                }
 +                                if comptime![paired] && other != route {
 +                                    sum2 += v * x[second * k + at];
 +                                }
@@ -3430,13 +4079,31 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +                                dl * mag * select(((signs >> j as u32) & 1) != 0, -1.0f32, 1.0f32);
 +                            let at = b * 256 + g * 8 + j;
 +                            sum += v * x[row * k + at];
++                            if comptime![wide] {
++                                accumulate(x, &offsets, &mut sums, len, at, v);
++                            }
 +                            if comptime![grouped] && other != route {
 +                                sum2 += v * x[second * k + at];
 +                            }
                          }
                      }
                  }
-@@ -149,50 +212,86 @@ fn dense(
+             }
+         }
+         y[out] = sum;
++        if comptime![wide] {
++            let sums = sums.index(0usize);
++            #[unroll]
++            for r in 0..7usize {
++                if r + 1 < len {
++                    y[ids[slot * 10 + 4 + r] as usize * n + col] = sums[r];
++                }
++            }
++        }
+         if comptime![grouped] && other != route {
+             y[other * n + col] = sum2;
+         }
+@@ -149,50 +317,86 @@ fn dense(
      rows: &[u32],
      #[comptime] q5: bool,
      #[comptime] batch: bool,
@@ -3545,7 +4212,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
                          >> ((i / 32 % 4) as u32 * 2);
                      let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
                      let v = sc * f32::cast_from(q);
-@@ -208,18 +307,41 @@ fn dense(
+@@ -208,18 +412,41 @@ fn dense(
      }
      #[unroll]
      for r in 0..count {
@@ -3589,10 +4256,27 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
          )
          .no_contraction()
          .no_debug_info()
-@@ -236,13 +358,23 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -236,13 +463,40 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              )
          };
      }
++    if entry == "count_routes" {
++        count_routes::expand(scope, &buffer!(u32, 0), &buffer!(Atomic<u32>, 1));
++        return builder.build();
++    }
++    if entry == "route_tiles" {
++        route_tiles::expand(scope, &mut buffer!(u32, 0), &mut buffer!(u32, 1));
++        return builder.build();
++    }
++    if entry == "scatter_routes" {
++        scatter_routes::expand(
++            scope,
++            &buffer!(u32, 0),
++            &buffer!(Atomic<u32>, 1),
++            &mut buffer!(u32, 2),
++        );
++        return builder.build();
++    }
 +    if entry == "pair_routes" {
 +        pair_routes::expand(scope, &buffer!(u32, 0), &mut buffer!(u32, 1));
 +        return builder.build();
@@ -3614,7 +4298,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
          dense::expand(
              scope,
              &x,
-@@ -251,21 +383,41 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -251,21 +505,47 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              &buffer!(u32, 3),
              entry.starts_with("project_q5"),
              entry.ends_with("_batch"),
@@ -3653,6 +4337,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +                entry.ends_with("_iq3xxs"),
 +                entry.starts_with("grouped_") || entry.starts_with("paired_"),
 +                entry.starts_with("paired_"),
++                entry.starts_with("wide_"),
 +                $words,
 +                if iq_striped() { 32 } else { 1 },
 +            )
@@ -3660,7 +4345,12 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +    }
 +    if matches!(
 +        entry,
-+        "project_iq2s" | "project_iq3xxs" | "paired_iq2s" | "paired_iq3xxs"
++        "project_iq2s"
++            | "project_iq3xxs"
++            | "paired_iq2s"
++            | "paired_iq3xxs"
++            | "wide_iq2s"
++            | "wide_iq3xxs"
 +    ) && std::env::var("QWEN4_IQ_WORDS").as_deref() == Ok("1")
 +    {
 +        emit!(u32, true);
@@ -3669,3 +4359,17 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..6e2f6b50610a7962fb157b92daa0454e
 +    }
      builder.build()
  }
+diff --git a/experiments/qwen4-serving/src/server.rs b/experiments/qwen4-serving/src/server.rs
+index 4b7c4c32837006caf50c5390877d4c0275713dce..08f637f1d023d08189249156fcedbc9b0242ad44 100644
+--- a/experiments/qwen4-serving/src/server.rs
++++ b/experiments/qwen4-serving/src/server.rs
+@@ -324,7 +324,8 @@ async fn chat(
+                 }
+                 Ok(())
+             };
+-            for batch in ids[cached..prompt - 1].chunks(Prefix::BATCH) {
++            let rows = Prefix::prompt_rows(&engine.weights);
++            for batch in Prefix::batches(&ids[cached..prompt - 1], rows) {
+                 ensure!(!tx.is_closed(), "cancelled");
+                 session.prefix.prefill(&engine.weights, batch, || {
+                     if tx.is_closed() {
