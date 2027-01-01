@@ -1,0 +1,317 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 59c1ec7..93dd668 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,7 +13,6 @@ mod expand_race;
+ mod fp4;
+ #[cfg(all(test, not(any(tensil_metal, tensil_cuda))))]
+ mod gemv_race;
+-#[cfg(test)]
+ mod heap;
+ mod indexed;
+ #[cfg(tensil_metal)]
+diff --git a/src/metal.rs b/src/metal.rs
+index 2547c77..be128ce 100644
+--- a/src/metal.rs
++++ b/src/metal.rs
+@@ -14,6 +14,7 @@ mod decode;
+ mod dense;
+ #[cfg(all(test, not(tensil_cubecl), gate_audit))]
+ mod dense_pilot;
++mod paired;
+ mod embed;
+ #[cfg(all(test, not(tensil_cubecl)))]
+ #[path = "expand_race.rs"]
+diff --git a/src/metal/backend.mm b/src/metal/backend.mm
+index 1b43556..2b7ce2d 100644
+--- a/src/metal/backend.mm
++++ b/src/metal/backend.mm
+@@ -1718,6 +1718,7 @@ static void denseBinding(const RunSize &s, id<MTLComputePipelineState> p, id<MTL
+     if (!watchDense && !watchGate) return;
+     if (s.rank != 4 || p.threadExecutionWidth != 32 ||
+         objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"matmul_dense", false)) abort();
++    pairedPipeline(p);
+     FILE *f = fopen(watchDense ? "bindings" : "dense-bindings", "a");
+     if (!f || fprintf(f,"%zu %zu %zu %u %u %u %zu",a,b,c,s.width,s.rows,s.rhsOffset,
+                       size_t(p.threadExecutionWidth)) < 0) abort();
+@@ -4332,6 +4333,13 @@ extern "C" bool tensil_metal_run_stages(void *workspace, const Stage *stages, si
+                                        bool idle) {
+     @autoreleasepool {
+         auto &ws = *static_cast<Workspace *>(workspace);
++#ifdef TENSIL_GATE_AUDIT
++        if (watchGate || watchDense) {
++            auto f = fopen("workspaces", "a");
++            if (!f || fprintf(f, "%p %p %p\n", workspace, (__bridge void *)ws.queue,
++                              (const void *)stages) < 0 || fclose(f)) abort();
++        }
++#endif
+         const Fp16x2 *f16 = fp16x2Generated ? static_cast<const Fp16x2 *>(fp16x2Generated) : fp16x2();
+         const Slots slots{args, constants, outputs, scratch, argsLen, constantsLen, outputsLen};
+ #ifdef TENSIL_METAL_TEST_HOOKS
+diff --git a/src/metal/gate_audit.inc b/src/metal/gate_audit.inc
+index e786f49..25c6bdb 100644
+--- a/src/metal/gate_audit.inc
++++ b/src/metal/gate_audit.inc
+@@ -1,4 +1,13 @@
+ #include <cstdio>
++#include <time.h>
++
++extern "C" void paired_clock() {
++    auto lo = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    auto wall = clock_gettime_nsec_np(CLOCK_REALTIME);
++    auto hi = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    if (fprintf(stderr, "clock %llu %llu %llu\n", (unsigned long long)lo,
++                (unsigned long long)wall, (unsigned long long)hi) < 0) abort();
++}
+
+ static bool watchGate;
+ static void *gateAlternate;
+@@ -7,6 +16,15 @@ static __weak id<MTLBuffer> live[28][4];
+ static uintptr_t observed[28][4][4];
+ static size_t plannerSlots[28][3];
+
++static void pairedPipeline(id<MTLComputePipelineState> p) {
++    auto counter = objc_getAssociatedObject(p, &implementations);
++    if (!counter || object_getClass(counter) != [TensilDispatchCount class] || p.device != sharedDevice()) abort();
++    auto f = fopen("pipelines", "a");
++    if (!f || fprintf(f, "%s %p %p %p %p %llu\n", class_getName(object_getClass(counter)),
++                      (void *)&implementations, (__bridge void *)counter, (__bridge void *)p,
++                      (__bridge void *)p.device, (unsigned long long)p.device.registryID) < 0 || fclose(f)) abort();
++}
++
+ extern "C" void gate_watch() {
+     if (watchGate || gateStep) abort();
+     gateCount = 0;
+@@ -29,6 +47,7 @@ static void observeBuffer(unsigned slot, id<MTLBuffer> buffer) {
+ static void observeProducer(id<MTLComputePipelineState> p, const ResidualPlan *g, id<MTLBuffer> x, id<MTLBuffer> joined) {
+     if (gateStep || g->groups != 1536 || g->width != 8960 || g->weightOffset || p != g->gemv ||
+         objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"decode_gemv", false)) abort();
++    pairedPipeline(p);
+     observeBuffer(0, x);
+     observeBuffer(1, g->weights);
+     observeBuffer(2, joined);
+@@ -46,6 +65,7 @@ static void observeConsumer(id<MTLComputePipelineState> p, id<MTLBuffer> joined,
+         p.threadExecutionWidth != 32 || up->weightOffset != 2*8960*1536 ||
+         uintptr_t((__bridge void *)up->weights) != observed[gateCount][1][0] ||
+         objc_getAssociatedObject(p, &implementations) != dispatchCounter(@"gate_up_direct", false)) abort();
++    pairedPipeline(p);
+     observeBuffer(3, dst);
+     auto &slots = plannerSlots[gateCount++];
+     slots[0] = src; slots[1] = out; slots[2] = scratch;
+diff --git a/src/metal/paired.rs b/src/metal/paired.rs
+new file mode 100644
+index 0000000..a0c4138
+--- /dev/null
++++ b/src/metal/paired.rs
+@@ -0,0 +1,211 @@
++use super::Buffer;
++use crate::{heap::HEAP, Device, Dim, Input, Linear, Outputs, Tensor};
++use std::{ffi::c_void, sync::atomic::Ordering::Relaxed, time::Instant};
++
++unsafe extern "C" {
++    fn paired_clock();
++    fn dense_watch(enable: bool);
++    fn gate_watch();
++    fn gate_finish() -> u32;
++    fn gate_copy(host: *mut c_void);
++}
++
++#[repr(C)]
++struct Sample {
++    ns: u64,
++    read: u64,
++    index: u64,
++    words: u64,
++    joined: u64,
++}
++
++type Run = Box<dyn FnMut(usize, u8) -> Sample>;
++type Reserve = Box<dyn FnOnce() -> Run>;
++enum Arm {
++    Prepared(Option<Reserve>),
++    Ready(Run, u64),
++}
++
++fn value(i: usize, seed: u32) -> f32 {
++    let h = (i as u32 ^ seed).wrapping_mul(0x9e3779b1);
++    ((h >> 8) as i32 - (1 << 23)) as f32 * (1.0 / 8388608.0)
++}
++
++fn bytes(v: &[f32]) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
++}
++
++fn dense(first: bool) -> Reserve {
++    let left = if first { [1, 2, 6, 128] } else { [2, 6, 1, 33] };
++    let right = [33, 2, 1, 128];
++    let a = Input::new(left).unwrap();
++    let b = Input::new(right).unwrap();
++    let lhs = if first {
++        Tensor::input(&a).move_axis(0, 2).unwrap()
++    } else {
++        Tensor::input(&a)
++    };
++    let rhs = Tensor::input(&b)
++        .move_axis(0, if first { 3 } else { 2 })
++        .unwrap();
++    let mut ws = Device::Metal.workspace().unwrap();
++    let mut outputs = Outputs::new();
++    let y = outputs.request(&lhs.matmul(&rhs).unwrap());
++    let plan = outputs.prepare(&mut ws).unwrap();
++    Box::new(move || {
++        let mut dst = y.reserve(Device::Metal).unwrap();
++        let x = [121, 122].map(|seed| {
++            let mut buf = a.reserve(Device::Metal).unwrap();
++            buf.fill(left, |i| value(i, seed)).unwrap();
++            buf
++        });
++        let mut r = b.reserve(Device::Metal).unwrap();
++        r.fill(right, |i| value(i, 151)).unwrap();
++        assert!(r
++            .read()
++            .unwrap()
++            .iter()
++            .enumerate()
++            .all(|(i, v)| v.to_bits() == value(i, 151).to_bits()));
++        let width = if first { 33 } else { 128 };
++        let stride = 4 * 12 * width;
++        let expected = std::fs::read(if first { "dense-0.bin" } else { "dense-1.bin" }).unwrap();
++        assert_eq!(expected.len(), 2 * stride);
++        Box::new(move |j, poison| {
++            if poison != 0 {
++                dst.fill([2, 6, 1, width], |_| f32::from_ne_bytes([poison; 4]))
++                    .unwrap();
++                unsafe { dense_watch(true) };
++            }
++            let inputs = [a.bind(&x[j]), b.bind(&r)];
++            let heap = HEAP.load(Relaxed);
++            let start = Instant::now();
++            plan.run(&mut ws, inputs, [y.bind(&mut dst)]).unwrap();
++            let fence = Instant::now();
++            let values = dst.read().unwrap();
++            let end = Instant::now();
++            assert_eq!(heap, HEAP.load(Relaxed));
++            if poison != 0 {
++                unsafe { dense_watch(false) };
++            }
++            assert!(
++                bytes(values) == &expected[j * stride..(j + 1) * stride],
++                "dense parity"
++            );
++            Sample {
++                ns: (end - start).as_nanos() as u64,
++                read: (end - fence).as_nanos() as u64,
++                index: 0,
++                words: values.len() as u64,
++                joined: 0,
++            }
++        })
++    })
++}
++
++fn gate() -> Reserve {
++    const H: usize = 1536;
++    const W: usize = 8960;
++    let mut ws = Device::Metal.workspace().unwrap();
++    let x = Input::new((Dim::dynamic(1..=512).unwrap(), H)).unwrap();
++    let t = Tensor::input(&x);
++    let [gate, up] = [5, 11].map(|seed| {
++        let words = (0..W * H).map(|i| {
++            let bits = value(i, seed).to_bits();
++            ((bits + 32767 + ((bits >> 16) & 1)) >> 16) as u16
++        });
++        Linear::dense_bf16([W, H], words.collect()).unwrap()
++    });
++    let product = (&t.project(&gate).unwrap().silu() * &t.project(&up).unwrap()).unwrap();
++    let mut outputs = Outputs::new();
++    let y = outputs.request(&product);
++    let plan = outputs.prepare(&mut ws).unwrap();
++    Box::new(move || {
++        let mut dst = y.reserve(Device::Metal).unwrap();
++        let inputs = [91, 92].map(|seed| {
++            let mut buf = x.reserve(Device::Metal).unwrap();
++            buf.fill([1, H], |i| value(i, seed)).unwrap();
++            buf
++        });
++        let readback = Buffer::<f32>::new(2 * W).unwrap();
++        let expected = std::fs::read("gate.bin").unwrap();
++        let stride = 3 * W * 4;
++        assert_eq!(expected.len(), 2 * stride);
++        Box::new(move |j, poison| {
++            if poison != 0 {
++                dst.fill([1, W], |_| f32::from_ne_bytes([poison; 4]))
++                    .unwrap();
++                unsafe { gate_watch() };
++            }
++            let heap = HEAP.load(Relaxed);
++            let start = Instant::now();
++            plan.run(&mut ws, [x.bind(&inputs[j])], [y.bind(&mut dst)])
++                .unwrap();
++            let fence = Instant::now();
++            let values = dst.read().unwrap();
++            let end = Instant::now();
++            assert_eq!(heap, HEAP.load(Relaxed));
++            let reference = &expected[j * stride..(j + 1) * stride];
++            if poison != 0 {
++                assert_eq!(unsafe { gate_finish() }, 1);
++                unsafe { gate_copy(readback.handle().as_ptr()) };
++                assert!(
++                    bytes(readback.as_slice()) == &reference[..8 * W],
++                    "joined parity"
++                );
++            }
++            assert!(bytes(values) == &reference[8 * W..], "gate parity");
++            Sample {
++                ns: (end - start).as_nanos() as u64,
++                read: (end - fence).as_nanos() as u64,
++                index: 0,
++                words: values.len() as u64,
++                joined: if poison != 0 { 2 * W as u64 } else { 0 },
++            }
++        })
++    })
++}
++
++#[no_mangle]
++extern "C" fn prepare_arm(cell: usize, generated: bool) -> *mut Arm {
++    assert!(!generated && super::m5_40_core());
++    let reserve = match cell {
++        0 | 1 => dense(cell == 0),
++        2 => gate(),
++        _ => panic!("cell"),
++    };
++    Box::into_raw(Box::new(Arm::Prepared(Some(reserve))))
++}
++
++#[no_mangle]
++unsafe extern "C" fn reserve_arm(arm: &mut Arm, inputs: usize) {
++    assert_eq!(inputs, 2);
++    let Arm::Prepared(reserve) = arm else {
++        panic!("already reserved")
++    };
++    *arm = Arm::Ready(reserve.take().unwrap()(), 0);
++    super::bf16_route(true);
++    paired_clock();
++}
++
++#[no_mangle]
++unsafe extern "C" fn run_arm(arm: &mut Arm, j: usize, poison: u8) -> Sample {
++    let Arm::Ready(run, index) = arm else {
++        panic!("not reserved")
++    };
++    assert_eq!(poison != 0, *index < 2);
++    let mut sample = run(j, poison);
++    sample.index = *index;
++    *index += 1;
++    sample
++}
++
++#[no_mangle]
++unsafe extern "C" fn finish_arm(ptr: *mut Arm) {
++    paired_clock();
++    let arm = Box::from_raw(ptr);
++    let Arm::Ready(_, calls) = &*arm else {
++        panic!("not reserved")
++    };
++    eprintln!("route {} {}", calls, super::bf16_route(false));
++}

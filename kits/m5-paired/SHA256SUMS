@@ -1,0 +1,5 @@
+3dabdd959fbbfdbbbdd9356d2ca1e2f7ffb345ce1accbe27e3b77ac77223812e  adapter.patch
+1ace2ac21ccd95bcca7f287623fc258051c634187f086d573395003f2f3a8019  driver.c
+13c156b4fe8dea5330ac9f840954b3e9b9b953a0d43193030721c8d1ef296bbc  fixture.h
+1171492eac38cbfecc537cee35bf64ab08eca7b80e97c1b99954f36e46c0f2ae  prepare.sh
+3823c596ecead61481a8c2902da55fdc1bddff2fdbe7af11e5dfc4161ffcb73e  ../recipe/kits/m5-gate/guard.c
