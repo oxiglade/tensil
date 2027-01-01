@@ -31,7 +31,7 @@ jobs:
             ImageOS="${ImageOS:?}" ImageVersion="${ImageVersion:?}" \
             GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             RUSTUP_TOOLCHAIN=1.100.0 bash recipe/build.sh q4-graph \
-            93db68a7b62d2c35fa6175db3de664b7adf3d66a088b04d6a4e1b8ed8d0cde51 0ef1bc386
+            9c45d8ea98277a502f89a7578f72a5ead86ad8bc85bf14b677cfaddf7b009edc 0ef1bc386
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: q4-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}

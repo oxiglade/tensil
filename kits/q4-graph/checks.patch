@@ -697,10 +697,10 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..62c41f43bfbf1c845c4c935bbd5e1038204ab80c
+index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21655381c2
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,193 @@
 +use super::{Prefix, Weights};
 +use crate::{server, Sampler};
 +use anyhow::{ensure, Result};
@@ -778,9 +778,7 @@ index 0000000000000000000000000000000000000000..62c41f43bfbf1c845c4c935bbd5e1038
 +    let open_ns = start.elapsed().as_nanos();
 +    let start = Instant::now();
 +    let w = w.with_metal(tokens.len() + 7, true)?;
-+    if profile {
-+        eprintln!("open_ns={open_ns} metal_ns={}", start.elapsed().as_nanos());
-+    }
++    eprintln!("open_ns={open_ns} metal_ns={}", start.elapsed().as_nanos());
 +    let mut graph = w.graph.as_ref().unwrap().lock().unwrap();
 +    let start = Instant::now();
 +    for batch in base.chunks(Prefix::BATCH) {
@@ -1156,10 +1154,10 @@ index 0000000000000000000000000000000000000000..e66bfa304c7c80cbb7bddbc898f7cb95
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/components/gpu.rs b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..61949ed383d40e262f4ab575dbbdf0fc5dc3e0c3
+index 0000000000000000000000000000000000000000..b27cd78df1f9a76f3f8bbdeea9a140c9bf3aaf3b
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/components/gpu.rs
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,265 @@
 +use super::super::device::{buffer, write, State};
 +use super::{kv, packed, pool, query, reference, routing, END, START};
 +use crate::{block::routing::Pipelines, quant};
@@ -1257,8 +1255,7 @@ index 0000000000000000000000000000000000000000..61949ed383d40e262f4ab575dbbdf0fc
 +        let pipeline = device
 +            .new_compute_pipeline_state_with_function(&f)
 +            .map_err(Error::other)?;
-+        let bytes = packed(stride);
-+        let w = upload(device, &bytes)?;
++        let mut bytes = packed(stride);
 +        let mut decoded = vec![0.; 256 * 2048];
 +        for (src, dst) in bytes
 +            .chunks_exact(bytes.len() / 256)
@@ -1266,6 +1263,10 @@ index 0000000000000000000000000000000000000000..61949ed383d40e262f4ab575dbbdf0fc
 +        {
 +            quant::decode_row(kind, src, dst)?;
 +        }
++        if matches!(entry, "project_q5" | "project_q6") {
++            quant::packed::stripe(&mut bytes, stride * 8);
++        }
++        let w = upload(device, &bytes)?;
 +        let lut = match kind {
 +            IQ2XS => [
 +                IQ2XS_GRID.map(u64::to_le_bytes).as_flattened(),
@@ -1542,7 +1543,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..acf2ac58a13208d3ca928f95ffa28cc1
  struct Matrix {
      weights: Buffer,
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115b005d94d 100644
+index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2b125316c 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
@@ -1554,7 +1555,33 @@ index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115
 
  fn pairs(ids: &[[u32; 8]]) -> Vec<[u32; 3]> {
      let mut routes: Vec<_> = ids.as_flattened().iter().copied().zip(0u32..).collect();
-@@ -78,7 +78,7 @@ mod gpu {
+@@ -37,7 +37,24 @@ fn read_dense(w: &Weights, name: &str, data: &mut [u8]) -> io::Result<()> {
+     {
+         return Err(Error::new(ErrorKind::InvalidData, name.to_owned()));
+     }
+-    w.files[t.shard].read_exact_at(data, t.offset)
++    w.files[t.shard].read_exact_at(data, t.offset)?;
++    stripe(data, row);
++    Ok(())
++}
++
++pub(crate) fn stripe(data: &mut [u8], row: usize) {
++    if !kernel::striped() {
++        return;
++    }
++    let mut tile = vec![0; 32 * row];
++    for group in data.chunks_exact_mut(tile.len()) {
++        tile.copy_from_slice(group);
++        for (i, lanes) in group.chunks_exact_mut(32).enumerate() {
++            for (lane, byte) in lanes.iter_mut().enumerate() {
++                *byte = tile[lane * row + i];
++            }
++        }
++    }
+ }
+
+ fn bank<'a>(w: &'a Weights, layer: usize, part: &str) -> io::Result<&'a crate::gguf::Tensor> {
+@@ -78,7 +95,7 @@ mod gpu {
          qkvz: Vec<Buffer>,
          vocabulary: Buffer,
          q5: [ComputePipelineState; 2],
@@ -1563,7 +1590,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115
          dense_out: Buffer,
          input: Buffer,
          out: [Buffer; 2],
-@@ -139,7 +139,7 @@ mod gpu {
+@@ -139,7 +156,7 @@ mod gpu {
              ];
              let swiglu = compile("swiglu")?;
              let q5 = [compile("project_q5")?, compile("project_q5_batch")?];
@@ -1572,7 +1599,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115
              let dense = |name: &str, len| -> io::Result<_> {
                  let buffer = alloc(len)?;
                  let data =
-@@ -222,8 +222,17 @@ mod gpu {
+@@ -222,8 +239,17 @@ mod gpu {
              cmd: &CommandBufferRef,
              input: &BufferRef,
              output: &BufferRef,
@@ -1591,7 +1618,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115
          }
 
          fn encode_dense(
-@@ -278,7 +287,7 @@ mod gpu {
+@@ -278,7 +304,7 @@ mod gpu {
 
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
@@ -1601,10 +1628,176 @@ index dc87a737e3edd4714084410c56668bbbe490be03..c383b0eb03162a1e14ff3bccfcffb115
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..7ca8185f521acce15818dc004aa405b8c2fee508 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..d276854004569842c2288754c84a1ec41f05b444 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-@@ -242,7 +242,10 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -26,17 +26,18 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
+ }
+
+ #[cube(no_debug_symbols)]
+-fn project(
++fn project<L: Int>(
+     x: &[f32],
+     y: &mut [f32],
+     ids: &[u32],
+     w: &[u8],
+-    lut: &[u8],
++    lut: &[L],
+     error: &[Atomic<u32>],
+     s: &[u32],
+     #[comptime] xs: bool,
+     #[comptime] iq3: bool,
+     #[comptime] grouped: bool,
++    #[comptime] words: bool,
+ ) {
+     let col = ABSOLUTE_POS_X as usize;
+     let slot = ABSOLUTE_POS_Y as usize;
+@@ -88,13 +89,27 @@ fn project(
+                     let aux = word(w, p) | (word(w, p + 2) << 16);
+                     let dl = d * (0.5 + f32::cast_from(aux >> 28)) * 0.5;
+                     for i in 0..4usize {
+-                        let signs =
+-                            u32::cast_from(lut[1024 + ((aux >> (i as u32 * 7)) & 127) as usize]);
++                        let code = (aux >> (i as u32 * 7)) & 127;
++                        let signs = if comptime![words] {
++                            u32::cast_from(lut[256 + (code / 4) as usize]) >> ((code % 4) * 8)
++                        } else {
++                            u32::cast_from(lut[1024 + code as usize])
++                        };
+                         let g = group * 4 + i;
+                         for half in 0..2usize {
+                             let grid = w[base + 2 + g * 2 + half] as usize;
++                            let packed = if comptime![words] {
++                                u32::cast_from(lut[grid])
++                            } else {
++                                u32::cast_from(0u32)
++                            };
++                            #[unroll(words)]
+                             for j in 0..4usize {
+-                                let mag = f32::cast_from(lut[grid * 4 + j]);
++                                let mag = if comptime![words] {
++                                    f32::cast_from((packed >> (j as u32 * 8)) & 255)
++                                } else {
++                                    f32::cast_from(lut[grid * 4 + j])
++                                };
+                                 let lane = half * 4 + j;
+                                 let sign =
+                                     select(((signs >> lane as u32) & 1) != 0, -1.0f32, 1.0f32);
+@@ -122,13 +137,31 @@ fn project(
+                             | (((high >> ((g % 4) as u32 * 2)) & 3) << 8);
+                         (index, u32::cast_from(w[base + 34 + g]))
+                     };
+-                    for j in 0..8usize {
+-                        let mag = f32::cast_from(lut[grid as usize * 8 + j]);
+-                        let v = dl * mag * select(((signs >> j as u32) & 1) != 0, -1.0f32, 1.0f32);
+-                        let at = b * 256 + g * 8 + j;
+-                        sum += v * x[row * k + at];
+-                        if comptime![grouped] && other != route {
+-                            sum2 += v * x[second * k + at];
++                    if comptime![words] {
++                        #[unroll]
++                        for half in 0..2usize {
++                            let packed = u32::cast_from(lut[grid as usize * 2 + half]);
++                            #[unroll]
++                            for j in 0..4usize {
++                                let lane = half * 4 + j;
++                                let mag = f32::cast_from((packed >> (j as u32 * 8)) & 255);
++                                let v = dl
++                                    * mag
++                                    * select(((signs >> lane as u32) & 1) != 0, -1.0f32, 1.0f32);
++                                let at = b * 256 + g * 8 + lane;
++                                sum += v * x[row * k + at];
++                            }
++                        }
++                    } else {
++                        for j in 0..8usize {
++                            let mag = f32::cast_from(lut[grid as usize * 8 + j]);
++                            let v =
++                                dl * mag * select(((signs >> j as u32) & 1) != 0, -1.0f32, 1.0f32);
++                            let at = b * 256 + g * 8 + j;
++                            sum += v * x[row * k + at];
++                            if comptime![grouped] && other != route {
++                                sum2 += v * x[second * k + at];
++                            }
+                         }
+                     }
+                 }
+@@ -149,6 +182,7 @@ fn dense(
+     rows: &[u32],
+     #[comptime] q5: bool,
+     #[comptime] batch: bool,
++    #[comptime] lanes: usize,
+ ) {
+     let col = ABSOLUTE_POS_X as usize;
+     let stride = comptime![if q5 { 176usize } else { 210usize }];
+@@ -160,19 +194,21 @@ fn dense(
+         sums[r] = 0.0f32;
+     }
+     for block in 0..8usize {
+-        let b = (col * 8 + block) * stride;
++        let b = (col / lanes * 8 + block) * stride * lanes + col % lanes;
+         if comptime![q5] {
+-            let d = scale(word(w, b));
+-            let dm = scale(word(w, b + 2));
++            let d = scale(u32::cast_from(w[b]) | (u32::cast_from(w[b + lanes]) << 8));
++            let dm =
++                scale(u32::cast_from(w[b + 2 * lanes]) | (u32::cast_from(w[b + 3 * lanes]) << 8));
+             for g in 0..8usize {
+-                let a = u32::cast_from(w[b + 4 + g % 4]);
+-                let c = u32::cast_from(w[b + 8 + g % 4]);
+-                let tail = u32::cast_from(w[b + 12 + g % 4]);
++                let a = u32::cast_from(w[b + (4usize + g % 4) * lanes]);
++                let c = u32::cast_from(w[b + (8usize + g % 4) * lanes]);
++                let tail = u32::cast_from(w[b + (12usize + g % 4) * lanes]);
+                 let sc = d * f32::cast_from(select(g < 4, a & 63, (tail & 15) | ((a >> 6) << 4)));
+                 let min = dm * f32::cast_from(select(g < 4, c & 63, (tail >> 4) | ((c >> 6) << 4)));
+                 for j in 0..32usize {
+-                    let lo = u32::cast_from(w[b + 48 + g / 2 * 32 + j]) >> ((g % 2) as u32 * 4);
+-                    let hi = (u32::cast_from(w[b + 16 + j]) >> g as u32) & 1;
++                    let lo = u32::cast_from(w[b + (48usize + g / 2 * 32 + j) * lanes])
++                        >> ((g % 2) as u32 * 4);
++                    let hi = (u32::cast_from(w[b + (16usize + j) * lanes]) >> g as u32) & 1;
+                     let v = sc * f32::cast_from((lo & 15) | (hi << 4)) - min;
+                     let i = block * 256 + g * 32 + j;
+                     #[unroll]
+@@ -184,15 +220,19 @@ fn dense(
+                 }
+             }
+         } else {
+-            let d = scale(word(w, b + 208));
++            let d = scale(
++                u32::cast_from(w[b + 208usize * lanes])
++                    | (u32::cast_from(w[b + 209usize * lanes]) << 8),
++            );
+             for g in 0..16usize {
+-                let sc =
+-                    d * f32::cast_from(i32::cast_from(u32::cast_from(w[b + 192 + g]) ^ 128) - 128);
++                let sc = d * f32::cast_from(
++                    i32::cast_from(u32::cast_from(w[b + (192usize + g) * lanes]) ^ 128) - 128,
++                );
+                 for j in 0..16usize {
+                     let i = g * 16 + j;
+-                    let lo =
+-                        u32::cast_from(w[b + i / 128 * 64 + i % 64]) >> ((i / 64 % 2) as u32 * 4);
+-                    let hi = u32::cast_from(w[b + 128 + i / 128 * 32 + i % 32])
++                    let lo = u32::cast_from(w[b + (i / 128 * 64 + i % 64) * lanes])
++                        >> ((i / 64 % 2) as u32 * 4);
++                    let hi = u32::cast_from(w[b + (128usize + i / 128 * 32 + i % 32) * lanes])
+                         >> ((i / 32 % 4) as u32 * 2);
+                     let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
+                     let v = sc * f32::cast_from(q);
+@@ -214,6 +254,10 @@ fn dense(
+     }
+ }
+
++pub fn striped() -> bool {
++    std::env::var("QWEN4_STRIPE").as_deref() == Ok("1")
++}
++
+ pub fn definition(entry: &'static str) -> KernelDefinition {
+     let builder = KernelBuilder::new(
+         KernelSettings::new(
+@@ -242,7 +286,10 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
          swiglu::expand(scope, &x, &mut y);
          return builder.build();
      }
@@ -1616,3 +1809,51 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..7ca8185f521acce15818dc004aa405b8
          dense::expand(
              scope,
              &x,
+@@ -251,21 +298,34 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+             &buffer!(u32, 3),
+             entry.starts_with("project_q5"),
+             entry.ends_with("_batch"),
++            if striped() { 32 } else { 1 },
+         );
+         return builder.build();
+     }
+-    project::expand(
+-        scope,
+-        &x,
+-        &mut y,
+-        &buffer!(u32, 2),
+-        &buffer!(u8, 3),
+-        &buffer!(u8, 4),
+-        &buffer!(Atomic<u32>, 5),
+-        &buffer!(u32, 6),
+-        entry.ends_with("_iq2xs"),
+-        entry.ends_with("_iq3xxs"),
+-        entry.starts_with("grouped_"),
+-    );
++    macro_rules! emit {
++        ($ty:ty, $words:expr) => {
++            project::expand::<$ty>(
++                scope,
++                &x,
++                &mut y,
++                &buffer!(u32, 2),
++                &buffer!(u8, 3),
++                &buffer!($ty, 4),
++                &buffer!(Atomic<u32>, 5),
++                &buffer!(u32, 6),
++                entry.ends_with("_iq2xs"),
++                entry.ends_with("_iq3xxs"),
++                entry.starts_with("grouped_"),
++                $words,
++            )
++        };
++    }
++    if matches!(entry, "project_iq2s" | "project_iq3xxs")
++        && std::env::var("QWEN4_IQ_WORDS").as_deref() == Ok("1")
++    {
++        emit!(u32, true);
++    } else {
++        emit!(u8, false);
++    }
+     builder.build()
+ }
