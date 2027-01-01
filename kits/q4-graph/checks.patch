@@ -323,10 +323,10 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..2a05bb387f9276867779a5106edf5f9c
              anyhow::bail!("expected --serve CONFIG PORT KEY_FILE MODEL_NAME");
 diff --git a/experiments/qwen4-serving/src/prefill_check.rs b/experiments/qwen4-serving/src/prefill_check.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7728f0eef
+index 0000000000000000000000000000000000000000..e9bdd731ec82fa8af4e738a76426fbef3298e9cc
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefill_check.rs
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,120 @@
 +use crate::{server, Prefix, Weights};
 +use anyhow::{bail, ensure, Result};
 +use serde_json::json;
@@ -334,6 +334,7 @@ index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7
 +use std::{fs, io::Write, path::Path, sync::OnceLock};
 +
 +pub static TRACE: OnceLock<fs::File> = OnceLock::new();
++pub static REPLAY: OnceLock<(Vec<u8>, Vec<u8>, fs::File)> = OnceLock::new();
 +
 +pub fn trace(mut file: &fs::File, k: &[f32], v: &[f32], packed: &[u32]) -> std::io::Result<()> {
 +    let bytes: Vec<_> = k
@@ -351,12 +352,12 @@ index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7
 +
 +pub fn run(args: &[String]) -> Result<()> {
 +    let [backend, first, second, input, output] = args else {
-+        bail!("expected --check-prefill cpu|graph|trace-cpu|trace-graph|trace-single SHARD1 SHARD2 IDS.json OUTDIR");
++        bail!("expected --check-prefill cpu|graph|trace-cpu|trace-graph|trace-single|replay SHARD1 SHARD2 IDS.json OUTDIR");
 +    };
 +    ensure!(
 +        matches!(
 +            backend.as_str(),
-+            "cpu" | "graph" | "trace-cpu" | "trace-graph" | "trace-single"
++            "cpu" | "graph" | "trace-cpu" | "trace-graph" | "trace-single" | "replay"
 +        ),
 +        "unknown backend"
 +    );
@@ -380,6 +381,18 @@ index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7
 +    };
 +    let dir = Path::new(output);
 +    fs::create_dir(dir)?;
++    let replay = backend == "replay";
++    if replay {
++        let raw = fs::read(Path::new(input).with_file_name("cpu.bin"))?;
++        let codes = fs::read(Path::new(input).with_file_name("packed.bin"))?;
++        ensure!(
++            raw.len() == 34 * 10 * 4096 && codes.len() == 34 * 10 * 1088,
++            "invalid CPU history"
++        );
++        REPLAY
++            .set((raw, codes, fs::File::create_new(dir.join("pack.bin"))?))
++            .unwrap();
++    }
 +    let tracing = backend.starts_with("trace-");
 +    if tracing {
 +        TRACE
@@ -390,7 +403,7 @@ index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7
 +        ("fp32", Prefix::default as fn() -> Prefix),
 +        ("int8", Prefix::int8),
 +    ] {
-+        if tracing && kv == "fp32" {
++        if (tracing || replay) && kv == "fp32" {
 +            continue;
 +        }
 +        let save = |n, phase, row: &[f32]| -> Result<()> {
@@ -402,7 +415,7 @@ index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7
 +            fs::write(dir.join(format!("{kv}-{n}-{phase}.f32")), data)?;
 +            Ok(())
 +        };
-+        if backend == "graph" || backend == "trace-graph" {
++        if backend == "graph" || backend == "trace-graph" || replay {
 +            for n in LENGTHS {
 +                if tracing && !matches!(n, 15 | 33) {
 +                    continue;
@@ -448,7 +461,7 @@ index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..ba101f3993d8c9dee6eaaa3378b2b29b
  #[derive(Default)]
  pub struct Prefix {
 diff --git a/experiments/qwen4-serving/src/prefix/graph.rs b/experiments/qwen4-serving/src/prefix/graph.rs
-index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e86908aa5 100644
+index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495fb1f62ee 100644
 --- a/experiments/qwen4-serving/src/prefix/graph.rs
 +++ b/experiments/qwen4-serving/src/prefix/graph.rs
 @@ -1,8 +1,66 @@
@@ -578,8 +591,13 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e
          write(&s.pending, 0, &state.pending)?;
          let (gpu, pos) = state.device(capacity)?;
          self.prep.encode(
-@@ -210,26 +273,39 @@ impl Graph {
+@@ -208,28 +271,44 @@ impl Graph {
+                 pools,
+             },
          )?;
++        if let Some((raw, codes, _)) = crate::prefill_check::REPLAY.get() {
++            gpu.replay(layer / 4, rows, raw, codes)?;
++        }
          let attended = gpu.encode_device(cmd, *pos, rows, iq, pools, qg, k, v)?;
          self.dense.encode(
 -            cmd,
@@ -621,7 +639,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e
              return Err(Error::other("invalid graph batch"));
          }
          let state = &mut prefix.recurrent;
-@@ -255,10 +331,20 @@ impl Graph {
+@@ -255,10 +334,20 @@ impl Graph {
          }
          let packed = w.gpu.as_ref().unwrap().lock().unwrap();
          objc::rc::autoreleasepool(|| {
@@ -644,7 +662,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e
                  if layer == 1 {
                      let [key, value, ..] = &self.scratch;
                      self.dense
-@@ -276,24 +362,34 @@ impl Graph {
+@@ -276,24 +365,34 @@ impl Graph {
                  }
                  self.mix(cmd, rows, 2 * layer)?;
                  if layer % 4 == 3 {
@@ -686,7 +704,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e
                  let (gpu, pos) = attention.device(w.capacity)?;
                  gpu.finish(cmd)?;
                  *pos += rows;
-@@ -307,7 +403,7 @@ impl Graph {
+@@ -307,7 +406,7 @@ impl Graph {
              }
              packed.check_expert_error()?;
              Ok(if head {
@@ -1424,7 +1442,7 @@ index 0000000000000000000000000000000000000000..b27cd78df1f9a76f3f8bbdeea9a140c9
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/device.rs b/experiments/qwen4-serving/src/qsa/device.rs
-index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cbb0cebb4e 100644
+index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f697170864363 100644
 --- a/experiments/qwen4-serving/src/qsa/device.rs
 +++ b/experiments/qwen4-serving/src/qsa/device.rs
 @@ -49,7 +49,7 @@ impl Pipelines {
@@ -1445,12 +1463,13 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cb
      let bytes = size_of_val(data);
      assert!(offset * 4 + bytes <= buffer.length() as usize);
      unsafe {
-@@ -94,14 +94,14 @@ pub struct State {
+@@ -94,19 +94,39 @@ pub struct State {
      pending: Option<(CommandBuffer, usize)>,
      k: Buffer,
      v: Buffer,
 -    history: Option<(Buffer, Buffer)>,
 +    pub(super) history: Option<(Buffer, Buffer)>,
++    repack: Option<Buffer>,
      pooled: Buffer,
      iq: Buffer,
      qg: Buffer,
@@ -1463,7 +1482,39 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cb
      scratch: Buffer,
      output: Buffer,
  }
-@@ -269,7 +269,8 @@ impl State {
+
+ impl State {
++    pub fn replay(&mut self, slot: usize, rows: usize, raw: &[u8], codes: &[u8]) -> io::Result<()> {
++        let (_, arena) = self
++            .history
++            .as_ref()
++            .ok_or_else(|| io::Error::other("replay requires INT8"))?;
++        if self.repack.is_none() {
++            self.repack = Some(buffer(self.pipelines.queue.device(), self.capacity * 272)?);
++        }
++        for i in 0..rows {
++            let pos = self.next + i;
++            let index = pos * 10 + slot;
++            let kv = &raw[index * 4096..(index + 1) * 4096];
++            write(&self.k, i * 512, &kv[..2048]);
++            write(&self.v, i * 512, &kv[2048..]);
++            write(arena, pos * 272, &codes[index * 1088..(index + 1) * 1088]);
++        }
++        Ok(())
++    }
++
+     pub fn rewind(&mut self, len: usize) {
+         assert!(self.pending.is_none() && len <= self.next);
+         self.next = len;
+@@ -143,6 +163,7 @@ impl State {
+             k: alloc(rows * 512)?,
+             v: alloc(rows * 512)?,
+             history,
++            repack: None,
+             pooled: alloc(groups * 128)?,
+             iq: alloc(128)?,
+             qg: alloc(batch * 8192)?,
+@@ -269,7 +290,8 @@ impl State {
          {
              return Err(io::Error::other("invalid Metal QSA input shape"));
          }
@@ -1473,7 +1524,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cb
              let blit = command.new_blit_command_encoder();
              if pool_bytes != 0 {
                  blit.copy_from_buffer(
-@@ -280,8 +281,12 @@ impl State {
+@@ -280,8 +302,12 @@ impl State {
                      pool_bytes,
                  );
              }
@@ -1488,10 +1539,40 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cb
                  blit.copy_from_buffer(k, 0, &self.k, offset, kv_bytes);
                  blit.copy_from_buffer(v, 0, &self.v, offset, kv_bytes);
              }
-@@ -395,6 +400,27 @@ impl State {
+@@ -290,9 +316,14 @@ impl State {
+         if let Some((_, arena)) = &self.history {
+             let enc = command.new_compute_command_encoder();
+             enc.set_compute_pipeline_state(&self.pipelines.pack);
+-            enc.set_buffer(0, Some(k), 0);
+-            enc.set_buffer(1, Some(v), 0);
+-            enc.set_buffer(2, Some(arena), pos as u64 * 272 * 4);
++            // Replay packs the CPU inputs separately, leaving attention's live K/V untouched.
++            let inputs: [&BufferRef; 3] = match &self.repack {
++                Some(out) => [&self.k, &self.v, out],
++                None => [k, v, arena],
++            };
++            enc.set_buffer(0, Some(inputs[0]), 0);
++            enc.set_buffer(1, Some(inputs[1]), 0);
++            enc.set_buffer(2, Some(inputs[2]), pos as u64 * 272 * 4);
+             enc.dispatch_threads(
+                 MTLSize::new(rows as u64 * 16, 1, 1),
+                 MTLSize::new(256, 1, 1),
+@@ -395,6 +426,39 @@ impl State {
          if counts.chunks_exact(2).any(|pair| pair[0] > 2051) {
              return Err(io::Error::other("invalid Metal QSA selection"));
          }
++        if let Some(repack) = &self.repack {
++            let mut file = &crate::prefill_check::REPLAY.get().unwrap().2;
++            for buf in [&self.history.as_ref().unwrap().1, repack] {
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(
++                        buf.contents().cast::<u8>().add(self.next * 1088),
++                        batch * 1088,
++                    )
++                };
++                std::io::Write::write_all(&mut file, bytes)?;
++            }
++        }
 +        if let (Some(file), Some((_, arena))) = (crate::prefill_check::TRACE.get(), &self.history) {
 +            for i in 0..batch {
 +                let (k, v, packed) = unsafe {
@@ -1628,7 +1709,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..d276854004569842c2288754c84a1ec41f05b444 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..e75872a079469f719818d694ca8600704222e844 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
 @@ -26,17 +26,18 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
@@ -1786,7 +1867,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..d276854004569842c2288754c84a1ec4
                          >> ((i / 32 % 4) as u32 * 2);
                      let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
                      let v = sc * f32::cast_from(q);
-@@ -214,6 +254,10 @@ fn dense(
+@@ -214,12 +254,20 @@ fn dense(
      }
  }
 
@@ -1797,7 +1878,18 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..d276854004569842c2288754c84a1ec4
  pub fn definition(entry: &'static str) -> KernelDefinition {
      let builder = KernelBuilder::new(
          KernelSettings::new(
-@@ -242,7 +286,10 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+             CubeDim::new_1d(32).into(),
+             ExecutionMode::Unchecked,
+-            AddressType::U64,
++            if std::env::var("QWEN4_PACKED_U32").as_deref() == Ok("1") {
++                AddressType::U32
++            } else {
++                AddressType::U64
++            },
+         )
+         .no_contraction()
+         .no_debug_info()
+@@ -242,7 +290,10 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
          swiglu::expand(scope, &x, &mut y);
          return builder.build();
      }
@@ -1809,7 +1901,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..d276854004569842c2288754c84a1ec4
          dense::expand(
              scope,
              &x,
-@@ -251,21 +298,34 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -251,21 +302,34 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              &buffer!(u32, 3),
              entry.starts_with("project_q5"),
              entry.ends_with("_batch"),
