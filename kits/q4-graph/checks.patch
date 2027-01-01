@@ -3976,7 +3976,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..67de58248f632421c738cbea749608c8
                  }
                  Ok::<_, io::Error>(())
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556353afcb2 100644
+index 7d1824279081d2d451bcdb863e99f4a4dedacf17..b00d54d960f6d9d9c4afacdcdca7495014bcf709 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
 @@ -10,18 +10,21 @@ use std::io::{Error, ErrorKind, Result};
@@ -3995,7 +3995,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
  }
  
  pub(crate) struct Dense {
-+    mma: bool,
++    mma_rows: usize,
      matrices: HashMap<String, Matrix>,
 -    pipelines: HashMap<GgmlType, ComputePipelineState>,
 +    pipelines: HashMap<(GgmlType, bool), (ComputePipelineState, Option<ComputePipelineState>)>,
@@ -4003,7 +4003,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
  }
  
  impl Dense {
-@@ -30,47 +33,122 @@ impl Dense {
+@@ -30,47 +33,129 @@ impl Dense {
          let options = CompileOptions::new();
          options.set_fast_math_enabled(false);
          let mut pipelines = HashMap::new();
@@ -4023,6 +4023,13 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
 +        let mut wide = HashMap::new();
 +        let mut scalar = None;
 +        let mma = std::env::var("QWEN4_DENSE_MMA").as_deref() == Ok("1");
++        let mma_rows = if !mma {
++            0
++        } else if std::env::var("QWEN4_DENSE_ROWS").as_deref() == Ok("16") {
++            16
++        } else {
++            8
++        };
 +        if mma && std::env::var("QWEN4_DENSE_SPLIT").as_deref() != Ok("mixed") {
 +            return Err(Error::new(
 +                ErrorKind::InvalidInput,
@@ -4084,8 +4091,8 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
 +                };
 +                if mma {
 +                    entry.insert((
-+                        compile(kernel::mma_source(kind, split, true)?)?,
-+                        Some(compile(kernel::mma_source(kind, split, false)?)?),
++                        compile(kernel::mma_source(kind, split, mma_rows)?)?,
++                        Some(compile(kernel::mma_source(kind, split, 1)?)?),
 +                    ));
 +                } else {
 +                    entry.insert((
@@ -4150,18 +4157,18 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
                      kind: t.kind,
                      k: k as usize,
                      n: n as usize,
-@@ -78,8 +156,10 @@ impl Dense {
+@@ -78,8 +163,10 @@ impl Dense {
              );
          }
          Ok(Self {
-+            mma,
++            mma_rows,
              matrices,
              pipelines,
 +            wide,
          })
      }
  
-@@ -106,7 +186,7 @@ impl Dense {
+@@ -106,7 +193,7 @@ impl Dense {
          y: &BufferRef,
      ) -> Result<()> {
          let m = self.matrix(layer, key)?;
@@ -4170,7 +4177,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
              || x.length() < (rows * m.k * 4) as u64
              || y.length() < (rows * m.n * 4) as u64
              || std::ptr::eq(x, y)
-@@ -122,19 +202,43 @@ impl Dense {
+@@ -122,19 +209,43 @@ impl Dense {
          }
          let shape = [m.k as u32, m.n as u32, rows as u32];
          let enc = cmd.new_compute_command_encoder();
@@ -4208,13 +4215,13 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
 +                shape.as_ptr().cast(),
 +            );
 +        }
-+        let grid = if self.mma {
++        let grid = if self.mma_rows != 0 {
 +            let width = if rows == 1 && split {
 +                m.n * 32
 +            } else {
 +                m.n.next_multiple_of(32)
 +            };
-+            MTLSize::new(width as u64, rows.div_ceil(8) as u64, 1)
++            MTLSize::new(width as u64, rows.div_ceil(self.mma_rows) as u64, 1)
 +        } else if split || super::split_hc(m.kind, m.k, m.n) {
 +            MTLSize::new((m.n * 32) as u64, (rows / tile) as u64, 1)
 +        } else {
@@ -4225,7 +4232,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..e3a9bad1ed85a0a2ff12cdad4d61b556
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant/dense/kernel.rs b/experiments/qwen4-serving/src/quant/dense/kernel.rs
-index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70affd1d8879e 100644
+index b5376aeb863e8ad229a96024c4cd76b14d317411..cf42ace420f4d3ea954a1f486716f7e1159fd23b 100644
 --- a/experiments/qwen4-serving/src/quant/dense/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/dense/kernel.rs
 @@ -1,9 +1,37 @@
@@ -4300,7 +4307,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
      } else if comptime![kind == GgmlType::BF16 as u32] {
          f32::reinterpret(word(w, i * 2) << 16)
      } else {
-@@ -47,40 +87,427 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
+@@ -47,40 +87,439 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
  }
  
  #[cube(no_debug_symbols)]
@@ -4569,7 +4576,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +    shape: &[u32],
 +    #[comptime] kind: u32,
 +    #[comptime] split: bool,
-+    #[comptime] matrix: bool,
++    #[comptime] rows: usize,
 +    #[comptime] interleaved: bool,
 +) {
 +    let k = shape[0] as usize;
@@ -4578,25 +4585,23 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +    let col = ABSOLUTE_POS_X as usize;
 +    let parts = comptime![if split { 32usize } else { 1usize }];
 +    let span = k / parts;
-+    if comptime![matrix] {
-+        let start = ABSOLUTE_POS_Y as usize * 8;
++    if comptime![rows > 1] {
++        let start = ABSOLUTE_POS_Y as usize * rows;
 +        let remaining = shape[2] as usize - start;
-+        let len = select(remaining < 8, remaining, 8usize);
-+        let input = (start + select(lane / 4 < len, lane / 4, 0usize)) * k;
 +        let base = select(col < n, col, 0usize)
 +            / comptime![if interleaved { 32usize } else { 1usize }]
 +            * k;
-+        let mut a_tile = Shared::<[f32]>::new_slice(64usize);
-+        let mut b_tile = Shared::<[f32]>::new_slice(256usize);
-+        let mut total = Array::<f32>::new(8usize);
++        let mut a_tile = Shared::<[f32]>::new_slice(comptime![8 * rows]);
++        let mut b_tile = Shared::<[f32]>::new_slice(comptime![32 * rows]);
++        let mut total = Array::<f32>::new(rows);
 +        #[unroll]
-+        for r in 0..8usize {
++        for r in 0..rows {
 +            total[r] = 0.0f32;
 +        }
 +        for part in 0..parts {
 +            let mut acc = Sequence::<cmma::Matrix<f32>>::new();
 +            #[unroll]
-+            for _j in 0..4usize {
++            for _j in 0..comptime![rows / 2] {
 +                acc.push(cmma::Matrix::<f32>::from_value(
 +                    MatrixIdent::Accumulator,
 +                    8usize,
@@ -4611,24 +4616,34 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +                let values = fused_weights(w, base, i, lane, kind, interleaved);
 +                sync_plane();
 +                #[unroll]
-+                for j in 0..2usize {
-+                    a_tile[lane * 2 + j] = x[input + i + lane % 4 * 2 + j];
++                for t in 0..comptime![rows / 8] {
++                    let r = t * 8 + lane / 4;
++                    let input = (start + select(r < remaining, r, 0usize)) * k;
++                    #[unroll]
++                    for j in 0..2usize {
++                        a_tile[t * 64 + lane * 2 + j] = x[input + i + lane % 4 * 2 + j];
++                    }
 +                }
 +                #[unroll]
 +                for j in 0..8usize {
 +                    b_tile[j * 32 + lane] = values[j];
 +                }
 +                sync_plane();
-+                let mut a = unsafe {
-+                    cmma::Matrix::<f32>::uninitialized(
-+                        MatrixIdent::A,
-+                        8usize,
-+                        8usize,
-+                        8usize,
-+                        MatrixLayout::RowMajor,
-+                    )
-+                };
-+                cmma::load(&mut a, a_tile.slice(0usize, 64usize), 8u32);
++                let mut inputs = Sequence::<cmma::Matrix<f32>>::new();
++                #[unroll]
++                for t in 0..comptime![rows / 8] {
++                    let mut a = unsafe {
++                        cmma::Matrix::<f32>::uninitialized(
++                            MatrixIdent::A,
++                            8usize,
++                            8usize,
++                            8usize,
++                            MatrixLayout::RowMajor,
++                        )
++                    };
++                    cmma::load(&mut a, a_tile.slice(t * 64, t * 64 + 64), 8u32);
++                    inputs.push(a);
++                }
 +                #[unroll]
 +                for j in 0..4usize {
 +                    let mut b = unsafe {
@@ -4641,15 +4656,19 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +                        )
 +                    };
 +                    cmma::load(&mut b, b_tile.slice(j * 8, j * 8 + 232), 32u32);
-+                    let c = acc.index(j);
-+                    cmma::execute(&a, &b, c, c);
++                    #[unroll]
++                    for t in 0..comptime![rows / 8] {
++                        let c = acc.index(t * 4 + j);
++                        cmma::execute(inputs.index(t), &b, c, c);
++                    }
 +                }
 +            }
 +            sync_plane();
 +            #[unroll]
-+            for j in 0..4usize {
++            for j in 0..comptime![rows / 2] {
++                let offset = j / 4 * 256 + j % 4 * 8;
 +                cmma::store(
-+                    b_tile.slice_mut(j * 8, j * 8 + 232),
++                    b_tile.slice_mut(offset, offset + 232),
 +                    acc.index(j),
 +                    32u32,
 +                    MatrixLayout::RowMajor,
@@ -4657,7 +4676,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +            }
 +            sync_plane();
 +            #[unroll]
-+            for r in 0..8usize {
++            for r in 0..rows {
 +                let value = b_tile[r * 32 + lane];
 +                if comptime![split] {
 +                    total[r] += value;
@@ -4668,8 +4687,8 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +        }
 +        if col < n {
 +            #[unroll]
-+            for r in 0..8usize {
-+                if r < len {
++            for r in 0..rows {
++                if r < remaining {
 +                    y[(start + r) * n + col] = total[r];
 +                }
 +            }
@@ -4703,7 +4722,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +}
 +
 +enum Mode {
-+    Fused(bool),
++    Fused,
 +    Standard,
 +    Wide,
 +    ScalarHc,
@@ -4721,14 +4740,14 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +    generate(GgmlType::Q8_0, 1, true, Mode::ScalarHc)
 +}
 +
-+pub(super) fn mma_source(kind: GgmlType, split: bool, matrix: bool) -> std::io::Result<String> {
-+    generate(kind, 1, split, Mode::Fused(matrix))
++pub(super) fn mma_source(kind: GgmlType, split: bool, rows: usize) -> std::io::Result<String> {
++    generate(kind, rows, split, Mode::Fused)
 +}
 +
 +fn generate(kind: GgmlType, tile: usize, split: bool, mode: Mode) -> std::io::Result<String> {
 +    let quantized = matches!(kind, GgmlType::Q6K | GgmlType::Q8_0);
 +    let optimized = quantized && interleave(split);
-+    let address = if optimized || split || matches!(mode, Mode::Fused(_)) {
++    let address = if optimized || split || matches!(mode, Mode::Fused) {
 +        AddressType::U32
 +    } else {
 +        AddressType::U64
@@ -4742,7 +4761,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
          )
          .no_contraction()
          .no_debug_info()
-@@ -97,14 +524,50 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
+@@ -97,14 +536,50 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
              )
          };
      }
@@ -4754,7 +4773,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 -        &buffer!(u32, 3),
 -        kind as u32,
 -    );
-+    if let Mode::Fused(matrix) = mode {
++    if let Mode::Fused = mode {
 +        fused::expand(
 +            scope,
 +            &buffer!(f32, 0),
@@ -4763,7 +4782,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..0def9d5f1b52adb9f8d686432ee70aff
 +            &buffer!(u32, 3),
 +            kind as u32,
 +            split,
-+            matrix,
++            tile,
 +            optimized && kind == GgmlType::Q6K,
 +        );
 +    } else if matches!(mode, Mode::ScalarHc) {
