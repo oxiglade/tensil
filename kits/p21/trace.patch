@@ -1,0 +1,22 @@
+diff --git a/experiments/qwen4-serving/src/server.rs b/experiments/qwen4-serving/src/server.rs
+index 08f637f..b2158f4 100644
+--- a/experiments/qwen4-serving/src/server.rs
++++ b/experiments/qwen4-serving/src/server.rs
+@@ -344,6 +344,17 @@ async fn chat(
+                     .prefix
+                     .logits(&engine.weights, &ids[ids.len() - 1..])?;
+                 let token = sampler.sample(&logits).map_err(anyhow::Error::msg)?;
++                let best = token as usize;
++                let mut second = usize::from(best == 0);
++                for (i, &score) in logits.iter().enumerate() {
++                    if i != best && score > logits[second] {
++                        second = i;
++                    }
++                }
++                eprintln!(
++                    "sample {generated} {token} {second} {} {} {} {}",
++                    logits[best], logits[second], logits[248058], logits[248046]
++                );
+                 generated += 1;
+                 let Some(delta) = decoder.push(token).map_err(anyhow::Error::from_boxed)? else {
+                     reason = "stop";
