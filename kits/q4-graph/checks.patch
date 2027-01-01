@@ -1232,7 +1232,7 @@ index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..905c84eb8f7848ea7e51dd043fa20399
              }
              return graph
 diff --git a/experiments/qwen4-serving/src/prefix/graph.rs b/experiments/qwen4-serving/src/prefix/graph.rs
-index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57313c5883 100644
+index 0b4e0936de9dcd9a4810466fc159769536f9143d..a08581061649eb5db4f90cad6344a7a335061dcc 100644
 --- a/experiments/qwen4-serving/src/prefix/graph.rs
 +++ b/experiments/qwen4-serving/src/prefix/graph.rs
 @@ -1,11 +1,79 @@
@@ -1316,11 +1316,21 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
      delta: Vec<MetalDelta>,
      convolution: [linear::metal::History; 30],
      ple: ple::metal::History,
-@@ -20,6 +88,11 @@ struct Sparse {
+@@ -19,7 +87,21 @@ struct Sparse {
+     pending: Buffer,
  }
  
++const ROUTE_WORDS: usize = 256 + 8 + 8;
++
++#[derive(Default)]
++pub(super) struct Routes {
++    pub bytes: Vec<u8>,
++    pub restored: bool,
++}
++
  pub struct Graph {
 +    prompt_rows: usize,
++    pub(super) routes: Option<Routes>,
 +    tile: Option<[Buffer; 5]>,
 +    pub(super) wide_qsa: Option<qsa::device::Workspace>,
 +    pub(super) sparse_batches: usize,
@@ -1328,7 +1338,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
      dense: Dense,
      hc: block::hc::Hc,
      routing: block::routing::Pipelines,
-@@ -29,7 +102,7 @@ pub struct Graph {
+@@ -29,7 +111,7 @@ pub struct Graph {
      scales: Vec<Buffer>,
      filters: Vec<(Buffer, Buffer)>,
      sparse: Vec<Sparse>,
@@ -1337,7 +1347,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
      embedding: Buffer,
      gates: Buffer,
      mixed: Buffer,
-@@ -53,7 +126,35 @@ fn write(buffer: &BufferRef, offset: usize, data: &[f32]) -> Result<()> {
+@@ -53,7 +135,35 @@ fn write(buffer: &BufferRef, offset: usize, data: &[f32]) -> Result<()> {
  }
  
  impl Graph {
@@ -1374,7 +1384,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
          let alloc = |n: u64| buffer(device, n * 4, MTLResourceOptions::StorageModeShared);
          let load = |name: &str| -> Result<_> {
              let data = w.read_tensor(name)?;
-@@ -81,8 +182,23 @@ impl Graph {
+@@ -81,8 +191,24 @@ impl Graph {
              }
          }
          scales.push(load("output_hc_norm.weight")?);
@@ -1382,6 +1392,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
 +        let batch = |width: u64| alloc(prompt_rows as u64 * width);
          Ok(Self {
 +            prompt_rows,
++            routes: None,
 +            sparse_batches: 0,
 +            waits: 0,
 +            tile: if wide && wide_qsa.is_none() {
@@ -1399,7 +1410,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
              dense: Dense::prepare(w, device)?,
              hc: block::hc::Hc::new(device)?,
              routing: block::routing::Pipelines::new(device)?,
-@@ -97,7 +213,7 @@ impl Graph {
+@@ -97,7 +223,7 @@ impl Graph {
              gates: batch(4)?,
              mixed: batch(2048)?,
              output: batch(2048)?,
@@ -1408,7 +1419,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
              // Serial encoders reuse these slots after each stage consumes its inputs.
              scratch: [
                  batch(16384)?,
-@@ -128,16 +244,34 @@ impl Graph {
+@@ -128,16 +254,42 @@ impl Graph {
  
      fn moe(
          &self,
@@ -1418,6 +1429,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
          layer: usize,
          rows: usize,
 +        snapshot: Option<&Buffer>,
++        routes: Option<&Buffer>,
      ) -> Result<()> {
          let [experts, shared, ids, weights, gate, up] = &self.scratch;
 -        let project = |key, y: &Buffer| self.dense.encode(cmd, layer, key, rows, &self.mixed, y);
@@ -1427,9 +1439,16 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
 +            .encode(cmd, layer, "ffn_gate_inp.weight", rows, &self.mixed, shared)?;
          self.routing.route(cmd, rows, shared, ids, weights)?;
 -        packed.encode_experts(cmd, layer, &self.mixed, ids, experts, rows)?;
-+        if let Some(dst) = snapshot {
++        if let Some(dst) = routes.or(snapshot) {
 +            let blit = cmd.new_blit_command_encoder();
-+            let offset = ((80 * 8192 + layer * 16) * rows * 4) as u64;
++            let offset = if routes.is_some() {
++                let start = (layer * rows * ROUTE_WORDS * 4) as u64;
++                let bytes = (rows * 256 * 4) as u64;
++                blit.copy_from_buffer(shared, 0, dst, start, bytes);
++                start + bytes
++            } else {
++                ((80 * 8192 + layer * 16) * rows * 4) as u64
++            };
 +            let size = (rows * 8 * 4) as u64;
 +            blit.copy_from_buffer(ids, 0, dst, offset, size);
 +            blit.copy_from_buffer(weights, 0, dst, offset + size, size);
@@ -1447,7 +1466,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
          project("ffn_gate_shexp.weight", gate)?;
          project("ffn_up_shexp.weight", up)?;
          self.routing.swiglu(cmd, rows, gate, up)?;
-@@ -150,7 +284,7 @@ impl Graph {
+@@ -150,7 +302,7 @@ impl Graph {
  
      fn linear(
          &self,
@@ -1456,7 +1475,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
          packed: &GateUp,
          layer: usize,
          rows: usize,
-@@ -159,25 +293,41 @@ impl Graph {
+@@ -159,27 +311,49 @@ impl Graph {
          let i = layer - layer / 4;
          let (taps, norm) = &self.filters[i];
          let [qkvz, qkv, delta, gated, ba, _] = &self.scratch;
@@ -1503,8 +1522,16 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
 +        let cmd = commands.cmd;
          let s = &self.sparse[layer / 4];
          let [qg, iq, k, v, sums, pools] = &self.scratch;
++        if qsa::shared::FRESH.get().is_some() {
++            state
++                .device(capacity)?
++                .0
++                .capture_input(cmd, layer, rows, &self.mixed)?;
++        }
          for (key, out) in [
-@@ -189,50 +339,151 @@ impl Graph {
+             ("attn_q.weight", qg),
+             ("indexer.q_proj.weight", iq),
+@@ -189,50 +363,152 @@ impl Graph {
          ] {
              self.dense.encode(cmd, layer, key, rows, &self.mixed, out)?;
          }
@@ -1525,6 +1552,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
 -                q_norm: &s.q,
 -                k_norm: &s.k,
 -                pending: &s.pending,
++        gpu.capture_projection(cmd, k, v);
 +        if let Some(dst) = lane.filter(|_| layer == 3) {
 +            if (*pos, rows) != (32, 16) {
 +                return Err(Error::other("unexpected lane batch"));
@@ -1682,7 +1710,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
          if state.delta.is_empty() {
              for layer in (0..40).filter(|i| i % 4 != 3) {
                  state.delta.push(MetalDelta::from_gguf(
-@@ -255,10 +506,51 @@ impl Graph {
+@@ -255,10 +531,62 @@ impl Graph {
          }
          let packed = w.gpu.as_ref().unwrap().lock().unwrap();
          objc::rc::autoreleasepool(|| {
@@ -1700,6 +1728,17 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
 +                })
 +                .transpose()?;
 +            let stages = 80 * rows * 8192;
++            let routes = self
++                .routes
++                .as_ref()
++                .map(|_| {
++                    buffer(
++                        queue.device(),
++                        (40 * rows * ROUTE_WORDS * 4) as u64,
++                        MTLResourceOptions::StorageModeShared,
++                    )
++                })
++                .transpose()?;
 +            let snapshot = crate::drift::TAP
 +                .get()
 +                .map(|_| {
@@ -1736,7 +1775,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
                  if layer == 1 {
                      let [key, value, ..] = &self.scratch;
                      self.dense
-@@ -276,24 +568,66 @@ impl Graph {
+@@ -276,24 +604,73 @@ impl Graph {
                  }
                  self.mix(cmd, rows, 2 * layer)?;
                  if layer % 4 == 3 {
@@ -1760,7 +1799,14 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
                  self.mix(cmd, rows, 2 * layer + 1)?;
 -                self.moe(cmd, &packed, layer, rows)?;
 +                commands.cut("dense_out")?;
-+                self.moe(&mut commands, &packed, layer, rows, snapshot.as_ref())?;
++                self.moe(
++                    &mut commands,
++                    &packed,
++                    layer,
++                    rows,
++                    snapshot.as_ref(),
++                    routes.as_ref(),
++                )?;
 +                let cmd = commands.cmd;
                  self.hc
                      .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
@@ -1811,10 +1857,25 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
                  let (gpu, pos) = attention.device(w.capacity)?;
                  gpu.finish(cmd)?;
                  *pos += rows;
-@@ -306,8 +640,11 @@ impl Graph {
+@@ -306,8 +683,26 @@ impl Graph {
                  }
              }
              packed.check_expert_error()?;
++            if let (Some(dst), Some(trace)) = (routes, &mut self.routes) {
++                let start = prefix.sparse[0].device(w.capacity)?.1 - rows;
++                for value in [start, rows, head as usize, trace.restored as usize] {
++                    trace.bytes.extend((value as u32).to_le_bytes());
++                }
++                trace
++                    .bytes
++                    .extend(tokens.iter().flat_map(|id| id.to_le_bytes()));
++                trace.bytes.extend_from_slice(unsafe {
++                    std::slice::from_raw_parts(
++                        dst.contents().cast::<u8>(),
++                        40 * rows * ROUTE_WORDS * 4,
++                    )
++                });
++            }
 +            self.sparse_batches += commands.sparse_batches;
 +            self.waits += commands.waits;
 +            state.incomplete = false;
@@ -1826,10 +1887,10 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..fc52470ab2133bd2468987043cdcab57
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda694108657eb69
+index 0000000000000000000000000000000000000000..48a6e41518201aba2c0a1b75e02d75b5558886e1
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,447 @@
 +use super::{Prefix, Weights};
 +use crate::{server, Sampler};
 +use anyhow::{ensure, Result};
@@ -1978,7 +2039,7 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +pub fn run(args: &[String]) -> Result<()> {
 +    let [first, second, path, kv, order, output] = args else {
 +        anyhow::bail!(
-+            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV|profile|profile512|wide:OFFSET SCORES.f32le"
++            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV|profile|profile512|wide:OFFSET|routes530 SCORES.f32le"
 +        );
 +    };
 +    let mut prefix = match kv.as_str() {
@@ -1987,7 +2048,8 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +        _ => anyhow::bail!("expected fp32 or int8"),
 +    };
 +    let profile = matches!(order.as_str(), "profile" | "profile512");
-+    let wide = order
++    let trace_routes = order == "routes530";
++    let wide = if trace_routes { "wide:1" } else { order }
 +        .strip_prefix("wide:")
 +        .map(str::parse::<usize>)
 +        .transpose()?;
@@ -2023,6 +2085,9 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +    );
 +    let (&pending, prompt) = tokens.split_last().unwrap();
 +    let (&replay, base) = prompt.split_last().unwrap();
++    if trace_routes {
++        ensure!(tokens.len() == 530, "expected 530 route inputs");
++    }
 +    if order == "profile512" {
 +        ensure!(prompt.len() == 512, "expected 512 rows and one probe token");
 +    }
@@ -2049,6 +2114,9 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +    }
 +    let mut graph = w.graph.as_ref().unwrap().lock().unwrap();
 +    let rows = graph.prompt_rows();
++    if trace_routes {
++        graph.routes = Some(Default::default());
++    }
 +    ensure!(base.len() >= offset, "missing initial row");
 +    let mut wide_calls = 0;
 +    let mut wide_rows = 0;
@@ -2103,6 +2171,9 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +        reference.extend(row);
 +    }
 +    prefix.restore(saved);
++    if let Some(routes) = &mut graph.routes {
++        routes.restored = true;
++    }
 +    let raw = encode(&reference);
 +    write_scores(output, &raw)?;
 +    println!(
@@ -2181,6 +2252,9 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +            "{}",
 +            json!({"phase":"restore", "trial":trial, "verified":true})
 +        );
++    }
++    if let Some(routes) = graph.routes.take() {
++        write_scores(&format!("{output}.routes"), &routes.bytes)?;
 +    }
 +    println!("{}", json!({"phase":"end", "memory":memory(&w)?}));
 +    Ok(())
@@ -2265,7 +2339,7 @@ index 0000000000000000000000000000000000000000..430fcfde804e26f67253a623dda69410
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa.rs b/experiments/qwen4-serving/src/qsa.rs
-index fc8e44b7d1943a1acb6aa5746364e605fa00f355..2a2ad514d29447038d28b3eaca40a5ee00169872 100644
+index fc8e44b7d1943a1acb6aa5746364e605fa00f355..4322714ad289e4e2bd98e2942b4efdbd4b8ef428 100644
 --- a/experiments/qwen4-serving/src/qsa.rs
 +++ b/experiments/qwen4-serving/src/qsa.rs
 @@ -3,6 +3,10 @@ use tensil::{rope_in_place, scaled_dot_product_attention_into, TensorView};
@@ -2279,7 +2353,19 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..2a2ad514d29447038d28b3eaca40a5ee
  #[cfg(target_os = "macos")]
  pub(crate) mod device;
  #[cfg(target_os = "macos")]
-@@ -232,13 +236,16 @@ impl Attention {
+@@ -184,6 +188,11 @@ impl Attention {
+         let k_norm = w.tensor(layer, "attn_k_norm.weight")?;
+         let mut pools = Vec::with_capacity(inputs.len());
+         for (i, mut sum) in sums.into_iter().enumerate() {
++            if let Some(tap) = shared::FRESH.get() {
++                tap.lock()
++                    .unwrap()
++                    .record(layer, start, i, inputs[i], &k[i], &v[i]);
++            }
+             let pos = start + i;
+             let rot = rotation(pos);
+             for (s, prev) in sum.iter_mut().zip(&self.pending) {
+@@ -232,13 +241,16 @@ impl Attention {
              if let Some(pool) = pools[i].take() {
                  self.pooled.push(pool);
              }
@@ -2297,12 +2383,15 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..2a2ad514d29447038d28b3eaca40a5ee
          let pos = self.kv.len();
          let mut scores = Vec::with_capacity((pos + 1) / 4);
          for pool in &self.pooled {
-@@ -249,33 +256,66 @@ impl Attention {
+@@ -249,33 +261,69 @@ impl Attention {
              }
              scores.push(score);
          }
 -        let selected = select_indices(&scores, pos + 1).map_err(io::Error::other)?;
 -        let n = selected.len();
++        if let Some(tap) = shared::FRESH.get() {
++            tap.lock().unwrap().selection(&scores);
++        }
 +        select_indices(&scores, pos + 1).map_err(io::Error::other)
 +    }
 +
@@ -2886,7 +2975,7 @@ index 0000000000000000000000000000000000000000..e48c099297b413bc1b53ae94e5477db6
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/device.rs b/experiments/qwen4-serving/src/qsa/device.rs
-index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443c45b21f6 100644
+index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..fa0c40518ed9e92ff62ca6d6920543d655646d91 100644
 --- a/experiments/qwen4-serving/src/qsa/device.rs
 +++ b/experiments/qwen4-serving/src/qsa/device.rs
 @@ -36,7 +36,8 @@ impl Pipelines {
@@ -2946,7 +3035,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
  pub struct State {
      pipelines: &'static Pipelines,
      capacity: usize,
-@@ -94,19 +117,36 @@ pub struct State {
+@@ -94,19 +117,37 @@ pub struct State {
      pending: Option<(CommandBuffer, usize)>,
      k: Buffer,
      v: Buffer,
@@ -2962,6 +3051,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
 -    count: Buffer,
 -    scratch: Buffer,
 -    output: Buffer,
++    producer: Option<(usize, usize, Buffer)>,
 +    pub(super) workspace: Workspace,
 +    pub(super) count: Buffer,
  }
@@ -2989,7 +3079,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
      pub fn rewind(&mut self, len: usize) {
          assert!(self.pending.is_none() && len <= self.next);
          self.next = len;
-@@ -143,15 +183,13 @@ impl State {
+@@ -143,18 +184,46 @@ impl State {
              k: alloc(rows * 512)?,
              v: alloc(rows * 512)?,
              history,
@@ -3000,6 +3090,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
              dims: alloc(3)?,
 -            scores: alloc(batch * groups)?,
 -            ids: alloc(batch * 2051)?,
++            producer: None,
 +            workspace: Workspace::new(pipelines.queue.device(), batch, capacity)?,
              count: alloc(batch * 2)?,
 -            scratch: alloc(batch * 33 * 16 * 258)?,
@@ -3007,7 +3098,39 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
          })
      }
  
-@@ -171,7 +209,10 @@ impl State {
++    pub fn capture_input(
++        &mut self,
++        cmd: &CommandBufferRef,
++        layer: usize,
++        rows: usize,
++        x: &BufferRef,
++    ) -> io::Result<()> {
++        if rows > MAX_BATCH || self.next + rows > 35 || self.producer.is_some() {
++            return Err(io::Error::other("unexpected producer batch"));
++        }
++        let visible: usize = (1..=rows).map(|i| (self.next + i) / 4).sum();
++        let dst = buffer(self.pipelines.queue.device(), rows * 3072 + visible)?;
++        let blit = cmd.new_blit_command_encoder();
++        blit.copy_from_buffer(x, 0, &dst, 0, rows as u64 * 2048 * 4);
++        blit.end_encoding();
++        self.producer = Some((layer, rows, dst));
++        Ok(())
++    }
++
++    pub fn capture_projection(&self, cmd: &CommandBufferRef, k: &BufferRef, v: &BufferRef) {
++        if let Some((_, rows, dst)) = &self.producer {
++            let size = *rows as u64 * 512 * 4;
++            let blit = cmd.new_blit_command_encoder();
++            blit.copy_from_buffer(k, 0, dst, 4 * size, size);
++            blit.copy_from_buffer(v, 0, dst, 5 * size, size);
++            blit.end_encoding();
++        }
++    }
++
+     pub fn batch(
+         &mut self,
+         pos: usize,
+@@ -171,7 +240,10 @@ impl State {
              command.wait_until_completed();
              self.finish(command)?;
              Ok(unsafe {
@@ -3019,7 +3142,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
              }
              .to_vec())
          })
-@@ -186,7 +227,7 @@ impl State {
+@@ -186,7 +258,7 @@ impl State {
          {
              return Err(io::Error::other("Metal QSA command already pending"));
          }
@@ -3028,7 +3151,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
              return Err(io::Error::other("invalid Metal QSA append position"));
          }
          Ok(())
-@@ -208,7 +249,8 @@ impl State {
+@@ -208,7 +280,8 @@ impl State {
          let batch = qg.len() / 8192;
          self.validate(command, pos, batch)?;
          let groups = (pos + batch) / 4;
@@ -3038,7 +3161,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
              || !iq.len().is_multiple_of(batch * 128)
              || qg.len() != batch * 8192
              || k.len() != batch * 512
-@@ -239,16 +281,18 @@ impl State {
+@@ -239,16 +312,18 @@ impl State {
              batch,
              iq.len() / (batch * 128),
              [&self.iq, &self.qg, &self.k, &self.v],
@@ -3060,7 +3183,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
          command: &CommandBufferRef,
          pos: usize,
          rows: usize,
-@@ -257,8 +301,18 @@ impl State {
+@@ -257,8 +332,18 @@ impl State {
          qg: &BufferRef,
          k: &BufferRef,
          v: &BufferRef,
@@ -3080,7 +3203,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
          let pool_bytes = ((pos + rows) / 4 - pos / 4) as u64 * 128 * 4;
          let kv_bytes = rows as u64 * 512 * 4;
          if iq.length() < kv_bytes
-@@ -269,7 +323,14 @@ impl State {
+@@ -269,7 +354,14 @@ impl State {
          {
              return Err(io::Error::other("invalid Metal QSA input shape"));
          }
@@ -3096,7 +3219,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
              let blit = command.new_blit_command_encoder();
              if pool_bytes != 0 {
                  blit.copy_from_buffer(
-@@ -280,30 +341,43 @@ impl State {
+@@ -280,30 +372,43 @@ impl State {
                      pool_bytes,
                  );
              }
@@ -3148,7 +3271,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
      }
  
      fn dispatch(
-@@ -313,6 +387,7 @@ impl State {
+@@ -313,6 +418,7 @@ impl State {
          batch: usize,
          heads: usize,
          [iq, qg, k, v]: [&BufferRef; 4],
@@ -3156,13 +3279,32 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
      ) {
          let p = self.pipelines;
          let end = pos + batch;
-@@ -337,16 +412,16 @@ impl State {
+@@ -337,16 +443,35 @@ impl State {
                  &p.index,
                  groups.div_ceil(256) as u64,
                  1,
 -                &[iq, &self.pooled, &self.dims, &self.scores],
 +                &[iq, &self.pooled, &self.dims, &workspace.scores],
              );
++            if let Some((_, rows, dst)) = &self.producer {
++                assert_eq!(*rows, batch);
++                let blit = command.new_blit_command_encoder();
++                let mut offset = (batch * 3072 * 4) as u64;
++                for i in 0..batch {
++                    let size = ((pos + i + 1) / 4 * 4) as u64;
++                    if size != 0 {
++                        blit.copy_from_buffer(
++                            &workspace.scores,
++                            (i * groups * 4) as u64,
++                            dst,
++                            offset,
++                            size,
++                        );
++                        offset += size;
++                    }
++                }
++                blit.end_encoding();
++            }
          }
          dispatch(
              &p.select,
@@ -3176,7 +3318,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
          let splits = end.min(2051).div_ceil(64) as u64;
          if let Some((pages, arena)) = &self.history {
              let [q, k, v, ids, count, tmp] = args;
-@@ -363,15 +438,10 @@ impl State {
+@@ -363,15 +488,10 @@ impl State {
              &p.merge,
              16,
              1,
@@ -3193,7 +3335,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
      pub fn finish(&mut self, command: &CommandBufferRef) -> io::Result<()> {
          let Some((pending, batch)) = &self.pending else {
              return Err(io::Error::other("no pending Metal QSA command"));
-@@ -386,7 +456,9 @@ impl State {
+@@ -386,7 +506,9 @@ impl State {
              return Err(io::Error::other("expected completed Metal QSA command"));
          }
          let batch = *batch;
@@ -3204,7 +3346,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
          if status == MTLCommandBufferStatus::Error {
              return Err(io::Error::other("Metal QSA command failed"));
          }
-@@ -395,6 +467,124 @@ impl State {
+@@ -395,6 +517,157 @@ impl State {
          if counts.chunks_exact(2).any(|pair| pair[0] > 2051) {
              return Err(io::Error::other("invalid Metal QSA selection"));
          }
@@ -3215,6 +3357,39 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..89caf593d51acf923990e63ba8745443
 +        }
 +        if super::shared::CAPTURE.get().is_some() {
 +            let (_, arena) = self.history.as_ref().unwrap();
++            if let Some(tap) = super::shared::FRESH.get() {
++                let (layer, rows, src) = self
++                    .producer
++                    .take()
++                    .ok_or_else(|| io::Error::other("missing producer"))?;
++                if rows != batch {
++                    return Err(io::Error::other("wrong producer batch"));
++                }
++                let data = unsafe {
++                    std::slice::from_raw_parts(
++                        src.contents().cast::<f32>(),
++                        src.length() as usize / 4,
++                    )
++                };
++                let mut tap = tap.lock().unwrap();
++                let mut scores = rows * 3072;
++                for i in 0..rows {
++                    let x = i * 2048;
++                    let k = rows * 2048 + i * 512;
++                    let v = k + rows * 512;
++                    let visible = (self.next + i + 1) / 4;
++                    tap.record(
++                        layer,
++                        self.next,
++                        i,
++                        &data[x..x + 2048],
++                        &data[k..k + 512],
++                        &data[v..v + 512],
++                    );
++                    tap.selection(&data[scores..scores + visible]);
++                    scores += visible;
++                }
++            }
 +            for i in 0..batch {
 +                let n = counts[2 * i] as usize;
 +                let pos = counts[2 * i + 1] as usize;
@@ -3404,10 +3579,10 @@ index ce874fd30665c003a2351778808e49799aec84bd..708c5dee70d5f2455f71d24fa236e938
          encoder.set_bytes(
 diff --git a/experiments/qwen4-serving/src/qsa/shared.rs b/experiments/qwen4-serving/src/qsa/shared.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..965c3575ec7f4a1fe6b0f3a44448d1540b9e7c2c
+index 0000000000000000000000000000000000000000..e6c0db8e7f0cf99b4c03d6bb57f9493dbb65e7ff
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/shared.rs
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,267 @@
 +use super::{attend_gathered, pack, Block, Kv, Packed};
 +use crate::{server, Prefix, Weights};
 +use anyhow::{bail, ensure, Result};
@@ -3420,6 +3595,38 @@ index 0000000000000000000000000000000000000000..965c3575ec7f4a1fe6b0f3a44448d154
 +};
 +
 +pub static CAPTURE: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
++pub static FRESH: OnceLock<Mutex<Producers>> = OnceLock::new();
++
++#[derive(Default, Debug)]
++pub struct Producers {
++    mixed: Vec<u8>,
++    projected: Vec<u8>,
++    scores: Vec<u8>,
++}
++
++impl Producers {
++    pub fn record(
++        &mut self,
++        layer: usize,
++        start: usize,
++        slot: usize,
++        x: &[f32],
++        k: &[f32],
++        v: &[f32],
++    ) {
++        for id in [layer, start, slot, start + slot] {
++            self.mixed.extend((id as u32).to_le_bytes());
++        }
++        self.mixed.extend(floats(x));
++        self.projected.extend(floats(k));
++        self.projected.extend(floats(v));
++    }
++
++    pub fn selection(&mut self, scores: &[f32]) {
++        self.scores.extend(floats(scores));
++    }
++}
++
 +const ROW: usize = 62548 + 32;
 +
 +fn floats(x: &[f32]) -> Vec<u8> {
@@ -3460,6 +3667,10 @@ index 0000000000000000000000000000000000000000..965c3575ec7f4a1fe6b0f3a44448d154
 +}
 +
 +pub fn run(args: &[String]) -> Result<()> {
++    if let [mode, weights, dir] = args {
++        ensure!(mode == "project");
++        return project(Path::new(weights), Path::new(dir));
++    }
 +    if let [mode, dir] = args {
 +        ensure!(mode == "replay");
 +        return replay(Path::new(dir));
@@ -3467,7 +3678,12 @@ index 0000000000000000000000000000000000000000..965c3575ec7f4a1fe6b0f3a44448d154
 +    let [mode, first, second, input, output] = args else {
 +        bail!("--shared35 cpu|graph A B prompt35.u32le OUT or --shared35 replay OUT");
 +    };
++    let fresh = mode.starts_with("fresh-");
++    let mode = mode.strip_prefix("fresh-").unwrap_or(mode);
 +    ensure!(mode == "cpu" || mode == "graph");
++    if fresh {
++        FRESH.set(Mutex::default()).unwrap();
++    }
 +    let bytes = fs::read(input)?;
 +    ensure!(
 +        format!("{:x}", Sha256::digest(&bytes))
@@ -3497,6 +3713,61 @@ index 0000000000000000000000000000000000000000..965c3575ec7f4a1fe6b0f3a44448d154
 +        fs::write(dir.join(format!("rows.{i}")), chunk)?;
 +    }
 +    fs::write(dir.join("int8.f32le"), floats(&scores))?;
++    if let Some(tap) = FRESH.get() {
++        let tap = tap.lock().unwrap();
++        ensure!(
++            tap.mixed.len() == 350 * 8208
++                && tap.projected.len() == 350 * 4096
++                && tap.scores.len() == 5760
++        );
++        fs::write(dir.join("mixed"), &tap.mixed)?;
++        fs::write(dir.join("projected"), &tap.projected)?;
++        fs::write(dir.join("groups"), &tap.scores)?;
++        if mode == "cpu" {
++            let mut file = fs::File::create(dir.join("weights"))?;
++            for layer in (3..40).step_by(4) {
++                for key in ["attn_k.weight", "attn_v.weight", "attn_k_norm.weight"] {
++                    file.write_all(&floats(&w.tensor(layer, key)?))?;
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++fn project(weights: &Path, dir: &Path) -> Result<()> {
++    const MATRIX: usize = 512 * 2048;
++    const STRIDE: usize = 2 * MATRIX + 256;
++    let read = |file: &Path, words: usize| -> Result<Vec<f32>> {
++        let bytes = fs::read(file)?;
++        ensure!(bytes.len() == words * 4);
++        Ok(bytes
++            .chunks_exact(4)
++            .map(|b| f32::from_bits(word(b)))
++            .collect())
++    };
++    let weights = read(weights, 10 * STRIDE)?;
++    let mixed = read(&dir.join("mixed"), 350 * 2052)?;
++    let projected = read(&dir.join("projected"), 350 * 1024)?;
++    let mut rows = mixed.chunks_exact(2052).zip(projected.chunks_exact(1024));
++    let mut stdout = io::BufWriter::new(io::stdout().lock());
++    for (start, width) in [(0, 1), (1, 16), (17, 16), (33, 1), (34, 1)] {
++        for w in weights.chunks_exact(STRIDE) {
++            for pos in start..start + width {
++                let (x, kv) = rows.next().unwrap();
++                let mut out = Vec::with_capacity(1536);
++                for row in w[..2 * MATRIX].chunks_exact(2048) {
++                    out.push(tensil::dot(row, &x[4..])?);
++                }
++                out.extend_from_slice(&kv[..512]);
++                for head in out[1024..].chunks_exact_mut(super::HEAD) {
++                    super::normalize(head, &w[2 * MATRIX..], &super::rotation(pos))?;
++                }
++                stdout.write_all(&floats(&out))?;
++            }
++        }
++    }
++    stdout.flush()?;
 +    Ok(())
 +}
 +
