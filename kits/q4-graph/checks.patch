@@ -3419,7 +3419,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..e4583a9516f0edf9ee3b47664920e592
          .compile(builder.build(), &Default::default())
          .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb4ce2c656 100644
+index dc87a737e3edd4714084410c56668bbbe490be03..a635e713c1cc2a2f00b1530dadedd6a10e8c4854 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
@@ -3466,7 +3466,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
  }
  
  fn bank<'a>(w: &'a Weights, layer: usize, part: &str) -> io::Result<&'a crate::gguf::Tensor> {
-@@ -69,16 +95,38 @@ mod gpu {
+@@ -69,16 +95,39 @@ mod gpu {
      use metal::*;
      use std::slice;
  
@@ -3494,6 +3494,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
          grouped: [ComputePipelineState; 3],
 +        paired: Option<Paired>,
 +        wide: Option<Wide>,
++        mma: bool,
          swiglu: ComputePipelineState,
          banks: Vec<[Buffer; 3]>,
          qkvz: Vec<Buffer>,
@@ -3506,7 +3507,21 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
          dense_out: Buffer,
          input: Buffer,
          out: [Buffer; 2],
-@@ -105,9 +153,16 @@ mod gpu {
+@@ -87,6 +136,13 @@ mod gpu {
+ 
+     impl GateUp {
+         pub fn prepare(w: &Weights) -> io::Result<Self> {
++            let mma = std::env::var("QWEN4_IQ_MMA").as_deref() == Ok("1");
++            if mma && !kernel::iq_striped() {
++                return Err(Error::new(
++                    ErrorKind::InvalidInput,
++                    "IQ MMA requires QWEN4_IQ_STRIPE=1",
++                ));
++            }
+             let device = Device::system_default().ok_or_else(|| Error::other("no Metal device"))?;
+             let options = CompileOptions::new();
+             options.set_fast_math_enabled(false);
+@@ -105,9 +161,16 @@ mod gpu {
                      .new_library_with_source(&src, &options)
                      .map_err(Error::other)?;
                  let f = lib.get_function(name, None).map_err(Error::other)?;
@@ -3515,17 +3530,37 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                      .new_compute_pipeline_state_with_function(&f)
 -                    .map_err(Error::other)
 +                    .map_err(Error::other)?;
-+                if name.starts_with("project_q")
-+                    && super::super::split_packed()
++                if (name.starts_with("mma_")
++                    || (name.starts_with("project_q") && super::super::split_packed()))
 +                    && pipeline.thread_execution_width() != 32
 +                {
-+                    return Err(Error::other("packed split requires a 32-lane SIMD group"));
++                    return Err(Error::other("packed kernel requires a 32-lane SIMD group"));
 +                }
 +                Ok(pipeline)
              };
              let indexed = |name, grid: &[u8], signs: &[u8]| -> io::Result<_> {
                  let lut = [grid, signs].concat();
-@@ -139,7 +194,16 @@ mod gpu {
+@@ -122,24 +185,33 @@ mod gpu {
+             };
+             let formats = [
+                 indexed(
+-                    "project_iq2xs",
++                    if mma { "fma_iq2xs" } else { "project_iq2xs" },
+                     IQ2XS_GRID.map(u64::to_le_bytes).as_flattened(),
+                     &KSIGNS_IQ2XS,
+                 )?,
+                 indexed(
+-                    "project_iq2s",
++                    if mma { "fma_iq2s" } else { "project_iq2s" },
+                     IQ2S_GRID.map(u64::to_le_bytes).as_flattened(),
+                     &[],
+                 )?,
+                 indexed(
+-                    "project_iq3xxs",
++                    if mma { "fma_iq3xxs" } else { "project_iq3xxs" },
+                     IQ3XXS_GRID.map(u32::to_le_bytes).as_flattened(),
+                     &KSIGNS_IQ2XS,
+                 )?,
              ];
              let swiglu = compile("swiglu")?;
              let q5 = [compile("project_q5")?, compile("project_q5_batch")?];
@@ -3543,7 +3578,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
              let dense = |name: &str, len| -> io::Result<_> {
                  let buffer = alloc(len)?;
                  let data =
-@@ -165,13 +229,45 @@ mod gpu {
+@@ -165,13 +237,54 @@ mod gpu {
                          slice::from_raw_parts_mut(buffer.contents().cast(), t.bytes as usize)
                      };
                      w.files[t.shard].read_exact_at(data, t.offset)?;
@@ -3552,11 +3587,12 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  };
                  banks.push([load("gate")?, load("up")?, load("down")?]);
              }
-+            let wide = std::env::var("QWEN4_IQ_GROUPS").as_deref() == Ok("1");
++            let wide = mma || std::env::var("QWEN4_IQ_GROUPS").as_deref() == Ok("1");
 +            let out_bytes = if wide { 512 } else { 16 } * 4096 * 4;
              Ok(Self {
                  queue: device.new_command_queue(),
                  formats,
++                mma,
 +                wide: if wide {
 +                    Some(Wide {
 +                        count: compile("count_routes")?,
@@ -3564,16 +3600,24 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
 +                        scatter: compile("scatter_routes")?,
 +                        counts: alloc(257 * 4)?,
 +                        tiles: alloc((1 + (512 + TILE_PADDING) * 10) as u64 * 4)?,
-+                        projections: [
-+                            compile("wide_iq2xs")?,
-+                            compile("wide_iq2s")?,
-+                            compile("wide_iq3xxs")?,
-+                        ],
++                        projections: if mma {
++                            [
++                                compile("mma_iq2xs")?,
++                                compile("mma_iq2s")?,
++                                compile("mma_iq3xxs")?,
++                            ]
++                        } else {
++                            [
++                                compile("wide_iq2xs")?,
++                                compile("wide_iq2s")?,
++                                compile("wide_iq3xxs")?,
++                            ]
++                        },
 +                    })
 +                } else {
 +                    None
 +                },
-+                paired: if std::env::var("QWEN4_IQ_PAIRS").as_deref() == Ok("1") {
++                paired: if !mma && std::env::var("QWEN4_IQ_PAIRS").as_deref() == Ok("1") {
 +                    Some(Paired {
 +                        routes: compile("pair_routes")?,
 +                        pairs: alloc(128 * 3 * 4)?,
@@ -3589,7 +3633,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  grouped: [
                      compile("grouped_iq2xs")?,
                      compile("grouped_iq2s")?,
-@@ -181,11 +277,19 @@ mod gpu {
+@@ -181,11 +294,19 @@ mod gpu {
                  banks,
                  q5,
                  q6,
@@ -3610,7 +3654,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  error: alloc(4)?,
              })
          }
-@@ -194,6 +298,10 @@ mod gpu {
+@@ -194,6 +315,10 @@ mod gpu {
              &self.queue
          }
  
@@ -3621,7 +3665,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
          /// Encode row-major f32 [rows, 2048] -> [rows, 12288] without submitting.
          pub fn encode_qkvz(
              &self,
-@@ -211,7 +319,12 @@ mod gpu {
+@@ -211,7 +336,12 @@ mod gpu {
                  input,
                  output,
                  rows,
@@ -3635,7 +3679,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  &self.qkvz[layer - layer / 4],
                  12288,
              )
-@@ -222,8 +335,20 @@ mod gpu {
+@@ -222,8 +352,20 @@ mod gpu {
              cmd: &CommandBufferRef,
              input: &BufferRef,
              output: &BufferRef,
@@ -3657,7 +3701,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
          }
  
          fn encode_dense(
-@@ -231,11 +356,12 @@ mod gpu {
+@@ -231,11 +373,12 @@ mod gpu {
              input: &BufferRef,
              output: &BufferRef,
              rows: usize,
@@ -3672,7 +3716,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  || input.length() < rows as u64 * 2048 * 4
                  || output.length() < rows as u64 * n * 4
                  || std::ptr::eq(input, output)
-@@ -247,11 +373,18 @@ mod gpu {
+@@ -247,11 +390,18 @@ mod gpu {
              }
              let enc = cmd.new_compute_command_encoder();
              enc.set_compute_pipeline_state(pipeline);
@@ -3695,7 +3739,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
              enc.end_encoding();
              Ok(())
          }
-@@ -278,7 +411,7 @@ mod gpu {
+@@ -278,7 +428,7 @@ mod gpu {
  
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
@@ -3704,18 +3748,22 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
              })?;
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
-@@ -339,8 +472,9 @@ mod gpu {
+@@ -339,8 +489,13 @@ mod gpu {
              output: &BufferRef,
              rows: usize,
          ) -> io::Result<()> {
-+            let wide = self.wide.as_ref().filter(|_| (32..=512).contains(&rows));
++            let min_rows = if self.mma { 2 } else { 32 };
++            let wide = self
++                .wide
++                .as_ref()
++                .filter(|_| (min_rows..=512).contains(&rows));
              if layer >= self.banks.len()
 -                || !(1..=16).contains(&rows)
 +                || (wide.is_none() && !(1..=16).contains(&rows))
                  || input.length() < rows as u64 * 2048 * 4
                  || ids.length() < rows as u64 * 8 * 4
                  || output.length() < rows as u64 * 8 * 2048 * 4
-@@ -349,9 +483,41 @@ mod gpu {
+@@ -349,9 +504,41 @@ mod gpu {
              {
                  return Err(Error::new(ErrorKind::InvalidInput, "invalid expert input"));
              }
@@ -3759,7 +3807,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
              enc.end_encoding();
              Ok(())
          }
-@@ -363,17 +529,12 @@ mod gpu {
+@@ -363,17 +550,12 @@ mod gpu {
              input: &BufferRef,
              output: &BufferRef,
              rows: usize,
@@ -3779,7 +3827,16 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  None => (
                      &self.formats[format].0,
                      &self.formats[format + 1].0,
-@@ -455,7 +616,7 @@ mod gpu {
+@@ -425,7 +607,7 @@ mod gpu {
+             {
+                 return Err(Error::new(ErrorKind::InvalidInput, "invalid expert input"));
+             }
+-            let groups = (x.len() > 1).then(|| pairs(ids));
++            let groups = (!self.mma && x.len() > 1).then(|| pairs(ids));
+             let routes = match &groups {
+                 Some(groups) => groups.as_flattened(),
+                 None => ids.as_flattened(),
+@@ -455,7 +637,7 @@ mod gpu {
                      &self.input,
                      &self.dense_out,
                      x.len(),
@@ -3789,11 +3846,16 @@ index dc87a737e3edd4714084410c56668bbbe490be03..e1a6eb3e506f0148a9883b8cd1e8baeb
                  enc.end_encoding();
                  cmd.commit();
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1cbffd3ca1 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..223fd790e225e8c35ea6c094bbb6655beb50164a 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-@@ -1,8 +1,8 @@
- use cubecl_core::{self as cubecl, prelude::*};
+@@ -1,8 +1,12 @@
+-use cubecl_core::{self as cubecl, prelude::*};
++use cubecl_core::{
++    self as cubecl,
++    cmma::{self, MatrixIdent, MatrixLayout},
++    prelude::*,
++};
  
  #[cube(no_debug_symbols)]
 -fn word(w: &[u8], at: usize) -> u32 {
@@ -3803,7 +3865,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
  }
  
  // Widen finite scales without relying on half subnormal arithmetic.
-@@ -25,25 +25,132 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
+@@ -25,25 +29,132 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
      gate[i] = g * (1.0 / (1.0 + f32::exp(-g))) * up[i];
  }
  
@@ -3939,7 +4001,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
          (
              ids[slot * 3],
              ids[slot * 3 + 1] as usize,
-@@ -54,14 +161,21 @@ fn project(
+@@ -54,14 +165,21 @@ fn project(
          (ids[r], r, r)
      };
      let out = route * n + col;
@@ -3963,7 +4025,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
              select(s[4] != 0, route, route / 8)
          } else {
              select(s[4] != 0, route, token)
-@@ -75,32 +189,49 @@ fn project(
+@@ -75,32 +193,49 @@ fn project(
          } else {
              82usize
          }];
@@ -4022,7 +4084,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
                                  if comptime![grouped] && other != route {
                                      sum2 += v * x[second * k + at];
                                  }
-@@ -110,31 +241,68 @@ fn project(
+@@ -110,37 +245,281 @@ fn project(
                  }
              } else {
                  for g in 0..32usize {
@@ -4103,7 +4165,220 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
          if comptime![grouped] && other != route {
              y[other * n + col] = sum2;
          }
-@@ -149,50 +317,86 @@ fn dense(
+     }
+ }
+ 
++#[cube(no_debug_symbols)]
++fn iq8<L: Int>(
++    w: &[u8],
++    lut: &[L],
++    base: usize,
++    g: usize,
++    d: f32,
++    values: &mut Array<f32>,
++    #[comptime] xs: bool,
++    #[comptime] iq3: bool,
++) {
++    let (dl, signs, grid) = if comptime![iq3] {
++        let p = base + (66 + g / 4 * 4) * 32;
++        let aux = word(w, p, 32usize) | (word(w, p + 64, 32usize) << 16);
++        let code = (aux >> ((g % 4) as u32 * 7)) & 127;
++        let mask = u32::cast_from(lut[256 + (code / 4) as usize]) >> ((code % 4) * 8);
++        (
++            d * (0.5 + f32::cast_from(aux >> 28)) * 0.5,
++            mask,
++            base + (2 + 2 * g) * 32,
++        )
++    } else {
++        let start = comptime![if xs { 66usize } else { 74usize }];
++        let scales = u32::cast_from(w[base + (start + g / 4) * 32]);
++        let level = (scales >> (((g / 2) % 2) as u32 * 4)) & 15;
++        let (index, mask) = if comptime![xs] {
++            let q = word(w, base + (2 + 2 * g) * 32, 32usize);
++            (
++                (q & 511) as usize,
++                u32::cast_from(lut[4096 + (q >> 9) as usize]),
++            )
++        } else {
++            let high = u32::cast_from(w[base + (66 + g / 4) * 32]);
++            let q = u32::cast_from(w[base + (2 + g) * 32])
++                | (((high >> ((g % 4) as u32 * 2)) & 3) << 8);
++            (q as usize, u32::cast_from(w[base + (34 + g) * 32]))
++        };
++        (d * (0.5 + f32::cast_from(level)) * 0.25, mask, index)
++    };
++    #[unroll]
++    for half in 0..2usize {
++        let packed = if comptime![iq3] {
++            u32::cast_from(lut[w[grid + half * 32] as usize])
++        } else if comptime![xs] {
++            u32::cast_from(0u32)
++        } else {
++            u32::cast_from(lut[grid * 2 + half])
++        };
++        #[unroll]
++        for j in 0..4usize {
++            let i = half * 4 + j;
++            let mag = if comptime![xs] {
++                f32::cast_from(lut[grid * 8 + i])
++            } else {
++                f32::cast_from((packed >> (j as u32 * 8)) & 255)
++            };
++            values[i] = dl * mag * select(((signs >> i as u32) & 1) != 0, -1.0f32, 1.0f32);
++        }
++    }
++}
++
++#[cube(no_debug_symbols)]
++fn fused<L: Int>(
++    x: &[f32],
++    y: &mut [f32],
++    ids: &[u32],
++    w: &[u8],
++    lut: &[L],
++    error: &[Atomic<u32>],
++    s: &[u32],
++    #[comptime] xs: bool,
++    #[comptime] iq3: bool,
++    #[comptime] matrix: bool,
++) {
++    let col = ABSOLUTE_POS_X as usize;
++    let lane = UNIT_POS_X as usize;
++    let slot = ABSOLUTE_POS_Y as usize;
++    let k = s[0] as usize;
++    let n = s[1] as usize;
++    let (expert, start, len) = if comptime![matrix] {
++        if slot >= ids[0] as usize {
++            terminate!();
++        }
++        (
++            ids[1 + slot * 10],
++            3 + slot * 10,
++            ids[2 + slot * 10] as usize,
++        )
++    } else {
++        let r = ABSOLUTE_POS_Z as usize * 8 + slot;
++        (ids[r], r, usize::cast_from(1usize))
++    };
++    if expert >= s[2] {
++        error[0].store(1u32);
++        for i in 0..len {
++            let route = if comptime![matrix] {
++                ids[start + i] as usize
++            } else {
++                start
++            };
++            y[route * n + col] = 0.0;
++        }
++        terminate!();
++    }
++    let blocks = k / 256;
++    let stride = comptime![if iq3 {
++        98usize
++    } else if xs {
++        74usize
++    } else {
++        82usize
++    }];
++    let first = (expert as usize * n + col) / 32 * blocks;
++    let mut values = Array::<f32>::new(8usize);
++    if comptime![matrix] {
++        let mut a_tile = Shared::<[f32]>::new_slice(64usize);
++        let mut b_tile = Shared::<[f32]>::new_slice(256usize);
++        let mut acc = Sequence::<cmma::Matrix<f32>>::new();
++        #[unroll]
++        for _j in 0..4usize {
++            acc.push(cmma::Matrix::<f32>::from_value(
++                MatrixIdent::Accumulator,
++                8usize,
++                8usize,
++                8usize,
++                MatrixLayout::Undefined,
++                0.0f32,
++            ));
++        }
++        let row = lane / 4;
++        let route = ids[start + select(row < len, row, 0usize)] as usize;
++        let input = select(s[4] != 0, route, route / 8) * k;
++        for block in 0..blocks {
++            let base = (first + block) * stride * 32 + lane;
++            let d = scale(word(w, base, 32usize));
++            for g in 0..32usize {
++                iq8(w, lut, base, g, d, &mut values, xs, iq3);
++                sync_plane();
++                #[unroll]
++                for j in 0..2usize {
++                    let at = (lane % 4) * 2 + j;
++                    a_tile[lane * 2 + j] = x[input + block * 256 + g * 8 + at];
++                }
++                #[unroll]
++                for j in 0..8usize {
++                    b_tile[j * 32 + lane] = values[j];
++                }
++                sync_plane();
++                let mut a = unsafe {
++                    cmma::Matrix::<f32>::uninitialized(
++                        MatrixIdent::A,
++                        8usize,
++                        8usize,
++                        8usize,
++                        MatrixLayout::RowMajor,
++                    )
++                };
++                cmma::load(&mut a, a_tile.slice(0usize, 64usize), 8u32);
++                #[unroll]
++                for j in 0..4usize {
++                    let mut b = unsafe {
++                        cmma::Matrix::<f32>::uninitialized(
++                            MatrixIdent::B,
++                            8usize,
++                            8usize,
++                            8usize,
++                            MatrixLayout::RowMajor,
++                        )
++                    };
++                    cmma::load(&mut b, b_tile.slice(j * 8, j * 8 + 232), 32u32);
++                    let c = acc.index(j);
++                    cmma::execute(&a, &b, c, c);
++                }
++            }
++        }
++        sync_plane();
++        #[unroll]
++        for j in 0..4usize {
++            cmma::store(
++                b_tile.slice_mut(j * 8, j * 8 + 232),
++                acc.index(j),
++                32u32,
++                MatrixLayout::RowMajor,
++            );
++        }
++        sync_plane();
++        for r in 0..len {
++            y[ids[start + r] as usize * n + col] = b_tile[r * 32 + lane];
++        }
++    } else {
++        let input = select(s[4] != 0, start, start / 8) * k;
++        let mut sum = 0.0f32;
++        for block in 0..blocks {
++            let base = (first + block) * stride * 32 + lane;
++            let d = scale(word(w, base, 32usize));
++            for g in 0..32usize {
++                iq8(w, lut, base, g, d, &mut values, xs, iq3);
++                #[unroll]
++                for j in 0..8usize {
++                    sum = fma(x[input + block * 256 + g * 8 + j], values[j], sum);
++                }
++            }
++        }
++        y[start * n + col] = sum;
++    }
++}
++
+ #[cube(no_debug_symbols)]
+ fn dense(
+     x: &[f32],
+@@ -149,50 +528,86 @@ fn dense(
      rows: &[u32],
      #[comptime] q5: bool,
      #[comptime] batch: bool,
@@ -4212,7 +4487,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
                          >> ((i / 32 % 4) as u32 * 2);
                      let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
                      let v = sc * f32::cast_from(q);
-@@ -208,18 +412,41 @@ fn dense(
+@@ -208,18 +623,41 @@ fn dense(
      }
      #[unroll]
      for r in 0..count {
@@ -4256,7 +4531,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
          )
          .no_contraction()
          .no_debug_info()
-@@ -236,13 +463,40 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -236,13 +674,65 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              )
          };
      }
@@ -4283,6 +4558,31 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
 +    }
      let x = buffer!(f32, 0);
      let mut y = buffer!(f32, 1);
++    if entry.starts_with("mma_") || entry.starts_with("fma_") {
++        macro_rules! fused_kernel {
++            ($ty:ty) => {
++                fused::expand::<$ty>(
++                    scope,
++                    &x,
++                    &mut y,
++                    &buffer!(u32, 2),
++                    &buffer!(u8, 3),
++                    &buffer!($ty, 4),
++                    &buffer!(Atomic<u32>, 5),
++                    &buffer!(u32, 6),
++                    entry.ends_with("_iq2xs"),
++                    entry.ends_with("_iq3xxs"),
++                    entry.starts_with("mma_"),
++                )
++            };
++        }
++        if entry.ends_with("_iq2xs") {
++            fused_kernel!(u8);
++        } else {
++            fused_kernel!(u32);
++        }
++        return builder.build();
++    }
      if entry == "swiglu" {
          swiglu::expand(scope, &x, &mut y);
          return builder.build();
@@ -4298,7 +4598,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..03131232c7d904e3d6c76cafc7d35d1c
          dense::expand(
              scope,
              &x,
-@@ -251,21 +505,47 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -251,21 +741,47 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              &buffer!(u32, 3),
              entry.starts_with("project_q5"),
              entry.ends_with("_batch"),
