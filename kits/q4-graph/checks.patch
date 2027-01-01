@@ -323,25 +323,41 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..2a05bb387f9276867779a5106edf5f9c
              anyhow::bail!("expected --serve CONFIG PORT KEY_FILE MODEL_NAME");
 diff --git a/experiments/qwen4-serving/src/prefill_check.rs b/experiments/qwen4-serving/src/prefill_check.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2ba096e58fff988cdc14778f1d9a167374e894de
+index 0000000000000000000000000000000000000000..4b8b653e803982d32dee4f01220b65c7728f0eef
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefill_check.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,107 @@
 +use crate::{server, Prefix, Weights};
 +use anyhow::{bail, ensure, Result};
 +use serde_json::json;
 +use sha2::{Digest, Sha256};
-+use std::{fs, path::Path};
++use std::{fs, io::Write, path::Path, sync::OnceLock};
++
++pub static TRACE: OnceLock<fs::File> = OnceLock::new();
++
++pub fn trace(mut file: &fs::File, k: &[f32], v: &[f32], packed: &[u32]) -> std::io::Result<()> {
++    let bytes: Vec<_> = k
++        .iter()
++        .chain(v)
++        .map(|x| x.to_bits())
++        .chain(packed.iter().copied())
++        .flat_map(u32::to_le_bytes)
++        .collect();
++    file.write_all(&bytes)
++}
 +
 +const LENGTHS: [usize; 6] = [1, 3, 15, 16, 17, 33];
 +const VOCAB: usize = 248320;
 +
 +pub fn run(args: &[String]) -> Result<()> {
 +    let [backend, first, second, input, output] = args else {
-+        bail!("expected --check-prefill cpu|graph SHARD1 SHARD2 IDS.json OUTDIR");
++        bail!("expected --check-prefill cpu|graph|trace-cpu|trace-graph|trace-single SHARD1 SHARD2 IDS.json OUTDIR");
 +    };
 +    ensure!(
-+        matches!(backend.as_str(), "cpu" | "graph"),
++        matches!(
++            backend.as_str(),
++            "cpu" | "graph" | "trace-cpu" | "trace-graph" | "trace-single"
++        ),
 +        "unknown backend"
 +    );
 +    let bytes = fs::read(input)?;
@@ -357,17 +373,26 @@ index 0000000000000000000000000000000000000000..2ba096e58fff988cdc14778f1d9a1673
 +    let manifest: serde_json::Value =
 +        serde_json::from_slice(&fs::read(std::env::var("QWEN4_MODEL")?)?)?;
 +    let w = Weights::open(paths)?;
-+    let w = if backend == "graph" {
++    let w = if !matches!(backend.as_str(), "cpu" | "trace-cpu") {
 +        w.with_metal(ids.len(), true)?
 +    } else {
 +        w
 +    };
 +    let dir = Path::new(output);
 +    fs::create_dir(dir)?;
++    let tracing = backend.starts_with("trace-");
++    if tracing {
++        TRACE
++            .set(fs::File::create_new(dir.join("kv.bin"))?)
++            .unwrap();
++    }
 +    for (kv, fresh) in [
 +        ("fp32", Prefix::default as fn() -> Prefix),
 +        ("int8", Prefix::int8),
 +    ] {
++        if tracing && kv == "fp32" {
++            continue;
++        }
 +        let save = |n, phase, row: &[f32]| -> Result<()> {
 +            ensure!(
 +                row.len() == VOCAB && row.iter().all(|x| x.is_finite()),
@@ -377,8 +402,11 @@ index 0000000000000000000000000000000000000000..2ba096e58fff988cdc14778f1d9a1673
 +            fs::write(dir.join(format!("{kv}-{n}-{phase}.f32")), data)?;
 +            Ok(())
 +        };
-+        if backend == "graph" {
++        if backend == "graph" || backend == "trace-graph" {
 +            for n in LENGTHS {
++                if tracing && !matches!(n, 15 | 33) {
++                    continue;
++                }
 +                let mut prefix = fresh();
 +                save(n, "prompt", &prefix.logits(&w, &ids[..n])?)?;
 +                save(n, "cached", &prefix.logits(&w, &ids[n..=n])?)?;
@@ -420,10 +448,78 @@ index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..ba101f3993d8c9dee6eaaa3378b2b29b
  #[derive(Default)]
  pub struct Prefix {
 diff --git a/experiments/qwen4-serving/src/prefix/graph.rs b/experiments/qwen4-serving/src/prefix/graph.rs
-index 0b4e0936de9dcd9a4810466fc159769536f9143d..e61333265b17c6f04f50faab15023d8154bfd5e3 100644
+index 0b4e0936de9dcd9a4810466fc159769536f9143d..c284d18226cb7648d11dea9c8255b55e86908aa5 100644
 --- a/experiments/qwen4-serving/src/prefix/graph.rs
 +++ b/experiments/qwen4-serving/src/prefix/graph.rs
-@@ -97,7 +97,7 @@ impl Graph {
+@@ -1,8 +1,66 @@
+ use super::{block, linear, ple, qsa, Prefix, Weights};
+ use crate::quant::{dense::Dense, packed::GateUp};
+-use metal::{Buffer, BufferRef, CommandBufferRef, DeviceRef, MTLResourceOptions};
++use metal::{
++    Buffer, BufferRef, CommandBufferRef, CommandQueueRef, DeviceRef, MTLCommandBufferStatus,
++    MTLResourceOptions,
++};
++use objc::{runtime::Sel, Message};
+ use qwen4_metal_delta::host::{buffer, MetalDelta};
+ use std::io::{Error, Result};
++use std::time::Instant;
++
++pub(super) struct Profile {
++    pub split: bool,
++    pub samples: Vec<(&'static str, u128, u128, u64)>,
++}
++
++struct Commands<'a, 'p> {
++    queue: &'a CommandQueueRef,
++    cmd: &'a CommandBufferRef,
++    profile: Option<&'p mut Profile>,
++    start: Option<Instant>,
++}
++
++impl<'a> Commands<'a, '_> {
++    fn cut(&mut self, stage: &'static str) -> Result<&'a CommandBufferRef> {
++        if self.profile.as_ref().is_some_and(|p| p.split) {
++            self.submit(stage)?;
++            self.start = Some(Instant::now());
++            self.cmd = self.queue.new_command_buffer();
++        }
++        Ok(self.cmd)
++    }
++
++    fn submit(&mut self, stage: &'static str) -> Result<()> {
++        let encoded = self.start.map(|start| start.elapsed().as_nanos());
++        self.cmd.commit();
++        self.cmd.wait_until_completed();
++        if let Some(p) = &mut self.profile {
++            let elapsed = self.start.unwrap().elapsed().as_nanos();
++            if self.cmd.status() != MTLCommandBufferStatus::Completed {
++                return Err(Error::other("profile command failed"));
++            }
++            // MTLCommandBuffer exposes both completed GPU timestamps as CFTimeInterval seconds.
++            let time = |name| {
++                unsafe { self.cmd.send_message::<_, f64>(Sel::register(name), ()) }
++                    .map_err(|e| Error::other(e.to_string()))
++            };
++            let begin = time("GPUStartTime")?;
++            let end = time("GPUEndTime")?;
++            if !(begin > 0. && end > begin && end.is_finite()) {
++                return Err(Error::other("invalid Metal GPU timestamps"));
++            }
++            let encode = encoded.unwrap();
++            p.samples.push((
++                if p.split { stage } else { "whole" },
++                encode,
++                elapsed - encode,
++                ((end - begin) * 1e9).round() as u64,
++            ));
++        }
++        Ok(())
++    }
++}
+
+ #[derive(Clone, Default)]
+ pub(super) struct Recurrent {
+@@ -97,7 +155,7 @@ impl Graph {
              gates: batch(4)?,
              mixed: batch(2048)?,
              output: batch(2048)?,
@@ -432,8 +528,92 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..e61333265b17c6f04f50faab15023d81
              // Serial encoders reuse these slots after each stage consumes its inputs.
              scratch: [
                  batch(16384)?,
-@@ -229,7 +229,7 @@ impl Graph {
+@@ -150,7 +208,7 @@ impl Graph {
+
+     fn linear(
+         &self,
+-        cmd: &CommandBufferRef,
++        commands: &mut Commands<'_, '_>,
+         packed: &GateUp,
+         layer: usize,
+         rows: usize,
+@@ -159,25 +217,29 @@ impl Graph {
+         let i = layer - layer / 4;
+         let (taps, norm) = &self.filters[i];
+         let [qkvz, qkv, delta, gated, ba, _] = &self.scratch;
++        let cmd = commands.cmd;
+         packed.encode_qkvz(cmd, layer, &self.mixed, qkvz, rows)?;
+         self.dense
+             .encode(cmd, layer, "ssm_beta_alpha.weight", rows, &self.mixed, ba)?;
++        let cmd = commands.cut("dense_in")?;
+         self.linear
+             .convolve(cmd, rows, qkvz, taps, &mut state.convolution[i], qkv)?;
+         state.delta[i].encode(cmd, qkv, ba, delta, rows)?;
+         self.linear.gate(cmd, rows, qkvz, norm, delta, gated)?;
++        let cmd = commands.cut("delta")?;
+         self.dense
+             .encode(cmd, layer, "ssm_out.weight", rows, gated, &self.output)
+     }
+
+-    fn sparse(
++    fn sparse<'a>(
+         &self,
+-        cmd: &CommandBufferRef,
++        commands: &mut Commands<'a, '_>,
+         layer: usize,
+         rows: usize,
+         state: &mut qsa::Attention,
+         capacity: usize,
+-    ) -> Result<()> {
++    ) -> Result<&'a CommandBufferRef> {
++        let cmd = commands.cmd;
+         let s = &self.sparse[layer / 4];
+         let [qg, iq, k, v, sums, pools] = &self.scratch;
+         for (key, out) in [
+@@ -189,6 +251,7 @@ impl Graph {
+         ] {
+             self.dense.encode(cmd, layer, key, rows, &self.mixed, out)?;
+         }
++        let cmd = commands.cut("dense_in")?;
+         write(&s.pending, 0, &state.pending)?;
+         let (gpu, pos) = state.device(capacity)?;
+         self.prep.encode(
+@@ -210,26 +273,39 @@ impl Graph {
+         )?;
+         let attended = gpu.encode_device(cmd, *pos, rows, iq, pools, qg, k, v)?;
+         self.dense.encode(
+-            cmd,
++            commands.cut("sparse")?,
+             layer,
+             "attn_output.weight",
+             rows,
+             attended,
+             &self.output,
+-        )
++        )?;
++        Ok(cmd)
+     }
+
+     /// Discard the prefix on error: encoding can already have advanced its history.
+     pub(super) fn run(
++        &mut self,
++        prefix: &mut Prefix,
++        w: &Weights,
++        tokens: &[u32],
++        head: bool,
++        check: impl FnMut() -> Result<()>,
++    ) -> Result<Vec<f32>> {
++        self.run_inner(prefix, w, tokens, head, check, None)
++    }
++
++    pub(super) fn run_inner(
+         &mut self,
+         prefix: &mut Prefix,
+         w: &Weights,
+         tokens: &[u32],
+         head: bool,
          mut check: impl FnMut() -> Result<()>,
++        profile: Option<&mut Profile>,
      ) -> Result<Vec<f32>> {
          let rows = tokens.len();
 -        if !(1..=16).contains(&rows) || (head && rows != 1) {
@@ -441,18 +621,72 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..e61333265b17c6f04f50faab15023d81
              return Err(Error::other("invalid graph batch"));
          }
          let state = &mut prefix.recurrent;
-@@ -288,8 +288,8 @@ impl Graph {
+@@ -255,10 +331,20 @@ impl Graph {
+         }
+         let packed = w.gpu.as_ref().unwrap().lock().unwrap();
+         objc::rc::autoreleasepool(|| {
+-            let cmd = packed.queue().new_command_buffer();
+-            packed.reset_expert_error(cmd);
++            let queue = packed.queue();
++            let start = profile.as_ref().map(|_| Instant::now());
++            let mut commands = Commands {
++                queue,
++                cmd: queue.new_command_buffer(),
++                profile,
++                start,
++            };
++            packed.reset_expert_error(commands.cmd);
++            // QSA finish checks the identity of the buffer that encoded that layer.
++            let mut sparse_cmd = [commands.cmd; 10];
+             for layer in 0..40 {
+                 check()?;
++                let cmd = commands.cmd;
+                 if layer == 1 {
+                     let [key, value, ..] = &self.scratch;
+                     self.dense
+@@ -276,24 +362,34 @@ impl Graph {
+                 }
+                 self.mix(cmd, rows, 2 * layer)?;
+                 if layer % 4 == 3 {
+-                    self.sparse(cmd, layer, rows, &mut prefix.sparse[layer / 4], w.capacity)?;
++                    sparse_cmd[layer / 4] = self.sparse(
++                        &mut commands,
++                        layer,
++                        rows,
++                        &mut prefix.sparse[layer / 4],
++                        w.capacity,
++                    )?;
+                 } else {
+-                    self.linear(cmd, &packed, layer, rows, state)?;
++                    self.linear(&mut commands, &packed, layer, rows, state)?;
+                 }
++                let cmd = commands.cmd;
+                 self.hc
                      .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
+                 self.mix(cmd, rows, 2 * layer + 1)?;
++                let cmd = commands.cut("dense_out")?;
+                 self.moe(cmd, &packed, layer, rows)?;
+                 self.hc
+                     .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
++                commands.cut("moe")?;
              }
              if head {
 -                self.mix(cmd, 1, 80)?;
 -                packed.encode_logits(cmd, &self.mixed, &self.logits)?;
++                let cmd = commands.cmd;
 +                self.mix(cmd, rows, 80)?;
 +                packed.encode_logits(cmd, &self.mixed, &self.logits, rows)?;
              }
-             cmd.commit();
-             cmd.wait_until_completed();
-@@ -307,7 +307,7 @@ impl Graph {
+-            cmd.commit();
+-            cmd.wait_until_completed();
+-            for (attention, s) in prefix.sparse.iter_mut().zip(&self.sparse) {
++            commands.submit("head")?;
++            for ((attention, s), cmd) in prefix.sparse.iter_mut().zip(&self.sparse).zip(sparse_cmd)
++            {
+                 let (gpu, pos) = attention.device(w.capacity)?;
+                 gpu.finish(cmd)?;
+                 *pos += rows;
+@@ -307,7 +403,7 @@ impl Graph {
              }
              packed.check_expert_error()?;
              Ok(if head {
@@ -463,10 +697,10 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..e61333265b17c6f04f50faab15023d81
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695dcebb4317
+index 0000000000000000000000000000000000000000..62c41f43bfbf1c845c4c935bbd5e1038204ab80c
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,195 @@
 +use super::{Prefix, Weights};
 +use crate::{server, Sampler};
 +use anyhow::{ensure, Result};
@@ -500,7 +734,7 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +pub fn run(args: &[String]) -> Result<()> {
 +    let [first, second, path, kv, order, output] = args else {
 +        anyhow::bail!(
-+            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV SCORES.f32le"
++            "expected --target-pass SHARD1 SHARD2 PROMPT.u32le fp32|int8 ROWS_CSV|profile SCORES.f32le"
 +        );
 +    };
 +    let mut prefix = match kv.as_str() {
@@ -508,14 +742,20 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +        "int8" => Prefix::int8(),
 +        _ => anyhow::bail!("expected fp32 or int8"),
 +    };
-+    let widths = order
-+        .split(',')
-+        .map(str::parse::<usize>)
-+        .collect::<Result<Vec<_>, _>>()?;
-+    let mut distinct = widths.clone();
-+    distinct.sort_unstable();
-+    distinct.dedup();
-+    ensure!(distinct == [1, 2, 3, 4, 8], "expected widths 1,2,3,4,8");
++    let profile = order == "profile";
++    let widths = if profile {
++        vec![1; 12]
++    } else {
++        let widths = order
++            .split(',')
++            .map(str::parse::<usize>)
++            .collect::<Result<Vec<_>, _>>()?;
++        let mut distinct = widths.clone();
++        distinct.sort_unstable();
++        distinct.dedup();
++        ensure!(distinct == [1, 2, 3, 4, 8], "expected widths 1,2,3,4,8");
++        widths
++    };
 +    let bytes = fs::read(path)?;
 +    ensure!(
 +        bytes.len() % 4 == 0 && (2..=262144 - 7).contains(&(bytes.len() / 4)),
@@ -533,7 +773,14 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +    let (&replay, base) = prompt.split_last().unwrap();
 +    let paths = [first.as_ref(), second.as_ref()];
 +    server::check_source(Some(paths))?;
-+    let w = Weights::open(paths)?.with_metal(tokens.len() + 7, true)?;
++    let start = Instant::now();
++    let w = Weights::open(paths)?;
++    let open_ns = start.elapsed().as_nanos();
++    let start = Instant::now();
++    let w = w.with_metal(tokens.len() + 7, true)?;
++    if profile {
++        eprintln!("open_ns={open_ns} metal_ns={}", start.elapsed().as_nanos());
++    }
 +    let mut graph = w.graph.as_ref().unwrap().lock().unwrap();
 +    let start = Instant::now();
 +    for batch in base.chunks(Prefix::BATCH) {
@@ -577,8 +824,19 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +    let mut seen = [false; 9];
 +    for (trial, rows) in widths.into_iter().enumerate() {
 +        let (saved, replay_ns) = prepare(&mut prefix, &mut graph)?;
++        let mut trace = profile.then(|| super::graph::Profile {
++            split: matches!(trial % 4, 1 | 2),
++            samples: Vec::with_capacity(161),
++        });
 +        let start = Instant::now();
-+        let scores = graph.run(&mut prefix, &w, &trajectory[..rows], true, || Ok(()))?;
++        let scores = graph.run_inner(
++            &mut prefix,
++            &w,
++            &trajectory[..rows],
++            true,
++            || Ok(()),
++            trace.as_mut(),
++        )?;
 +        let target_ns = start.elapsed().as_nanos();
 +        let mem = memory(&w)?;
 +        ensure!(scores.len() == rows * VOCAB, "invalid target shape");
@@ -614,6 +872,13 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +            "sha256":format!("{:x}", Sha256::digest(&actual)), "memory":mem, "checks":checks})
 +        );
 +        ensure!(valid, "target scores differ from serial Metal");
++        if let Some(trace) = trace {
++            println!(
++                "{}",
++                json!({"phase":"profile", "trial":trial, "split":trace.split,
++                "commands":trace.samples})
++            );
++        }
 +        seen[rows] = true;
 +        prefix.restore(saved);
 +        let (saved, _) = prepare(&mut prefix, &mut graph)?;
@@ -632,7 +897,7 @@ index 0000000000000000000000000000000000000000..1a7790e31f8d50cfbbbb8bb9a4d3695d
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa.rs b/experiments/qwen4-serving/src/qsa.rs
-index fc8e44b7d1943a1acb6aa5746364e605fa00f355..42e2c4764095210376355c34015ae3c33a855c72 100644
+index fc8e44b7d1943a1acb6aa5746364e605fa00f355..56c0b6a2b5d235d086dfc52a37bb5ad000eb0116 100644
 --- a/experiments/qwen4-serving/src/qsa.rs
 +++ b/experiments/qwen4-serving/src/qsa.rs
 @@ -3,6 +3,8 @@ use tensil::{rope_in_place, scaled_dot_product_attention_into, TensorView};
@@ -644,7 +909,16 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..42e2c4764095210376355c34015ae3c3
  #[cfg(target_os = "macos")]
  pub(crate) mod device;
  #[cfg(target_os = "macos")]
-@@ -238,7 +240,7 @@ impl Attention {
+@@ -232,13 +234,16 @@ impl Attention {
+             if let Some(pool) = pools[i].take() {
+                 self.pooled.push(pool);
+             }
++            if let Some(file) = crate::prefill_check::TRACE.get() {
++                crate::prefill_check::trace(file, &key, &value, &[])?;
++            }
+             rows.push(self.attend(&iq[i], &qg[i], key, value)?);
+         }
+         let values: Vec<_> = rows.iter().map(Vec::as_slice).collect();
          w.project_batch(layer, "attn_output.weight", &values)
      }
 
@@ -653,7 +927,7 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..42e2c4764095210376355c34015ae3c3
          let pos = self.kv.len();
          let mut scores = Vec::with_capacity((pos + 1) / 4);
          for pool in &self.pooled {
-@@ -249,7 +251,11 @@ impl Attention {
+@@ -249,7 +254,11 @@ impl Attention {
              }
              scores.push(score);
          }
@@ -1149,7 +1423,7 @@ index 0000000000000000000000000000000000000000..61949ed383d40e262f4ab575dbbdf0fc
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/device.rs b/experiments/qwen4-serving/src/qsa/device.rs
-index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..ccf2f5bc0c443ca566537676b18f19671743c58f 100644
+index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..309f2047fc476dc1feeee4a5e7dec2cbb0cebb4e 100644
 --- a/experiments/qwen4-serving/src/qsa/device.rs
 +++ b/experiments/qwen4-serving/src/qsa/device.rs
 @@ -49,7 +49,7 @@ impl Pipelines {
@@ -1188,6 +1462,59 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..ccf2f5bc0c443ca566537676b18f1967
      scratch: Buffer,
      output: Buffer,
  }
+@@ -269,7 +269,8 @@ impl State {
+         {
+             return Err(io::Error::other("invalid Metal QSA input shape"));
+         }
+-        if pool_bytes != 0 || self.history.is_none() {
++        let trace = crate::prefill_check::TRACE.get().is_some();
++        if pool_bytes != 0 || self.history.is_none() || trace {
+             let blit = command.new_blit_command_encoder();
+             if pool_bytes != 0 {
+                 blit.copy_from_buffer(
+@@ -280,8 +281,12 @@ impl State {
+                     pool_bytes,
+                 );
+             }
+-            if self.history.is_none() {
+-                let offset = pos as u64 * 512 * 4;
++            if self.history.is_none() || trace {
++                let offset = if self.history.is_none() {
++                    pos as u64 * 512 * 4
++                } else {
++                    0
++                };
+                 blit.copy_from_buffer(k, 0, &self.k, offset, kv_bytes);
+                 blit.copy_from_buffer(v, 0, &self.v, offset, kv_bytes);
+             }
+@@ -395,6 +400,27 @@ impl State {
+         if counts.chunks_exact(2).any(|pair| pair[0] > 2051) {
+             return Err(io::Error::other("invalid Metal QSA selection"));
+         }
++        if let (Some(file), Some((_, arena))) = (crate::prefill_check::TRACE.get(), &self.history) {
++            for i in 0..batch {
++                let (k, v, packed) = unsafe {
++                    (
++                        std::slice::from_raw_parts(
++                            self.k.contents().cast::<f32>().add(i * 512),
++                            512,
++                        ),
++                        std::slice::from_raw_parts(
++                            self.v.contents().cast::<f32>().add(i * 512),
++                            512,
++                        ),
++                        std::slice::from_raw_parts(
++                            arena.contents().cast::<u32>().add((self.next + i) * 272),
++                            272,
++                        ),
++                    )
++                };
++                crate::prefill_check::trace(file, k, v, packed)?;
++            }
++        }
+         self.next += batch;
+         Ok(())
+     }
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
 index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..8bed708b0f2c1d9a9721e18c12d4d43544d994f5 100644
 --- a/experiments/qwen4-serving/src/quant.rs
