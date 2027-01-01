@@ -19,6 +19,13 @@ fn scale(bits: u32) -> f32 {
 }
 
 #[cube(no_debug_symbols)]
+fn swiglu(up: &[f32], gate: &mut [f32]) {
+    let i = ABSOLUTE_POS_X as usize;
+    let g = gate[i];
+    gate[i] = g * (1.0 / (1.0 + f32::exp(-g))) * up[i];
+}
+
+#[cube(no_debug_symbols)]
 fn project(
     x: &[f32],
     y: &mut [f32],
@@ -28,52 +35,182 @@ fn project(
     error: &[Atomic<u32>],
     s: &[u32],
     #[comptime] xs: bool,
+    #[comptime] iq3: bool,
+    #[comptime] grouped: bool,
 ) {
     let col = ABSOLUTE_POS_X as usize;
     let slot = ABSOLUTE_POS_Y as usize;
     let token = ABSOLUTE_POS_Z as usize;
     let k = s[0] as usize;
     let n = s[1] as usize;
-    let route = token * s[3] as usize + slot;
+    let (expert, route, other) = if comptime![grouped] {
+        (
+            ids[slot * 3],
+            ids[slot * 3 + 1] as usize,
+            ids[slot * 3 + 2] as usize,
+        )
+    } else {
+        let r = token * s[3] as usize + slot;
+        (ids[token * s[6] as usize + slot], r, r)
+    };
     let out = route * n + col;
-    let expert = ids[token * s[6] as usize + slot];
     if expert >= s[2] {
         error[0].store(1u32);
         y[out] = 0.0;
+        if comptime![grouped] && other != route {
+            y[other * n + col] = 0.0;
+        }
     } else {
-        let row = select(s[4] != 0, route, token);
+        let row = if comptime![grouped] {
+            select(s[4] != 0, route, route / 8)
+        } else {
+            select(s[4] != 0, route, token)
+        };
+        let second = select(s[4] != 0, other, other / 8);
         let blocks = k / 256;
-        let stride = comptime![if xs { 74usize } else { 82usize }];
+        let stride = comptime![if iq3 {
+            98usize
+        } else if xs {
+            74usize
+        } else {
+            82usize
+        }];
         let first = (expert as usize * n + col) * blocks;
         let mut sum = 0.0f32;
+        let mut sum2 = 0.0f32;
         for b in 0..blocks {
             let base = (first + b) * stride;
             let d = scale(word(w, base));
-            for g in 0..32usize {
-                let scales = u32::cast_from(w[base + stride - 8 + g / 4]);
-                let level = (scales >> (((g / 2) % 2) as u32 * 4)) & 15;
-                let dl = d * (0.5 + f32::cast_from(level)) * 0.25;
-                let (grid, signs) = if comptime![xs] {
-                    let q = word(w, base + 2 + 2 * g);
-                    (q & 511, u32::cast_from(lut[4096 + (q >> 9) as usize]))
-                } else {
-                    let high = u32::cast_from(w[base + 66 + g / 4]);
-                    let index = u32::cast_from(w[base + 2 + g])
-                        | (((high >> ((g % 4) as u32 * 2)) & 3) << 8);
-                    (index, u32::cast_from(w[base + 34 + g]))
-                };
-                for j in 0..8usize {
-                    let mag = f32::cast_from(lut[grid as usize * 8 + j]);
-                    let v = dl * mag * select(((signs >> j as u32) & 1) != 0, -1.0f32, 1.0f32);
-                    sum += v * x[row * k + b * 256 + g * 8 + j];
+            if comptime![iq3] {
+                for group in 0..8usize {
+                    // Four 7-bit sign indices and a 4-bit scale per 32 weights.
+                    let p = base + 66 + group * 4;
+                    let aux = word(w, p) | (word(w, p + 2) << 16);
+                    let dl = d * (0.5 + f32::cast_from(aux >> 28)) * 0.5;
+                    for i in 0..4usize {
+                        let signs =
+                            u32::cast_from(lut[1024 + ((aux >> (i as u32 * 7)) & 127) as usize]);
+                        let g = group * 4 + i;
+                        for half in 0..2usize {
+                            let grid = w[base + 2 + g * 2 + half] as usize;
+                            for j in 0..4usize {
+                                let mag = f32::cast_from(lut[grid * 4 + j]);
+                                let lane = half * 4 + j;
+                                let sign =
+                                    select(((signs >> lane as u32) & 1) != 0, -1.0f32, 1.0f32);
+                                let v = dl * mag * sign;
+                                let at = b * 256 + g * 8 + lane;
+                                sum += v * x[row * k + at];
+                                if comptime![grouped] && other != route {
+                                    sum2 += v * x[second * k + at];
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for g in 0..32usize {
+                    let scales = u32::cast_from(w[base + stride - 8 + g / 4]);
+                    let level = (scales >> (((g / 2) % 2) as u32 * 4)) & 15;
+                    let dl = d * (0.5 + f32::cast_from(level)) * 0.25;
+                    let (grid, signs) = if comptime![xs] {
+                        let q = word(w, base + 2 + 2 * g);
+                        (q & 511, u32::cast_from(lut[4096 + (q >> 9) as usize]))
+                    } else {
+                        let high = u32::cast_from(w[base + 66 + g / 4]);
+                        let index = u32::cast_from(w[base + 2 + g])
+                            | (((high >> ((g % 4) as u32 * 2)) & 3) << 8);
+                        (index, u32::cast_from(w[base + 34 + g]))
+                    };
+                    for j in 0..8usize {
+                        let mag = f32::cast_from(lut[grid as usize * 8 + j]);
+                        let v = dl * mag * select(((signs >> j as u32) & 1) != 0, -1.0f32, 1.0f32);
+                        let at = b * 256 + g * 8 + j;
+                        sum += v * x[row * k + at];
+                        if comptime![grouped] && other != route {
+                            sum2 += v * x[second * k + at];
+                        }
+                    }
                 }
             }
         }
         y[out] = sum;
+        if comptime![grouped] && other != route {
+            y[other * n + col] = sum2;
+        }
+    }
+}
+
+#[cube(no_debug_symbols)]
+fn dense(x: &[f32], y: &mut [f32], w: &[u8], #[comptime] q5: bool, #[comptime] batch: bool) {
+    let col = ABSOLUTE_POS_X as usize;
+    let stride = comptime![if q5 { 176usize } else { 210usize }];
+    let mut sum = 0.0f32;
+    let mut sums = Array::<f32>::new(16usize);
+    if comptime![batch] {
+        #[unroll]
+        for r in 0..16usize {
+            sums[r] = 0.0f32;
+        }
+    }
+    for block in 0..8usize {
+        let b = (col * 8 + block) * stride;
+        if comptime![q5] {
+            let d = scale(word(w, b));
+            let dm = scale(word(w, b + 2));
+            for g in 0..8usize {
+                let a = u32::cast_from(w[b + 4 + g % 4]);
+                let c = u32::cast_from(w[b + 8 + g % 4]);
+                let tail = u32::cast_from(w[b + 12 + g % 4]);
+                let sc = d * f32::cast_from(select(g < 4, a & 63, (tail & 15) | ((a >> 6) << 4)));
+                let min = dm * f32::cast_from(select(g < 4, c & 63, (tail >> 4) | ((c >> 6) << 4)));
+                for j in 0..32usize {
+                    let lo = u32::cast_from(w[b + 48 + g / 2 * 32 + j]) >> ((g % 2) as u32 * 4);
+                    let hi = (u32::cast_from(w[b + 16 + j]) >> g as u32) & 1;
+                    let v = sc * f32::cast_from((lo & 15) | (hi << 4)) - min;
+                    let i = block * 256 + g * 32 + j;
+                    if comptime![batch] {
+                        #[unroll]
+                        for r in 0..16usize {
+                            sums[r] += v * x[i * 16 + r];
+                        }
+                    } else {
+                        sum += v * x[i];
+                    }
+                }
+            }
+        } else {
+            let d = scale(word(w, b + 208));
+            for g in 0..16usize {
+                let sc =
+                    d * f32::cast_from(i32::cast_from(u32::cast_from(w[b + 192 + g]) ^ 128) - 128);
+                for j in 0..16usize {
+                    let i = g * 16 + j;
+                    let lo =
+                        u32::cast_from(w[b + i / 128 * 64 + i % 64]) >> ((i / 64 % 2) as u32 * 4);
+                    let hi = u32::cast_from(w[b + 128 + i / 128 * 32 + i % 32])
+                        >> ((i / 32 % 4) as u32 * 2);
+                    let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
+                    sum += (sc * f32::cast_from(q)) * x[block * 256 + i];
+                }
+            }
+        }
+    }
+    if comptime![batch] {
+        #[unroll]
+        for r in 0..16usize {
+            y[r * 12288 + col] = sums[r];
+        }
+    } else {
+        y[col] = sum;
     }
 }
 
 pub fn definition(xs: bool) -> KernelDefinition {
+    named(if xs { "project_iq2xs" } else { "project_iq2s" })
+}
+
+pub fn named(entry: &'static str) -> KernelDefinition {
     let builder = KernelBuilder::new(
         KernelSettings::new(
             CubeDim::new_1d(32).into(),
@@ -82,7 +219,7 @@ pub fn definition(xs: bool) -> KernelDefinition {
         )
         .no_contraction()
         .no_debug_info()
-        .kernel_name(if xs { "project_iq2xs" } else { "project_iq2s" }),
+        .kernel_name(entry),
     );
     let scope = &builder.scope;
     macro_rules! buffer {
@@ -97,6 +234,21 @@ pub fn definition(xs: bool) -> KernelDefinition {
     }
     let x = buffer!(f32, 0);
     let mut y = buffer!(f32, 1);
+    if entry == "swiglu" {
+        swiglu::expand(scope, &x, &mut y);
+        return builder.build();
+    }
+    if matches!(entry, "project_q5" | "project_q5_batch" | "project_q6") {
+        dense::expand(
+            scope,
+            &x,
+            &mut y,
+            &buffer!(u8, 2),
+            entry != "project_q6",
+            entry == "project_q5_batch",
+        );
+        return builder.build();
+    }
     project::expand(
         scope,
         &x,
@@ -106,7 +258,9 @@ pub fn definition(xs: bool) -> KernelDefinition {
         &buffer!(u8, 4),
         &buffer!(Atomic<u32>, 5),
         &buffer!(u32, 6),
-        xs,
+        entry.ends_with("_iq2xs"),
+        entry.ends_with("_iq3xxs"),
+        entry.starts_with("grouped_"),
     );
     builder.build()
 }
