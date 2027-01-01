@@ -3,6 +3,9 @@ use cubecl_core::{self as cubecl, prelude::*, Compiler};
 use cubecl_cpp::{shared::CppCompiler, target::Metal};
 use std::ffi::CString;
 
+#[cfg(all(test, tensil_cubecl))]
+mod iq2;
+
 const INPUTS: usize = 0;
 const OUTPUTS: usize = 1;
 const EXPERTS: usize = 2;
