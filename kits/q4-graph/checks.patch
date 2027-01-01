@@ -313,7 +313,7 @@ index 5996ed6208965860b7dd1a65e3622252d1ac5220..e435bb96703d361eaf8e04e09bf5b843
      run(
          262146,
 diff --git a/experiments/qwen4-serving/src/block.rs b/experiments/qwen4-serving/src/block.rs
-index a16a5d99c067fbc91edbe6ebb3657e199b515479..77ecf8ca6a9f24261bec88fdcd9e917d79f70adc 100644
+index a16a5d99c067fbc91edbe6ebb3657e199b515479..7f550b1c52828e53fe68d878765943019202d323 100644
 --- a/experiments/qwen4-serving/src/block.rs
 +++ b/experiments/qwen4-serving/src/block.rs
 @@ -84,9 +84,12 @@ pub fn moe(w: &Weights, layer: usize, inputs: &[&[f32]]) -> io::Result<Vec<Vec<f
@@ -335,7 +335,7 @@ index a16a5d99c067fbc91edbe6ebb3657e199b515479..77ecf8ca6a9f24261bec88fdcd9e917d
      let down = w.project_batch(layer, "ffn_down_shexp.weight", &rows)?;
      for ((out, x), row) in outputs.iter_mut().zip(inputs).zip(down) {
 -        let weight = sigmoid(tensil::dot(&router, x).map_err(io::Error::other)?);
-+        let weight = sigmoid(if crate::quant::split_dense() {
++        let weight = sigmoid(if crate::quant::split_dense(rlx_gguf::GgmlType::F32, 1) {
 +            crate::quant::split_dot(&router, x)
 +        } else {
 +            tensil::dot(&router, x).map_err(io::Error::other)?
@@ -1651,7 +1651,7 @@ index 0000000000000000000000000000000000000000..e66bfa304c7c80cbb7bddbc898f7cb95
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/components/gpu.rs b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b124fd3dbfc05f011d0bb5518bd8e2aff33c4a37
+index 0000000000000000000000000000000000000000..9c45d02e1e9f64511920e799e99349bb0e0324aa
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 @@ -0,0 +1,280 @@
@@ -1734,8 +1734,10 @@ index 0000000000000000000000000000000000000000..b124fd3dbfc05f011d0bb5518bd8e2af
 +        ("iq2s", IQ2S, 82, "project_iq2s"),
 +        ("iq3xxs", IQ3XXS, 98, "project_iq3xxs"),
 +    ] {
++        let split = (entry == "dense_projection" && quant::split_dense(kind, 256))
++            || (matches!(entry, "project_q5" | "project_q6") && quant::split_packed());
 +        let source = if entry == "dense_projection" {
-+            quant::dense::kernel::source(kind, quant::dense::kernel::ROWS)?
++            quant::dense::kernel::source(kind, quant::dense::kernel::ROWS, split)?
 +        } else {
 +            CppCompiler::<Metal>::default()
 +                .compile(
@@ -1752,8 +1754,6 @@ index 0000000000000000000000000000000000000000..b124fd3dbfc05f011d0bb5518bd8e2af
 +        let pipeline = device
 +            .new_compute_pipeline_state_with_function(&f)
 +            .map_err(Error::other)?;
-+        let split = (entry == "dense_projection" && quant::split_dense())
-+            || (matches!(entry, "project_q5" | "project_q6") && quant::split_packed());
 +        ensure!(
 +            !split || pipeline.thread_execution_width() == 32,
 +            "split width"
@@ -2137,10 +2137,10 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..9d45c17dfe6606ccaa26ef6fb812a328
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
-index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa3c1eedfe 100644
+index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..d5c0247716444d1c6d12d940c3af1760666d15e9 100644
 --- a/experiments/qwen4-serving/src/quant.rs
 +++ b/experiments/qwen4-serving/src/quant.rs
-@@ -13,6 +13,68 @@ pub(crate) mod dense;
+@@ -13,6 +13,72 @@ pub(crate) mod dense;
  #[cfg(target_os = "macos")]
  pub(crate) mod packed;
  
@@ -2150,10 +2150,14 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa
 +    (kind, k, n) == (GgmlType::Q8_0, 8192, 260) && *ENABLED
 +}
 +
-+pub(crate) fn split_dense() -> bool {
-+    static ENABLED: std::sync::LazyLock<bool> =
-+        std::sync::LazyLock::new(|| std::env::var("QWEN4_DENSE_SPLIT").as_deref() == Ok("1"));
-+    *ENABLED
++pub(crate) fn split_dense(kind: GgmlType, n: usize) -> bool {
++    static MODE: std::sync::LazyLock<Option<String>> =
++        std::sync::LazyLock::new(|| std::env::var("QWEN4_DENSE_SPLIT").ok());
++    match MODE.as_deref() {
++        Some("1") => true,
++        Some("mixed") => (kind, n) != (GgmlType::Q6K, 8192),
++        _ => false,
++    }
 +}
 +
 +pub(crate) fn split_packed() -> bool {
@@ -2209,7 +2213,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa
  pub struct Weights {
      pub(crate) model: Model,
      files: [File; 2],
-@@ -66,7 +128,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
+@@ -66,7 +132,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
      }
  }
  
@@ -2218,11 +2222,11 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa
      use GgmlType::*;
      match kind {
          F32 => {
-@@ -244,6 +306,14 @@ impl Weights {
+@@ -244,6 +310,14 @@ impl Weights {
          let start = t.offset as usize + index * bytes;
          let packed = &self.projections[start..start + bytes];
          let width = t.shape[0] as usize;
-+        let split = (split_dense() && dense_shape(name, &t.shape).is_some())
++        let split = (split_dense(t.kind, n) && dense_shape(name, &t.shape).is_some())
 +            || (split_packed()
 +                && width == 2048
 +                && match (t.kind, n) {
@@ -2233,7 +2237,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa
          let tile = 32_768 / width;
          let mut out = vec![0.; n * inputs.len()];
          out.par_chunks_mut(tile * inputs.len())
-@@ -257,7 +327,13 @@ impl Weights {
+@@ -257,7 +331,13 @@ impl Weights {
                  {
                      decode_row(t.kind, packed, row)?;
                      for (score, x) in dst.iter_mut().zip(inputs) {
@@ -2249,7 +2253,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..52ae726c8e00c8d0e522b92cf24c87aa
                  }
                  Ok::<_, io::Error>(())
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82a4c736e8 100644
+index 7d1824279081d2d451bcdb863e99f4a4dedacf17..92f7e2f6cecd6a20a19666d8ce042a483619f624 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
 @@ -10,7 +10,7 @@ use std::io::{Error, ErrorKind, Result};
@@ -2266,49 +2270,29 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
  pub(crate) struct Dense {
      matrices: HashMap<String, Matrix>,
 -    pipelines: HashMap<GgmlType, ComputePipelineState>,
-+    pipelines: HashMap<GgmlType, (ComputePipelineState, Option<ComputePipelineState>)>,
++    pipelines: HashMap<(GgmlType, bool), (ComputePipelineState, Option<ComputePipelineState>)>,
  }
  
  impl Dense {
-@@ -30,34 +30,37 @@ impl Dense {
+@@ -30,43 +30,74 @@ impl Dense {
          let options = CompileOptions::new();
          options.set_fast_math_enabled(false);
          let mut pipelines = HashMap::new();
-+        let one = !super::split_dense() && std::env::var("QWEN4_DENSE_ONE").as_deref() == Ok("1");
-         for kind in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::BF16, GgmlType::F32] {
+-        for kind in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::BF16, GgmlType::F32] {
 -            let lib = device
 -                .new_library_with_source(&kernel::source(kind)?, &options)
 -                .map_err(Error::other)?;
 -            let f = lib
 -                .get_function("dense_projection", None)
 -                .map_err(Error::other)?;
-+            let compile = |tile| {
-+                let lib = device
-+                    .new_library_with_source(&kernel::source(kind, tile)?, &options)
-+                    .map_err(Error::other)?;
-+                let f = lib
-+                    .get_function("dense_projection", None)
-+                    .map_err(Error::other)?;
-+                let pipeline = device
-+                    .new_compute_pipeline_state_with_function(&f)
-+                    .map_err(Error::other)?;
-+                if (super::split_dense() || super::split_hc(kind, 8192, 260))
-+                    && pipeline.thread_execution_width() != 32
-+                {
-+                    return Err(Error::other(
-+                        "split projection requires a 32-lane SIMD group",
-+                    ));
-+                }
-+                Ok(pipeline)
-+            };
-             pipelines.insert(
-                 kind,
+-            pipelines.insert(
+-                kind,
 -                device
 -                    .new_compute_pipeline_state_with_function(&f)
 -                    .map_err(Error::other)?,
-+                (compile(kernel::ROWS)?, one.then(|| compile(1)).transpose()?),
-             );
-         }
+-            );
+-        }
++        let one = std::env::var("QWEN4_DENSE_ONE").as_deref() == Ok("1");
          let mut matrices = HashMap::new();
          // Model::read pins both GGUF headers. Block 40 is the unused next-token predictor.
          for (name, t) in &w.model.tensors {
@@ -2325,13 +2309,50 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
 -                [k] if name.ends_with(".ffn_gate_inp_shexp.weight") => (k, 1),
 -                _ => continue,
              };
-             if !pipelines.contains_key(&t.kind) || k > 8192 || n > 8192 || k % 256 != 0 {
+-            if !pipelines.contains_key(&t.kind) || k > 8192 || n > 8192 || k % 256 != 0 {
++            let kind = t.kind;
++            if !matches!(
++                kind,
++                GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::BF16 | GgmlType::F32
++            ) || k > 8192
++                || n > 8192
++                || k % 256 != 0
++            {
                  return Err(Error::new(ErrorKind::InvalidData, name.clone()));
-@@ -67,6 +70,25 @@ impl Dense {
+             }
++            let split = super::split_dense(kind, n as usize);
++            if let std::collections::hash_map::Entry::Vacant(entry) = pipelines.entry((kind, split))
++            {
++                let compile = |tile| {
++                    let lib = device
++                        .new_library_with_source(&kernel::source(kind, tile, split)?, &options)
++                        .map_err(Error::other)?;
++                    let f = lib
++                        .get_function("dense_projection", None)
++                        .map_err(Error::other)?;
++                    let pipeline = device
++                        .new_compute_pipeline_state_with_function(&f)
++                        .map_err(Error::other)?;
++                    if (split || super::split_hc(kind, 8192, 260))
++                        && pipeline.thread_execution_width() != 32
++                    {
++                        return Err(Error::other(
++                            "split projection requires a 32-lane SIMD group",
++                        ));
++                    }
++                    Ok(pipeline)
++                };
++                entry.insert((
++                    compile(kernel::ROWS)?,
++                    (one && !split).then(|| compile(1)).transpose()?,
++                ));
++            }
+             let weights = alloc(t.bytes)?;
+             // This fresh shared allocation has no GPU users until preparation finishes.
              let bytes =
                  unsafe { slice::from_raw_parts_mut(weights.contents().cast(), t.bytes as usize) };
              w.files[t.shard].read_exact_at(bytes, t.offset)?;
-+            if super::split_dense() && matches!(t.kind, GgmlType::BF16 | GgmlType::F32) {
++            if split && matches!(t.kind, GgmlType::BF16 | GgmlType::F32) {
 +                let width = if t.kind == GgmlType::BF16 { 2 } else { 4 };
 +                let invalid = bytes
 +                    .chunks_exact(width)
@@ -2353,12 +2374,13 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
              matrices.insert(
                  name.clone(),
                  Matrix {
-@@ -122,7 +144,11 @@ impl Dense {
+@@ -122,7 +153,12 @@ impl Dense {
          }
          let shape = [m.k as u32, m.n as u32, rows as u32];
          let enc = cmd.new_compute_command_encoder();
 -        enc.set_compute_pipeline_state(&self.pipelines[&m.kind]);
-+        let (batch, one) = &self.pipelines[&m.kind];
++        let split = super::split_dense(m.kind, m.n);
++        let (batch, one) = &self.pipelines[&(m.kind, split)];
 +        enc.set_compute_pipeline_state(match (rows, one) {
 +            (1, Some(single)) => single,
 +            _ => batch,
@@ -2366,7 +2388,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
          enc.set_buffer(0, Some(x), 0);
          enc.set_buffer(1, Some(y), 0);
          enc.set_buffer(2, Some(&m.weights), 0);
-@@ -131,10 +157,12 @@ impl Dense {
+@@ -131,10 +167,12 @@ impl Dense {
              std::mem::size_of_val(&shape) as u64,
              shape.as_ptr().cast(),
          );
@@ -2374,7 +2396,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
 -            MTLSize::new(m.n as u64, rows.div_ceil(kernel::ROWS) as u64, 1),
 -            MTLSize::new(32, 1, 1),
 -        );
-+        let grid = if super::split_dense() || super::split_hc(m.kind, m.k, m.n) {
++        let grid = if split || super::split_hc(m.kind, m.k, m.n) {
 +            MTLSize::new((m.n * 32) as u64, rows as u64, 1)
 +        } else {
 +            MTLSize::new(m.n as u64, rows.div_ceil(kernel::ROWS) as u64, 1)
@@ -2384,19 +2406,22 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..94bfd165653bd1fdfbd692fe09556e82
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant/dense/kernel.rs b/experiments/qwen4-serving/src/quant/dense/kernel.rs
-index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d2f20a691 100644
+index b5376aeb863e8ad229a96024c4cd76b14d317411..582690b02351d8c83ad0607c2464aa65361e5212 100644
 --- a/experiments/qwen4-serving/src/quant/dense/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/dense/kernel.rs
-@@ -4,6 +4,26 @@ use rlx_gguf::GgmlType;
+@@ -4,6 +4,29 @@ use rlx_gguf::GgmlType;
  
  pub const ROWS: usize = 4;
  
-+fn interleave() -> bool {
-+    !super::super::split_dense() && std::env::var("QWEN4_DENSE").as_deref() == Ok("interleave")
++fn interleave(split: bool) -> bool {
++    !split && std::env::var("QWEN4_DENSE").as_deref() == Ok("interleave")
 +}
 +
 +pub fn prepare(kind: GgmlType, n: usize, bytes: &mut [u8]) {
-+    if !interleave() || !n.is_multiple_of(32) || !matches!(kind, GgmlType::Q6K | GgmlType::Q8_0) {
++    if !interleave(super::super::split_dense(kind, n))
++        || !n.is_multiple_of(32)
++        || !matches!(kind, GgmlType::Q6K | GgmlType::Q8_0)
++    {
 +        return;
 +    }
 +    let width = bytes.len() / n;
@@ -2414,7 +2439,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d
  #[cube(no_debug_symbols)]
  fn word(w: &[u8], at: usize) -> u32 {
      u32::cast_from(w[at]) | (u32::cast_from(w[at + 1]) << 8)
-@@ -28,17 +48,29 @@ fn scale(bits: u32) -> f32 {
+@@ -28,17 +51,29 @@ fn scale(bits: u32) -> f32 {
  }
  
  #[cube(no_debug_symbols)]
@@ -2447,7 +2472,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d
      } else if comptime![kind == GgmlType::BF16 as u32] {
          f32::reinterpret(word(w, i * 2) << 16)
      } else {
-@@ -47,40 +79,150 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
+@@ -47,40 +82,150 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
  }
  
  #[cube(no_debug_symbols)]
@@ -2595,10 +2620,10 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d
  }
  
 -pub fn source(kind: GgmlType) -> std::io::Result<String> {
-+pub fn source(kind: GgmlType, tile: usize) -> std::io::Result<String> {
++pub fn source(kind: GgmlType, tile: usize, split: bool) -> std::io::Result<String> {
 +    let quantized = matches!(kind, GgmlType::Q6K | GgmlType::Q8_0);
-+    let optimized = quantized && interleave();
-+    let address = if optimized || super::super::split_dense() {
++    let optimized = quantized && interleave(split);
++    let address = if optimized || split {
 +        AddressType::U32
 +    } else {
 +        AddressType::U64
@@ -2612,13 +2637,13 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ff370eebf0c5ccdaeb03e94cc419bb8d
          )
          .no_contraction()
          .no_debug_info()
-@@ -104,6 +246,10 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
+@@ -104,6 +249,10 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
          &buffer!(u8, 2),
          &buffer!(u32, 3),
          kind as u32,
 +        optimized,
 +        super::super::split_hc(kind, 8192, 260),
-+        super::super::split_dense(),
++        split,
 +        tile,
      );
      let compiled = CppCompiler::<Metal>::default()
