@@ -4245,24 +4245,25 @@ index 0000000000000000000000000000000000000000..e6c0db8e7f0cf99b4c03d6bb57f9493d
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
-index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf1044fcb6 100644
+index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..78ce4307e864f4ffa3157cbe03b1ad8902384181 100644
 --- a/experiments/qwen4-serving/src/quant.rs
 +++ b/experiments/qwen4-serving/src/quant.rs
-@@ -13,6 +13,87 @@ pub(crate) mod dense;
+@@ -13,6 +13,88 @@ pub(crate) mod dense;
  #[cfg(target_os = "macos")]
  pub(crate) mod packed;
  
 +#[cfg(target_os = "macos")]
-+fn mma_rows(enabled: bool, key: &str) -> io::Result<usize> {
++fn mma_rows(enabled: bool, key: &str) -> io::Result<(usize, usize)> {
 +    match (enabled, std::env::var(key).as_deref()) {
-+        (false, Err(_)) => Ok(0),
-+        (true, Err(_) | Ok("8")) => Ok(8),
-+        (true, Ok("16")) => Ok(16),
-+        (true, Ok("32")) => Ok(32),
-+        (true, Ok("64")) => Ok(64),
++        (false, Err(_)) => Ok((0, 1)),
++        (true, Err(_) | Ok("8")) => Ok((8, 1)),
++        (true, Ok("16")) => Ok((16, 1)),
++        (true, Ok("32")) => Ok((32, 1)),
++        (true, Ok("32x2")) => Ok((32, 2)),
++        (true, Ok("64")) => Ok((64, 1)),
 +        _ => Err(Error::new(
 +            ErrorKind::InvalidInput,
-+            format!("{key} requires MMA and 8, 16, 32 or 64 rows"),
++            format!("{key} requires MMA and 8, 16, 32, 32x2 or 64 rows"),
 +        )),
 +    }
 +}
@@ -4336,7 +4337,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf
  pub struct Weights {
      pub(crate) model: Model,
      files: [File; 2],
-@@ -66,7 +147,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
+@@ -66,7 +148,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
      }
  }
  
@@ -4345,7 +4346,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf
      use GgmlType::*;
      match kind {
          F32 => {
-@@ -127,9 +208,15 @@ impl Weights {
+@@ -127,9 +209,15 @@ impl Weights {
          }
          #[cfg(target_os = "macos")]
          {
@@ -4363,7 +4364,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf
                  .transpose()?
                  .map(std::sync::Mutex::new);
              Ok(Self {
-@@ -244,6 +331,14 @@ impl Weights {
+@@ -244,6 +332,14 @@ impl Weights {
          let start = t.offset as usize + index * bytes;
          let packed = &self.projections[start..start + bytes];
          let width = t.shape[0] as usize;
@@ -4378,7 +4379,7 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf
          let tile = 32_768 / width;
          let mut out = vec![0.; n * inputs.len()];
          out.par_chunks_mut(tile * inputs.len())
-@@ -257,7 +352,13 @@ impl Weights {
+@@ -257,7 +353,13 @@ impl Weights {
                  {
                      decode_row(t.kind, packed, row)?;
                      for (score, x) in dst.iter_mut().zip(inputs) {
@@ -4394,10 +4395,10 @@ index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..c63b9694c4904fa930e0745c0e43aedf
                  }
                  Ok::<_, io::Error>(())
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a8323b987489 100644
+index 7d1824279081d2d451bcdb863e99f4a4dedacf17..7453d5a6b9ec21097ec956ead27497f361d752ca 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
-@@ -10,18 +10,21 @@ use std::io::{Error, ErrorKind, Result};
+@@ -10,18 +10,22 @@ use std::io::{Error, ErrorKind, Result};
  use std::os::unix::fs::FileExt;
  use std::slice;
  
@@ -4414,6 +4415,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
  
  pub(crate) struct Dense {
 +    mma_rows: usize,
++    mma_planes: usize,
      matrices: HashMap<String, Matrix>,
 -    pipelines: HashMap<GgmlType, ComputePipelineState>,
 +    pipelines: HashMap<(GgmlType, bool), (ComputePipelineState, Option<ComputePipelineState>)>,
@@ -4421,7 +4423,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
  }
  
  impl Dense {
-@@ -30,47 +33,135 @@ impl Dense {
+@@ -30,47 +34,135 @@ impl Dense {
          let options = CompileOptions::new();
          options.set_fast_math_enabled(false);
          let mut pipelines = HashMap::new();
@@ -4441,7 +4443,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
 +        let mut wide = HashMap::new();
 +        let mut scalar = None;
 +        let mma = std::env::var("QWEN4_DENSE_MMA").as_deref() == Ok("1");
-+        let mma_rows = super::mma_rows(mma, "QWEN4_DENSE_ROWS")?;
++        let (mma_rows, mma_planes) = super::mma_rows(mma, "QWEN4_DENSE_ROWS")?;
 +        let codes = std::env::var("QWEN4_DENSE").as_deref() == Ok("codes");
 +        if codes && !mma {
 +            return Err(Error::new(
@@ -4511,8 +4513,8 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
 +                };
 +                if mma {
 +                    entry.insert((
-+                        compile(kernel::mma_source(kind, split, mma_rows)?)?,
-+                        Some(compile(kernel::mma_source(kind, split, 1)?)?),
++                        compile(kernel::mma_source(kind, split, mma_rows, mma_planes)?)?,
++                        Some(compile(kernel::mma_source(kind, split, 1, 1)?)?),
 +                    ));
 +                } else {
 +                    entry.insert((
@@ -4584,18 +4586,19 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
                      kind: t.kind,
                      k: k as usize,
                      n: n as usize,
-@@ -78,8 +169,10 @@ impl Dense {
+@@ -78,8 +170,11 @@ impl Dense {
              );
          }
          Ok(Self {
 +            mma_rows,
++            mma_planes,
              matrices,
              pipelines,
 +            wide,
          })
      }
  
-@@ -106,7 +199,7 @@ impl Dense {
+@@ -106,7 +201,7 @@ impl Dense {
          y: &BufferRef,
      ) -> Result<()> {
          let m = self.matrix(layer, key)?;
@@ -4604,7 +4607,7 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
              || x.length() < (rows * m.k * 4) as u64
              || y.length() < (rows * m.n * 4) as u64
              || std::ptr::eq(x, y)
-@@ -122,19 +215,43 @@ impl Dense {
+@@ -122,19 +217,45 @@ impl Dense {
          }
          let shape = [m.k as u32, m.n as u32, rows as u32];
          let enc = cmd.new_compute_command_encoder();
@@ -4642,24 +4645,26 @@ index 7d1824279081d2d451bcdb863e99f4a4dedacf17..439ff0d1b12b86b3176666a86421a832
 +                shape.as_ptr().cast(),
 +            );
 +        }
++        let planes = if rows == 1 { 1 } else { self.mma_planes };
 +        let grid = if self.mma_rows != 0 {
 +            let width = if rows == 1 && split {
 +                m.n * 32
 +            } else {
 +                m.n.next_multiple_of(32)
 +            };
-+            MTLSize::new(width as u64, rows.div_ceil(self.mma_rows) as u64, 1)
++            let tiles = rows.div_ceil(self.mma_rows).next_multiple_of(planes);
++            MTLSize::new(width as u64, tiles as u64, 1)
 +        } else if split || super::split_hc(m.kind, m.k, m.n) {
 +            MTLSize::new((m.n * 32) as u64, (rows / tile) as u64, 1)
 +        } else {
 +            MTLSize::new(m.n as u64, rows.div_ceil(kernel::ROWS) as u64, 1)
 +        };
-+        enc.dispatch_threads(grid, MTLSize::new(32, 1, 1));
++        enc.dispatch_threads(grid, MTLSize::new(32, planes as u64, 1));
          enc.end_encoding();
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant/dense/kernel.rs b/experiments/qwen4-serving/src/quant/dense/kernel.rs
-index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb1c398626 100644
+index b5376aeb863e8ad229a96024c4cd76b14d317411..ae24f68914252a19d877d2fddb2f120cc67b7fc5 100644
 --- a/experiments/qwen4-serving/src/quant/dense/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/dense/kernel.rs
 @@ -1,9 +1,52 @@
@@ -4749,7 +4754,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
      } else if comptime![kind == GgmlType::BF16 as u32] {
          f32::reinterpret(word(w, i * 2) << 16)
      } else {
-@@ -47,40 +102,451 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
+@@ -47,40 +102,484 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
  }
  
  #[cube(no_debug_symbols)]
@@ -4765,8 +4770,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +    #[comptime] general: bool,
 +    #[comptime] tile: usize,
 +) {
-     let col = ABSOLUTE_POS_X as usize;
--    let first = ABSOLUTE_POS_Y as usize * ROWS;
++    let col = ABSOLUTE_POS_X as usize;
 +    let k = shape[0] as usize;
 +    let n = shape[1] as usize;
 +    let hc = comptime![split] && k == 8192 && n == 260;
@@ -4818,7 +4822,8 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +    #[comptime] blocked: bool,
 +    #[comptime] tile: usize,
 +) {
-+    let col = ABSOLUTE_POS_X as usize;
+     let col = ABSOLUTE_POS_X as usize;
+-    let first = ABSOLUTE_POS_Y as usize * ROWS;
 +    let first = ABSOLUTE_POS_Y as usize * tile;
      let k = shape[0] as usize;
      let n = shape[1] as usize;
@@ -5028,6 +5033,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +    #[comptime] rows: usize,
 +    #[comptime] interleaved: bool,
 +    #[comptime] codes: bool,
++    #[comptime] planes: usize,
 +) {
 +    let k = shape[0] as usize;
 +    let n = shape[1] as usize;
@@ -5036,13 +5042,22 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +    let parts = comptime![if split { 32usize } else { 1usize }];
 +    let span = k / parts;
 +    if comptime![rows > 1] {
-+        let start = ABSOLUTE_POS_Y as usize * rows;
-+        let remaining = shape[2] as usize - start;
++        let plane = if comptime![planes == 2] {
++            UNIT_POS_Y as usize
++        } else {
++            usize::cast_from(0u32)
++        };
++        let first = ABSOLUTE_POS_Y as usize * rows;
++        let count = shape[2] as usize;
++        let start = select(first < count, first, 0usize);
++        let remaining = select(first < count, count - start, 0usize);
 +        let base = select(col < n, col, 0usize)
 +            / comptime![if interleaved { 32usize } else { 1usize }]
 +            * k;
-+        let mut a_tile = Shared::<[f32]>::new_slice(comptime![8 * rows]);
-+        let mut b_tile = Shared::<[f32]>::new_slice(comptime![32 * rows]);
++        let mut a_tile = Shared::<[f32]>::new_slice(comptime![8 * rows * planes]);
++        let mut b_tile = Shared::<[f32]>::new_slice(comptime![32 * rows * planes]);
++        let a_offset = plane * rows * 8;
++        let out_offset = plane * rows * 32;
 +        let mut total = Array::<f32>::new(rows);
 +        #[unroll]
 +        for r in 0..rows {
@@ -5063,22 +5078,32 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +            }
 +            for g in 0..span / 8 {
 +                let i = part * span + g * 8;
-+                let values = fused_weights(w, base, i, lane, kind, interleaved, codes);
-+                sync_plane();
++                if comptime![planes == 2] {
++                    sync_cube();
++                } else {
++                    sync_plane();
++                }
++                if comptime![planes == 1] || plane == 0 {
++                    let values = fused_weights(w, base, i, lane, kind, interleaved, codes);
++                    #[unroll]
++                    for j in 0..8usize {
++                        b_tile[j * 32 + lane] = values[j];
++                    }
++                }
 +                #[unroll]
 +                for t in 0..comptime![rows / 8] {
 +                    let r = t * 8 + lane / 4;
 +                    let input = (start + select(r < remaining, r, 0usize)) * k;
 +                    #[unroll]
 +                    for j in 0..2usize {
-+                        a_tile[t * 64 + lane * 2 + j] = x[input + i + lane % 4 * 2 + j];
++                        a_tile[a_offset + t * 64 + lane * 2 + j] = x[input + i + lane % 4 * 2 + j];
 +                    }
 +                }
-+                #[unroll]
-+                for j in 0..8usize {
-+                    b_tile[j * 32 + lane] = values[j];
++                if comptime![planes == 2] {
++                    sync_cube();
++                } else {
++                    sync_plane();
 +                }
-+                sync_plane();
 +                let mut inputs = Sequence::<cmma::Matrix<f32>>::new();
 +                #[unroll]
 +                for t in 0..comptime![rows / 8] {
@@ -5091,7 +5116,11 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +                            MatrixLayout::RowMajor,
 +                        )
 +                    };
-+                    cmma::load(&mut a, a_tile.slice(t * 64, t * 64 + 64), 8u32);
++                    cmma::load(
++                        &mut a,
++                        a_tile.slice(a_offset + t * 64, a_offset + t * 64 + 64),
++                        8u32,
++                    );
 +                    inputs.push(a);
 +                }
 +                #[unroll]
@@ -5113,10 +5142,14 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +                    }
 +                }
 +            }
-+            sync_plane();
++            if comptime![planes == 2] {
++                sync_cube();
++            } else {
++                sync_plane();
++            }
 +            #[unroll]
 +            for j in 0..comptime![rows / 2] {
-+                let offset = j / 4 * 256 + j % 4 * 8;
++                let offset = out_offset + j / 4 * 256 + j % 4 * 8;
 +                cmma::store(
 +                    b_tile.slice_mut(offset, offset + 232),
 +                    acc.index(j),
@@ -5127,7 +5160,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +            sync_plane();
 +            #[unroll]
 +            for r in 0..rows {
-+                let value = b_tile[r * 32 + lane];
++                let value = b_tile[out_offset + r * 32 + lane];
 +                if comptime![split] {
 +                    total[r] += value;
 +                } else {
@@ -5177,7 +5210,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +}
 +
 +enum Mode {
-+    Fused,
++    Fused(usize),
 +    Standard,
 +    Wide,
 +    ScalarHc,
@@ -5195,27 +5228,33 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +    generate(GgmlType::Q8_0, 1, true, Mode::ScalarHc)
 +}
 +
-+pub(super) fn mma_source(kind: GgmlType, split: bool, rows: usize) -> std::io::Result<String> {
-+    generate(kind, rows, split, Mode::Fused)
++pub(super) fn mma_source(
++    kind: GgmlType,
++    split: bool,
++    rows: usize,
++    planes: usize,
++) -> std::io::Result<String> {
++    generate(kind, rows, split, Mode::Fused(planes))
 +}
 +
 +fn generate(kind: GgmlType, tile: usize, split: bool, mode: Mode) -> std::io::Result<String> {
-+    let optimized = interleave(kind, split, matches!(mode, Mode::Fused));
-+    let address = if optimized || split || matches!(mode, Mode::Fused) {
++    let optimized = interleave(kind, split, matches!(mode, Mode::Fused(_)));
++    let address = if optimized || split || matches!(mode, Mode::Fused(_)) {
 +        AddressType::U32
 +    } else {
 +        AddressType::U64
 +    };
      let builder = KernelBuilder::new(
          KernelSettings::new(
-             CubeDim::new_1d(32).into(),
+-            CubeDim::new_1d(32).into(),
++            CubeDim::new_2d(32, if matches!(mode, Mode::Fused(2)) { 2 } else { 1 }).into(),
              ExecutionMode::Unchecked,
 -            AddressType::U64,
 +            address,
          )
          .no_contraction()
          .no_debug_info()
-@@ -97,14 +563,51 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
+@@ -97,14 +596,52 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
              )
          };
      }
@@ -5227,7 +5266,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 -        &buffer!(u32, 3),
 -        kind as u32,
 -    );
-+    if let Mode::Fused = mode {
++    if let Mode::Fused(planes) = mode {
 +        fused::expand(
 +            scope,
 +            &buffer!(f32, 0),
@@ -5239,6 +5278,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
 +            tile,
 +            optimized && kind == GgmlType::Q6K,
 +            std::env::var("QWEN4_DENSE").as_deref() == Ok("codes"),
++            planes,
 +        );
 +    } else if matches!(mode, Mode::ScalarHc) {
 +        scalar_hc::expand(
@@ -5276,7 +5316,7 @@ index b5376aeb863e8ad229a96024c4cd76b14d317411..ba1c71667a6bf99b87e6fbc99e750fcb
          .compile(builder.build(), &Default::default())
          .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b59457253fecdb38 100644
+index dc87a737e3edd4714084410c56668bbbe490be03..96856093e2cf293d2a7173fe66555c82d7576db3 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
@@ -5323,7 +5363,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
  }
  
  fn bank<'a>(w: &'a Weights, layer: usize, part: &str) -> io::Result<&'a crate::gguf::Tensor> {
-@@ -69,16 +95,43 @@ mod gpu {
+@@ -69,16 +95,44 @@ mod gpu {
      use metal::*;
      use std::slice;
  
@@ -5362,13 +5402,14 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
          q5: [ComputePipelineState; 2],
 -        q6: ComputePipelineState,
 +        q5_mma_rows: usize,
++        q5_planes: usize,
 +        q6: [ComputePipelineState; 2],
 +        prefill: Option<[ComputePipelineState; 3]>,
 +        q5_tiles: Option<ComputePipelineState>,
          dense_out: Buffer,
          input: Buffer,
          out: [Buffer; 2],
-@@ -86,7 +139,14 @@ mod gpu {
+@@ -86,7 +140,14 @@ mod gpu {
      }
  
      impl GateUp {
@@ -5384,7 +5425,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              let device = Device::system_default().ok_or_else(|| Error::other("no Metal device"))?;
              let options = CompileOptions::new();
              options.set_fast_math_enabled(false);
-@@ -105,9 +165,16 @@ mod gpu {
+@@ -105,9 +166,16 @@ mod gpu {
                      .new_library_with_source(&src, &options)
                      .map_err(Error::other)?;
                  let f = lib.get_function(name, None).map_err(Error::other)?;
@@ -5403,7 +5444,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              };
              let indexed = |name, grid: &[u8], signs: &[u8]| -> io::Result<_> {
                  let lut = [grid, signs].concat();
-@@ -122,24 +189,53 @@ mod gpu {
+@@ -122,24 +190,54 @@ mod gpu {
              };
              let formats = [
                  indexed(
@@ -5428,7 +5469,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              let swiglu = compile("swiglu")?;
 -            let q5 = [compile("project_q5")?, compile("project_q5_batch")?];
 -            let q6 = compile("project_q6")?;
-+            let q5_mma_rows = super::super::mma_rows(
++            let (q5_mma_rows, q5_planes) = super::super::mma_rows(
 +                std::env::var("QWEN4_Q5_MMA").as_deref() == Ok("1"),
 +                "QWEN4_Q5_ROWS",
 +            )?;
@@ -5441,6 +5482,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
 +                }
 +                let entry = match q5_mma_rows {
 +                    64 => "mma_q5_64",
++                    32 if q5_planes == 2 => "mma_q5_pair",
 +                    32 => "mma_q5_32",
 +                    16 => "mma_q5_16",
 +                    _ => "mma_q5",
@@ -5462,7 +5504,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              let dense = |name: &str, len| -> io::Result<_> {
                  let buffer = alloc(len)?;
                  let data =
-@@ -165,13 +261,59 @@ mod gpu {
+@@ -165,13 +263,59 @@ mod gpu {
                          slice::from_raw_parts_mut(buffer.contents().cast(), t.bytes as usize)
                      };
                      w.files[t.shard].read_exact_at(data, t.offset)?;
@@ -5522,11 +5564,12 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  grouped: [
                      compile("grouped_iq2xs")?,
                      compile("grouped_iq2s")?,
-@@ -180,12 +322,21 @@ mod gpu {
+@@ -180,12 +324,22 @@ mod gpu {
                  swiglu,
                  banks,
                  q5,
 +                q5_mma_rows,
++                q5_planes,
                  q6,
 +                prefill,
 +                q5_tiles: if !super::super::split_packed()
@@ -5545,7 +5588,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  error: alloc(4)?,
              })
          }
-@@ -194,6 +345,10 @@ mod gpu {
+@@ -194,6 +348,10 @@ mod gpu {
              &self.queue
          }
  
@@ -5556,7 +5599,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
          /// Encode row-major f32 [rows, 2048] -> [rows, 12288] without submitting.
          pub fn encode_qkvz(
              &self,
-@@ -206,14 +361,22 @@ mod gpu {
+@@ -206,14 +364,22 @@ mod gpu {
              if layer >= 40 || layer % 4 == 3 {
                  return Err(Error::new(ErrorKind::InvalidInput, "expected linear layer"));
              }
@@ -5583,7 +5626,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              )
          }
  
-@@ -222,20 +385,34 @@ mod gpu {
+@@ -222,20 +388,34 @@ mod gpu {
              cmd: &CommandBufferRef,
              input: &BufferRef,
              output: &BufferRef,
@@ -5623,7 +5666,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  || input.length() < rows as u64 * 2048 * 4
                  || output.length() < rows as u64 * n * 4
                  || std::ptr::eq(input, output)
-@@ -247,11 +424,22 @@ mod gpu {
+@@ -247,11 +427,30 @@ mod gpu {
              }
              let enc = cmd.new_compute_command_encoder();
              enc.set_compute_pipeline_state(pipeline);
@@ -5632,7 +5675,12 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              enc.set_buffer(2, Some(weights), 0);
 -            enc.set_bytes(3, 4, (rows as u32).to_ne_bytes().as_ptr().cast());
 -            enc.dispatch_threads(MTLSize::new(n, 1, 1), MTLSize::new(32, 1, 1));
-+            let batch = self.q5_mma_rows.max(16);
++            let planes = if n == 12288 && rows > 1 {
++                self.q5_planes
++            } else {
++                1
++            };
++            let batch = self.q5_mma_rows.max(16) * planes;
 +            let grid = if super::super::split_packed() {
 +                n * 32
 +            } else {
@@ -5645,12 +5693,15 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
 +                }
 +                enc.set_buffer(0, Some(input), start * 2048 * 4);
 +                enc.set_buffer(1, Some(output), start * n * 4);
-+                enc.dispatch_threads(MTLSize::new(grid, tiles, 1), MTLSize::new(32, 1, 1));
++                enc.dispatch_threads(
++                    MTLSize::new(grid, tiles * planes as u64, 1),
++                    MTLSize::new(32, planes as u64, 1),
++                );
 +            }
              enc.end_encoding();
              Ok(())
          }
-@@ -278,7 +466,7 @@ mod gpu {
+@@ -278,7 +477,7 @@ mod gpu {
  
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
@@ -5659,7 +5710,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              })?;
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
-@@ -339,8 +527,13 @@ mod gpu {
+@@ -339,8 +538,13 @@ mod gpu {
              output: &BufferRef,
              rows: usize,
          ) -> io::Result<()> {
@@ -5674,7 +5725,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  || input.length() < rows as u64 * 2048 * 4
                  || ids.length() < rows as u64 * 8 * 4
                  || output.length() < rows as u64 * 8 * 2048 * 4
-@@ -349,9 +542,41 @@ mod gpu {
+@@ -349,9 +553,41 @@ mod gpu {
              {
                  return Err(Error::new(ErrorKind::InvalidInput, "invalid expert input"));
              }
@@ -5718,7 +5769,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              enc.end_encoding();
              Ok(())
          }
-@@ -363,17 +588,12 @@ mod gpu {
+@@ -363,17 +599,12 @@ mod gpu {
              input: &BufferRef,
              output: &BufferRef,
              rows: usize,
@@ -5738,7 +5789,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  None => (
                      &self.formats[format].0,
                      &self.formats[format + 1].0,
-@@ -425,7 +645,7 @@ mod gpu {
+@@ -425,7 +656,7 @@ mod gpu {
              {
                  return Err(Error::new(ErrorKind::InvalidInput, "invalid expert input"));
              }
@@ -5747,7 +5798,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
              let routes = match &groups {
                  Some(groups) => groups.as_flattened(),
                  None => ids.as_flattened(),
-@@ -455,7 +675,7 @@ mod gpu {
+@@ -455,7 +686,7 @@ mod gpu {
                      &self.input,
                      &self.dense_out,
                      x.len(),
@@ -5757,7 +5808,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..027859f3109fce35742c0884b5945725
                  enc.end_encoding();
                  cmd.commit();
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d31393ca4a9e 100644
+index 05b3ee2869a8048e7f820871d97dab71a929bc68..f5022f4cc293ce3b01cf04ae61e03653af375749 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
 @@ -1,8 +1,12 @@
@@ -5996,7 +6047,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
                                  if comptime![grouped] && other != route {
                                      sum2 += v * x[second * k + at];
                                  }
-@@ -110,37 +246,415 @@ fn project(
+@@ -110,37 +246,453 @@ fn project(
                  }
              } else {
                  for g in 0..32usize {
@@ -6221,14 +6272,24 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +        iq3,
 +        comptime![if matrix { rows / 8 } else { 0 }],
 +        false,
++        1usize,
 +    );
 +}
 +
 +#[cube(no_debug_symbols)]
-+fn qkvz(x: &[f32], y: &mut [f32], w: &[u8], rows: &[u32], #[comptime] groups: usize) {
++fn qkvz(
++    x: &[f32],
++    y: &mut [f32],
++    w: &[u8],
++    rows: &[u32],
++    #[comptime] groups: usize,
++    #[comptime] planes: usize,
++) {
 +    let tile = comptime![if groups == 0 { 8usize } else { groups * 8 }];
-+    let start = ABSOLUTE_POS_Y as usize * tile;
-+    let left = rows[0] as usize - start;
++    let first = ABSOLUTE_POS_Y as usize * tile;
++    let count = rows[0] as usize;
++    let start = select(first < count, first, 0usize);
++    let left = select(first < count, count - start, 0usize);
 +    let len = select(left < tile, left, tile);
 +    fused_dot(
 +        x,
@@ -6248,6 +6309,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +        false,
 +        groups,
 +        true,
++        planes,
 +    );
 +}
 +
@@ -6270,6 +6332,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +    #[comptime] iq3: bool,
 +    #[comptime] max_groups: usize,
 +    #[comptime] q5: bool,
++    #[comptime] planes: usize,
 +) {
 +    let blocks = k / 256;
 +    let stride = comptime![if q5 {
@@ -6284,8 +6347,15 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +    let first = (expert as usize * n + col) / 32 * blocks;
 +    let mut values = Array::<f32>::new(8usize);
 +    if comptime![max_groups > 0] {
-+        let mut a_tile = Shared::<[f32]>::new_slice(comptime![64 * max_groups]);
-+        let mut b_tile = Shared::<[f32]>::new_slice(comptime![256 * max_groups]);
++        let plane = if comptime![planes == 2] {
++            UNIT_POS_Y as usize
++        } else {
++            usize::cast_from(0u32)
++        };
++        let mut a_tile = Shared::<[f32]>::new_slice(comptime![64 * max_groups * planes]);
++        let mut b_tile = Shared::<[f32]>::new_slice(comptime![256 * max_groups * planes]);
++        let a_offset = plane * max_groups * 64;
++        let out_offset = plane * max_groups * 256;
 +        #[unroll]
 +        for variant in 0..comptime![if q5 { 1 } else { max_groups }] {
 +            if comptime![q5 || max_groups == 1] || (len - 1) / 8 == variant {
@@ -6319,26 +6389,37 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +                    let base = (first + block) * stride * 32 + lane;
 +                    let d = scale(word(w, base, 32usize));
 +                    for g in 0..32usize {
-+                        if comptime![q5] {
-+                            q5_eight(w, base, g, d, &mut values);
++                        if comptime![planes == 2] {
++                            sync_cube();
 +                        } else {
-+                            iq8(w, lut, base, g, d, &mut values, xs, iq3);
++                            sync_plane();
 +                        }
-+                        sync_plane();
++                        if comptime![planes == 1] || plane == 0 {
++                            if comptime![q5] {
++                                q5_eight(w, base, g, d, &mut values);
++                            } else {
++                                iq8(w, lut, base, g, d, &mut values, xs, iq3);
++                            }
++                            #[unroll]
++                            for j in 0..8usize {
++                                b_tile[j * 32 + lane] = values[j];
++                            }
++                        }
 +                        #[unroll]
 +                        for t in 0..groups {
 +                            let input = *inputs.index(t);
 +                            #[unroll]
 +                            for j in 0..2usize {
 +                                let at = (lane % 4) * 2 + j;
-+                                a_tile[t * 64 + lane * 2 + j] = x[input + block * 256 + g * 8 + at];
++                                a_tile[a_offset + t * 64 + lane * 2 + j] =
++                                    x[input + block * 256 + g * 8 + at];
 +                            }
 +                        }
-+                        #[unroll]
-+                        for j in 0..8usize {
-+                            b_tile[j * 32 + lane] = values[j];
++                        if comptime![planes == 2] {
++                            sync_cube();
++                        } else {
++                            sync_plane();
 +                        }
-+                        sync_plane();
 +                        let mut tiles = Sequence::<cmma::Matrix<f32>>::new();
 +                        #[unroll]
 +                        for t in 0..groups {
@@ -6351,7 +6432,11 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +                                    MatrixLayout::RowMajor,
 +                                )
 +                            };
-+                            cmma::load(&mut a, a_tile.slice(t * 64, t * 64 + 64), 8u32);
++                            cmma::load(
++                                &mut a,
++                                a_tile.slice(a_offset + t * 64, a_offset + t * 64 + 64),
++                                8u32,
++                            );
 +                            tiles.push(a);
 +                        }
 +                        #[unroll]
@@ -6374,10 +6459,14 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +                        }
 +                    }
 +                }
-+                sync_plane();
++                if comptime![planes == 2] {
++                    sync_cube();
++                } else {
++                    sync_plane();
++                }
 +                #[unroll]
 +                for j in 0..comptime![4 * groups] {
-+                    let offset = j / 4 * 256 + j % 4 * 8;
++                    let offset = out_offset + j / 4 * 256 + j % 4 * 8;
 +                    cmma::store(
 +                        b_tile.slice_mut(offset, offset + 232),
 +                        acc.index(j),
@@ -6388,7 +6477,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +                sync_plane();
 +                for r in 0..len {
 +                    if comptime![q5] {
-+                        y[(start + r) * n + col] = b_tile[r * 32 + lane];
++                        y[(start + r) * n + col] = b_tile[out_offset + r * 32 + lane];
 +                    } else {
 +                        y[ids[start + r] as usize * n + col] = b_tile[r * 32 + lane];
 +                    }
@@ -6424,7 +6513,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
  #[cube(no_debug_symbols)]
  fn dense(
      x: &[f32],
-@@ -149,50 +663,86 @@ fn dense(
+@@ -149,50 +701,86 @@ fn dense(
      rows: &[u32],
      #[comptime] q5: bool,
      #[comptime] batch: bool,
@@ -6533,7 +6622,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
                          >> ((i / 32 % 4) as u32 * 2);
                      let q = i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32;
                      let v = sc * f32::cast_from(q);
-@@ -208,18 +758,53 @@ fn dense(
+@@ -208,18 +796,54 @@ fn dense(
      }
      #[unroll]
      for r in 0..count {
@@ -6576,9 +6665,11 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +}
 +
  pub fn definition(entry: &'static str) -> KernelDefinition {
++    let planes = if entry == "mma_q5_pair" { 2 } else { 1 };
      let builder = KernelBuilder::new(
          KernelSettings::new(
-             CubeDim::new_1d(32).into(),
+-            CubeDim::new_1d(32).into(),
++            CubeDim::new_2d(32, planes as u32).into(),
              ExecutionMode::Unchecked,
 -            AddressType::U64,
 +            match std::env::var("QWEN4_PACKED_U32").as_deref() {
@@ -6589,7 +6680,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
          )
          .no_contraction()
          .no_debug_info()
-@@ -236,13 +821,96 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -236,13 +860,97 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              )
          };
      }
@@ -6624,7 +6715,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
      let mut y = buffer!(f32, 1);
 +    if matches!(
 +        entry,
-+        "mma_q5" | "mma_q5_16" | "mma_q5_32" | "mma_q5_64" | "fma_q5"
++        "mma_q5" | "mma_q5_16" | "mma_q5_32" | "mma_q5_pair" | "mma_q5_64" | "fma_q5"
 +    ) {
 +        qkvz::expand(
 +            scope,
@@ -6634,11 +6725,12 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
 +            &buffer!(u32, 3),
 +            match entry {
 +                "mma_q5_64" => 8,
-+                "mma_q5_32" => 4,
++                "mma_q5_32" | "mma_q5_pair" => 4,
 +                "mma_q5_16" => 2,
 +                "mma_q5" => 1,
 +                _ => 0,
 +            },
++            planes,
 +        );
 +        return builder.build();
 +    }
@@ -6687,7 +6779,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..a0861e5beac518abe448d6f0cf83d313
          dense::expand(
              scope,
              &x,
-@@ -251,21 +919,47 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
+@@ -251,21 +959,47 @@ pub fn definition(entry: &'static str) -> KernelDefinition {
              &buffer!(u32, 3),
              entry.starts_with("project_q5"),
              entry.ends_with("_batch"),
