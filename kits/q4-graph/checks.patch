@@ -1,5 +1,5 @@
 diff --git a/experiments/qwen4-serving/Cargo.lock b/experiments/qwen4-serving/Cargo.lock
-index b645490c4ff5894a90bcf9b38a45590c3d3bb957..16b70f451f4731ffe7b2a8f6f53c4b9111c3d131 100644
+index b645490..16b70f4 100644
 --- a/experiments/qwen4-serving/Cargo.lock
 +++ b/experiments/qwen4-serving/Cargo.lock
 @@ -1987,6 +1987,7 @@ dependencies = [
@@ -11,7 +11,7 @@ index b645490c4ff5894a90bcf9b38a45590c3d3bb957..16b70f451f4731ffe7b2a8f6f53c4b91
   "metal",
   "metal-qsa",
 diff --git a/experiments/qwen4-serving/Cargo.toml b/experiments/qwen4-serving/Cargo.toml
-index 89480fbdbdc9984968aaf9dd1827910feb738cbe..c32b96256a94e506fda485d5b6eedd4fdf94beab 100644
+index 89480fb..c32b962 100644
 --- a/experiments/qwen4-serving/Cargo.toml
 +++ b/experiments/qwen4-serving/Cargo.toml
 @@ -34,6 +34,7 @@ tokio-stream = "0.1"
@@ -23,13 +23,13 @@ index 89480fbdbdc9984968aaf9dd1827910feb738cbe..c32b96256a94e506fda485d5b6eedd4f
  objc = "0.2"
  metal-qsa = { path = "metal-qsa" }
 diff --git a/experiments/qwen4-serving/metal-delta/src/host.rs b/experiments/qwen4-serving/metal-delta/src/host.rs
-index ac5e02d157081851eac1a4e121037fb524b02297..b8e7791fd213640a52a2ea86a3fde3be5ea8cc93 100644
+index ac5e02d..b8e7791 100644
 --- a/experiments/qwen4-serving/metal-delta/src/host.rs
 +++ b/experiments/qwen4-serving/metal-delta/src/host.rs
 @@ -154,6 +154,33 @@ impl MetalDelta {
          Ok(())
      }
-
+ 
 +    /// Diagnostic readback after synchronous forward, in [head, value, key] order.
 +    pub fn read_state(&self) -> Result<Vec<f32>> {
 +        autoreleasepool(|| {
@@ -60,12 +60,177 @@ index ac5e02d157081851eac1a4e121037fb524b02297..b8e7791fd213640a52a2ea86a3fde3be
      /// Post-convolution Q|K|V and raw beta|alpha, packed as 1–16 chronological rows.
      pub fn forward(&mut self, qkv: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
          let rows = qkv.len() / 8192;
+diff --git a/experiments/qwen4-serving/metal-select/README.md b/experiments/qwen4-serving/metal-select/README.md
+index c5e4e20..c2f5f55 100644
+--- a/experiments/qwen4-serving/metal-select/README.md
++++ b/experiments/qwen4-serving/metal-select/README.md
+@@ -15,6 +15,8 @@ Dispatch `sparse_rows` with `(1,1,B)` groups and these buffers:
+ 
+ Use lengths through 262,147 tokens. Attention can consume slots 2 and 3 directly after the dispatch. Reject a `UINT32_MAX` count (visible NaN) before indexing. A zero count means no visible rows.
+ 
+-Above 512 complete groups, one threadgroup scans the scores 32 times to find the cutoff by bits. Two more passes count and gather winners, taking earlier groups first at the cutoff. A bitonic network orders only the 512 winner slots. Each winner emits four consecutive IDs, followed by any unfinished group outside the budget. The repeated reads and single threadgroup may limit throughput on long rows.
++Above 512 complete groups, four scans find the exact cutoff one byte at a time, most significant first. Each SIMD group counts matching keys in 256 private threadgroup bins. The bin containing the remaining rank supplies the next byte. Even if all 65,536 keys land in that bin, the next scan considers every match. No candidate list can overflow. The histogram uses 8,192 bytes of threadgroup memory. Scores with a common prefix can contend on atomic increments.
++
++Two more passes count and gather winners, taking earlier groups first at the cutoff. A bitonic network orders only the 512 winner slots. Each winner emits four consecutive IDs, followed by any unfinished group outside the budget.
+ 
+ `cargo test --locked` needs a C++20 compiler with barriers and threads. It executes the emitted kernel body with host substitutes for Metal storage and SIMD operations and compares it with `../src/sparse.rs`. It does not check Apple compilation, device behavior or speed.
+diff --git a/experiments/qwen4-serving/metal-select/src/lib.rs b/experiments/qwen4-serving/metal-select/src/lib.rs
+index 98cbefb..db80f3d 100644
+--- a/experiments/qwen4-serving/metal-select/src/lib.rs
++++ b/experiments/qwen4-serving/metal-select/src/lib.rs
+@@ -49,27 +49,48 @@ fn sparse_rows(scores: &[f32], length: &[u32], rows: &mut [u32], count: &mut [u3
+     // Largest key with at least 512 scores at or above it, or zero if under budget.
+     let mut cutoff = 0u32;
+     if n > 512 {
+-        let mut bit = 0x80000000u32;
+-        while bit != 0 {
+-            let trial = cutoff | bit;
+-            let mut hits = 0u32;
++        let bins = Shared::<[Atomic<u32>]>::new_slice(2048usize);
++        let mut chosen = Shared::<[u32]>::new_slice(2usize);
++        let mut rank = 512u32;
++        let mut mask = 0u32;
++        for digit in 0..4u32 {
++            let shift = 24 - digit * 8;
++            for p in 0..8u32 {
++                bins[(p * 256 + t) as usize].store(0u32);
++            }
++            sync_cube();
++            // Rescan the entire prefix even when its bucket exceeds the winner budget.
+             let mut i = t;
+             while i < n {
+-                hits += u32::cast_from(key(scores[(base_score + i) as usize]) >= trial);
++                let k = key(scores[(base_score + i) as usize]);
++                if k & mask == cutoff {
++                    let byte = (k >> shift) & 255;
++                    bins[(plane * 256 + byte) as usize].fetch_add(1u32);
++                }
+                 i += 256;
+             }
+-            let subtotal = plane_sum(hits);
+-            if t & 31 == 0 {
+-                above[plane as usize] = subtotal;
+-            }
+             sync_cube();
+-            let mut total = 0u32;
++            let byte = 255 - t;
++            let mut hits = 0u32;
+             for p in 0..8u32 {
+-                total += above[p as usize];
++                hits += bins[(p * 256 + byte) as usize].load();
++            }
++            let mut higher = plane_exclusive_sum(hits);
++            if t & 31 == 31 {
++                above[plane as usize] = higher + hits;
++            }
++            sync_cube();
++            for p in 0..plane {
++                higher += above[p as usize];
++            }
++            if higher < rank && rank <= higher + hits {
++                chosen[0] = cutoff | (byte << shift);
++                chosen[1] = rank - higher;
+             }
+             sync_cube();
+-            cutoff = select(total >= 512, trial, cutoff);
+-            bit >>= 1;
++            cutoff = chosen[0];
++            rank = chosen[1];
++            mask |= 255u32 << shift;
+         }
+     }
+ 
+diff --git a/experiments/qwen4-serving/metal-select/tests/host.cpp b/experiments/qwen4-serving/metal-select/tests/host.cpp
+index a60c805..f4b69bc 100644
+--- a/experiments/qwen4-serving/metal-select/tests/host.cpp
++++ b/experiments/qwen4-serving/metal-select/tests/host.cpp
+@@ -1,5 +1,6 @@
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <barrier>
+ #include <cassert>
+ #include <cmath>
+@@ -9,21 +10,20 @@
+ #include <vector>
+ 
+ using std::array, std::min;
++using std::atomic, std::memory_order_relaxed;
+ using uint3 = array<unsigned, 3>;
+ static std::barrier group(256);
+ static thread_local unsigned lane;
+ static unsigned values[256];
+ 
+-static unsigned reduce(unsigned x, unsigned limit) {
++static unsigned simd_prefix_exclusive_sum(unsigned x) {
+     values[lane] = x;
+     group.arrive_and_wait();
+-    unsigned sum = std::accumulate(values + lane / 32 * 32, values + limit, 0u);
++    unsigned sum = std::accumulate(values + lane / 32 * 32, values + lane, 0u);
+     group.arrive_and_wait();
+     return sum;
+ }
+ 
+-#define simd_sum(x) reduce(x, lane / 32 * 32 + 32)
+-#define simd_prefix_exclusive_sum(x) reduce(x, lane)
+ #define threadgroup_barrier(flags) group.arrive_and_wait()
+ #define thread
+ #define threadgroup
+diff --git a/experiments/qwen4-serving/metal-select/tests/selection.rs b/experiments/qwen4-serving/metal-select/tests/selection.rs
+index 5996ed6..acd2e77 100644
+--- a/experiments/qwen4-serving/metal-select/tests/selection.rs
++++ b/experiments/qwen4-serving/metal-select/tests/selection.rs
+@@ -159,6 +159,26 @@ fn emitted_rows_match_reference() {
+         );
+     }
+     check(2052, vec![f32::NAN; 513]);
++    for len in [2559, 2560, 2561, 131071, 131072, 131073, 131076, 262147] {
++        let n = len / 4;
++        let mut scores = vec![1.; n];
++        for i in 0..511 {
++            scores[n - 1 - i] = f32::from_bits(1f32.to_bits() + 2 + i as u32 % 253);
++        }
++        // Only the lowest byte separates two contenders across a KV page boundary.
++        scores[63] = f32::from_bits(1f32.to_bits() + 1);
++        scores[64] = scores[63];
++        check(len, scores.clone());
++        scores[63] = 1.;
++        check(len, scores);
++    }
++    let mut scores = vec![f32::NEG_INFINITY; 32769];
++    for i in 0..513 {
++        scores[i * 64] = f32::from_bits(0x80000001 + (i % 257) as u32);
++    }
++    check(131079, scores.clone());
++    scores[32768] = f32::NAN;
++    check(131079, scores);
+ 
+     let mut query = vec![0.; 3 * 128];
+     query[..2].copy_from_slice(&[1., -(1. + f32::EPSILON)]);
+diff --git a/experiments/qwen4-serving/src/block.rs b/experiments/qwen4-serving/src/block.rs
+index a16a5d9..c408031 100644
+--- a/experiments/qwen4-serving/src/block.rs
++++ b/experiments/qwen4-serving/src/block.rs
+@@ -84,9 +84,12 @@ pub fn moe(w: &Weights, layer: usize, inputs: &[&[f32]]) -> io::Result<Vec<Vec<f
+         tensil::softmax(&mut scores);
+         tensil::topk_into(&scores, indices, weights).map_err(io::Error::other)?;
+         let sum = weights.iter().sum::<f32>();
+-        for weight in weights {
++        for weight in weights.iter_mut() {
+             *weight /= sum;
+         }
++        if let Some(tap) = crate::drift::TAP.get() {
++            tap.lock().unwrap().route(indices, weights);
++        }
+     }
+     let mut outputs = vec![vec![0.0; WIDTH]; inputs.len()];
+     let accumulate = |out: &mut [f32], weight: f32, down: &[f32]| {
 diff --git a/experiments/qwen4-serving/src/correctness.rs b/experiments/qwen4-serving/src/correctness.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..35bd005e5ce5abd6d7cd57e671709ebcb5cedfc6
+index 0000000..e17844f
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/correctness.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,75 @@
 +use crate::{server, Prefix, Weights};
 +use anyhow::{ensure, Result};
 +use sha2::{Digest, Sha256};
@@ -91,12 +256,16 @@ index 0000000000000000000000000000000000000000..35bd005e5ce5abd6d7cd57e671709ebc
 +    server::check_source(Some(paths))?;
 +    let w = Weights::open(paths)?;
 +    let w = match backend.as_str() {
-+        "cpu" => w,
-+        "graph" => w.with_metal(ids.len(), true)?,
++        "cpu" | "drift-cpu" => w,
++        "graph" | "drift-graph" => w.with_metal(ids.len(), true)?,
 +        _ => anyhow::bail!("unknown backend"),
 +    };
 +    let out = Path::new(out);
 +    fs::create_dir(out)?;
++    let drift = backend.starts_with("drift-");
++    if drift {
++        crate::drift::start(out, backend == "drift-cpu")?;
++    }
 +    println!("{backend} {cache} {:x}", Sha256::digest(&data));
 +    for (name, sequence, start) in [
 +        ("control", &[42, 314][..], 0),
@@ -104,9 +273,15 @@ index 0000000000000000000000000000000000000000..35bd005e5ce5abd6d7cd57e671709ebc
 +        ("boundary", ids.as_slice(), 2047),
 +        ("fresh", &[42, 314], 0),
 +    ] {
++        if drift && name != "boundary" {
++            continue;
++        }
 +        let mut prefix = fresh();
-+        for batch in sequence[..start].chunks(Prefix::BATCH) {
++        for (index, batch) in sequence[..start].chunks(Prefix::BATCH).enumerate() {
 +            prefix.prefill(&w, batch, || Ok(()))?;
++            if let Some(tap) = crate::drift::TAP.get() {
++                tap.lock().unwrap().save(out, index * Prefix::BATCH)?;
++            }
 +        }
 +        for (i, &id) in sequence.iter().enumerate().skip(start) {
 +            if name == "cached" && i == 1 {
@@ -115,6 +290,9 @@ index 0000000000000000000000000000000000000000..35bd005e5ce5abd6d7cd57e671709ebc
 +                prefix.restore(seed);
 +            }
 +            let scores = prefix.logits(&w, &[id])?;
++            if let Some(tap) = crate::drift::TAP.get() {
++                tap.lock().unwrap().save(out, i)?;
++            }
 +            ensure!(
 +                scores.len() == 248320 && scores.iter().all(|v| v.is_finite()),
 +                "invalid logits"
@@ -129,7 +307,7 @@ index 0000000000000000000000000000000000000000..35bd005e5ce5abd6d7cd57e671709ebc
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/delta.rs b/experiments/qwen4-serving/src/delta.rs
-index cf7ae92b8e4179ade17835d5d1cea7e3a242d8ac..f3f2bc4282abbec132bed29421ade99e8b668f5f 100644
+index cf7ae92..f3f2bc4 100644
 --- a/experiments/qwen4-serving/src/delta.rs
 +++ b/experiments/qwen4-serving/src/delta.rs
 @@ -8,7 +8,7 @@ pub struct DeltaState {
@@ -139,11 +317,11 @@ index cf7ae92b8e4179ade17835d5d1cea7e3a242d8ac..f3f2bc4282abbec132bed29421ade99e
 -    state: Vec<f32>,
 +    pub(crate) state: Vec<f32>,
  }
-
+ 
  impl DeltaState {
 diff --git a/experiments/qwen4-serving/src/delta/check.rs b/experiments/qwen4-serving/src/delta/check.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1575fd86ed33124f6fcace7391b258392f9b8d87
+index 0000000..1575fd8
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/delta/check.rs
 @@ -0,0 +1,125 @@
@@ -272,17 +450,94 @@ index 0000000000000000000000000000000000000000..1575fd86ed33124f6fcace7391b25839
 +    }
 +    Ok(())
 +}
+diff --git a/experiments/qwen4-serving/src/drift.rs b/experiments/qwen4-serving/src/drift.rs
+new file mode 100644
+index 0000000..f0b39a8
+--- /dev/null
++++ b/experiments/qwen4-serving/src/drift.rs
+@@ -0,0 +1,70 @@
++use std::{
++    fs::File,
++    io::{self, Write},
++    path::Path,
++    sync::{Mutex, OnceLock},
++};
++
++pub static TAP: OnceLock<Mutex<Tap>> = OnceLock::new();
++
++#[derive(Default)]
++pub struct Tap {
++    exact: Option<File>,
++    stages: Vec<u8>,
++    routes: Vec<u8>,
++    pub sparse: Vec<u8>,
++}
++
++pub fn start(dir: &Path, cpu: bool) -> io::Result<()> {
++    let exact = cpu
++        .then(|| File::create_new(dir.join("exact.f32")))
++        .transpose()?;
++    assert!(TAP
++        .set(Mutex::new(Tap {
++            exact,
++            ..Tap::default()
++        }))
++        .is_ok());
++    Ok(())
++}
++
++impl Tap {
++    pub fn stage(&mut self, row: &[f32]) -> io::Result<()> {
++        assert_eq!(row.len(), 8192);
++        if let Some(file) = &mut self.exact {
++            file.write_all(&row.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())?;
++        }
++        let mut sums = [0f64; 8];
++        let mut squares = [0f64; 8];
++        for (i, &x) in row.iter().enumerate() {
++            let h = (i as u32).wrapping_mul(0x9e3779b9);
++            let j = (h >> 29) as usize;
++            sums[j] += if h.count_ones().is_multiple_of(2) {
++                x as f64
++            } else {
++                -(x as f64)
++            };
++            squares[j] += x as f64 * x as f64;
++        }
++        for x in sums.into_iter().chain(squares.map(f64::sqrt)) {
++            self.stages.extend(((x / 32.) as f32).to_le_bytes());
++        }
++        Ok(())
++    }
++
++    pub fn route(&mut self, ids: &[u32], weights: &[f32]) {
++        self.routes
++            .extend(ids.iter().flat_map(|&id| (id as u16).to_le_bytes()));
++        self.routes
++            .extend(weights.iter().flat_map(|w| w.to_le_bytes()));
++    }
++
++    pub fn save(&mut self, dir: &Path, pos: usize) -> io::Result<()> {
++        let mut file = File::create_new(dir.join(format!("batch-{pos:04}.bin")))?;
++        for bytes in [&mut self.stages, &mut self.routes, &mut self.sparse] {
++            file.write_all(bytes)?;
++            bytes.clear();
++        }
++        Ok(())
++    }
++}
 diff --git a/experiments/qwen4-serving/src/main.rs b/experiments/qwen4-serving/src/main.rs
-index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..2a05bb387f9276867779a5106edf5f9ce1854214 100644
+index 1819121..0f1563b 100644
 --- a/experiments/qwen4-serving/src/main.rs
 +++ b/experiments/qwen4-serving/src/main.rs
-@@ -1,8 +1,13 @@
+@@ -1,8 +1,14 @@
  mod block;
 +mod correctness;
  mod delta;
 +#[cfg(any(target_os = "macos", test))]
 +#[path = "delta/check.rs"]
 +mod delta_check;
++mod drift;
  mod gguf;
  mod linear;
  mod ple;
@@ -290,8 +545,8 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..2a05bb387f9276867779a5106edf5f9c
  mod prefix;
  mod qsa;
  mod quant;
-@@ -27,6 +32,30 @@ fn rms(x: &mut [f32], scale: &[f32]) {
-
+@@ -27,6 +33,30 @@ fn rms(x: &mut [f32], scale: &[f32]) {
+ 
  fn main() -> Result<()> {
      let args: Vec<_> = std::env::args().skip(1).collect();
 +    if args.first().is_some_and(|s| s == "--check-cache") {
@@ -323,7 +578,7 @@ index 1819121bdac3ca9c40c323743bd1a680b7f8ce5b..2a05bb387f9276867779a5106edf5f9c
              anyhow::bail!("expected --serve CONFIG PORT KEY_FILE MODEL_NAME");
 diff --git a/experiments/qwen4-serving/src/prefill_check.rs b/experiments/qwen4-serving/src/prefill_check.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9bdd731ec82fa8af4e738a76426fbef3298e9cc
+index 0000000..e9bdd73
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefill_check.rs
 @@ -0,0 +1,120 @@
@@ -448,20 +703,39 @@ index 0000000000000000000000000000000000000000..e9bdd731ec82fa8af4e738a76426fbef
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/prefix.rs b/experiments/qwen4-serving/src/prefix.rs
-index f500e562fb5c70901a8b5b6c21b4b1d6a4915a92..ba101f3993d8c9dee6eaaa3378b2b29b8024ce52 100644
+index f500e56..d552fc0 100644
 --- a/experiments/qwen4-serving/src/prefix.rs
 +++ b/experiments/qwen4-serving/src/prefix.rs
 @@ -2,6 +2,8 @@ use crate::{block, linear, ple, qsa, Weights};
-
+ 
  #[cfg(target_os = "macos")]
  pub mod graph;
 +#[cfg(target_os = "macos")]
 +pub mod target;
-
+ 
  #[derive(Default)]
  pub struct Prefix {
+@@ -80,12 +82,18 @@ impl Prefix {
+             };
+             for ((streams, m), y) in rows.iter_mut().zip(mixed).zip(outputs) {
+                 block::inject(streams, &m.gates, &y);
++                if let Some(tap) = crate::drift::TAP.get() {
++                    tap.lock().unwrap().stage(streams)?;
++                }
+             }
+             let mixed = block::mix(w, &format!("blk.{layer}.hc_ffn"), &rows)?;
+             let inputs: Vec<_> = mixed.iter().map(|m| m.input.as_slice()).collect();
+             let outputs = block::moe(w, layer, &inputs)?;
+             for ((streams, m), y) in rows.iter_mut().zip(mixed).zip(outputs) {
+                 block::inject(streams, &m.gates, &y);
++                if let Some(tap) = crate::drift::TAP.get() {
++                    tap.lock().unwrap().stage(streams)?;
++                }
+                 capture(layer, streams)?;
+             }
+         }
 diff --git a/experiments/qwen4-serving/src/prefix/graph.rs b/experiments/qwen4-serving/src/prefix/graph.rs
-index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495fb1f62ee 100644
+index 0b4e093..dd2f881 100644
 --- a/experiments/qwen4-serving/src/prefix/graph.rs
 +++ b/experiments/qwen4-serving/src/prefix/graph.rs
 @@ -1,8 +1,66 @@
@@ -529,7 +803,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
 +        Ok(())
 +    }
 +}
-
+ 
  #[derive(Clone, Default)]
  pub(super) struct Recurrent {
 @@ -97,7 +155,7 @@ impl Graph {
@@ -541,8 +815,29 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
              // Serial encoders reuse these slots after each stage consumes its inputs.
              scratch: [
                  batch(16384)?,
-@@ -150,7 +208,7 @@ impl Graph {
-
+@@ -132,11 +190,20 @@ impl Graph {
+         packed: &GateUp,
+         layer: usize,
+         rows: usize,
++        snapshot: Option<&Buffer>,
+     ) -> Result<()> {
+         let [experts, shared, ids, weights, gate, up] = &self.scratch;
+         let project = |key, y: &Buffer| self.dense.encode(cmd, layer, key, rows, &self.mixed, y);
+         project("ffn_gate_inp.weight", shared)?;
+         self.routing.route(cmd, rows, shared, ids, weights)?;
++        if let Some(dst) = snapshot {
++            let blit = cmd.new_blit_command_encoder();
++            let offset = ((80 * 8192 + layer * 16) * rows * 4) as u64;
++            let size = (rows * 8 * 4) as u64;
++            blit.copy_from_buffer(ids, 0, dst, offset, size);
++            blit.copy_from_buffer(weights, 0, dst, offset + size, size);
++            blit.end_encoding();
++        }
+         packed.encode_experts(cmd, layer, &self.mixed, ids, experts, rows)?;
+         project("ffn_gate_shexp.weight", gate)?;
+         project("ffn_up_shexp.weight", up)?;
+@@ -150,7 +217,7 @@ impl Graph {
+ 
      fn linear(
          &self,
 -        cmd: &CommandBufferRef,
@@ -550,7 +845,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
          packed: &GateUp,
          layer: usize,
          rows: usize,
-@@ -159,25 +217,29 @@ impl Graph {
+@@ -159,25 +226,29 @@ impl Graph {
          let i = layer - layer / 4;
          let (taps, norm) = &self.filters[i];
          let [qkvz, qkv, delta, gated, ba, _] = &self.scratch;
@@ -567,7 +862,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
          self.dense
              .encode(cmd, layer, "ssm_out.weight", rows, gated, &self.output)
      }
-
+ 
 -    fn sparse(
 +    fn sparse<'a>(
          &self,
@@ -583,7 +878,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
          let s = &self.sparse[layer / 4];
          let [qg, iq, k, v, sums, pools] = &self.scratch;
          for (key, out) in [
-@@ -189,6 +251,7 @@ impl Graph {
+@@ -189,6 +260,7 @@ impl Graph {
          ] {
              self.dense.encode(cmd, layer, key, rows, &self.mixed, out)?;
          }
@@ -591,7 +886,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
          write(&s.pending, 0, &state.pending)?;
          let (gpu, pos) = state.device(capacity)?;
          self.prep.encode(
-@@ -208,28 +271,44 @@ impl Graph {
+@@ -208,28 +280,44 @@ impl Graph {
                  pools,
              },
          )?;
@@ -611,7 +906,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
 +        )?;
 +        Ok(cmd)
      }
-
+ 
      /// Discard the prefix on error: encoding can already have advanced its history.
      pub(super) fn run(
 +        &mut self,
@@ -639,13 +934,32 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
              return Err(Error::other("invalid graph batch"));
          }
          let state = &mut prefix.recurrent;
-@@ -255,10 +334,20 @@ impl Graph {
+@@ -255,10 +343,39 @@ impl Graph {
          }
          let packed = w.gpu.as_ref().unwrap().lock().unwrap();
          objc::rc::autoreleasepool(|| {
 -            let cmd = packed.queue().new_command_buffer();
 -            packed.reset_expert_error(cmd);
 +            let queue = packed.queue();
++            let stages = 80 * rows * 8192;
++            let snapshot = crate::drift::TAP
++                .get()
++                .map(|_| {
++                    buffer(
++                        queue.device(),
++                        ((stages + 40 * rows * 16) * 4) as u64,
++                        MTLResourceOptions::StorageModeShared,
++                    )
++                })
++                .transpose()?;
++            let save = |cmd: &CommandBufferRef, stage: usize| {
++                if let Some(dst) = &snapshot {
++                    let size = (rows * 8192 * 4) as u64;
++                    let blit = cmd.new_blit_command_encoder();
++                    blit.copy_from_buffer(&self.streams, 0, dst, stage as u64 * size, size);
++                    blit.end_encoding();
++                }
++            };
 +            let start = profile.as_ref().map(|_| Instant::now());
 +            let mut commands = Commands {
 +                queue,
@@ -662,7 +976,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
                  if layer == 1 {
                      let [key, value, ..] = &self.scratch;
                      self.dense
-@@ -276,24 +365,34 @@ impl Graph {
+@@ -276,24 +393,54 @@ impl Graph {
                  }
                  self.mix(cmd, rows, 2 * layer)?;
                  if layer % 4 == 3 {
@@ -681,11 +995,14 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
 +                let cmd = commands.cmd;
                  self.hc
                      .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
++                save(cmd, 2 * layer);
                  self.mix(cmd, rows, 2 * layer + 1)?;
+-                self.moe(cmd, &packed, layer, rows)?;
 +                let cmd = commands.cut("dense_out")?;
-                 self.moe(cmd, &packed, layer, rows)?;
++                self.moe(cmd, &packed, layer, rows, snapshot.as_ref())?;
                  self.hc
                      .inject(cmd, rows, &self.streams, &self.gates, &self.output)?;
++                save(cmd, 2 * layer + 1);
 +                commands.cut("moe")?;
              }
              if head {
@@ -694,17 +1011,35 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
 +                let cmd = commands.cmd;
 +                self.mix(cmd, rows, 80)?;
 +                packed.encode_logits(cmd, &self.mixed, &self.logits, rows)?;
++            }
++            commands.submit("head")?;
++            if let Some(dst) = snapshot {
++                let mut tap = crate::drift::TAP.get().unwrap().lock().unwrap();
++                let ptr = dst.contents().cast::<f32>();
++                for row in unsafe { std::slice::from_raw_parts(ptr, stages) }.chunks_exact(8192) {
++                    tap.stage(row)?;
++                }
++                for layer in 0..40 {
++                    let ptr = unsafe { ptr.add(stages + layer * rows * 16) };
++                    for row in 0..rows {
++                        unsafe {
++                            tap.route(
++                                std::slice::from_raw_parts(ptr.add(row * 8).cast(), 8),
++                                std::slice::from_raw_parts(ptr.add((rows + row) * 8), 8),
++                            );
++                        }
++                    }
++                }
              }
 -            cmd.commit();
 -            cmd.wait_until_completed();
 -            for (attention, s) in prefix.sparse.iter_mut().zip(&self.sparse) {
-+            commands.submit("head")?;
 +            for ((attention, s), cmd) in prefix.sparse.iter_mut().zip(&self.sparse).zip(sparse_cmd)
 +            {
                  let (gpu, pos) = attention.device(w.capacity)?;
                  gpu.finish(cmd)?;
                  *pos += rows;
-@@ -307,7 +406,7 @@ impl Graph {
+@@ -307,7 +454,7 @@ impl Graph {
              }
              packed.check_expert_error()?;
              Ok(if head {
@@ -715,7 +1050,7 @@ index 0b4e0936de9dcd9a4810466fc159769536f9143d..13279327e95da15c4794b02901a90495
                  Vec::new()
 diff --git a/experiments/qwen4-serving/src/prefix/target.rs b/experiments/qwen4-serving/src/prefix/target.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21655381c2
+index 0000000..457a9a1
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/prefix/target.rs
 @@ -0,0 +1,193 @@
@@ -913,13 +1248,13 @@ index 0000000000000000000000000000000000000000..457a9a1e76cd4d3356269617b24dea21
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa.rs b/experiments/qwen4-serving/src/qsa.rs
-index fc8e44b7d1943a1acb6aa5746364e605fa00f355..56c0b6a2b5d235d086dfc52a37bb5ad000eb0116 100644
+index fc8e44b..8e44acc 100644
 --- a/experiments/qwen4-serving/src/qsa.rs
 +++ b/experiments/qwen4-serving/src/qsa.rs
 @@ -3,6 +3,8 @@ use tensil::{rope_in_place, scaled_dot_product_attention_into, TensorView};
-
+ 
  use crate::{rms, sparse::select_indices, Weights};
-
+ 
 +#[cfg(any(target_os = "macos", test))]
 +pub(crate) mod components;
  #[cfg(target_os = "macos")]
@@ -937,13 +1272,13 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..56c0b6a2b5d235d086dfc52a37bb5ad0
          let values: Vec<_> = rows.iter().map(Vec::as_slice).collect();
          w.project_batch(layer, "attn_output.weight", &values)
      }
-
+ 
 -    fn attend(&mut self, iq: &[f32], qg: &[f32], k: Vec<f32>, v: Vec<f32>) -> io::Result<Vec<f32>> {
 +    fn selection(&self, iq: &[f32]) -> io::Result<Vec<usize>> {
          let pos = self.kv.len();
          let mut scores = Vec::with_capacity((pos + 1) / 4);
          for pool in &self.pooled {
-@@ -249,7 +254,11 @@ impl Attention {
+@@ -249,8 +254,22 @@ impl Attention {
              }
              scores.push(score);
          }
@@ -954,11 +1289,37 @@ index fc8e44b7d1943a1acb6aa5746364e605fa00f355..56c0b6a2b5d235d086dfc52a37bb5ad0
 +    fn attend(&mut self, iq: &[f32], qg: &[f32], k: Vec<f32>, v: Vec<f32>) -> io::Result<Vec<f32>> {
 +        let selected = self.selection(iq)?;
          let n = selected.len();
++        if let Some(tap) = crate::drift::TAP.get() {
++            let mut tap = tap.lock().unwrap();
++            tap.sparse
++                .extend(k.iter().chain(&v).flat_map(|x| x.to_le_bytes()));
++            tap.sparse.extend(
++                selected
++                    .chunks_exact(4)
++                    .flat_map(|g| ((g[0] / 4) as u16).to_le_bytes()),
++            );
++        }
          let (keys, values) = self.kv.gather(&selected, &k, &v);
          let q = TensorView::from_strides(qg, [1, 16, 1, HEAD], [0, 512, 0, 1], 0)
+             .map_err(io::Error::other)?;
+@@ -272,6 +291,14 @@ impl Attention {
+             }
+         }
+         self.kv.push(k, v);
++        if let (Some(tap), Kv::Int8(pages)) = (crate::drift::TAP.get(), &self.kv) {
++            let mut tap = tap.lock().unwrap();
++            let (key, value) = pages.last().unwrap().last().unwrap();
++            for block in key.iter().chain(value) {
++                tap.sparse.extend(block.scale.to_le_bytes());
++                tap.sparse.extend(block.codes.map(|v| v as u8));
++            }
++        }
+         Ok(out)
+     }
+ }
 diff --git a/experiments/qwen4-serving/src/qsa/components.rs b/experiments/qwen4-serving/src/qsa/components.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e66bfa304c7c80cbb7bddbc898f7cb95432e9375
+index 0000000..e66bfa3
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/components.rs
 @@ -0,0 +1,208 @@
@@ -1172,7 +1533,7 @@ index 0000000000000000000000000000000000000000..e66bfa304c7c80cbb7bddbc898f7cb95
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/components/gpu.rs b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b27cd78df1f9a76f3f8bbdeea9a140c9bf3aaf3b
+index 0000000..b27cd78
 --- /dev/null
 +++ b/experiments/qwen4-serving/src/qsa/components/gpu.rs
 @@ -0,0 +1,265 @@
@@ -1442,13 +1803,13 @@ index 0000000000000000000000000000000000000000..b27cd78df1f9a76f3f8bbdeea9a140c9
 +    Ok(())
 +}
 diff --git a/experiments/qwen4-serving/src/qsa/device.rs b/experiments/qwen4-serving/src/qsa/device.rs
-index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f697170864363 100644
+index 3db9007..9d45c17 100644
 --- a/experiments/qwen4-serving/src/qsa/device.rs
 +++ b/experiments/qwen4-serving/src/qsa/device.rs
 @@ -49,7 +49,7 @@ impl Pipelines {
      }
  }
-
+ 
 -fn buffer(device: &DeviceRef, words: usize) -> io::Result<Buffer> {
 +pub(super) fn buffer(device: &DeviceRef, words: usize) -> io::Result<Buffer> {
      qwen4_metal_delta::host::buffer(
@@ -1457,7 +1818,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
 @@ -57,7 +57,7 @@ fn buffer(device: &DeviceRef, words: usize) -> io::Result<Buffer> {
      )
  }
-
+ 
 -fn write<T: Copy>(buffer: &Buffer, offset: usize, data: &[T]) {
 +pub(super) fn write<T: Copy>(buffer: &Buffer, offset: usize, data: &[T]) {
      let bytes = size_of_val(data);
@@ -1482,7 +1843,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
      scratch: Buffer,
      output: Buffer,
  }
-
+ 
  impl State {
 +    pub fn replay(&mut self, slot: usize, rows: usize, raw: &[u8], codes: &[u8]) -> io::Result<()> {
 +        let (_, arena) = self
@@ -1514,17 +1875,18 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
              pooled: alloc(groups * 128)?,
              iq: alloc(128)?,
              qg: alloc(batch * 8192)?,
-@@ -269,7 +290,8 @@ impl State {
+@@ -269,7 +290,9 @@ impl State {
          {
              return Err(io::Error::other("invalid Metal QSA input shape"));
          }
 -        if pool_bytes != 0 || self.history.is_none() {
-+        let trace = crate::prefill_check::TRACE.get().is_some();
++        let trace =
++            crate::prefill_check::TRACE.get().is_some() || crate::drift::TAP.get().is_some();
 +        if pool_bytes != 0 || self.history.is_none() || trace {
              let blit = command.new_blit_command_encoder();
              if pool_bytes != 0 {
                  blit.copy_from_buffer(
-@@ -280,8 +302,12 @@ impl State {
+@@ -280,8 +303,12 @@ impl State {
                      pool_bytes,
                  );
              }
@@ -1539,7 +1901,7 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
                  blit.copy_from_buffer(k, 0, &self.k, offset, kv_bytes);
                  blit.copy_from_buffer(v, 0, &self.v, offset, kv_bytes);
              }
-@@ -290,9 +316,14 @@ impl State {
+@@ -290,9 +317,14 @@ impl State {
          if let Some((_, arena)) = &self.history {
              let enc = command.new_compute_command_encoder();
              enc.set_compute_pipeline_state(&self.pipelines.pack);
@@ -1557,10 +1919,54 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
              enc.dispatch_threads(
                  MTLSize::new(rows as u64 * 16, 1, 1),
                  MTLSize::new(256, 1, 1),
-@@ -395,6 +426,39 @@ impl State {
+@@ -395,6 +427,83 @@ impl State {
          if counts.chunks_exact(2).any(|pair| pair[0] > 2051) {
              return Err(io::Error::other("invalid Metal QSA selection"));
          }
++        if let Some(tap) = crate::drift::TAP.get() {
++            let mut tap = tap.lock().unwrap();
++            for i in 0..batch {
++                let pos = self.next + i;
++                let n = counts[2 * i] as usize;
++                let groups = ((pos + 1) / 4).min(512);
++                let ids = unsafe {
++                    std::slice::from_raw_parts(self.ids.contents().cast::<u32>().add(i * 2051), n)
++                };
++                if n != groups * 4 + (pos + 1) % 4
++                    || ids.iter().enumerate().any(|(j, &id)| {
++                        let expected = if j < groups * 4 {
++                            ids[j / 4 * 4] as usize / 4 * 4 + j % 4
++                        } else {
++                            (pos + 1) / 4 * 4 + j % 4
++                        };
++                        id as usize != expected || expected > pos
++                    })
++                {
++                    return Err(io::Error::other("invalid drift group layout"));
++                }
++                let row = if self.history.is_some() { i } else { pos };
++                for buf in [&self.k, &self.v] {
++                    tap.sparse.extend_from_slice(unsafe {
++                        std::slice::from_raw_parts(
++                            buf.contents().cast::<u8>().add(row * 2048),
++                            2048,
++                        )
++                    });
++                }
++                tap.sparse.extend(
++                    ids.chunks_exact(4)
++                        .flat_map(|g| ((g[0] / 4) as u16).to_le_bytes()),
++                );
++                if let Some((_, arena)) = &self.history {
++                    tap.sparse.extend_from_slice(unsafe {
++                        std::slice::from_raw_parts(
++                            arena.contents().cast::<u8>().add(pos * 1088),
++                            1088,
++                        )
++                    });
++                }
++            }
++        }
 +        if let Some(repack) = &self.repack {
 +            let mut file = &crate::prefill_check::REPLAY.get().unwrap().2;
 +            for buf in [&self.history.as_ref().unwrap().1, repack] {
@@ -1598,42 +2004,184 @@ index 3db9007f0f908bb5b3f139ac5c9ed34d9a7b0136..94117e191be8c04ab3ed0d7d342f6971
          Ok(())
      }
 diff --git a/experiments/qwen4-serving/src/quant.rs b/experiments/qwen4-serving/src/quant.rs
-index 63f91988c0f08c6bd039153735fc2ec3b7dc56eb..8bed708b0f2c1d9a9721e18c12d4d43544d994f5 100644
+index 63f9198..8bed708 100644
 --- a/experiments/qwen4-serving/src/quant.rs
 +++ b/experiments/qwen4-serving/src/quant.rs
 @@ -66,7 +66,7 @@ fn iq_block(kind: GgmlType, b: &[u8], row: &mut [f32; 256]) {
      }
  }
-
+ 
 -fn decode_row(kind: GgmlType, packed: &[u8], row: &mut [f32]) -> io::Result<()> {
 +pub(crate) fn decode_row(kind: GgmlType, packed: &[u8], row: &mut [f32]) -> io::Result<()> {
      use GgmlType::*;
      match kind {
          F32 => {
 diff --git a/experiments/qwen4-serving/src/quant/dense.rs b/experiments/qwen4-serving/src/quant/dense.rs
-index 7d1824279081d2d451bcdb863e99f4a4dedacf17..acf2ac58a13208d3ca928f95ffa28cc1cf1ff96d 100644
+index 7d18242..1c494d0 100644
 --- a/experiments/qwen4-serving/src/quant/dense.rs
 +++ b/experiments/qwen4-serving/src/quant/dense.rs
 @@ -10,7 +10,7 @@ use std::io::{Error, ErrorKind, Result};
  use std::os::unix::fs::FileExt;
  use std::slice;
-
+ 
 -mod kernel;
 +pub(crate) mod kernel;
-
+ 
  struct Matrix {
      weights: Buffer,
+@@ -67,6 +67,7 @@ impl Dense {
+             let bytes =
+                 unsafe { slice::from_raw_parts_mut(weights.contents().cast(), t.bytes as usize) };
+             w.files[t.shard].read_exact_at(bytes, t.offset)?;
++            kernel::prepare(t.kind, n as usize, bytes);
+             matrices.insert(
+                 name.clone(),
+                 Matrix {
+diff --git a/experiments/qwen4-serving/src/quant/dense/kernel.rs b/experiments/qwen4-serving/src/quant/dense/kernel.rs
+index b5376ae..d629f98 100644
+--- a/experiments/qwen4-serving/src/quant/dense/kernel.rs
++++ b/experiments/qwen4-serving/src/quant/dense/kernel.rs
+@@ -4,6 +4,26 @@ use rlx_gguf::GgmlType;
+ 
+ pub const ROWS: usize = 4;
+ 
++fn interleave() -> bool {
++    std::env::var("QWEN4_DENSE").as_deref() == Ok("interleave")
++}
++
++pub fn prepare(kind: GgmlType, n: usize, bytes: &mut [u8]) {
++    if !interleave() || !n.is_multiple_of(32) || !matches!(kind, GgmlType::Q6K | GgmlType::Q8_0) {
++        return;
++    }
++    let width = bytes.len() / n;
++    let mut tile = vec![0; 32 * width];
++    for rows in bytes.chunks_exact_mut(tile.len()) {
++        for (lane, row) in rows.chunks_exact(width).enumerate() {
++            for (i, &byte) in row.iter().enumerate() {
++                tile[i * 32 + lane] = byte;
++            }
++        }
++        rows.copy_from_slice(&tile);
++    }
++}
++
+ #[cube(no_debug_symbols)]
+ fn word(w: &[u8], at: usize) -> u32 {
+     u32::cast_from(w[at]) | (u32::cast_from(w[at + 1]) << 8)
+@@ -47,7 +67,14 @@ fn weight(w: &[u8], i: usize, #[comptime] kind: u32) -> f32 {
+ }
+ 
+ #[cube(no_debug_symbols)]
+-fn project(x: &[f32], y: &mut [f32], w: &[u8], shape: &[u32], #[comptime] kind: u32) {
++fn project(
++    x: &[f32],
++    y: &mut [f32],
++    w: &[u8],
++    shape: &[u32],
++    #[comptime] kind: u32,
++    #[comptime] blocked: bool,
++) {
+     let col = ABSOLUTE_POS_X as usize;
+     let first = ABSOLUTE_POS_Y as usize * ROWS;
+     let k = shape[0] as usize;
+@@ -58,12 +85,52 @@ fn project(x: &[f32], y: &mut [f32], w: &[u8], shape: &[u32], #[comptime] kind:
+     for r in 0..ROWS {
+         sums[r] = 0.0;
+     }
+-    for i in 0..k {
+-        let v = weight(w, col * k + i, kind);
+-        #[unroll]
+-        for r in 0..ROWS {
+-            if first + r < rows {
+-                sums[r] += v * x[(first + r) * k + i];
++    if comptime![blocked] {
++        let q6 = comptime![kind == GgmlType::Q6K as u32];
++        let block = comptime![if q6 { 256usize } else { 32usize }];
++        let bytes = comptime![if q6 { 210usize } else { 34usize }];
++        let group = comptime![if q6 { 16usize } else { 32usize }];
++        let stride = select(n.is_multiple_of(32), 32usize, 1usize);
++        let base = (col - col % stride) * (k / block) * bytes + col % stride;
++        for b in 0..k / block {
++            let at = base + b * bytes * stride;
++            let d_at = at + comptime![if q6 { 208usize } else { 0usize }] * stride;
++            let d = scale(u32::cast_from(w[d_at]) | (u32::cast_from(w[d_at + stride]) << 8));
++            #[unroll]
++            for g in 0..block / group {
++                let factor = if comptime![q6] {
++                    d * signed(w[at + (192 + g) * stride])
++                } else {
++                    d
++                };
++                for j in 0..group {
++                    let i = g * group + j;
++                    let v = if comptime![q6] {
++                        let lo = u32::cast_from(w[at + (i / 128 * 64 + i % 64) * stride])
++                            >> ((g / 4 % 2) as u32 * 4);
++                        let hi = u32::cast_from(w[at + (128 + i / 128 * 32 + i % 32) * stride])
++                            >> ((g / 2 % 4) as u32 * 2);
++                        factor * f32::cast_from(i32::cast_from((lo & 15) | ((hi & 3) << 4)) - 32)
++                    } else {
++                        factor * signed(w[at + (2 + i) * stride])
++                    };
++                    #[unroll]
++                    for r in 0..ROWS {
++                        if first + r < rows {
++                            sums[r] += v * x[(first + r) * k + b * block + i];
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        for i in 0..k {
++            let v = weight(w, col * k + i, kind);
++            #[unroll]
++            for r in 0..ROWS {
++                if first + r < rows {
++                    sums[r] += v * x[(first + r) * k + i];
++                }
+             }
+         }
+     }
+@@ -76,11 +143,18 @@ fn project(x: &[f32], y: &mut [f32], w: &[u8], shape: &[u32], #[comptime] kind:
+ }
+ 
+ pub fn source(kind: GgmlType) -> std::io::Result<String> {
++    let quantized = matches!(kind, GgmlType::Q6K | GgmlType::Q8_0);
++    let optimized = quantized && interleave();
++    let address = if optimized {
++        AddressType::U32
++    } else {
++        AddressType::U64
++    };
+     let builder = KernelBuilder::new(
+         KernelSettings::new(
+             CubeDim::new_1d(32).into(),
+             ExecutionMode::Unchecked,
+-            AddressType::U64,
++            address,
+         )
+         .no_contraction()
+         .no_debug_info()
+@@ -104,6 +178,7 @@ pub fn source(kind: GgmlType) -> std::io::Result<String> {
+         &buffer!(u8, 2),
+         &buffer!(u32, 3),
+         kind as u32,
++        optimized,
+     );
+     let compiled = CppCompiler::<Metal>::default()
+         .compile(builder.build(), &Default::default())
 diff --git a/experiments/qwen4-serving/src/quant/packed.rs b/experiments/qwen4-serving/src/quant/packed.rs
-index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2b125316c 100644
+index dc87a73..a35159e 100644
 --- a/experiments/qwen4-serving/src/quant/packed.rs
 +++ b/experiments/qwen4-serving/src/quant/packed.rs
 @@ -3,7 +3,7 @@ use rlx_gguf::GgmlType;
  use std::io::{self, Error, ErrorKind};
  use std::os::unix::fs::FileExt;
-
+ 
 -mod kernel;
 +pub(crate) mod kernel;
-
+ 
  fn pairs(ids: &[[u32; 8]]) -> Vec<[u32; 3]> {
      let mut routes: Vec<_> = ids.as_flattened().iter().copied().zip(0u32..).collect();
 @@ -37,7 +37,24 @@ fn read_dense(w: &Weights, name: &str, data: &mut [u8]) -> io::Result<()> {
@@ -1660,7 +2208,7 @@ index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2
 +        }
 +    }
  }
-
+ 
  fn bank<'a>(w: &'a Weights, layer: usize, part: &str) -> io::Result<&'a crate::gguf::Tensor> {
 @@ -78,7 +95,7 @@ mod gpu {
          qkvz: Vec<Buffer>,
@@ -1697,10 +2245,10 @@ index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2
 +                248320,
 +            )
          }
-
+ 
          fn encode_dense(
 @@ -278,7 +304,7 @@ mod gpu {
-
+ 
          pub fn logits(&mut self, x: &[f32]) -> io::Result<Vec<f32>> {
              self.dispatch_dense(&[x], |cmd| {
 -                self.encode_logits(cmd, &self.input, &self.dense_out)
@@ -1709,12 +2257,12 @@ index dc87a737e3edd4714084410c56668bbbe490be03..a35159e9ca5c1a2484222dfcb8a191b2
              Ok(unsafe { slice::from_raw_parts(self.dense_out.contents().cast(), 248320) }.to_vec())
          }
 diff --git a/experiments/qwen4-serving/src/quant/packed/kernel.rs b/experiments/qwen4-serving/src/quant/packed/kernel.rs
-index 05b3ee2869a8048e7f820871d97dab71a929bc68..e75872a079469f719818d694ca8600704222e844 100644
+index 05b3ee2..e75872a 100644
 --- a/experiments/qwen4-serving/src/quant/packed/kernel.rs
 +++ b/experiments/qwen4-serving/src/quant/packed/kernel.rs
 @@ -26,17 +26,18 @@ fn swiglu(up: &[f32], gate: &mut [f32]) {
  }
-
+ 
  #[cube(no_debug_symbols)]
 -fn project(
 +fn project<L: Int>(
@@ -1870,7 +2418,7 @@ index 05b3ee2869a8048e7f820871d97dab71a929bc68..e75872a079469f719818d694ca860070
 @@ -214,12 +254,20 @@ fn dense(
      }
  }
-
+ 
 +pub fn striped() -> bool {
 +    std::env::var("QWEN4_STRIPE").as_deref() == Ok("1")
 +}
