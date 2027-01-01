@@ -1,0 +1,12 @@
+[package]
+name = "metal-qsa"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cubecl-core.workspace = true
+cubecl-cpp.workspace = true
+
+[dev-dependencies]
+tensil = { path = "../../.." }

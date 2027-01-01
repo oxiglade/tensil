@@ -50,6 +50,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo fetch --locked
       - name: Verify tensor constants on Metal
@@ -219,6 +221,25 @@ jobs:
           export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER='perl -e alarm(30);exec(@ARGV)||die'
           TENSIL_DECODE_ONE_CB=1 TENSIL_DECODE_SPLIT=vector cargo test --release --locked --offline --features metal,cubecl --test decode_split --test decode_folds
           TENSIL_METAL_TEST_HOOKS=1 TENSIL_DECODE_ONE_CB=1 cargo test --release --locked --offline --features metal --lib metal::pending
+      - name: Detect Qwen4 serving changes
+        id: qwen4
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --depth=1 origin "$BASE"
+          changes=$(git diff --name-only "$BASE" HEAD -- Cargo.toml build.rs \
+            src/{lib,attention,conv,fp4,indexed,packed_int,pointwise,reduce,row_ops,rows,storage,tensor,unary}.rs src/rows/ \
+            experiments/qwen4-serving/{Cargo.toml,Cargo.lock,src/,metal-{delta,qsa,select}/{Cargo.toml,src/lib.rs},metal-delta/src/host.rs})
+          if [[ -n "$changes" ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Check Qwen4 hyperconnection injection on Metal
+        if: steps.qwen4.outputs.changed == 'true'
+        shell: bash
+        run: |
+          manifest=experiments/qwen4-serving/Cargo.toml
+          cargo fetch --locked --manifest-path "$manifest"
+          cargo test --release --locked --offline --manifest-path "$manifest" --bin qwen4-serving block::hc::synthetic_inject -- --exact | tee "$RUNNER_TEMP/qwen4.log"
+          grep -Fx 'test block::hc::synthetic_inject ... ok' "$RUNNER_TEMP/qwen4.log"
 
   arm64:
     name: ARM64 tensor tests
