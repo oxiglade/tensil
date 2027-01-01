@@ -33,21 +33,34 @@ impl Norm {
 
 /// Normalize one FP32 row by its root mean square, then apply per-feature weights.
 pub fn rms_norm_into(input: &[f32], weights: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
-    if input.is_empty() || weights.len() != input.len() || !eps.is_finite() || eps <= 0. {
-        return Err(Error::Invalid("invalid RMS normalization shape or epsilon"));
-    }
-    if out.len() < input.len() {
-        return Err(Error::Capacity {
-            needed: input.len(),
-            available: out.len(),
-        });
-    }
-    let sum: f64 = input.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    let scale = (sum / input.len() as f64 + f64::from(eps)).sqrt().recip();
+    let scale = rms_scale(input, weights, eps, out.len())?;
     for ((v, &x), w) in out.iter_mut().zip(input).zip(weights) {
         *v = (f64::from(x) * scale) as f32 * w;
     }
     Ok(())
+}
+
+/// Matches [`rms_norm_into`] bit for bit without allocating. On error, `row` is unchanged.
+pub fn rms_norm_in_place(row: &mut [f32], weights: &[f32], eps: f32) -> Result<()> {
+    let scale = rms_scale(row, weights, eps, row.len())?;
+    for (x, w) in row.iter_mut().zip(weights) {
+        *x = (f64::from(*x) * scale) as f32 * w;
+    }
+    Ok(())
+}
+
+fn rms_scale(input: &[f32], weights: &[f32], eps: f32, available: usize) -> Result<f64> {
+    if input.is_empty() || weights.len() != input.len() || !eps.is_finite() || eps <= 0. {
+        return Err(Error::Invalid("invalid RMS normalization shape or epsilon"));
+    }
+    if available < input.len() {
+        return Err(Error::Capacity {
+            needed: input.len(),
+            available,
+        });
+    }
+    let sum: f64 = input.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    Ok((sum / input.len() as f64 + f64::from(eps)).sqrt().recip())
 }
 
 /// Center one FP32 row, normalize by its population variance plus `eps`, then scale and bias it.
