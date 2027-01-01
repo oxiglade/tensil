@@ -6,9 +6,10 @@ bin=$root/../result/bins/qwen4-serving
 export GIT_INDEX_FILE=$root/index
 git -C ../source read-tree HEAD
 git -C ../source apply --cached "$root/source.patch"
+git -C ../source apply --cached "$root/checks.patch"
 tree=$(git -C ../source write-tree)
-test "$tree" = 3e7fb2e9a6d98e4796b67c80e5f7b0522b7470bb
-echo "qwen4-serving 01d267a5bc891d17a3495e045e45640f899f556f tree $tree"
+test "$tree" = 08ef547335341ac3081de2a78a8010e799dd633e
+echo "qwen4-serving 01d267a5bc891d17a3495e045e45640f899f556f plus checks.patch tree $tree"
 mkdir work
 git -C ../source archive "$tree" | tar xf - -C work
 unset GIT_INDEX_FILE
