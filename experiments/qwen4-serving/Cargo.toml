@@ -1,0 +1,41 @@
+[workspace]
+members = ["metal-delta", "metal-qsa", "metal-select"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.dependencies]
+cubecl-core = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", default-features = false, features = ["std"] }
+cubecl-cpp = { git = "https://github.com/oxiglade/cubecl", rev = "d39427924d8c2536a525eb0486d4a7571c49c6b2", default-features = false, features = ["std", "metal"] }
+
+[package]
+name = "qwen4-serving"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+half = "2.7"
+memmap2 = "0.9"
+minijinja = { version = "2.24", features = ["json", "preserve_order"] }
+minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+rand = "0.10"
+rayon = "1.12"
+rlx-gguf = "=0.2.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tensil = { path = "../.." }
+tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+tokio-stream = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cubecl-core.workspace = true
+cubecl-cpp.workspace = true
+metal = "=0.33.0"
+objc = "0.2"
+metal-qsa = { path = "metal-qsa" }
+qwen4-metal-delta = { path = "metal-delta" }
+qwen4-metal-select = { path = "metal-select" }
